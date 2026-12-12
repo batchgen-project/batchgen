@@ -16,7 +16,6 @@ absence is pinned below alongside the behavioural schedule comparison.
 """
 
 import math
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -32,6 +31,7 @@ from batchgen.worker.admission.context import (
     SchedulingState,
 )
 from batchgen.worker.admission.intake import IntakePolicy
+from batchgen.worker.decode_state import DecodeRuntimeState
 from batchgen.worker.kv_capacity_engine import KVCapacityEngine
 from tests.worker.worker_fakes import make_rank_context
 
@@ -197,7 +197,7 @@ def _admit(pool, entries):
         {"entries": entries},
         rank_ctx=make_rank_context(rank=0, world_size=1, local_world_size=1),
         pool=pool,
-        decode_state=SimpleNamespace(group_uuids=set()),
+        decode_state=DecodeRuntimeState(),
         bind_prompts=bind_prompts,
         update_max_input_length=lambda _max_prompt: None,
         build_local_query_book=lambda _uuids: None,

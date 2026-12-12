@@ -137,26 +137,14 @@ def _graph_fields_assigned_in(method: ast.FunctionDef) -> set:
 
 
 def _release_fields() -> set:
-    """``graph.<field>`` assignment targets of the D5 release function.
-
-    D5 made the decode release a plain engine function over the handed
-    graph-state object, so the reset inventory is read off its own source.
-    """
-    method = ast.parse(inspect.getsource(release_decode_graph_state)).body[0]
-    fields = set()
-    for node in ast.walk(method):
-        targets = []
-        if isinstance(node, ast.Assign):
-            targets = node.targets
-        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
-            targets = [node.target]
-        for target in targets:
-            if (
-                isinstance(target, ast.Attribute)
-                and ast.unparse(target).startswith("graph.")
-            ):
-                fields.add(target.attr)
-    return fields
+    """Inventory of handles cleared by the owner on instance release."""
+    return {
+        node.attr
+        for method in (GraphRuntime.release_decode_instance, GraphRuntime._clear_captured_graphs)
+        for node in ast.walk(ast.parse(textwrap.dedent(inspect.getsource(method))))
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Store)
+        and ast.unparse(node.value) == "self"
+    }
 
 
 # --------------------------------------------------------------------------- #
@@ -769,3 +757,18 @@ def test_graph_runtime_never_names_worker():
         for d in setup.decorator_list
     )
     assert not any(isinstance(node, (ast.Yield, ast.YieldFrom)) for node in ast.walk(setup))
+
+
+def test_stale_graph_release_preserves_instance_guard_and_drops_buckets():
+    graph = GraphRuntime()
+    dropped = []
+    graph.cuda_graph_manager = SimpleNamespace(
+        bucketing=SimpleNamespace(bucket_sizes=[1, 4]), drop_bucket=dropped.append,
+    )
+    graph.criticality_probe = object()
+    graph.decode_graph_captures = 1
+    graph.release_stale_whole_model_graph_state(torch_device="cpu")
+    assert dropped == [1, 4]
+    assert graph.decode_graph_captures == 1
+    assert graph.criticality_probe is None
+    assert not graph.state_present()

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from batchgen.worker.prefill_state import PrefillRuntimeState, MODULE_CONTRACT
+from batchgen.worker.prefill_state import MODULE_CONTRACT, PrefillRuntimeState
+from tests.worker.state_writes import assert_single_writer
 
 
 def test_prefill_runtime_state_initialization_and_mutators():
@@ -58,3 +59,7 @@ def test_prefill_runtime_state_module_contract():
     assert MODULE_CONTRACT["state_lifetime"] == "phase"
     assert "PrefillRuntimeState.pool_page_budget" in MODULE_CONTRACT["owned_mutable_state"]
     assert MODULE_CONTRACT["allowed_collaborators"] == ()
+
+
+def test_prefill_state_has_no_external_writes():
+    assert_single_writer(PrefillRuntimeState, PrefillRuntimeState.__slots__)

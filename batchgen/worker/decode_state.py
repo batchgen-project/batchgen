@@ -39,10 +39,19 @@ MODULE_CONTRACT = {
         "DecodeRuntimeState.decode_metadata_staging_event",
         "DecodeRuntimeState.decode_profile_capture",
     ),
-    "allowed_collaborators": (),
+    "allowed_collaborators": (
+        "batchgen.eventlog.counters",
+        "batchgen.worker.token_logprobs",
+    ),
 }
 
-from typing import Any, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Iterable, Optional
+
+if TYPE_CHECKING:
+    from torch import Tensor
+
+    from batchgen.eventlog.counters import StepCounters
+    from batchgen.worker.token_logprobs import TokenLogprobHistory
 
 _UNSET: Any = object()
 
@@ -50,7 +59,7 @@ _UNSET: Any = object()
 class DecodeRuntimeState:
     """Single authority for rank-local round-scoped decode loop state.
 
-    Every mutator takes keyword arguments defaulting to ``_UNSET`` so a caller
+    Partial updates take keyword arguments defaulting to ``_UNSET`` so a caller
     can write any value, ``None`` included, and leaves the other fields as
     they were. Values are stored as given; the decode loop relies on their
     concrete types (a ``set`` of group UUIDs, a device count tensor).
@@ -92,12 +101,12 @@ class DecodeRuntimeState:
         self.cumulative_decode_iterations: int = 0
         self.cumulative_forward_ms: float = 0.0
         # The last decode round's step counters (None before the first round).
-        self.step_counters: Optional[Dict[str, Any]] = None
+        self.step_counters: Optional[StepCounters] = None
         self.timing_logged: bool = False
         # Whether the sampling mode was logged for this batch.
         self.logged_sampling: bool = False
         # Per-sequence logprob histories, allocated on the first opt-in.
-        self.batch_logprobs: Optional[Dict[str, Any]] = None
+        self.batch_logprobs: Optional[Dict[str, TokenLogprobHistory]] = None
 
         self.current_decode_local_batch_size: int = 0
         self.current_decode_max_rank_batch_size: int = 0
@@ -122,12 +131,54 @@ class DecodeRuntimeState:
 
     def record_boundary(self, elapsed_ms: float) -> None:
         self.boundary_count += 1
+        self.record_boundary_timing(elapsed_ms)
+
+    def record_boundary_timing(self, elapsed_ms: float) -> None:
+        """Accumulate timing after the dispatcher has advanced boundary_count."""
         self.cumulative_boundary_ms += float(elapsed_ms)
         self.cumulative_decode_boundaries += 1
 
     def record_forward(self, elapsed_ms: float) -> None:
-        self.cumulative_forward_ms += float(elapsed_ms)
+        self.add_forward_time(elapsed_ms)
         self.cumulative_decode_iterations += 1
+
+    def add_forward_time(self, elapsed_ms: float) -> None:
+        """Apply a readback timing delta without counting another iteration."""
+        self.cumulative_forward_ms += float(elapsed_ms)
+
+    def set_cumulative_iterations(self, iterations: int) -> None:
+        self.cumulative_decode_iterations = iterations
+
+    def invalidate_metadata_cache(self) -> None:
+        """Force CPU restaging on the next bind, keeping the copy event alive."""
+        self.decode_metadata_batch_key = None
+        self.decode_metadata_cpu_seqlens = None
+
+    def publish_step_counters(self, counters: StepCounters) -> None:
+        self.step_counters = counters
+
+    def add_group_uuids(self, uuids: Iterable[str]) -> None:
+        if isinstance(self.group_uuids, set):
+            self.group_uuids.update(uuids)
+        else:
+            self.group_uuids = list(self.group_uuids) + list(uuids)
+
+    def register_logprob_history(self, uuid: str, history: TokenLogprobHistory) -> None:
+        if self.batch_logprobs is None:
+            self.batch_logprobs = {}
+        self.batch_logprobs[uuid] = history
+
+    def discard_logprob_histories(self, uuids: Iterable[str]) -> None:
+        if self.batch_logprobs:
+            for uuid in uuids:
+                self.batch_logprobs.pop(uuid, None)
+
+    def record_rank_counts(
+        self, *, local_count: int, max_batch_size: int, all_rank_counts: Tensor
+    ) -> None:
+        self.current_decode_local_batch_size = local_count
+        self.current_decode_max_rank_batch_size = max_batch_size
+        self.current_decode_rank_token_counts = all_rank_counts
 
     def advance_boundary_count(self) -> int:
         """Count one page boundary; returns the new count."""

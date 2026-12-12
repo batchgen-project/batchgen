@@ -28,6 +28,7 @@ MODULE_CONTRACT = {
 
 from contextlib import contextmanager
 import logging
+import math
 import time
 
 
@@ -64,6 +65,17 @@ class WeightPasses:
         self.end_delay_s = 0.0
         # Summed end_weight_pass reports of the current (or last) scope.
         self.totals = self._empty_totals()
+
+    def set_end_delay(self, seconds: float) -> None:
+        """Set this rank's prefill delay, or disable it with zero."""
+        if not (
+            isinstance(seconds, (int, float))
+            and not isinstance(seconds, bool)
+            and math.isfinite(seconds)
+            and seconds >= 0
+        ):
+            raise ValueError("weight pass end delay must be finite and non-negative")
+        self.end_delay_s = float(seconds)
 
     @classmethod
     def _empty_totals(cls):

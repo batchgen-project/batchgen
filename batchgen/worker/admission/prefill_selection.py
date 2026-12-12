@@ -50,7 +50,7 @@ MODULE_CONTRACT = {
         "ctx.sched.pool.get_sequence().commit_host_reservation",
         "ctx.sched.pool.get_sequence().global_idx",
         "ctx.sched.pool.get_sequence().share_owned_pages",
-        "decode_state.batch_logprobs",
+        "decode_state.discard_logprob_histories",
         "host_view.allocate_pages_for_sequences",
         "host_view.register_sequences",
         "host_view.release_sequence_pages",
@@ -68,7 +68,9 @@ MODULE_CONTRACT = {
         "plan[].needed_pages",
         "plan[].pool_total_pages",
         "plan[].uuid",
+        "prefill_state.clear_pool_wave",
         "prefill_state.pool_wave",
+        "prefill_state.update_admission_state",
         "rank_ctx.rank",
         "response_queue.put",
         "selection.candidates",
@@ -77,14 +79,9 @@ MODULE_CONTRACT = {
         "selection.candidates[].uuid",
         "shared_segments.get",
     ),
-    "writes": (
-        "prefill_state.pool_wave",
-        "prefill_state.reservation_outcome",
-    ),
+    "writes": (),
     "writes_via_local": (),
-    "mutates": (
-        "decode_state.batch_logprobs.pop()",
-    ),
+    "mutates": (),
     "orderings": (
         "the candidate digest and selection snapshot are pure functions of the candidates they receive.",
         "unsatisfiable rejection releases trajectory and local QueryBook slots before removing the sequence and publishing updated trajectory capacity.",
@@ -405,9 +402,8 @@ class PrefillPolicy:
                 rank=rank,
                 model_context_length=model_context_length,
             )
-        if rejected and decode_state is not None and decode_state.batch_logprobs:
-            for uuid in rejected:
-                decode_state.batch_logprobs.pop(uuid, None)
+        if rejected and decode_state is not None:
+            decode_state.discard_logprob_histories(rejected)
         return rejected
 
     @staticmethod
@@ -567,7 +563,7 @@ class PrefillPolicy:
                 kv_engine._release_prefix_cache_attachments(resolved_decode_ctx, gids)
 
         if prefill_state is not None:
-            prefill_state.pool_wave = None
+            prefill_state.clear_pool_wave()
 
         wave_global_ids = [
             seq.global_idx
@@ -629,7 +625,7 @@ class PrefillPolicy:
         if plan_error:
             _release_attachments(wave_global_ids)
             if prefill_state is not None:
-                prefill_state.pool_wave = None
+                prefill_state.clear_pool_wave()
             raise RuntimeError(
                 f"Rank {rank}: host-KV prefill plan failed; the wave was "
                 "rejected collectively before any allocator mutation"
@@ -662,8 +658,10 @@ class PrefillPolicy:
                 )
             _release_attachments(wave_global_ids)
             if prefill_state is not None:
-                prefill_state.pool_wave = None
-                prefill_state.reservation_outcome = "rejected_by_capacity_snapshot"
+                prefill_state.clear_pool_wave()
+                prefill_state.update_admission_state(
+                    reservation_outcome="rejected_by_capacity_snapshot"
+                )
             return PrefillReservationOutcome(
                 committed=False,
                 reservation_outcome="rejected_by_capacity_snapshot",
@@ -786,8 +784,10 @@ class PrefillPolicy:
             _release_attachments(wave_global_ids)
             _suspend_credit("rolled_back_after_allocator_failure")
             if prefill_state is not None:
-                prefill_state.pool_wave = None
-                prefill_state.reservation_outcome = "rolled_back_after_allocator_failure"
+                prefill_state.clear_pool_wave()
+                prefill_state.update_admission_state(
+                    reservation_outcome="rolled_back_after_allocator_failure"
+                )
             return PrefillReservationOutcome(
                 committed=False,
                 reservation_outcome="rolled_back_after_allocator_failure",
@@ -813,7 +813,7 @@ class PrefillPolicy:
             )
         prefix.resume_shared_prefix_credit()
         if prefill_state is not None:
-            prefill_state.reservation_outcome = "committed"
+            prefill_state.update_admission_state(reservation_outcome="committed")
         return PrefillReservationOutcome(
             committed=True,
             reservation_outcome="committed",

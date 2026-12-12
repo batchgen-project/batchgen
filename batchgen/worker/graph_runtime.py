@@ -16,7 +16,8 @@ input binding, OOM policy, and post-capture cleanup is owned by the model's
      ``state_present``, ``record_capture``).
   4. ``CUDAGraphManager`` creation, segment registration, collective barriers,
      ``warmup_and_capture_*``, and OOM manager rollback.
-  5. Direct state updates on ``self`` without ferry contexts or outcomes.
+  5. Startup JIT prewarm, configure-time capture decisions, probe
+     recapture, and graph release across decode instance lifetimes.
 
 Each ``batchgen.cuda_graph`` import below sits inside the method that needs
 it so tests that monkeypatch ``batchgen.cuda_graph.CUDAGraphManager`` between
@@ -46,6 +47,7 @@ MODULE_CONTRACT = {
         "GraphRuntime.decode_graph_ladder_logged",
     ),
     "allowed_collaborators": (
+        "batchgen.phase_lifecycle",
         "batchgen.cuda_graph",
         "batchgen.cuda_graph.adapter",
         "batchgen.cuda_graph.buckets",
@@ -59,8 +61,11 @@ MODULE_CONTRACT = {
         "decode_state.current_decode_local_batch_size",
         "decode_state.current_decode_max_rank_batch_size",
         "decode_state.current_decode_rank_token_counts",
+        "decode_state.update_batch_sizing",
+        "engine_config.Basic_Config",
+        "live.phase",
     ),
-    "writes": (),
+    "writes": ("engine_config.Basic_Config.enable_cuda_graphs",),
     "writes_via_local": (),
     "mutates": (),
     "orderings": (
@@ -69,6 +74,8 @@ MODULE_CONTRACT = {
     ),
 }
 
+import functools
+import gc
 import logging
 from typing import Any, Callable, Dict, Iterable, Optional, Tuple
 
@@ -76,7 +83,8 @@ import torch
 import torch.distributed as dist
 
 from batchgen.cuda_graph.adapter import CaptureSetupContext
-from batchgen.cuda_graph.buckets import check_decode_width_within_buckets
+from batchgen.cuda_graph.buckets import check_decode_width_within_buckets, decode_graph_bucket_sizes
+from batchgen.phase_lifecycle import ExitMode, PhaseKey
 from batchgen.worker.decode_state import DecodeRuntimeState
 
 _UNSET: Any = object()
@@ -278,6 +286,202 @@ class GraphRuntime:
     # ------------------------------------------------------------------ #
     # capture orchestration (single K1/K5 adapter-driven orchestrator)
     # ------------------------------------------------------------------ #
+
+    def whole_model_decode_graphs_requested(
+        self, args: Any, model_name: str, *, requested: Callable[..., bool],
+    ) -> bool:
+        if getattr(args, "disable_cuda_graphs", False):
+            return False
+        return requested(model_name, enable_cuda_graph=getattr(args, "enable_cuda_graph", False))
+
+    def decode_graph_bucket_sizes(self, args: Any, max_rank_bsz: int) -> list[int]:
+        return decode_graph_bucket_sizes(int(args.cuda_graph_max_bucket_size), int(args.cuda_graph_num_buckets), max_rank_bsz)
+
+    def startup_decode_graph_capture(
+        self, *, whole_model: bool, parallel_manager: Any, live: Optional[PhaseKey], next_key: PhaseKey,
+        phase_exit_mode: Callable[[PhaseKey, PhaseKey], ExitMode], rank: int,
+        capture: Callable[[], None], prewarm: Callable[[], None],
+    ) -> Optional[Callable[[], None]]:
+        graphs = whole_model or bool(getattr(parallel_manager, "decode_graphs_persist_across_suspend", False))
+        compiles = bool(getattr(parallel_manager, "decode_prewarm_compiles_kernels", False))
+        if not (graphs or compiles):
+            return None
+        if live is None or live.phase != "decode":
+            raise RuntimeError(f"Rank {rank}: startup decode graph capture requires a live decode phase; live={live!r}")
+        if graphs and phase_exit_mode(live, next_key) is ExitMode.SUSPEND:
+            return capture
+        return prewarm if compiles else None
+
+    def bind_decode_graph_config_metadata(
+        self, local_decode_indices: list[int], *, deps: Any, bind_metadata: Callable[..., None],
+        bind_round: Callable[..., Any], global_seq_ids: Callable[..., Any], global_batch: Any,
+        local_to_uuid_map: Any, torch_device: Any, parallel_manager: Any, model_config: Any,
+        phase_state: Any, attn_wrapper: Any, attn_wrapper_base: Any, get_gpu_manager: Callable[[], Any],
+    ) -> None:
+        bind_metadata(
+            local_decode_indices, global_batch=global_batch, local_to_uuid_map=local_to_uuid_map,
+            torch_device=torch_device, parallel_manager=parallel_manager, model_config=model_config,
+            phase_state=phase_state, attn_wrapper=attn_wrapper, attn_wrapper_base=attn_wrapper_base,
+            bind_decode_attention_metadata_fn=functools.partial(bind_round, deps),
+            local_indices_to_global_seq_ids=functools.partial(global_seq_ids, deps),
+            get_cuda_graph_gpu_manager=get_gpu_manager,
+        )
+
+    def prewarm_startup_decode_jit(
+        self, *, sync_counts: Callable[..., None], decode_ctx: Any, decode_state: DecodeRuntimeState,
+        bind_metadata: Callable[[list[int]], None], prewarm: Callable[[], None],
+    ) -> None:
+        sync_counts(decode_ctx, [], reason="startup_graph_capture", decode_state=decode_state)
+        decode_state.update_batch_sizing(max_rank_batch_size=1)
+        bind_metadata([])
+        prewarm()
+
+    def capture_startup_decode_graphs(
+        self, *, rank: int, prewarm: Callable[[], None], requested: Callable[[], bool], warmup: Callable[[], None],
+    ) -> None:
+        captures = self.decode_graph_captures
+        prewarm()
+        if not requested():
+            return
+        warmup()
+        if self.decode_graph_captures != captures + 1 or not self.state_present():
+            raise RuntimeError(
+                f"Rank {rank}: startup decode graph capture produced no decode graphs "
+                f"(captures {captures} -> {self.decode_graph_captures}, state_present={self.state_present()})"
+            )
+
+    def prewarm_decode_jit(
+        self, *, prewarm: Optional[Callable[..., None]], requested: Callable[[], bool], bucket_sizes: Callable[[], list[int]],
+        get_gpu_manager: Callable[[], Any],
+    ) -> None:
+        if prewarm is not None:
+            buckets = bucket_sizes() if requested() else None
+            prewarm(get_gpu_manager(), decode_buckets=buckets)
+
+    def warmup_cuda_graphs(
+        self, *, args: Any, engine_config: Any, rank: int, model_name: str, torch_device: Any,
+        model_config: Any, model: Any, core_engine: Any, world_size: int, disable_decode_host_kv_staging: bool,
+        decode_state: DecodeRuntimeState, current_phase_state: Callable[[], Any], debug_values: Any,
+        decode_graph_bucket_sizes: Callable[[], list[int]], max_decode_rank_bsz: Callable[[], int],
+        bind_graph_capture_kv_manager: Callable[..., None], bind_graph_capture_kv_managers: Callable[..., None],
+        holds_instance: Callable[[str], bool], warn_span: Callable[..., None],
+        deployment_context_bound_tokens: Callable[[], int], release_stale_graph_state: Callable[..., None],
+        get_gpu_manager: Callable[[], Any], finalize_pool: Callable[..., None],
+    ) -> None:
+        if getattr(args, "disable_cuda_graphs", False):
+            return
+        if not (getattr(engine_config.Basic_Config, "enable_cuda_graphs", False) or getattr(args, "enable_cuda_graph", False)):
+            return
+        engine_config.Basic_Config.enable_cuda_graphs = True
+        adapter = self.cuda_graph_adapter
+        if adapter is None or not adapter.is_supported(engine_config):
+            logging.info("Rank %s: CUDA graphs not supported via adapter for '%s', skipping", rank, model_name or "")
+            return
+        gpu_manager = get_gpu_manager()
+        if gpu_manager is None:
+            logging.warning(f"Rank {rank}: No GPU KV manager, skipping CUDA graph warmup")
+            return
+
+        ps = current_phase_state()
+        self.setup_cuda_graphs(
+            gpu_manager, model_name=model_name, args=args, torch_device=torch_device,
+            model_config=model_config, model=model, core_engine=core_engine, rank=rank, world_size=world_size,
+            disable_decode_host_kv_staging=disable_decode_host_kv_staging,
+            decode_state=decode_state, engine_config=engine_config,
+            cur_batch=tuple(ps.cur_batch or ()), current_max_seqlen=int(ps.max_seqlen or 0),
+            debug_values=debug_values if isinstance(debug_values, dict) else None,
+            decode_graph_bucket_sizes=decode_graph_bucket_sizes, max_decode_rank_bsz=max_decode_rank_bsz,
+            bind_graph_capture_kv_manager=bind_graph_capture_kv_manager,
+            bind_graph_capture_kv_managers=bind_graph_capture_kv_managers,
+            assert_decode_graph_capture_allowed=functools.partial(
+                self.assert_capture_allowed, rank=rank, persistent_phase=holds_instance("decode"),
+            ),
+            record_decode_graph_capture=self.record_capture,
+            warn_decode_graph_span_exceeded=warn_span,
+            deployment_context_bound_tokens=deployment_context_bound_tokens,
+            release_stale_graph_state=release_stale_graph_state,
+        )
+        finalize_pool(gpu_manager, whole_model_bucketing=self.whole_model_bucketing)
+
+    def configure_criticality_probe(self, debug: Optional[dict], *, args: Any, rank: int) -> None:
+        adapter, requested = self.cuda_graph_adapter, None
+        if adapter is not None:
+            graph_enabled = bool(getattr(args, "enable_cuda_graph", False)) and not bool(getattr(args, "disable_cuda_graphs", False))
+            requested = adapter.criticality_probe_request(debug, graph_enabled=graph_enabled)
+            adapter.set_criticality_probe_request(requested)
+        installed_probe = self.criticality_probe
+        installed = None if installed_probe is None else installed_probe.signature()
+        self.update_graph_state(criticality_probe_request=requested)
+        if installed == requested:
+            return
+        if rank == 0:
+            logging.info(
+                "[CRITICALITY_PROBE] decode configure: request changed (installed=%s, requested=%s); recapturing",
+                "none" if installed is None else "probe", "none" if requested is None else "probe",
+            )
+        self.update_graph_state(criticality_probe_recapture=True)
+
+    def decode_graph_capture_needed_at_configure(
+        self, has_queueing: bool, *, whole_req: bool, args: Any, model_name: str, decode_state: DecodeRuntimeState,
+        get_gpu_manager: Callable[[], Any], rank: int, should_warmup_decode_graphs_before_decode: Callable[..., bool],
+    ) -> bool:
+        generic_needed = should_warmup_decode_graphs_before_decode(
+            graph_manager_is_initialized=self.cuda_graph_manager is not None,
+            global_batch_has_queueing=has_queueing, model_name=model_name,
+            enable_cuda_graph=getattr(args, "enable_cuda_graph", False),
+        )
+        adapter = self.cuda_graph_adapter
+        adapter_needed = bool(
+            whole_req and adapter is not None and adapter.needs_capture_for_batch(
+                self.cuda_graph_manager,
+                max_rank_bsz=int(decode_state.current_decode_max_rank_batch_size or 0),
+                gpu_kv_manager=get_gpu_manager(),
+                log_state_change=True, rank=rank,
+            )
+        )
+        return bool(generic_needed or (whole_req and self.cuda_graph_manager is None) or adapter_needed or self.criticality_probe_recapture)
+
+    def record_span_warning(self, now: float) -> None:
+        self.decode_graph_span_warn_monotonic = now
+
+    def _clear_captured_graphs(self) -> None:
+        """Drop the handles and their probe, preserving the instance capture count."""
+        self.cuda_graph_manager = None
+        self.whole_model_segment = None
+        self.whole_model_bucketing = None
+        self.whole_model_graph = False
+        self.whole_model_segment_name = None
+        self.criticality_probe = None
+
+    def release_decode_instance(self) -> None:
+        self._clear_captured_graphs()
+        if self.cuda_graph_adapter is not None:
+            # The adapter context retains the segment and static KV buffers.
+            self.cuda_graph_adapter.release_context()
+        self.decode_graph_captures = 0
+
+    def release_stale_whole_model_graph_state(self, *, torch_device: Any, empty_cuda_cache: bool = False) -> None:
+        manager, segment = self.cuda_graph_manager, self.whole_model_segment
+        if torch.cuda.is_available() and getattr(torch_device, "type", None) == "cuda":
+            torch.cuda.synchronize(torch_device)
+        drop_bucket, bucketing = getattr(manager, "drop_bucket", None), getattr(manager, "bucketing", None)
+        if drop_bucket is not None and bucketing is not None:
+            for bucket in list(getattr(bucketing, "bucket_sizes", []) or []):
+                drop_bucket(int(bucket))
+        elif segment is not None:
+            release = getattr(segment, "release_static_buffers", None)
+            if release is not None:
+                for bucket in list(getattr(self.whole_model_bucketing, "bucket_sizes", []) or []):
+                    release(int(bucket))
+        self._clear_captured_graphs()
+        if self.cuda_graph_adapter is not None:
+            try:
+                self.cuda_graph_adapter.release_all(manager=None)
+            except Exception as exc:
+                logging.warning("Failed to release cuda-graph adapter state: %s", exc)
+        gc.collect()
+        if empty_cuda_cache and torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     def setup_cuda_graphs(
         self,

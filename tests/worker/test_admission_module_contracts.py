@@ -379,24 +379,10 @@ def test_each_module_has_only_its_named_write_surface():
             },
             "mutates": {"new_tokens_pinned[].copy_()"},
         },
-        "intake.py": {
-            "writes": {
-                "decode_state.batch_logprobs",
-                "decode_state.batch_logprobs[]",
-            },
-            "writes_via_local": set(),
-            "mutates": {"decode_state.group_uuids.update()"},
-        },
-        "prefill_selection.py": {
-            "writes": {
-                "prefill_state.pool_wave",
-                "prefill_state.reservation_outcome",
-            },
-            "writes_via_local": set(),
-            "mutates": {"decode_state.batch_logprobs.pop()"},
-        },
+        "intake.py": {"writes": set(), "writes_via_local": set(), "mutates": set()},
+        "prefill_selection.py": {"writes": set(), "writes_via_local": set(), "mutates": set()},
         "graph_runtime.py": {
-            "writes": set(),
+            "writes": {"engine_config.Basic_Config.enable_cuda_graphs"},
             "writes_via_local": set(),
             "mutates": set(),
         },
@@ -422,13 +408,7 @@ def test_each_module_has_only_its_named_write_surface():
             "mutates": set(),
         },
         "rank_sync_engine.py": {
-            "writes": {
-                "decode_state.current_decode_local_batch_size",
-                "decode_state.current_decode_max_rank_batch_size",
-                "decode_state.current_decode_rank_token_counts",
-                "decode_state.decode_all_rank_counts",
-                "decode_state.decode_local_count_tensor",
-            },
+            "writes": set(),
             "writes_via_local": {
                 "pool.get_sequence()._rep_detected",
                 "pool.get_sequence().eos_reached",
@@ -445,21 +425,11 @@ def test_each_module_has_only_its_named_write_surface():
             "writes_via_local": set(), "mutates": set(),
         },
         "step_observability_engine.py": {
-            "writes": {"graph_state.decode_graph_span_warn_monotonic"},
+            "writes": set(),
             "writes_via_local": set(), "mutates": set(),
         },
         "worker_lifecycle_engine.py": {
-            # The decode-graph release resets the graph-state object it is
-            # handed; installing a decode watchdog starts it disabled.
-            "writes": {
-                "graph.criticality_probe",
-                "graph.cuda_graph_manager",
-                "graph.decode_graph_captures",
-                "graph.whole_model_bucketing",
-                "graph.whole_model_graph",
-                "graph.whole_model_segment",
-                "graph.whole_model_segment_name",
-            },
+            "writes": set(),
             "writes_via_local": set(), "mutates": set(),
         },
     }

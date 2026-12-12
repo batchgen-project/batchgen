@@ -6,10 +6,8 @@ historical attribute spellings (``_watchdog``, ``_decode_watchdog``,
 ``_startup_phase_reporter``) through safe properties, the D4 rank-sync
 pattern. Teardown steps that used to write worker attributes are plain
 module functions over declared inputs: FP8 weight unregistration operates
-on the model tree alone, and the decode-graph release operates on the
-graph-state object and returns the one worker-bound value
-(``criticality_probe``) in a frozen outcome the worker binds at its call
-site. The composition-root orchestration — ``Init``, batch-config updates,
+on the model tree alone, and GraphRuntime releases the decode instance.
+The composition-root orchestration — ``Init``, batch-config updates,
 ``prepare_deployment``, and the teardown composition root
 ``deep_free_model_memory`` (its ``del self.model`` must drop the worker's
 reference between the CUDA synchronize and the ``empty_cache()`` calls, so
@@ -43,7 +41,7 @@ MODULE_CONTRACT = {
         "batchgen/worker/startup_phases.py",
     ],
     "reads": (
-        "graph.cuda_graph_adapter",
+        "graph.release_decode_instance",
         "loaded_model_config.first_k_dense_replace",
         "model.model",
         "model_config.num_local_experts",
@@ -59,15 +57,7 @@ MODULE_CONTRACT = {
         "targets.rank",
         "watchdog.set_active",
     ),
-    "writes": (
-        "graph.criticality_probe",
-        "graph.cuda_graph_manager",
-        "graph.decode_graph_captures",
-        "graph.whole_model_bucketing",
-        "graph.whole_model_graph",
-        "graph.whole_model_segment",
-        "graph.whole_model_segment_name",
-    ),
+    "writes": (),
     "writes_via_local": (),
     "mutates": (),
     "orderings": (
@@ -270,25 +260,8 @@ def teardown_runtime_resources(targets: RuntimeTeardownTargets) -> float:
 
 
 def release_decode_graph_state(*, graph: GraphRuntime) -> None:
-    """Drop the decode instance's captured graphs and their bookkeeping.
-
-    ``graph`` is the worker's ``GraphRuntime`` state object. The probe's spin
-    nodes live in the graphs dropped here, so ``graph.criticality_probe`` is
-    cleared directly alongside the captured-graph handles.
-    """
-    graph.cuda_graph_manager = None
-    graph.whole_model_segment = None
-    graph.whole_model_bucketing = None
-    graph.whole_model_graph = False
-    graph.whole_model_segment_name = None
-    graph.criticality_probe = None
-    # Adapter holds Python refs to model/segment/KV manager via _ctx;
-    # without release_context() the captured segment's static KV buffers
-    # survive empty_cache() and prefill OOMs on the next batch.
-    if graph.cuda_graph_adapter is not None:
-        graph.cuda_graph_adapter.release_context()
-    # A later decode instance is a new owner and captures its own graphs.
-    graph.decode_graph_captures = 0
+    """Release the retired instance, including its capture counter."""
+    graph.release_decode_instance()
 
 
 class WorkerLifecycleEngine:
