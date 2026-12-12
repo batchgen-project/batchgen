@@ -21,6 +21,7 @@ from batchgen.models.glm.glm5.cuda_graph_adapter import (
 )
 from batchgen.models.wrappers import AttnWrapperBase
 from batchgen.worker.decode_engine import execute_decode_step_forward_and_sample
+from batchgen.worker.decode_state import DecodeRuntimeState
 from batchgen.worker.graph_runtime import GraphRuntime
 from tests.worker.test_decode_round_deps import make_deps
 
@@ -235,7 +236,11 @@ def _run_forward_and_sample(adapter, *, graph_required=True, manager=None):
     ps.cur_batch = [101]
 
     deps = make_deps(
-        rank_ctx=SimpleNamespace(rank=0),
+        rank_ctx=SimpleNamespace(rank=0, owns_host_kv=lambda seq: True),
+        decode_state=DecodeRuntimeState(),
+        phase_runtime=SimpleNamespace(
+            server_layout=SimpleNamespace(decode=SimpleNamespace(attention=SimpleNamespace(group_size=1)))
+        ),
         torch_device=torch.device("cpu"),
         graph_runtime=graph_state,
         attn_wrapper_base=AttnWrapperBase,
@@ -244,10 +249,7 @@ def _run_forward_and_sample(adapter, *, graph_required=True, manager=None):
             _warn_decode_graph_span_exceeded=lambda ctx, cur, cap, **kw: events.append(("span_warn", cur, cap)),
             _nsys_decode_profile_end_forward=lambda idx, **kw: None,
         ),
-        select_decode_tokens=lambda logits_2d, seqs, **kw: (
-            events.append(("sample", tuple(logits_2d.shape))) or torch.tensor([[1]])
-        ),
-        decode_model_forward=lambda tokens: (
+        model=lambda tokens, **kw: (
             events.append("eager_forward") or SimpleNamespace(logits=logits)
         ),
     )
