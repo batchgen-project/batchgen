@@ -47,7 +47,7 @@ D6_4_METHODS = {
     "_allocate_gpu_kv_two_page_buffer",
 }
 D6_5_METHODS = {
-    "_exchange_node_memfd_identity", "_collective_prefill_host_capacity_ok",
+    "bind_runtime", "exchange_node_memfd_identity", "_collective_prefill_host_capacity_ok",
     "_retry_prefill_host_capacity_after_reclaim",
     "_destroy_gpu_paged_kv_cache", "_prefill_host_reservation_plan",
     "_put_sequences_on_hold", "_try_load_new_sequences",
@@ -191,7 +191,7 @@ def test_converted_methods_have_no_worker_or_rebinding(name):
         for stmt in node.body for n in ast.walk(stmt)
     )
     allowed_self_attrs = engine_method_names() | {
-        "_kv_state", "_seq_table", "_async_dma",
+        "_kv_state", "_seq_table", "_async_dma", "_node_runtime",
     }
     for stmt in node.body:
         for n in ast.walk(stmt):
@@ -356,21 +356,17 @@ def test_page_table_request_uses_deployment_and_only_reads_configured_ladder(mon
         events.append("bound")
         return 4096
 
-    def bucket():
-        events.append("bucket")
-        return 192
-
     request = engine._make_page_table_capacity_request(
         engine_config=config,
         model_config=SimpleNamespace(max_position_embeddings=8192),
         args=SimpleNamespace(cuda_graph_max_bucket_size=128),
         _deployment_context_bound_tokens=bound,
-        _decode_graph_top_bucket=bucket,
+        decode_graph_top_bucket=192,
     )
     assert request.model_max_position_embeddings == 4096
     assert request.decode_graph_top_bucket == (192 if configured else None)
     assert request.engine_basic_decode_graph_max_bucket == (160 if configured else None)
-    assert events == (["bound", "bucket"] if configured else ["bound"])
+    assert events == ["bound"]
 
 
 def test_page_table_config_is_adjusted_from_the_resolved_request(monkeypatch):
@@ -477,11 +473,12 @@ def test_fixed_size_creation_preserves_config_initialize_bind_order(monkeypatch,
         sys.modules, "batchgen.kv_cache.dual_kv_cache_coordinator",
         SimpleNamespace(DualKVCacheCoordinator=Dual),
     )
+    engine._calculate_gpu_kv_cache_size = lambda **kw: events.append("calculate") or 2.0
+    engine._kv_fixed_address_pool_available = lambda **kw: events.append("fixed") or True
     pool = engine._initialize_gpu_kv_manager_fixed_size(
         rank=0, local_rank=0, huggingface_ckpt_name="model",
-        _calculate_gpu_kv_cache_size=lambda: events.append("calculate") or 2.0,
+        torch_device="cpu", gpu_memory_frac=0.75,
         _with_cuda_graph_page_table_capacity=capacity,
-        _kv_fixed_address_pool_available=lambda: events.append("fixed") or True,
         _bind_gpu_paged_kv_manager=lambda p: events.append("bind"),
     )
     prefix = ["calculate"] if initial_size is None else []
@@ -501,14 +498,17 @@ def test_actual_size_uses_minimum_rank_or_cached_budget_and_mutates_state(monkey
     state.update_gpu_pool_state(cached_pool_gb=cached, sizing_provisional=True)
     pool = manager()
 
-    def allocate(*, gpu_kv_cache_size_gb):
+    def allocate(*, gpu_kv_cache_size_gb, **kwargs):
         events.append(("allocate", gpu_kv_cache_size_gb))
         return pool
 
+    engine._initialize_gpu_kv_manager_fixed_size = allocate
+    engine._remap_reused_kv_pool = lambda **kw: pytest.fail("unexpected remap")
     assert engine._init_gpu_kv_with_actual_size(
         rank=0, local_rank=0, torch_device="cpu", gpu_memory_frac=0.75, phase="decode",
-        _remap_reused_kv_pool=lambda: pytest.fail("unexpected remap"),
-        _initialize_gpu_kv_manager_fixed_size=allocate,
+        huggingface_ckpt_name="model",
+        _with_cuda_graph_page_table_capacity=lambda config: config,
+        _bind_gpu_paged_kv_manager=lambda manager: None,
         _verify_deployment_max_model_len=lambda size: events.append(("verify", size)),
     ) is None
     assert state.gpu_kv_cache_size_gb == 6
@@ -533,11 +533,14 @@ def test_actual_size_early_and_fatal_paths(monkeypatch, kind):
     def refuse(size):
         raise RuntimeError("verification refused")
 
+    engine._remap_reused_kv_pool = lambda **kw: events.append("remap")
+    engine._initialize_gpu_kv_manager_fixed_size = lambda **kw: pytest.fail("unexpected allocation")
     kwargs = dict(
         rank=0, local_rank=0, torch_device="cpu", gpu_memory_frac=0.75,
         phase="prefill" if kind == "wrong_phase" else "decode",
-        _remap_reused_kv_pool=lambda: events.append("remap"),
-        _initialize_gpu_kv_manager_fixed_size=lambda **kw: pytest.fail("unexpected allocation"),
+        huggingface_ckpt_name="model",
+        _with_cuda_graph_page_table_capacity=lambda config: config,
+        _bind_gpu_paged_kv_manager=lambda manager: None,
         _verify_deployment_max_model_len=refuse,
     )
     if kind in {"ready", "remap"}:
@@ -589,35 +592,25 @@ def test_release_asserts_before_destroy_and_remap_initializes_once(monkeypatch):
     pool = manager(initialized=False, mapped=False)
     pool.initialize = lambda: events.append("initialize")
     state.update_gpu_pool_state(manager=pool, pool_created=True, cache_size_gb=4)
+    engine._assert_kv_pool_addresses_are_fixed = lambda phase, rank: events.append(phase)
     engine._release_suspended_decode_kv_pool(
         rank=0,
-        _assert_kv_pool_addresses_are_fixed=lambda phase: events.append(phase),
         _destroy_gpu_paged_kv_cache=lambda: events.append("destroy"),
     )
     assert events == ["decode->prefill", "destroy"]
     events.clear()
-    engine._remap_reused_kv_pool(
-        rank=0,
-        _assert_kv_pool_addresses_are_fixed=lambda phase: events.append(phase),
-    )
+    engine._remap_reused_kv_pool(rank=0)
     assert events == ["prefill->decode", "initialize"]
     events.clear()
     pool.pool_is_mapped = True
-    engine._remap_reused_kv_pool(
-        rank=0,
-        _assert_kv_pool_addresses_are_fixed=lambda phase: events.append(phase),
-    )
+    engine._remap_reused_kv_pool(rank=0)
     assert events == ["prefill->decode"]
     state.update_gpu_pool_state(manager=None, pool_created=False)
-    assert engine._remap_reused_kv_pool(
-        rank=0,
-        _assert_kv_pool_addresses_are_fixed=lambda _: pytest.fail("unexpected assertion"),
-    ) is None
+    engine._assert_kv_pool_addresses_are_fixed = lambda *a, **kw: pytest.fail("unexpected assertion")
+    assert engine._remap_reused_kv_pool(rank=0) is None
     state.update_gpu_pool_state(manager=None, pool_created=True)
     with pytest.raises(RuntimeError, match="already created"):
-        engine._remap_reused_kv_pool(
-            rank=0, _assert_kv_pool_addresses_are_fixed=lambda _: None,
-        )
+        engine._remap_reused_kv_pool(rank=0)
 
 
 @pytest.mark.parametrize("name,kind,error", [
@@ -833,7 +826,7 @@ def decode_cap_kwargs(*, planned=0, max_bucket=None, args=True):
 
 def decode_cap_helpers(events, *, attn_tp_size=1, whole_model=False):
     return dict(
-        _decode_attn_tp_size=lambda: events.append("attn_tp") or attn_tp_size,
+        decode_attn_tp_size=attn_tp_size,
         _whole_model_decode_graphs_requested=(
             lambda: events.append("whole_model") or whole_model
         ),
@@ -864,7 +857,7 @@ def test_decode_cap_takes_a_wider_tp_plan(monkeypatch, attn_tp_size, planned, ex
         **decode_cap_kwargs(planned=planned, max_bucket=0),
         **decode_cap_helpers(events, attn_tp_size=attn_tp_size),
     ) == expected
-    assert events == ["attn_tp"]
+    assert events == []
 
 
 @pytest.mark.parametrize("max_bucket,whole_model,expected", [
@@ -881,8 +874,8 @@ def test_decode_cap_follows_the_graph_bucket_flag(monkeypatch, max_bucket,
         **decode_cap_kwargs(max_bucket=max_bucket),
         **decode_cap_helpers(events, whole_model=whole_model),
     ) == expected
-    assert events == (["attn_tp", "whole_model"] if max_bucket > 128
-                      else ["attn_tp"])
+    assert events == (["whole_model"] if max_bucket > 128
+                      else [])
 
 
 def test_decode_cap_with_an_explicit_env_skips_the_bucket_branch(monkeypatch):
@@ -893,7 +886,7 @@ def test_decode_cap_with_an_explicit_env_skips_the_bucket_branch(monkeypatch):
         **decode_cap_kwargs(max_bucket=256),
         **decode_cap_helpers(events, whole_model=True),
     ) == 128
-    assert events == ["attn_tp"]
+    assert events == []
 
 
 def test_decode_cap_without_launch_args_keeps_the_guard(monkeypatch):
@@ -904,7 +897,7 @@ def test_decode_cap_without_launch_args_keeps_the_guard(monkeypatch):
         **decode_cap_kwargs(args=False),
         **decode_cap_helpers(events),
     ) == 128
-    assert events == ["attn_tp"]
+    assert events == []
 
 
 def deployment_profiles(monkeypatch, *, dsa):
@@ -935,17 +928,18 @@ def test_deployment_length_returns_length_and_latches_state(monkeypatch):
         all_gather_object=lambda out, local: (gathered.extend(local),
                                               out.__setitem__(0, local)),
     ))
+    engine._host_views_by_group = lambda ctx: events.append("views") or {
+        region: view(total=4) for region in (0, 1)
+    }
     length = engine._verify_deployment_max_model_len(
         100 * 2048 / (1024 ** 3),
         **verify_kwargs(),
-        _decode_attn_tp_size=lambda: events.append("attn_tp") or 2,
-        _host_views_by_group=lambda: events.append("views") or {
-            region: view(total=4) for region in (0, 1)
-        },
+        decode_attn_tp_size=2,
+        ctx=vote_context(),
     )
     assert length == 128
     assert state.deployment_length_verified is True
-    assert events == ["views", "attn_tp", "attn_tp"]
+    assert events == ["views"]
     assert [(row.resource, row.region) for row in gathered] == [
         ("GPU KV", "0"), ("host KV", "0"), ("GPU KV", "1"), ("host KV", "1"),
         ("input IDs", "trajectory"),
@@ -963,8 +957,8 @@ def test_deployment_length_follower_reports_only_its_device_regions(monkeypatch)
     length = engine._verify_deployment_max_model_len(
         100 * 1024 / (1024 ** 3),
         **verify_kwargs(local_rank=1, args=SimpleNamespace(max_model_len=1024)),
-        _decode_attn_tp_size=lambda: pytest.fail("no host row on a follower"),
-        _host_views_by_group=lambda: {},
+        decode_attn_tp_size=1,
+        ctx=vote_context(host_view=view(total=1)),
     )
     assert [row.resource for row in gathered] == ["GPU KV"]
     assert length == 1024
@@ -987,8 +981,8 @@ def test_deployment_length_refusal_propagates_and_leaves_state_unchanged(
         engine._verify_deployment_max_model_len(
             1024 / (1024 ** 3),
             **verify_kwargs(args=SimpleNamespace(max_model_len=max_model_len)),
-            _decode_attn_tp_size=lambda: 1,
-            _host_views_by_group=lambda: {0: view(total=1)},
+            decode_attn_tp_size=1,
+            ctx=vote_context(host_view=view(total=1)),
         )
     assert state.deployment_length_verified is verified
 
@@ -1215,12 +1209,10 @@ def test_watermark_trigger_on_rank_zero_updates_only_page_stats(monkeypatch):
     engine, state, events = d63(monkeypatch, dist=distributed)
     seq_pool = recording_pool(queued=True, by_status=("q1", "q2"))
     order = []
+    engine._get_host_kv_utilization = lambda ctx: order.append("stats") or dict(NODE_STATS)
+    engine._credit_reclaimable_prefix_pages = lambda ctx, stats: order.append("credit") or stats
     should_trigger = engine._check_host_kv_watermark_trigger(
-        **watermark_kwargs(pool=seq_pool),
-        _get_host_kv_utilization=lambda: order.append("stats") or dict(NODE_STATS),
-        _credit_reclaimable_prefix_pages=(
-            lambda stats: order.append("credit") or stats
-        ),
+        **watermark_kwargs(pool=seq_pool), ctx=vote_context(),
     )
     assert order == ["stats", "credit"]
     assert gathered == [NODE_STATS]
@@ -1267,7 +1259,7 @@ def test_watermark_trigger_with_no_node_reporting_writes_nothing(monkeypatch):
     assert state.watermark_check_counter is None
 
 
-def migration_context(*, rank=0, local_rank=0, world_size=4,
+def migration_context(*, attn_tp_size=1, rank=0, local_rank=0, world_size=4,
                       local_world_size=2, sequences=None, by_status=None,
                       seq_table=None, trajectories=None, gpu_resident=None,
                       host_view=None, host_view_aux=None, core_engine=None):
@@ -1287,7 +1279,7 @@ def migration_context(*, rank=0, local_rank=0, world_size=4,
             rank=rank, world_size=world_size, local_rank=local_rank,
             local_world_size=local_world_size,
             rank_ctx=SimpleNamespace(node_id=rank // max(1, local_world_size)),
-            attn_tp_size=1, device="cpu", page_size=64, decision_interval=1,
+            attn_tp_size=attn_tp_size, device="cpu", page_size=64, decision_interval=1,
             enable_prefix_cache=False, enable_host_kv_eviction=False,
             host_kv_chunk_size=1,
         ),
@@ -1333,20 +1325,17 @@ def test_plan_kv_migration_skips_a_tp_group_and_latches_the_log_once(monkeypatch
     engine, state, events = d63(monkeypatch, dist=SimpleNamespace(
         all_gather_object=lambda out, local: pytest.fail("unexpected gather"),
     ))
-    ctx = migration_context()
-    helpers = dict(
-        _decode_attn_tp_size=lambda: 8,
-        _get_host_kv_utilization=lambda: pytest.fail("unexpected stats read"),
-    )
-    assert engine._plan_kv_migration(ctx, **helpers) == []
+    ctx = migration_context(attn_tp_size=8)
+    engine._get_host_kv_utilization = lambda ctx: pytest.fail("unexpected stats read")
+    assert engine._plan_kv_migration(ctx) == []
     assert state.logged_migration_skip_tp is True
     assert [kind for kind, _ in events] == ["info"]
     assert "attn_tp_size=8" in events[0][1]
     # Already latched on rank 0: no second line.
-    assert engine._plan_kv_migration(ctx, **helpers) == []
+    assert engine._plan_kv_migration(ctx) == []
     # Non-zero rank with fresh state: does not log and does not latch.
     state.set_migration_skip_tp(False)
-    assert engine._plan_kv_migration(migration_context(rank=1), **helpers) == []
+    assert engine._plan_kv_migration(migration_context(rank=1, attn_tp_size=8)) == []
     assert state.logged_migration_skip_tp is False
     assert len(events) == 1
 
@@ -1355,11 +1344,8 @@ def test_plan_kv_migration_on_one_node_plans_nothing_and_latches_nothing(monkeyp
     distributed, gathered = gathering_dist([dict(NODE_STATS), None])
     engine, state, events = d63(monkeypatch, dist=distributed)
     ctx = migration_context(world_size=2)
-    assert engine._plan_kv_migration(
-        ctx,
-        _decode_attn_tp_size=lambda: 1,
-        _get_host_kv_utilization=lambda: dict(NODE_STATS),
-    ) == []
+    engine._get_host_kv_utilization = lambda ctx: dict(NODE_STATS)
+    assert engine._plan_kv_migration(ctx) == []
     assert state.logged_migration_skip_tp is False
     assert gathered == [NODE_STATS]
     assert events == [("info", "MIGRATION: Single node detected, skipping rebalancing")]
@@ -1377,11 +1363,8 @@ def test_plan_kv_migration_returns_the_planner_decision_verbatim(monkeypatch):
         ),
     )
     ctx = migration_context(world_size=2, local_world_size=1)
-    migrations = engine._plan_kv_migration(
-        ctx,
-        _decode_attn_tp_size=lambda: 1,
-        _get_host_kv_utilization=lambda: dict(NODE_STATS),
-    )
+    engine._get_host_kv_utilization = lambda ctx: dict(NODE_STATS)
+    migrations = engine._plan_kv_migration(ctx)
     assert migrations is planned
     assert state.logged_migration_skip_tp is False
     assert seen[0].node_stats == {0: NODE_STATS, 1: second}
@@ -1409,11 +1392,9 @@ def test_execute_migrations_keeps_the_group_barrier_round_order(monkeypatch):
     for seq in sequences.values():
         seq.status = "PREFILLED"
     ctx = migration_context(sequences=sequences)
-    helpers = dict(
-        _get_or_create_gloo_group=lambda: order.append("group"),
-        _execute_single_kv_migration=(
-            lambda *, uuid, from_rank, to_rank: order.append(("migrate", uuid[:4]))
-        ),
+    helpers = dict(_get_or_create_gloo_group=lambda: order.append("group"))
+    engine._execute_single_kv_migration = (
+        lambda ctx, *, uuid, **kwargs: order.append(("migrate", uuid[:4]))
     )
     assert engine._execute_kv_migrations_parallel(ctx, [], **helpers) is None
     assert order == []
@@ -1435,7 +1416,6 @@ def test_execute_migrations_still_barriers_when_the_sequence_is_gone(monkeypatch
     assert engine._execute_kv_migrations_parallel(
         ctx, [op],
         _get_or_create_gloo_group=lambda: order.append("group"),
-        _execute_single_kv_migration=lambda **kw: pytest.fail("no sequence"),
     ) is None
     assert order == ["group", "barrier", "barrier"]
     assert [kind for kind, _ in events if kind == "error"] == ["error"]
@@ -1449,7 +1429,6 @@ def test_a_rank_outside_the_round_reaches_the_same_barriers(monkeypatch):
     assert engine._execute_kv_migrations_parallel(
         ctx, [op],
         _get_or_create_gloo_group=lambda: order.append("group"),
-        _execute_single_kv_migration=lambda **kw: pytest.fail("not this rank"),
     ) is None
     assert order == ["group", "barrier", "barrier"]
 
@@ -1513,15 +1492,17 @@ def test_single_migration_on_the_source_sends_then_releases_and_writes_nothing(m
     book = migration_book(uuid)
     ctx = migration_context(
         sequences={uuid: seq}, host_view=host_view,
-        trajectories=SimpleNamespace(trajectory_book=book),
+        trajectories=SimpleNamespace(
+            trajectory_book=book,
+            tokens=lambda sequence, dtype: torch.zeros(3, dtype=dtype),
+            slot_for_sequence=lambda sequence: 0,
+        ),
     )
     engine._release_prefix_cache_attachments = (
         lambda context, ids: order.append(("detach", list(ids)))
     )
     assert engine._execute_single_kv_migration(
         ctx, uuid, 0, 1,
-        _trajectory_tokens=lambda sequence, dtype: torch.zeros(3, dtype=dtype),
-        _trajectory_slot=lambda sequence: 0,
         _get_or_create_gloo_group=lambda: order.append("group") or "gloo",
     ) is None
     assert order == [
@@ -1565,8 +1546,6 @@ def test_single_migration_on_the_destination_records_into_kv_state_without_repla
     )
     assert engine._execute_single_kv_migration(
         ctx, uuid, 0, 1,
-        _trajectory_tokens=lambda sequence, dtype: pytest.fail("dest reads nothing"),
-        _trajectory_slot=lambda sequence: pytest.fail("dest reads nothing"),
         _get_or_create_gloo_group=lambda: order.append("group") or "gloo",
     ) is None
     assert host_view.registered == [[6], [(6, 64)]]
@@ -1602,8 +1581,6 @@ def test_single_migration_refuses_a_destination_without_a_reservation(monkeypatc
     with pytest.raises(Exception, match="no admission reservation"):
         engine._execute_single_kv_migration(
             ctx, uuid, 0, 1,
-            _trajectory_tokens=lambda sequence, dtype: None,
-            _trajectory_slot=lambda sequence: 0,
             _get_or_create_gloo_group=lambda: "gloo",
         )
 
@@ -1617,16 +1594,12 @@ def test_single_migration_refuses_an_unallocated_sequence(monkeypatch, pages, me
     ctx = migration_context(sequences={uuid: candidate(uuid, rank=0, idx=8, pages=pages)})
     assert engine._execute_single_kv_migration(
         ctx, uuid, 0, 1,
-        _trajectory_tokens=lambda sequence, dtype: pytest.fail("no transfer"),
-        _trajectory_slot=lambda sequence: pytest.fail("no transfer"),
         _get_or_create_gloo_group=lambda: pytest.fail("no group"),
     ) is None
     assert [line for kind, line in events if message in line]
     missing = migration_context(sequences={})
     assert engine._execute_single_kv_migration(
         missing, uuid, 0, 1,
-        _trajectory_tokens=lambda sequence, dtype: pytest.fail("no transfer"),
-        _trajectory_slot=lambda sequence: pytest.fail("no transfer"),
         _get_or_create_gloo_group=lambda: pytest.fail("no group"),
     ) is None
     assert [line for kind, line in events if "sequence not found" in line]
@@ -1652,13 +1625,14 @@ def rebalance_sequence(uuid, *, rank):
 
 def test_rebalance_without_preemption_plans_nothing(monkeypatch):
     engine, _, events = d63(monkeypatch)
+    engine._plan_kv_migration = lambda ctx: pytest.fail("no plan without preemption")
+    engine._execute_kv_migrations_parallel = lambda ctx, ops, **kw: pytest.fail("no transfer")
+    engine._get_host_kv_utilization = lambda ctx: pytest.fail("no stats read")
     assert engine._rebalance_host_kv(
         migration_context(), False, {},
-        _plan_kv_migration=lambda: pytest.fail("no plan without preemption"),
-        _execute_kv_migrations_parallel=lambda ops: pytest.fail("no transfer"),
+        _get_or_create_gloo_group=lambda: pytest.fail("unexpected group creation"),
         _sync_sequence_metadata=lambda uuids: pytest.fail("no sync"),
         _bump_decode_row_epoch=lambda: pytest.fail("no epoch bump"),
-        _get_host_kv_utilization=lambda: pytest.fail("no stats read"),
     ) is None
     assert events == []
 
@@ -1666,13 +1640,14 @@ def test_rebalance_without_preemption_plans_nothing(monkeypatch):
 def test_rebalance_with_an_empty_plan_reaches_no_barrier(monkeypatch):
     distributed, order = recording_dist()
     engine, _, _ = d63(monkeypatch, dist=distributed)
+    engine._plan_kv_migration = lambda ctx: order.append("plan") or []
+    engine._execute_kv_migrations_parallel = lambda ctx, ops, **kw: pytest.fail("no transfer")
+    engine._get_host_kv_utilization = lambda ctx: pytest.fail("no stats read")
     assert engine._rebalance_host_kv(
         migration_context(), True, {},
-        _plan_kv_migration=lambda: order.append("plan") or [],
-        _execute_kv_migrations_parallel=lambda ops: pytest.fail("no transfer"),
+        _get_or_create_gloo_group=lambda: pytest.fail("unexpected group creation"),
         _sync_sequence_metadata=lambda uuids: pytest.fail("no sync"),
         _bump_decode_row_epoch=lambda: pytest.fail("no epoch bump"),
-        _get_host_kv_utilization=lambda: pytest.fail("no stats read"),
     ) is None
     assert order == ["plan"]
 
@@ -1694,13 +1669,14 @@ def test_rebalance_keeps_the_plan_execute_sync_barrier_order_on_the_source(monke
         rank=0, sequences={uuid: seq}, seq_table=table, gpu_resident=resident,
         trajectories=SimpleNamespace(trajectory_book=None),
     )
+    engine._plan_kv_migration = lambda ctx: order.append("plan") or [op]
+    engine._execute_kv_migrations_parallel = lambda ctx, ops, **kw: order.append(("execute", len(ops)))
+    engine._get_host_kv_utilization = lambda ctx: order.append("stats") or dict(NODE_STATS)
     assert engine._rebalance_host_kv(
         ctx, True, book,
-        _plan_kv_migration=lambda: order.append("plan") or [op],
-        _execute_kv_migrations_parallel=lambda ops: order.append(("execute", len(ops))),
+        _get_or_create_gloo_group=lambda: pytest.fail("unexpected group creation"),
         _sync_sequence_metadata=lambda uuids: order.append(("sync", list(uuids))),
         _bump_decode_row_epoch=lambda: order.append("epoch"),
-        _get_host_kv_utilization=lambda: order.append("stats") or dict(NODE_STATS),
     ) is None
     assert order == [
         "plan", ("execute", 1),
@@ -1736,13 +1712,14 @@ def test_rebalance_on_the_destination_consumes_the_staging_entry_from_kv_state(m
         gpu_resident=SimpleNamespace(drop=lambda name: pytest.fail("no drop")),
         trajectories=SimpleNamespace(trajectory_book=trajectory_book),
     )
+    engine._plan_kv_migration = lambda ctx: [op]
+    engine._execute_kv_migrations_parallel = lambda ctx, ops, **kw: order.append("execute")
+    engine._get_host_kv_utilization = lambda ctx: pytest.fail("a follower logs nothing")
     assert engine._rebalance_host_kv(
         ctx, True, book,
-        _plan_kv_migration=lambda: [op],
-        _execute_kv_migrations_parallel=lambda ops: order.append("execute"),
+        _get_or_create_gloo_group=lambda: pytest.fail("unexpected group creation"),
         _sync_sequence_metadata=lambda uuids: order.append("sync"),
         _bump_decode_row_epoch=lambda: order.append("epoch"),
-        _get_host_kv_utilization=lambda: pytest.fail("a follower logs nothing"),
     ) is None
     assert order == [
         "execute", "barrier", "sync", "barrier",
@@ -1766,13 +1743,14 @@ def test_rebalance_without_a_staging_entry_logs_the_missing_payload(monkeypatch)
         seq_table=SimpleNamespace(bind=lambda name: 3, local_of=lambda name: 3),
         trajectories=SimpleNamespace(trajectory_book=None),
     )
+    engine._plan_kv_migration = lambda ctx: [op]
+    engine._execute_kv_migrations_parallel = lambda ctx, ops, **kw: None
+    engine._get_host_kv_utilization = lambda ctx: pytest.fail("a follower logs nothing")
     assert engine._rebalance_host_kv(
         ctx, True, {},
-        _plan_kv_migration=lambda: [op],
-        _execute_kv_migrations_parallel=lambda ops: None,
+        _get_or_create_gloo_group=lambda: pytest.fail("unexpected group creation"),
         _sync_sequence_metadata=lambda uuids: None,
         _bump_decode_row_epoch=lambda: None,
-        _get_host_kv_utilization=lambda: pytest.fail("a follower logs nothing"),
     ) is None
     assert [line for kind, line in events if "No pending query_book" in line]
 
@@ -2580,9 +2558,10 @@ def test_identity_exchange_takes_this_rank_node_leader_pair(monkeypatch, rank, c
     identities[creator] = (200 + creator, 9)
     dist_stub, calls = gathering_identity_dist(identities)
     engine, _, _ = d65(monkeypatch, dist=dist_stub)
-    assert engine._exchange_node_memfd_identity(
-        55, -1, rank=rank, world_size=4, local_world_size=2, torch_device="cpu",
-    ) == (200 + creator, 9)
+    with pytest.raises(RuntimeError, match="bind_runtime"):
+        engine.exchange_node_memfd_identity(55, -1)
+    engine.bind_runtime(rank=rank, world_size=4, local_world_size=2, torch_device="cpu")
+    assert engine.exchange_node_memfd_identity(55, -1) == (200 + creator, 9)
     assert calls == [(55, -1)]
 
 

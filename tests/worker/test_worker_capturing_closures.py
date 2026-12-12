@@ -14,8 +14,8 @@ the same closure handed to a sort key and handed to a constructor are entirely
 different facts, and a guard that recorded only "a closure exists here" would
 not notice the change.
 
-The prewarm callback resolves the GPU manager only if prewarming is enabled.
-The receiving method must invoke it directly and never retain it.
+The worker resolves the GPU manager inline for prewarm. The graph runtime
+receives the manager directly and never retains it or a worker callback.
 """
 import ast
 from pathlib import Path
@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[2]
 WORKER = ROOT / "batchgen" / "batchgen_worker.py"
 
 # (defining method, closure name, destination) -- exact, only shrinks.
-ALLOWED = {("_prewarm_decode_jit", "<lambda>", "self._graph.prewarm_decode_jit")}
+ALLOWED = set()
 
 # The destinations that keep the closure after the call returns.
 KEPT_BEYOND_THE_CALL = {"DecodeProfileCapture", "phase_state.bind_kv_append"}
@@ -103,14 +103,25 @@ def _closures():
 
 
 def test_prewarm_only_calls_the_manager_getter_inline():
+    worker = ast.parse(WORKER.read_text())
+    method, = (n for n in ast.walk(worker) if isinstance(n, ast.FunctionDef)
+               and n.name == "_prewarm_decode_jit")
+    dispatch, = (n for n in ast.walk(method) if isinstance(n, ast.Call)
+                 and ast.unparse(n.func) == "self._graph.prewarm_decode_jit")
+    manager, = (kw.value for kw in dispatch.keywords if kw.arg == "gpu_manager")
+    assert isinstance(manager, ast.Call)
+    assert ast.unparse(manager.func) == "self._kv_capacity_engine._get_cuda_graph_gpu_manager"
+    assert not any(kw.arg == "get_gpu_manager" for kw in dispatch.keywords)
+
     tree = ast.parse((ROOT / "batchgen/worker/graph_runtime.py").read_text())
     fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
               and n.name == "prewarm_decode_jit")
+    assert "get_gpu_manager" not in {arg.arg for arg in fn.args.kwonlyargs}
     parents = _parents(fn)
-    getter, = (n for n in ast.walk(fn) if isinstance(n, ast.Name) and n.id == "get_gpu_manager")
-    call = parents[getter]
-    assert isinstance(call, ast.Call) and call.func is getter
-    assert isinstance(parents[call], ast.Call) and ast.unparse(parents[call].func) == "prewarm"
+    use, = (n for n in ast.walk(fn) if isinstance(n, ast.Name) and n.id == "gpu_manager")
+    call = parents[use]
+    assert isinstance(call, ast.Call) and ast.unparse(call.func) == "prewarm"
+    assert call.args == [use]
     assert not any(isinstance(n, (ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef))
                    for n in ast.walk(fn) if n is not fn)
 

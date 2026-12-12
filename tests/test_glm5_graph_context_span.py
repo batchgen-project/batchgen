@@ -128,7 +128,7 @@ def _capacity_request(
         model_config=model_config,
         args=types.SimpleNamespace(cuda_graph_max_bucket_size=cuda_graph_max_bucket_size),
         _deployment_context_bound_tokens=lambda: int(model_context_length or 0),
-        _decode_graph_top_bucket=lambda: pytest.fail("unconfigured ladder read"),
+        decode_graph_top_bucket=None,
     )
 
 

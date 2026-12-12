@@ -18,7 +18,6 @@ orchestration methods are compiled from ``batchgen/batchgen_worker.py`` directly
 from __future__ import annotations
 
 import ast
-import functools
 import logging
 import os
 from pathlib import Path
@@ -84,11 +83,9 @@ _METHODS = _load_worker_methods(
     ],
     {
         "os": os,
-        "functools": functools,
         "logging": logging,
         "Optional": Optional,
         "_MAX_DECODE_RANK_BSZ": 128,
-        "_return_value": lambda v: v,
         "cli_enables_whole_model_graph": cli_enables_whole_model_graph,
         "glm5_whole_model_cuda_graph_requested_for_model": (
             glm5_whole_model_cuda_graph_requested_for_model
@@ -108,7 +105,7 @@ def _max_decode_rank_bsz(self):
     return _KV_ENGINE._max_decode_rank_bsz(
         engine_config=self.engine_config,
         args=self.args,
-        _decode_attn_tp_size=self._decode_attn_tp_size,
+        decode_attn_tp_size=self._decode_attn_tp_size(),
         _whole_model_decode_graphs_requested=self._whole_model_decode_graphs_requested,
     )
 
@@ -116,8 +113,8 @@ def _max_decode_rank_bsz(self):
 def _decode_graph_top_bucket(self):
     captured = {}
 
-    def _make_request(*, _decode_graph_top_bucket, **kwargs):
-        captured["top"] = _decode_graph_top_bucket()
+    def _make_request(*, decode_graph_top_bucket, **kwargs):
+        captured["top"] = decode_graph_top_bucket
         return captured
 
     self._kv_capacity_engine = SimpleNamespace(

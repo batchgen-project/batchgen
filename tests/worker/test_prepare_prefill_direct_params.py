@@ -40,49 +40,35 @@ def _prefill_engine_method_node(name: str) -> ast.FunctionDef:
     )
 
 
-CALLABLE_INPUTS = [
-    "assign_decode_dp_groups",
-    "check_decode_dp_group_plan_identical",
-    "describe_prefill_admission_blockers",
-    "get_effective_chunk_size",
-    "get_host_kv_free_pages",
-    "get_host_kv_total_pages",
-    "make_prefill_selection_request",
-    "prefill_candidate_digest",
-    "prefill_prefix_pressure",
-    "prefill_sequence_limits",
-    "reject_unsatisfiable_prefill_requests",
-    "emit_prefix_cache_metric",
-    "prefix_host_resource_fields",
-    "host_views_by_group",
-    "trajectory_frontier_eviction_hook",
-    "trajectory_tokens",
+DIRECT_INPUTS = [
+    "assign_decode_dp_groups", "decode_ctx", "prefill_ctx", "trajectory_tokens", "attn_group_size",
 ]
 # Source-order census of delegated collaborator calls, self._prefill_prefix_pool_enabled,
 # and dist collectives inside _prepare_prefill_batch; duplicates are significant.
 CALL_ORDER_EXPECTED = [
-    "get_effective_chunk_size",
-    "prefill_sequence_limits",
-    "get_host_kv_free_pages",
-    "prefill_candidate_digest",
-    "prefill_prefix_pressure",
-    "get_host_kv_total_pages",
+    "self._kv_engine._get_effective_chunk_size",
+    "_prefill_sequence_limits",
+    "self._kv_engine._get_host_kv_free_pages",
+    "_prefill_candidate_digest",
+    "_prefill_prefix_pressure",
+    "self._kv_engine._get_host_kv_total_pages",
     "dist.all_gather",
     "assign_decode_dp_groups",
     "check_decode_dp_group_plan_identical",
-    "make_prefill_selection_request",
-    "reject_unsatisfiable_prefill_requests",
+    "_make_prefill_selection_request",
+    "PrefillPolicy.reject_unsatisfiable_requests",
     "self._prefill_prefix_pool_enabled",
     "dist.all_reduce",
-    "describe_prefill_admission_blockers",
-    "trajectory_frontier_eviction_hook",
-    "get_host_kv_free_pages",
-    "prefix_host_resource_fields",
-    "emit_prefix_cache_metric",
+    "_describe_prefill_admission_blockers",
+    "self._require_traj_store().trajectory_frontier_eviction_hook",
+    "self._kv_engine._host_views_by_group",
+    "self._kv_engine._get_host_kv_free_pages",
+    "self._obs._prefix_host_resource_fields",
+    "self._obs._emit_prefix_cache_metric",
     "dist.all_reduce",
     "dist.all_gather_object",
     "dist.all_gather",
-    "describe_prefill_admission_blockers",
+    "_describe_prefill_admission_blockers",
 ]
 FIELDS = (
     "admission_state",
@@ -101,10 +87,6 @@ def _unexpected(*args, **kwargs):
 class EmptyBatch:
     def get_sequences_by_status(self, status):
         return []
-
-
-def _callables():
-    return {name: _unexpected for name in CALLABLE_INPUTS}
 
 
 def _make_engine(
@@ -158,7 +140,9 @@ def test_direct_inputs_empty_wave_commits_all_six_fields_in_place():
         reservation_outcome="stale",
     )
     engine = _make_engine(prefill_state=state)
-    uuids = engine._prepare_prefill_batch(**_callables())
+    uuids = engine._prepare_prefill_batch(
+        assign_decode_dp_groups=_unexpected, decode_ctx=None, prefill_ctx=None,
+    )
     assert uuids == []
     assert state.admission_state is None
     assert state.admission_selection is None
@@ -245,7 +229,7 @@ def test_stall_propagates_without_mutating_prefill_state(monkeypatch):
         prefix_reuse=prefix,
     )
 
-    def _make_req(uuids, free, num_nodes, chunk_size, **kw):
+    def _make_req(ctx, uuids, shared, free, num_nodes, chunk_size, **kw):
         cand = PrefillCandidate(
             uuid="re",
             assigned_rank=0,
@@ -266,19 +250,16 @@ def test_stall_propagates_without_mutating_prefill_state(monkeypatch):
             initial_gpu_page_buffer=0,
         )
 
+    engine.bind_runtime(kv_engine=SimpleNamespace(
+        _get_effective_chunk_size=lambda ctx: 64,
+        _get_host_kv_free_pages=lambda ctx: 2,
+        _get_host_kv_total_pages=lambda: 4,
+    ))
+    monkeypatch.setattr(prefill_engine_mod, "_prefill_candidate_digest", lambda *a, **kw: 42)
+    monkeypatch.setattr(prefill_engine_mod, "_make_prefill_selection_request", _make_req)
     with pytest.raises(PrefillAdmissionStalled, match="fits the total Host KV pool"):
         engine._prepare_prefill_batch(
-            assign_decode_dp_groups=lambda uuids: None,
-            check_decode_dp_group_plan_identical=lambda uuids: None,
-            describe_prefill_admission_blockers=lambda sel, totals: "blocked",
-            get_effective_chunk_size=lambda: 64,
-            get_host_kv_free_pages=lambda: 2,
-            get_host_kv_total_pages=lambda: 4,
-            make_prefill_selection_request=_make_req,
-            prefill_candidate_digest=lambda uuids: 42,
-            prefill_prefix_pressure=lambda: (0, 0, 0),
-            prefill_sequence_limits=lambda: {},
-            reject_unsatisfiable_prefill_requests=lambda sel, totals, req: [],
+            assign_decode_dp_groups=lambda uuids: None, decode_ctx=None, prefill_ctx=None,
         )
 
     assert state.admission_state is sentinels["admission_state"]
@@ -323,11 +304,11 @@ def test_collective_and_delegated_call_order_is_unchanged():
         key=attrgetter("lineno", "col_offset"),
     )
     names = [ast.unparse(call.func) for call in calls]
-    tracked = set(CALLABLE_INPUTS) | {"self._prefill_prefix_pool_enabled"}
+    tracked = set(CALL_ORDER_EXPECTED) | set(DIRECT_INPUTS)
     actual = [name for name in names if name.startswith("dist.") or name in tracked]
     assert actual == CALL_ORDER_EXPECTED
     assert [a.arg for a in method.args.args] == ["self"]
-    assert [a.arg for a in method.args.kwonlyargs] == CALLABLE_INPUTS + ["attn_group_size"]
+    assert [a.arg for a in method.args.kwonlyargs] == DIRECT_INPUTS
     lambda_dests = sorted(
         ast.unparse(call.func)
         for call in ast.walk(method)

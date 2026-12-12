@@ -18,6 +18,8 @@ MODULE_CONTRACT = {
     ),
     "state_lifetime": "process",
     "owned_mutable_state": (
+        "RankSyncEngine._rank",
+        "RankSyncEngine._world_size",
         "RankSyncEngine._nccl_port",
         "RankSyncEngine._pynccl_port_base",
         "RankSyncEngine._pynccl_port_span",
@@ -385,7 +387,12 @@ class RankSyncEngine:
 
     # ---- Communicator handles ----------------------------------------------
 
-    def _get_or_create_gloo_group(self, *, rank: int, world_size: int):
+    def bind_runtime(self, *, rank: int, world_size: int) -> None:
+        """Bind the process identity before creating migration communicators."""
+        self._rank = rank
+        self._world_size = world_size
+
+    def get_or_create_gloo_group(self):
         """Get or create a Gloo process group for CPU tensor migrations.
 
         Gloo backend supports CPU tensors and can use RDMA if available.
@@ -394,11 +401,12 @@ class RankSyncEngine:
         Returns:
             The Gloo process group for CPU tensor operations.
         """
-        if not hasattr(self, '_gloo_migration_group') or self._gloo_migration_group is None:
+        if self._gloo_migration_group is None:
+            rank = self._rank
             logging.debug(f"Rank {rank}: Creating Gloo process group for CPU migrations")
             # Create a new group with Gloo backend including all ranks
             self._gloo_migration_group = dist.new_group(
-                ranks=list(range(world_size)),
+                ranks=list(range(self._world_size)),
                 backend="gloo"
             )
             logging.debug(f"Rank {rank}: Gloo process group created")
@@ -787,7 +795,7 @@ class RankSyncEngine:
         parallel_manager: Any,
         local_token_count: int,
         reason: str,
-        decode_attn_tp_size: Callable[[], int],
+        decode_attn_tp_size: int,
     ) -> int:
         """Size resident-EP prefill collectives after TP-group row scattering."""
         local = torch.tensor(
@@ -799,7 +807,7 @@ class RankSyncEngine:
             (world_size,), dtype=torch.int64, device=torch_device
         )
         dist.all_gather_into_tensor(counts, local)
-        G = decode_attn_tp_size()
+        G = decode_attn_tp_size
         counts_list = [int(value) for value in counts.cpu().tolist()]
         for start in range(0, world_size, G):
             group = counts_list[start:start + G]
@@ -825,7 +833,8 @@ class RankSyncEngine:
 
 def sync_sequence_metadata(
     decode_uuids, pool, uuid_to_local, trajectories, rank, world_size, *,
-    decode_group_size, sync_trajectory_metadata, owns_host_kv, collective, owner_reports,
+    decode_group_size: int | Callable[[], int],
+    sync_trajectory_metadata, owns_host_kv, collective, owner_reports,
 ):
     """Exchange sequence metadata and reconcile host counters from their owning rank."""
     from batchgen.lifespan import SeqEvent
@@ -900,9 +909,9 @@ def sync_sequence_metadata(
     # host_owned_pages, so every other rank -- followers included -- takes
     # the counters from the leader's report, never from whichever group
     # rank merged last. At G==1 the single reporter is the owner.
-    host_kv_reports = owner_reports(
-        all_states, group_size=decode_group_size()
-    )
+    # Decode rounds supply a deferred lookup, while the worker has the layout.
+    group_size = decode_group_size() if callable(decode_group_size) else decode_group_size
+    host_kv_reports = owner_reports(all_states, group_size=group_size)
 
     # Step 3: Merge and update local SequenceEntry objects
     for rank_state in all_states:

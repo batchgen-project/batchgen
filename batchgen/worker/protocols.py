@@ -1,5 +1,5 @@
-"""Responsibility: Specify the KV operations used during decode admission.
-Owns: Structural interfaces for selection, planning and boundary execution.
+"""Responsibility: Define the worker interfaces for prefill, decode admission and DMA shutdown.
+Owns: Structural types for capacity, collectives, metrics and transport.
 Depends on: Standard library typing primitives.
 Out of scope: KV allocation, scheduling decisions and engine construction.
 """
@@ -18,11 +18,80 @@ from typing import (
 )
 
 MODULE_CONTRACT = {
-    "purpose": "Describe the KV collaborators required by decode admission.",
+    "purpose": "Describe worker collaborators independently of engine implementations.",
     "state_lifetime": "stateless",
     "owned_mutable_state": (),
     "allowed_collaborators": (),
 }
+
+
+class KVAppendWaiter(Protocol):
+    def _wait_pending_kv_append_tasks(
+        self,
+        ctx,
+        *,
+        sync_distributed_errors: bool = False,
+        defer_errors: bool = False,
+        device_sync: bool = True,
+        async_dma: Any,
+        cohort_shutdown_probe: Optional[Callable[[], bool]] = None,
+    ) -> Any: ...
+
+
+class PrefillKVProtocol(KVAppendWaiter, Protocol):
+    def _get_effective_chunk_size(self, ctx) -> int: ...
+    def _get_host_kv_free_pages(self, ctx) -> int: ...
+    def _get_host_kv_total_pages(self) -> int: ...
+    def _host_views_by_group(self, ctx) -> dict: ...
+
+
+class PrefillRankSyncProtocol(Protocol):
+    def sync_prefill_moe_rank_counts(
+        self,
+        *,
+        rank: int,
+        world_size: int,
+        torch_device: Any,
+        parallel_manager: Any,
+        local_token_count: int,
+        reason: str,
+        decode_attn_tp_size: int,
+    ) -> int: ...
+
+
+class PrefillObservabilityProtocol(Protocol):
+    def _emit_prefix_cache_metric(self, ctx, phase: str, **fields) -> None: ...
+    def _prefix_host_resource_fields(self, ctx) -> dict[str, int]: ...
+    def _log_prefill_entry_hbm(self, ctx, when: str) -> None: ...
+    def _log_phase_memory_ledger(
+        self, ctx, label: str, *, decode_model, phase_mem_switch_index: int
+    ) -> None: ...
+
+
+class PrefillTransportProtocol(Protocol):
+    @property
+    def plan(self) -> Any: ...
+    def stop(self) -> None: ...
+    def start(self, manager, task, engine, rank, local_rank) -> None: ...
+    def install_plan(
+        self, manager, task, rank, world_size, local_rank, local_world_size
+    ) -> None: ...
+    def uninstall_replica_transport(self, *, engine: Any, rank: int) -> None: ...
+    def install_replica_transport(
+        self,
+        *,
+        rank: int,
+        world_size: int,
+        local_rank: int,
+        local_world_size: int,
+        parallel_manager: Any,
+        daemon_weight_source: bool,
+        weight_copy_fingerprint: str,
+        engine: Any,
+        num_prefill_module_buffer: Any,
+        shm_prefix: str,
+        exchange: Callable[[int, int], Tuple[int, int]],
+    ) -> bool: ...
 
 
 class KVDecodeEntryProtocol(Protocol):
@@ -104,7 +173,7 @@ class KVCapacityExecutorProtocol(Protocol):
 
 
 class KVPageBoundaryProtocol(
-    KVCapacityPlannerProtocol, KVCapacityExecutorProtocol, Protocol
+    KVCapacityPlannerProtocol, KVCapacityExecutorProtocol, KVAppendWaiter, Protocol
 ):
     def _check_host_kv_watermark_trigger(
         self,
@@ -138,16 +207,6 @@ class KVPageBoundaryProtocol(
         on_async_load_complete: Callable[[], None],
     ) -> Tuple[List[str], List[int]]: ...
     def _get_host_kv_utilization(self, ctx) -> Dict[str, int]: ...
-    def _wait_pending_kv_append_tasks(
-        self,
-        ctx,
-        *,
-        sync_distributed_errors: bool = False,
-        defer_errors: bool = False,
-        device_sync: bool = True,
-        async_dma: Any,
-        cohort_shutdown_probe: Optional[Callable[[], bool]] = None,
-    ) -> Any: ...
     def rebuild_page_table_for_batch(
         self,
         batch: List[int],

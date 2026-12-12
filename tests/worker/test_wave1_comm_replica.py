@@ -93,3 +93,15 @@ def test_allocate_node_shared_attacher_fails_loud_when_no_creator_published():
         allocate_node_shared_int64(
             "missing", 2, 4, False, lambda _p, _f: (-1, -1), lambda: None
         )
+
+
+def test_trajectory_and_replica_storage_share_the_bound_memfd_exchange():
+    tree = ast.parse((ROOT / "batchgen" / "batchgen_worker.py").read_text())
+    exchanges = {
+        ast.unparse(node.func): ast.unparse(kw.value)
+        for node in ast.walk(tree) if isinstance(node, ast.Call)
+        for kw in node.keywords if kw.arg == "exchange"
+    }
+    exchange = "self._kv_capacity_engine.exchange_node_memfd_identity"
+    assert exchanges["allocate_node_shared_tensor"] == exchange
+    assert exchanges["install_prefill_weight_copy_pipeline"] == exchange

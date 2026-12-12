@@ -141,3 +141,20 @@ def test_decode_step_drains_appends_after_readback_without_a_count_threshold():
         and ast.unparse(n.value) == "quiesce_decode_for_cohort_shutdown"
         for n in ast.walk(ast.parse(WORKER.read_text()))
     )
+
+
+def test_worker_shutdown_passes_the_engine_and_live_channel_directly():
+    tree = ast.parse(WORKER.read_text())
+    shutdown = next(
+        node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+        and node.name == "_quiesce_decode_for_cohort_shutdown"
+    )
+    call, = (
+        node for node in ast.walk(shutdown) if isinstance(node, ast.Call)
+        and ast.unparse(node.func) == "quiesce_decode_for_cohort_shutdown"
+    )
+    bindings = {kw.arg: ast.unparse(kw.value) for kw in call.keywords}
+    assert bindings["kv_engine"] == "self._kv_capacity_engine"
+    assert bindings["decode_ctx"] == "self._decode_phase_context()"
+    assert bindings["pending_kv_append_tasks"] == bindings["async_dma"] + ".pending_kv_append_tasks"
+    assert "wait_pending_kv_append_tasks" not in bindings

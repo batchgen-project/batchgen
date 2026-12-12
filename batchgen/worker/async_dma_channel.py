@@ -5,7 +5,7 @@ Responsibility:
 Owns:
     Pending append and load tasks, tensor references and deferred append errors.
 Depends on:
-    The shared shutdown deadline, readiness probe protocol and result type.
+    KV append and readiness protocols, shared shutdown deadline and result type.
 Out of scope:
     Implementing rank synchronization probes or exiting the process.
 """
@@ -27,6 +27,7 @@ MODULE_CONTRACT = {
         "DecodeRoundAsyncChannel._async_load_tensors",
     ),
     "allowed_collaborators": (
+        "batchgen.worker.protocols",
         "batchgen.worker.quiesce_types",
     ),
 }
@@ -34,6 +35,7 @@ MODULE_CONTRACT = {
 import time
 from typing import Any, Callable, List, Sequence
 
+from batchgen.worker.protocols import KVAppendWaiter
 from batchgen.worker.quiesce_types import (
     COHORT_QUIESCE_DEADLINE_S,
     QuiesceOutcome,
@@ -165,7 +167,10 @@ def quiesce_decode_for_cohort_shutdown(
     torch_device: Any,
     pending_kv_append_tasks: Any = (),
     pending_async_task: Any = None,
-    wait_pending_kv_append_tasks: Callable[..., Any],
+    kv_engine: KVAppendWaiter | None = None,
+    decode_ctx: Any = None,
+    async_dma: DecodeRoundAsyncChannel | None = None,
+    wait_pending_kv_append_tasks: Callable[..., Any] | None = None,
     disable_decode_watchdog: Callable[[], None],
     take_deferred_wait_errors: Callable[[], Sequence[str]],
     on_async_load_drained: Callable[[], None] | None = None,
@@ -225,7 +230,15 @@ def quiesce_decode_for_cohort_shutdown(
     if quiesced:
         try:
             if pending_kv_append_tasks:
-                wait_pending_kv_append_tasks(defer_errors=True, device_sync=False)
+                if kv_engine is not None and async_dma is not None and decode_ctx is not None:
+                    kv_engine._wait_pending_kv_append_tasks(
+                        decode_ctx, async_dma=async_dma, defer_errors=True, device_sync=False,
+                    )
+                elif wait_pending_kv_append_tasks is not None:
+                    # Decode rounds supply an already bound append drain.
+                    wait_pending_kv_append_tasks(defer_errors=True, device_sync=False)
+                else:
+                    raise RuntimeError("Missing KV append drain for pending tasks")
             # The normal append drain defers task.wait() errors for a collective.
             # Shutdown has no later collective, so report them here before exiting.
             errors = take_deferred_wait_errors()

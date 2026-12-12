@@ -139,10 +139,10 @@ def test_allocator_creates_no_name_and_unlinks_nothing():
 
 
 def test_identity_exchange_is_exactly_one_collective():
-    # The exchange runs on KVCapacityEngine with explicit rank/device args.
+    # The exchange runs on KVCapacityEngine with bound rank/device args.
     from batchgen.worker.kv_capacity_engine import KVCapacityEngine
 
-    source = inspect.getsource(KVCapacityEngine._exchange_node_memfd_identity)
+    source = inspect.getsource(KVCapacityEngine.exchange_node_memfd_identity)
     exchange = ast.parse(textwrap.dedent(source))
 
     assert _calls_to(exchange, "dist") == ["all_gather"]

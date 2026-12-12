@@ -859,7 +859,7 @@ def _install_worker(trace, *, streamed_sp8=True, task=None):
         ),
         _traj=SimpleNamespace(query_book_shm_prefix="qb_"),
         _kv_capacity_engine=SimpleNamespace(
-            _exchange_node_memfd_identity=lambda *a, **k: None
+            exchange_node_memfd_identity=lambda *a, **k: None
         ),
         core_engine=_RecordingCoreEngine(trace),
         parallel_manager=SimpleNamespace(

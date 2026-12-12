@@ -699,17 +699,10 @@ def test_worker_calls_no_removed_weight_buffer_binding():
 
 def test_profiled_prefill_records_the_pass_counts_without_stopping_the_producer():
     prefill = _method("prefill_prepacked")
-    # Phase E2-a: the prefill profile log moved onto the active model's
-    # parallel manager (KimiLinearParallelStrategyManager.emit_prefill_profile_log),
-    # passed directly into PrefillEngine via ``emit_prefill_profile_log``.
-    assert any(
-        isinstance(node, ast.Call)
-        and ast.unparse(node.func) == "emit_prefill_profile_log"
-        for node in ast.walk(prefill)
-    )
-    assert "emit_prefill_profile_log" in {
-        arg.arg for arg in prefill.args.kwonlyargs
-    }
+    (profile,) = _calls_named(prefill, "self._parallel_manager.emit_prefill_profile_log")
+    bindings = {kw.arg: ast.unparse(kw.value) for kw in profile.keywords}
+    assert bindings["weight_passes"] == "self._weight_passes"
+    assert bindings["core_engine"] == "self._core_engine"
     k3_psm_path = (
         Path(__file__).resolve().parents[1]
         / "batchgen"
@@ -863,12 +856,19 @@ def test_every_phase_installs_its_schedule_through_one_installer():
             for n in ast.walk(function)
         )
     }
-    assert replica_callers == {"_install_prefill_weight_copy_pipeline"}
+    assert not replica_callers
+    assert {
+        fn.name for fn in _worker_methods()
+        if _calls_named(fn, "install_prefill_weight_copy_pipeline")
+    } == {"_install_prefill_weight_copy_pipeline"}
     installer = _prefill_engine_fn("install_prefill_weight_copy_pipeline")
     queue_sets = [n.lineno for n in _calls_attr(installer, "set_weight_copy_queue")]
     starts = [n.lineno for n in _calls_attr(installer, "start_h2d_worker")]
     assert len(queue_sets) == 1 and len(starts) == 1
-    for call in _calls_named(installer, "install_replica_transport"):
+    assert len(_calls_named(installer, "cross_transport.install_replica_transport")) == 1
+    installs = _calls_named(installer, "install_replica_transport")
+    assert len(installs) == 2
+    for call in installs:
         assert queue_sets[0] < call.lineno < starts[0]
     replica_tree = ast.parse(
         (Path(__file__).resolve().parents[1] / "batchgen" / "worker" / "replica_transport_engine.py").read_text()
