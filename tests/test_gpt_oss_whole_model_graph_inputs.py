@@ -74,16 +74,16 @@ def test_rows_are_padded_to_captured_width():
         device=CPU,
     )
     torch.testing.assert_close(
-        page_table, torch.tensor([[3, 4, 0, 0], [5, -1, 0, 0]], dtype=torch.int32)
+        page_table, torch.tensor([[5, -1, 0, 0], [3, 4, 0, 0]], dtype=torch.int32)
     )
-    torch.testing.assert_close(slots, torch.tensor([1, 0], dtype=torch.int32))
+    torch.testing.assert_close(slots, torch.tensor([0, 1], dtype=torch.int32))
 
 
-def test_rows_are_truncated_to_captured_width_and_slots_default_to_order():
+def test_rows_are_truncated_to_captured_width():
     active = torch.arange(10, dtype=torch.int32).view(2, 5)
     page_table, slots = whole_model_replay_page_inputs(
         active_page_table=active,
-        slot_index_tensor=None,
+        slot_index_tensor=torch.arange(2, dtype=torch.int32),
         batch_size=2,
         max_pages_per_seq=3,
         device=CPU,
@@ -101,7 +101,7 @@ def test_every_rank_pads_to_the_global_bucket():
     for local_rows in (0, 1):
         page_table, slots = whole_model_replay_page_inputs(
             active_page_table=None if local_rows == 0 else torch.zeros((1, 2), dtype=torch.int32),
-            slot_index_tensor=None,
+            slot_index_tensor=torch.arange(local_rows, dtype=torch.int32),
             batch_size=local_rows,
             max_pages_per_seq=2,
             device=CPU,
@@ -119,3 +119,21 @@ def test_negative_rows_rejected():
             max_pages_per_seq=2,
             device=CPU,
         )
+
+
+def test_nonempty_graph_refuses_missing_slots():
+    with pytest.raises(WholeModelReplayInputError, match="slot per row"):
+        whole_model_replay_page_inputs(
+            active_page_table=torch.zeros(2, 3, dtype=torch.int32),
+            slot_index_tensor=None, batch_size=2, max_pages_per_seq=3, device=CPU,
+        )
+
+
+def test_compacted_slots_outside_bucket_are_gathered_before_replay():
+    table = torch.arange(24, dtype=torch.int32).reshape(8, 3)
+    pages, slots = whole_model_replay_page_inputs(
+        active_page_table=table, slot_index_tensor=torch.tensor([7, 3], dtype=torch.int32),
+        batch_size=2, max_pages_per_seq=3, device=CPU,
+    )
+    torch.testing.assert_close(pages, table[[7, 3]])
+    torch.testing.assert_close(slots, torch.tensor([0, 1], dtype=torch.int32))

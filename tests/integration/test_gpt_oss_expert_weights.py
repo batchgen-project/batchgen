@@ -161,6 +161,10 @@ def slice_expert_weights(stacked: dict, expert_idx: int) -> dict:
 
 def dequantize_expert_weights(sliced: dict) -> dict:
     """Dequantize MXFP4 expert weights to BF16."""
+    # Import the pure PyTorch reference on hosts without the Triton runtime.
+    from tests.triton_cpu_stub import install_triton_cpu_stub
+
+    install_triton_cpu_stub()
     from batchgen.quantization.mxfp4 import mxfp4_dequantize_reference
 
     result = {}

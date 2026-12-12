@@ -166,7 +166,7 @@ def test_unreadable_metadata_is_named(tmp_path):
 class _FakeCppParameterServer:
     init_calls = []
 
-    def __init__(self, enable_hugetlbfs, enable_thp=False):
+    def __init__(self, log_level, enable_hugetlbfs, enable_thp=False):
         pass
 
     def Init(self, *args):

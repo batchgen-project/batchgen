@@ -23,6 +23,7 @@ import torch
 
 from batchgen.cuda_graph.graph_manager import TensorSpec
 from batchgen.models.wrappers.attention import AttnWrapperBase
+from .speculative import validate_capture_layer_indices
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +77,8 @@ class FullAttnSegment:
         # Page table dimensions for static buffer
         self.max_pages_per_seq = max_pages_per_seq
         self.page_size_tokens = page_size_tokens
+        self.flashinfer_graph_plans = {}
+        self.flashinfer_attentions = (attn_wrapper,)
 
     def _setup_wgmma_buffers(self, bucket_size: int) -> None:
         """Pre-allocate WGMMA scratch buffers + TMA descs. Must be called before graph capture."""
@@ -100,6 +103,12 @@ class FullAttnSegment:
     def get_static_input_specs(self, bucket_size: int) -> Dict[str, TensorSpec]:
         # Set up WGMMA buffers before graph capture (this is called before capture)
         self._setup_wgmma_buffers(bucket_size)
+        from batchgen.models.attention_plans import prepare_decode_graph_plans
+        prepare_decode_graph_plans(
+            self.flashinfer_attentions, batch=bucket_size,
+            max_pages=self.max_pages_per_seq, page_size=self.page_size_tokens,
+            device=self.qkv_weight.device, cache=self.flashinfer_graph_plans,
+        )
         return {
             "hidden_states": TensorSpec(
                 ("batch_size", 1, self.hidden_size), torch.bfloat16
@@ -147,6 +156,10 @@ class FullAttnSegment:
 
         B = hidden_states.shape[0]
         nvt = num_valid_tokens  # 1-element int32 device tensor
+        plans = self.flashinfer_graph_plans.get(B, {})
+        if self.layer_idx == 0:
+            for plan in plans.values():
+                plan.refresh_paged(page_table, cache_seqlens)
 
         # === Pre-attn: RMSNorm → QKV proj → split → reshape + RoPE ===
         normed = cuda_rmsnorm(hidden_states, self.ln_weight, self.ln_eps, num_valid_tokens=nvt)
@@ -202,6 +215,7 @@ class FullAttnSegment:
             cache_seqlens=cache_seqlens, block_table=page_table,
             sinks=self.sinks, softmax_scale=self.scale,
             sliding_window=self.sliding_window,
+            flashinfer_plan=plans.get(self.sliding_window),
         )
 
         # === O_proj ===
@@ -241,6 +255,7 @@ class SharedMoEBufferPool:
         num_local_experts: int,
         N_intermediate: int,
         device: torch.device,
+        use_wgmma: bool = True,
     ):
         self.W = world_size
         self.H = hidden_size
@@ -249,6 +264,7 @@ class SharedMoEBufferPool:
         self.E_local = num_local_experts
         self.N_inter = N_intermediate
         self.device = device
+        self.use_wgmma = use_wgmma
         self._base = {}
         self._views = {}
         self._tma_descs = {}
@@ -267,6 +283,18 @@ class SharedMoEBufferPool:
         # Base allocations at max size
         b["padded"]          = torch.zeros(max_B, H, dtype=torch.bfloat16, device=d)
         b["all_tokens"]      = torch.zeros(WB_max, H, dtype=torch.bfloat16, device=d)
+        b["moe_output"]      = torch.zeros(WB_max, H, dtype=torch.bfloat16, device=d)
+        b["local_output"]    = torch.zeros(max_B, H, dtype=torch.bfloat16, device=d)
+        if not self.use_wgmma:
+            for B in bucket_sizes:
+                self._views[B] = {
+                    "padded": b["padded"][:B],
+                    "all_tokens": b["all_tokens"][:self.W * B],
+                    "moe_output": b["moe_output"][:self.W * B],
+                    "local_output": b["local_output"][:B],
+                }
+                self._tma_descs[B] = {}
+            return
         b["router_logits"]   = torch.empty(WB_max, self.E, dtype=torch.bfloat16, device=d)
         b["router_f32"]      = torch.empty(WB_max, self.E, dtype=torch.float32, device=d)
         b["topk_indices"]    = torch.empty(WB_max, self.K, dtype=torch.int32, device=d)
@@ -278,8 +306,6 @@ class SharedMoEBufferPool:
         b["dispatched_x"]    = torch.zeros(disp_max, H, dtype=torch.bfloat16, device=d)
         b["intermediate"]    = torch.zeros(disp_max, self.N_inter, dtype=torch.bfloat16, device=d)
         b["sorted_output"]   = torch.zeros(disp_max, H, dtype=torch.bfloat16, device=d)
-        b["moe_output"]      = torch.zeros(WB_max, H, dtype=torch.bfloat16, device=d)
-        b["local_output"]    = torch.zeros(max_B, H, dtype=torch.bfloat16, device=d)
 
         total_bytes = sum(t.nelement() * t.element_size() for t in b.values())
         logger.info(
@@ -330,6 +356,60 @@ class SharedMoEBufferPool:
 # ---------------------------------------------------------------------------
 # MoE segment (lightweight — references shared pool)
 # ---------------------------------------------------------------------------
+
+class GroupedBF16MoESegment:
+    """Blackwell graph backend using the model's grouped BF16 computation.
+
+    Shared fixed-address collective buffers belong to the graph pool. Temporary
+    grouped-MM allocations belong to the CUDA graph allocator. Both whole-model
+    and layer graphs use the same router, expert offsets and weighted reduction.
+    """
+
+    def __init__(self, moe_decode, pool, comm, world_size, rank, device, *, compute_only=False):
+        if moe_decode._bf16_gate_w_t is None or pool.use_wgmma:
+            raise ValueError("Grouped BF16 graph requires prepared BF16 experts and a BF16 pool")
+        if moe_decode.non_persistent_expert_indices:
+            raise ValueError("Grouped BF16 graphs require resident local experts")
+        self.moe = moe_decode
+        self.pool, self.comm = pool, comm
+        self.world_size, self.rank, self.device = world_size, rank, device
+        self.hidden_size = moe_decode.hidden_size
+        self.compute_only = compute_only
+
+    def setup_static_buffers(self, bucket_size):
+        self.comm.disabled = False
+
+    def get_static_input_specs(self, bucket_size):
+        name = "padded" if self.compute_only else "hidden_states"
+        return {name: TensorSpec(("batch_size", self.hidden_size), torch.bfloat16)}
+
+    def get_static_output_specs(self, bucket_size):
+        rows = self.world_size * bucket_size if self.compute_only else "batch_size"
+        return {"moe_output": TensorSpec((rows, self.hidden_size), torch.bfloat16)}
+
+    @torch.inference_mode()
+    def forward(self, hidden_states=None, *, padded=None):
+        import torch.distributed as dist
+        inputs = padded if self.compute_only else hidden_states
+        batch = inputs.shape[0]
+        buffers, _ = self.pool.get(batch)
+        with self.comm.change_state(enable=True):
+            self.comm.all_gather(buffers["all_tokens"], inputs,
+                                 stream=torch.cuda.current_stream(self.device))
+        indices, weights = self.moe.route_tokens(buffers["all_tokens"])
+        buffers["moe_output"].copy_(self.moe._grouped_forward_bf16(
+            buffers["all_tokens"], indices, weights, self.moe.expert_start,
+            len(self.moe.persistent_expert_indices),
+        ))
+        if self.compute_only:
+            return {"moe_output": buffers["moe_output"]}
+        with self.comm.change_state(enable=True):
+            self.comm.all_reduce(buffers["moe_output"], op=dist.ReduceOp.SUM,
+                                 stream=torch.cuda.current_stream(self.device))
+        start = self.rank * batch
+        buffers["local_output"].copy_(buffers["moe_output"][start:start + batch])
+        return {"moe_output": buffers["local_output"]}
+
 
 class MoESegment:
     """MoE block as a CUDA-graph-capturable segment (EP, persistent experts only).
@@ -691,6 +771,7 @@ class WholeModelSegment:
         vocab_size: int,
         hidden_size: int,
         max_bucket_size: int = 128,
+        capture_layer_indices: tuple[int, ...] = (),
     ):
         self.model = model
         self.max_bucket_size = max_bucket_size
@@ -704,11 +785,16 @@ class WholeModelSegment:
         # KV dimensions for offload buffers
         layers = model.model.layers
         self.num_layers = len(layers)
+        self.capture_layer_indices = validate_capture_layer_indices(
+            capture_layer_indices, self.num_layers
+        )
+        self._capture_buffers = {}
         attn0 = layers[0].self_attn
         self.num_kv_heads = attn0.num_kv_heads
         self.head_dim = attn0.head_dim
 
         # Per-layer KV buffers allocated in setup_static_buffers
+        self.flashinfer_graph_plans = {}
         self._kv_buffers = None
 
         # Use WGMMA fused kernel when available (SM90+)
@@ -740,6 +826,15 @@ class WholeModelSegment:
                         dtype=torch.bfloat16, device=self.device,
                     ),
                 })
+
+        if not self._capture_buffers:
+            self._capture_buffers = {
+                idx: torch.empty(
+                    self.max_bucket_size, 1, self.hidden_size,
+                    dtype=torch.bfloat16, device=self.device,
+                )
+                for idx in self.capture_layer_indices
+            }
 
         # Pre-allocate WGMMA scratch buffers + TMA descriptors (must happen before capture)
         if self.use_wgmma and not hasattr(self, '_normed_scratch'):
@@ -788,6 +883,15 @@ class WholeModelSegment:
                 seg._fused_gate_warmed = True
 
     def get_static_input_specs(self, bucket_size: int) -> Dict[str, TensorSpec]:
+        from batchgen.models.attention_plans import prepare_decode_graph_plans
+        from batchgen.attention.gqa.flashinfer_gqa import is_blackwell
+        if is_blackwell():
+            manager = AttnWrapperBase.current_phase_state().gpu_paged_kv_manager
+            prepare_decode_graph_plans(
+                [layer.self_attn for layer in self.model.model.layers], batch=bucket_size,
+                max_pages=self.max_pages_per_seq, page_size=manager.config.page_size_tokens,
+                device=self.device, cache=self.flashinfer_graph_plans,
+            )
         return {
             "input_ids": TensorSpec(("batch_size", 1), torch.int64, fill_value=0),
             "cache_seqlens": TensorSpec(("batch_size",), torch.int32, fill_value=0),
@@ -798,9 +902,14 @@ class WholeModelSegment:
         }
 
     def get_static_output_specs(self, bucket_size: int) -> Dict[str, TensorSpec]:
-        return {
+        specs = {
             "logits": TensorSpec(("batch_size", self.vocab_size), torch.bfloat16),
         }
+        for idx in self.capture_layer_indices:
+            specs[f"capture_layer_{idx:03d}_hidden"] = TensorSpec(
+                ("batch_size", 1, self.hidden_size), torch.bfloat16
+            )
+        return specs
 
     def forward(
         self,
@@ -818,6 +927,9 @@ class WholeModelSegment:
 
         B = input_ids.shape[0]
         model = self.model.model  # GptOssModel
+        plans = self.flashinfer_graph_plans.get(B, {})
+        for plan in plans.values():
+            plan.refresh_paged(page_table, cache_seqlens)
 
         # === Embedding ===
         hidden_states = model.embed_tokens(input_ids)  # [B, 1, H]
@@ -900,6 +1012,7 @@ class WholeModelSegment:
                 cache_seqlens=cache_seqlens, block_table=page_table,
                 sinks=attn_wrapper.sinks, softmax_scale=attn_wrapper.scale,
                 sliding_window=attn_wrapper.sliding_window,
+                flashinfer_plan=plans.get(attn_wrapper.sliding_window),
             )
 
             # O_proj
@@ -924,9 +1037,15 @@ class WholeModelSegment:
             else:
                 hidden_states = residual + decoder_layer.mlp(normed)
 
+            if layer_idx in self.capture_layer_indices:
+                self._capture_buffers[layer_idx][:B].copy_(hidden_states)
+
         # === Final norm + lm_head ===
         hidden_states = model.norm(hidden_states)
         logits = self.model.lm_head(hidden_states)  # [B, 1, vocab]
         logits = logits.squeeze(1)  # [B, vocab]
 
-        return {"logits": logits}
+        outputs = {"logits": logits}
+        for idx in self.capture_layer_indices:
+            outputs[f"capture_layer_{idx:03d}_hidden"] = self._capture_buffers[idx][:B]
+        return outputs

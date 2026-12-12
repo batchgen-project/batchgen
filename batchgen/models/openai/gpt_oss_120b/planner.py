@@ -27,6 +27,15 @@ from batchgen.planner.base_planner import BasePlanner
 GPT_OSS_NUM_ROUTED_EXPERTS = 128
 
 
+def gpt_oss_verify_token_capacity(padding_bsz: int, max_draft_k: int = 0) -> int:
+    """Exact per-rank capacity for an anchor plus the configured draft suffix."""
+    if type(padding_bsz) is not int or padding_bsz <= 0:
+        raise ValueError("padding_bsz must be a positive integer")
+    if type(max_draft_k) is not int or max_draft_k < 0:
+        raise ValueError("max_draft_k must be a nonnegative integer")
+    return padding_bsz * (max_draft_k + 1)
+
+
 def gpt_oss_local_expert_split(
     ep_config, world_size: int, num_local_experts: int,
     num_routed_experts: int = GPT_OSS_NUM_ROUTED_EXPERTS,
