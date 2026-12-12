@@ -1,4 +1,10 @@
-"""Narrow protocol and request value object for local parameter-server creation."""
+"""Narrow protocol and request value object for local parameter-server creation.
+
+Responsibility: Define the request and initialization interface for a local parameter server.
+Owns: None (stateless).
+Depends on: Standard library data classes, paths and protocols.
+Out of scope: Creating a server or loading weights.
+"""
 
 from __future__ import annotations
 

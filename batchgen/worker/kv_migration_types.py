@@ -1,5 +1,10 @@
 """KV Cache migration data structures for multi-node load balancing.
 
+Responsibility: Describe host KV migration operations and node statistics as frozen records.
+Owns: None (stateless).
+Depends on: Standard library data classes.
+Out of scope: Selecting migrations or transferring pages.
+
 Classes:
     MigrationOp: One planned KV migration (one sequence, one source/target rank)
     HostKVStats: Host KV cache utilization statistics for one rank

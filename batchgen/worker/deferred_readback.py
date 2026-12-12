@@ -1,5 +1,10 @@
 """Depth-1 deferred sampled-token readback for the continuous decode loop.
 
+Responsibility: Overlap sampled token transfers with decode and finish pending steps on the host.
+Owns: Readback buffers, completion events, slot index and pending transfer state.
+Depends on: Device copy and event interfaces and host completion callbacks.
+Out of scope: Sampling tokens or owning trajectory storage.
+
 The decode step's only mandatory device->host dependency is the sampled token
 ids: the host needs them for the trajectory book, EOS / length / repetition
 stop decisions and output. The NEXT step does not: its input ids are the

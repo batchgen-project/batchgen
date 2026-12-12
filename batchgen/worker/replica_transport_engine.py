@@ -1,5 +1,10 @@
 """Node replica weight transport install and cross-node broadcast owner.
 
+Responsibility: Install replica weight transport and coordinate cross-node broadcasts.
+Owns: The broadcast plan, completion thread, stop event, block cache and copy task reference.
+Depends on: Replica groups, native transport, shared memory and distributed collectives.
+Out of scope: Choosing the model layout or executing expert computation.
+
 ``CrossNodeTransport`` owns the cross-node broadcast plan, completion thread,
 and the node replica weight transport state (``replica_block_cache``,
 ``replica_plan_installed``, ``weight_copy_task``). ``install_replica_transport``
@@ -406,9 +411,8 @@ class CrossNodeTransport:
         # Ring segments travel as exported VMM fds over a node-local unix
         # socket (SCM_RIGHTS): the peer maps only the segment, so the import
         # is milliseconds and leaves no foreign context or whole-device peer
-        # mapping behind (the torch CUDA-IPC path cost minutes and GiBs on a
-        # serving worker; slice 2c). The /proc/<pid>/fd reopen seam does not
-        # work for driver fds (VMM P1, finding C1), so the fds are sent.
+        # mapping behind. Driver descriptors cannot be reopened through
+        # /proc/<pid>/fd, so the sender passes them over the socket.
         import socket as _socket
 
         types = sorted(plan.frame_size)

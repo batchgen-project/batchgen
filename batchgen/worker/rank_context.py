@@ -1,5 +1,10 @@
 """Frozen rank identity of one ``BatchGenWorker`` process.
 
+Responsibility: Derive node membership and sequence and host KV ownership from immutable rank facts.
+Owns: None (stateless).
+Depends on: Decode group topology and worker rank configuration.
+Out of scope: Initializing process groups or moving sequence state.
+
 ``RankContext`` is built once, after the parallel strategy manager exists
 (that is when the decode attention TP group size G becomes known), and never
 changes afterwards. It is the single owner of three terms:

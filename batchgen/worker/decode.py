@@ -1,28 +1,11 @@
-"""Decode scheduling — GPU-capacity-bounded decode batch selection.
+"""Decode batch selection within GPU KV capacity.
 
-Slice 9 of the worker decouple initiative (issue #175) — the final
-slice. Extracts the pure *selection decision* from
-``_prepare_decode_batch``:
+Responsibility: Reduce capacity snapshots and select decode candidates within replica page budgets.
+Owns: None (stateless).
+Depends on: Shared prefix charges and per-replica KV capacity.
+Out of scope: Enumerating candidates, allocating pages or running the model.
 
-  - ``DecodeScheduler.select_decode_batch`` — greedily admit PREFILLED /
-    ON_HOLD sequences into the decode batch (ordered by ``global_idx``),
-    bounded by the current physical free pages of each GPU-KV replica.
-
-Only the *decision* is ported. The candidate enumeration over
-``global_batch`` and the ``gpu_paged_kv_cache_manager.get_stats()`` query
-(for total pages) stay on the worker; everything downstream of selection
-(model forward, KV streaming, metadata binding) is irreducible side
-effects that remain on the worker too.
-
-By this slice the decode step's other decisions already live in sibling
-handlers: completion (``CompletionHandler``, Slice 2), the rank-0 page
-boundary (``BoundaryHandler``, Slice 8), prefill admission
-(``PrefillScheduler``, Slice 6), and the watermark trigger
-(``KVCacheManager``, Slice 5.5). This slice covers the remaining pure
-piece — assembling the decode batch itself.
-
-Design follows the per-slice frozen-snapshot pattern: pure, deterministic
-across ranks (candidates sorted by ``global_idx``).
+Sorting candidates by global index gives ranks a consistent selection order.
 """
 
 from __future__ import annotations
@@ -84,7 +67,7 @@ class DecodeBatchRequest:
     world_size: int
     # Per-rank in-decode sequence cap (= the MoE buffer's num_tokens_per_rank = mtp/world_size).
     # Bounds the global decode batch to <= mtp so the pre-reserved padded MoE buffers never
-    # overflow (no runtime resize -> no OOM). 0 = unlimited (legacy / non-K2.5).
+    # overflow (no runtime resize -> no OOM). 0 = unlimited.
     max_rank_bsz: int = 0
     attn_tp_size: int = 1
     # GPU pages already held by IN_DECODE rows in each DP/TP capacity group.
