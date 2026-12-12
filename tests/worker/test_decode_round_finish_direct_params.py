@@ -45,7 +45,7 @@ def wave_inputs(monkeypatch):
         finish_decode_interval=actions.finish_decode_interval,
         poll_admissions=actions.poll_admissions,
         check_host_kv_watermark_trigger=actions.check_host_kv_watermark_trigger,
-        put_sequences_on_hold=actions.put_sequences_on_hold,
+        kv_engine=actions, decode_ctx=object(), sync_sequence_metadata=actions.sync_sequence_metadata,
         disable_decode_watchdog=actions.disable_decode_watchdog,
     ), actions
 
@@ -58,7 +58,9 @@ def test_wave_finalizer_preserves_legacy_calls(wave_inputs):
     actions.barrier.assert_called_once_with()
     actions.poll_admissions.assert_called_once_with()
     actions.check_host_kv_watermark_trigger.assert_called_once_with()
-    actions.put_sequences_on_hold.assert_called_once_with(["live"])
+    actions._put_sequences_on_hold.assert_called_once_with(
+        inputs["decode_ctx"], ["live"], _sync_sequence_metadata=actions.sync_sequence_metadata,
+    )
     assert actions.mock_calls[-1] == call.disable_decode_watchdog()
 
 
@@ -82,8 +84,9 @@ def test_wave_finalizer_forwards_wait_hooks(wave_inputs, monkeypatch, hooks, dev
     actions.check_host_kv_watermark_trigger.assert_called_once_with(
         deadline_check=deadline, shutdown_probe=shutdown,
     )
-    actions.put_sequences_on_hold.assert_called_once_with(
-        ["live"], deadline_check=deadline, shutdown_probe=shutdown,
+    actions._put_sequences_on_hold.assert_called_once_with(
+        inputs["decode_ctx"], ["live"], _sync_sequence_metadata=actions.sync_sequence_metadata,
+        deadline_check=deadline, shutdown_probe=shutdown,
     )
     actions.disable_decode_watchdog.assert_called_once_with()
 
@@ -100,7 +103,7 @@ def test_wave_shutdown_during_finish_never_enters_barrier(wave_inputs, monkeypat
     actions.barrier.assert_not_called()
     bounded_barrier.assert_not_called()
     actions.poll_admissions.assert_not_called()
-    actions.put_sequences_on_hold.assert_not_called()
+    actions._put_sequences_on_hold.assert_not_called()
     deadline.assert_called_once_with("finalize decode wave interval")
     actions.disable_decode_watchdog.assert_called_once_with()
 
@@ -130,18 +133,18 @@ def test_wave_final_barrier_stalled_peer_is_bounded(wave_inputs, monkeypatch, sh
     actions.barrier.assert_called_once_with(group=None, async_op=True)
     work.wait.assert_not_called()
     actions.poll_admissions.assert_not_called()
-    actions.put_sequences_on_hold.assert_not_called()
+    actions._put_sequences_on_hold.assert_not_called()
     actions.disable_decode_watchdog.assert_called_once_with()
 
 
 @pytest.mark.parametrize("stage", [
-    "finish_decode_interval", "poll_admissions", "check_host_kv_watermark_trigger", "put_sequences_on_hold",
+    "finish_decode_interval", "poll_admissions", "check_host_kv_watermark_trigger", "_put_sequences_on_hold",
 ])
 @pytest.mark.parametrize("error", [RuntimeError, BoundedCollectiveShutdown])
 def test_wave_finalizer_disables_watchdog_on_callback_failure(wave_inputs, monkeypatch, stage, error):
     inputs, actions = wave_inputs
     monkeypatch.setattr(decode_engine, "bounded_barrier", Mock(return_value=True))
-    inputs[stage].side_effect = error("callback failure")
+    getattr(actions, stage).side_effect = error("callback failure")
     with pytest.raises(error, match="callback failure"):
         finalize_decode_wave_interval(**inputs, deadline_check=Mock(), shutdown_probe=lambda: False)
     assert actions.mock_calls[-1] == call.disable_decode_watchdog()

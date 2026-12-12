@@ -314,7 +314,7 @@ def test_the_driver_owns_exactly_one_step_dispatch():
     assert len(_calls_of(fwd, "begin_decode_step")) == 1
     assert len(_calls_of(fwd, "replay_whole_model_step")) == 1
     assert len(_calls_of(fwd, "end_decode_step")) == 1
-    assert len(_calls_of(fwd, "decode_model_forward")) == 1
+    assert len(_calls_of(fwd, "eager_decode_model_forward")) == 1
     initialize = next(
         node for node in ast.parse(ENGINE_SOURCE).body
         if isinstance(node, ast.FunctionDef) and node.name == "initialize_decode_round_observability"
@@ -335,7 +335,7 @@ def test_the_dispatch_order_matches_the_retired_hook():
     fwd = _decode_forward_helper()
     begin = _calls_of(fwd, "begin_decode_step")[0]
     replay = _calls_of(fwd, "replay_whole_model_step")[0]
-    eager = _calls_of(fwd, "decode_model_forward")[0]
+    eager = _calls_of(fwd, "eager_decode_model_forward")[0]
     end = _calls_of(fwd, "end_decode_step")[0]
 
     # The replay and the eager forward sit in one Try whose finally disarms.
