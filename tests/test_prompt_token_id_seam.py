@@ -8,13 +8,13 @@ segments (Kimi-K3), so a text seam either serves ids the template never
 defined or refuses valid conversations.
 
 batch_scheduler is loaded by path with the real io_struct / IntakePool /
-SchedulingPool and stubs for the engine-backed modules; the worker's admission
-methods are compiled from the real source (tests/worker_method_source.py).
+SchedulingPool and stubs for the engine-backed modules; admission runs through
+the real ``batchgen.worker.admission.intake.IntakePolicy`` against direct
+single-writer state owners.
 """
 import asyncio
 import importlib.util
 import json
-import logging
 import pickle
 import queue
 import random
@@ -24,16 +24,18 @@ import time
 import types
 from pathlib import Path
 from types import SimpleNamespace
-from typing import List
 
 import numpy as np
 import pytest
-import torch
 
 from batchgen.query_book import QueryBook
-from batchgen.sequence import SequenceBatch, SequenceEntry
-from tests.worker.worker_fakes import attach_prefix_state, attach_trajectory_state
-from tests.worker_method_source import load_worker_functions, load_worker_methods
+from batchgen.sequence import SequenceBatch
+from batchgen.worker.admission.intake import IntakePolicy
+from batchgen.worker.decode_state import DecodeRuntimeState
+from batchgen.worker.prefix_reuse_state import PrefixReuseState
+from batchgen.worker.rank_context import RankContext
+from batchgen.worker.sequence_table import SequenceTable
+from batchgen.worker.trajectory_store import TrajectoryStore
 
 SERVER = Path(__file__).resolve().parents[1] / "batchgen" / "server"
 
@@ -207,59 +209,39 @@ def test_admission_entries_carry_the_template_ids_and_no_text(tmp_path):
 
 
 def test_the_worker_binds_the_ids_it_receives(tmp_path):
-    """Scheduler -> pickled admission message -> worker trajectory book."""
+    """Scheduler -> pickled admission message -> direct IntakePolicy + TrajectoryStore."""
     msg, tokenizer = _admission_message(
         tmp_path, [_batch_line("chat", {"messages": MESSAGES})])
     msg = pickle.loads(pickle.dumps(msg))  # the process queue and rank broadcast
 
-    methods = load_worker_methods(
-        ["_admit_sequences_from_message", "_bind_admitted_prompts"],
-        {
-            "List": List, "logging": logging, "time": time, "torch": torch,
-            "SequenceEntry": SequenceEntry,
-            "_admitted_prompt_ids": load_worker_functions(
-                ["_admitted_prompt_ids"], {"np": np, "torch": torch},
-            )["_admitted_prompt_ids"],
-        },
+    pool = SequenceBatch()
+    decode_state = DecodeRuntimeState()
+    traj = TrajectoryStore()
+    traj.trajectory_book = QueryBook(capacity_bytes=64 * 4, page_tokens=64)
+    prefix = PrefixReuseState()
+    rank_ctx = RankContext(
+        rank=0, world_size=1, local_rank=0, local_world_size=1, decode_group_size=1
     )
 
-    class _Worker:
-        rank = 0
-        max_decoding_length = 8
-        max_input_length = 1 << 20
-        model_context_length = 64
-        _response_queue = None
-        _admit_sequences_from_message = methods["_admit_sequences_from_message"]
-        _bind_admitted_prompts = methods["_bind_admitted_prompts"]
+    IntakePolicy.admit_sequences_from_message(
+        None,
+        msg,
+        rank_ctx=rank_ctx,
+        pool=pool,
+        seq_table=SequenceTable(),
+        traj_store=traj,
+        prefix_reuse=prefix,
+        decode_state=decode_state,
+        model_context_length=64,
+        response_queue=None,
+    )
 
-        def __init__(self):
-            self.global_batch = SequenceBatch()
-            self._group_uuids = set()
-            attach_trajectory_state(
-                self,
-                trajectory_book=QueryBook(capacity_bytes=64 * 4, page_tokens=64),
-            )
-            attach_prefix_state(self)
-            # Alias kept for the assertions below.
-            self._trajectory_book = self._traj.trajectory_book
-
-        def _publish_trajectory_pool_capacity(self):
-            pass
-
-        def _prefill_prefix_pool_enabled(self):
-            return False
-
-        def _build_local_query_book_for_admitted(self, uuids):
-            pass
-
-    worker = _Worker()
-    worker._admit_sequences_from_message(msg)
-
-    seq = worker.global_batch.get_sequence("chat@batch-1")
+    seq = pool.get_sequence("chat@batch-1")
     expected = tokenizer.apply_chat_template(MESSAGES, tokenize=True)
-    slot = worker._trajectory_book.slot_for(seq.uuid)
-    assert worker._trajectory_book.tokens(slot).tolist() == expected
+    slot = traj.trajectory_book.slot_for(seq.uuid)
+    assert traj.trajectory_book.tokens(slot).tolist() == expected
     assert seq.prompt_length == len(expected)
+    assert decode_state.group_uuids == {"chat@batch-1"}
 
 
 def test_a_non_flat_template_result_fails_loudly():

@@ -15,7 +15,6 @@ import logging
 import time
 from pathlib import Path
 
-import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 ENGINE = ROOT / "batchgen" / "worker" / "step_observability_engine.py"
@@ -113,24 +112,19 @@ def test_the_engine_owns_exactly_the_observability_state():
 
 
 # --------------------------------------------------------------------------- #
-#  The worker delegators build the context and resolve the declared values
+#  Direct worker call sites pass contexts and values, never the worker
 # --------------------------------------------------------------------------- #
 
 
-def _delegator(name: str) -> str:
+def _worker_class() -> ast.ClassDef:
     tree = ast.parse(WORKER.read_text())
-    cls = next(
+    return next(
         node for node in tree.body
         if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
     )
-    method = next(
-        node for node in cls.body
-        if isinstance(node, ast.FunctionDef) and node.name == name
-    )
-    return ast.unparse(method)
 
 
-CTX_DELEGATORS = (
+RETIRED_DELEGATORS = (
     "_log_batch_statistics",
     "_log_prefill_entry_hbm",
     "_log_decode_parameter_residency",
@@ -140,10 +134,6 @@ CTX_DELEGATORS = (
     "_nsys_prefill_profile_end",
     "_emit_prefix_cache_metric",
     "_prefix_host_resource_fields",
-    "_maybe_emit_prefix_drain_metric",
-)
-
-VALUE_DELEGATORS = (
     "_warn_sampling_bad_rows",
     "_nsys_decode_profile_begin_forward",
     "_nsys_decode_profile_end_forward",
@@ -154,62 +144,92 @@ VALUE_DELEGATORS = (
 )
 
 
-@pytest.mark.parametrize("name", CTX_DELEGATORS)
-def test_ctx_delegators_pass_the_frozen_context(name):
-    body = _delegator(name)
-    assert "self._decode_phase_context()" in body, name
-
-
-@pytest.mark.parametrize("name", CTX_DELEGATORS + VALUE_DELEGATORS)
-def test_no_delegator_hands_the_engine_the_worker(name):
-    """No engine call in any delegator carries bare ``self`` as an argument."""
+def _obs_calls_in_worker():
+    """Return every direct call or functools.partial targeting ``self._step_observability_engine``."""
     tree = ast.parse(WORKER.read_text())
-    cls = next(
-        node for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
-    )
-    method = next(
-        node for node in cls.body
-        if isinstance(node, ast.FunctionDef) and node.name == name
-    )
-    for call in ast.walk(method):
-        if not isinstance(call, ast.Call):
+    calls = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
             continue
-        if not (
-            isinstance(call.func, ast.Attribute)
-            and isinstance(call.func.value, ast.Name)
-            and call.func.value.id == "engine"
+        if (
+            isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Attribute)
+            and isinstance(node.func.value.value, ast.Name)
+            and node.func.value.value.id == "self"
+            and node.func.value.attr == "_step_observability_engine"
         ):
-            continue
-        for arg in list(call.args) + [kw.value for kw in call.keywords]:
+            calls.append((node.func.attr, node, False))
+        elif (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "partial"
+            and node.args
+            and isinstance(node.args[0], ast.Attribute)
+            and isinstance(node.args[0].value, ast.Attribute)
+            and isinstance(node.args[0].value.value, ast.Name)
+            and node.args[0].value.value.id == "self"
+            and node.args[0].value.attr == "_step_observability_engine"
+        ):
+            calls.append((node.args[0].attr, node, True))
+    return calls
+
+
+def test_retired_observability_delegators_are_gone_from_worker():
+    """Wave 3+4 stripped the 16 thin forwarding shells; callers talk to the engine directly."""
+    worker_methods = {
+        node.name
+        for node in _worker_class().body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    remaining = sorted(set(RETIRED_DELEGATORS) & worker_methods)
+    assert remaining == [], remaining
+
+
+def test_no_worker_call_site_hands_the_engine_the_worker():
+    """No direct call or partial into ``_step_observability_engine`` passes bare ``self``."""
+    calls = _obs_calls_in_worker()
+    assert calls, "expected direct _step_observability_engine call sites in batchgen_worker.py"
+    for method_name, call, is_partial in calls:
+        args_to_check = list(call.args[1:] if is_partial else call.args) + [
+            kw.value for kw in call.keywords
+        ]
+        for arg in args_to_check:
             assert not (
                 isinstance(arg, ast.Name) and arg.id == "self"
-            ), f"{name} passes the worker to the engine"
+            ), f"{method_name} at line {call.lineno} passes the worker to the engine"
 
 
-def test_delegators_resolve_the_declared_values():
-    """The worker-computed inputs travel as resolved values (D1 convention:
-    the context carries state objects only, never a bound worker method)."""
-    ledger = _delegator("_log_phase_memory_ledger")
-    assert "decode_model=getattr(self, 'model', None)" in ledger
-    assert (
-        "phase_mem_switch_index=getattr(self, '_phase_mem_switch_index', 0)"
-        in ledger
-    )
-    residency = _delegator("_log_decode_parameter_residency")
-    assert "decode_model=getattr(self, 'model', None)" in residency
-    span = _delegator("_warn_decode_graph_span_exceeded")
-    assert "graph_state=self._graph" in span
-    switch = _delegator("_log_phase_switch")
-    assert "rank=self.rank" in switch
-    assert "persistent_phase=self._persistent_phase_enabled()" in switch
-    begin = _delegator("_nsys_prefill_profile_begin")
-    assert "profile_enabled=self._debug_flag_enabled" in begin
-    assert "debug.get('glm5_prefill_nsys_profile')" in begin
-    for name in ("_nsys_decode_profile_begin_forward", "_nsys_decode_profile_end_forward"):
-        body = _delegator(name)
-        assert "rank=self.rank" in body, name
-        assert "device=self.torch_device" in body, name
+def test_ctx_observability_calls_pass_the_frozen_context():
+    """Every ctx-taking observability method receives a DecodePhaseContext at its call sites."""
+    engine_methods = _engine_methods()
+    ctx_methods = {
+        name
+        for name, fn in engine_methods.items()
+        if len(fn.args.args) >= 2 and fn.args.args[1].arg == "ctx"
+    }
+    calls = _obs_calls_in_worker()
+    seen_ctx_calls = 0
+    for method_name, call, is_partial in calls:
+        if method_name not in ctx_methods:
+            continue
+        seen_ctx_calls += 1
+        pos_args = call.args[1:] if is_partial else call.args
+        assert pos_args, f"{method_name} at line {call.lineno} missing ctx argument"
+        ctx_arg = ast.unparse(pos_args[0])
+        assert ctx_arg in {"decode_ctx", "self._decode_phase_context()"}, (
+            method_name,
+            call.lineno,
+            ctx_arg,
+        )
+    assert seen_ctx_calls > 0
+
+
+def test_direct_call_sites_resolve_declared_values():
+    """Worker-computed values still travel explicitly at the direct engine call sites."""
+    src = WORKER.read_text()
+    assert "phase_mem_switch_index=self._phase_runtime.phase_mem_switch_index" in src
+    assert "decode_model=self.model" in src
+    assert "graph_state=self._graph" in src
+    assert "persistent_phase=self._persistent_phase_enabled()" in src
 
 
 def test_drain_latch_goes_through_the_prefix_owner_call():

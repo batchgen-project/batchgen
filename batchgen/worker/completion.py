@@ -262,6 +262,7 @@ class CompletionOutlet:
     kv_capacity_engine: Any
     step_observability_engine: Any
     batch_logprobs: Optional[dict] = None
+    tap_store: Any = None
 
     def _trajectory_decoded_tokens(self, seq: "SequenceEntry"):
         return self.decode_ctx.sched.trajectories.decoded_tokens_for_sequence(seq.uuid)
@@ -404,6 +405,8 @@ class CompletionOutlet:
         seq = sched.pool.get_sequence(uuid)
         if seq is None:
             return
+        if self.tap_store is not None:
+            self.tap_store.on_sequences_finished((uuid,))
         fallback_text = ""
         trajectory_slot = None
         traj = sched.trajectories

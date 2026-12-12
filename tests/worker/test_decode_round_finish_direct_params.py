@@ -5,23 +5,29 @@ import gc
 import json
 import logging
 import weakref
+from dataclasses import replace
 from functools import partial
-from inspect import Parameter, signature
+from inspect import signature
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
 import torch
 
-from batchgen.worker import decode_engine
+from batchgen.sequence import SequenceStatus
+from batchgen.worker import decode_engine, kv_capacity_engine
 from batchgen.worker.admission.context import WaitOutcome
 from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
-from batchgen.sequence import SequenceStatus
 from batchgen.worker.bounded_collective import BoundedCollectiveShutdown
-from batchgen.worker.decode_engine import finish_decode_round, finalize_decode_wave_interval
+from batchgen.worker.decode_engine import (
+    finalize_decode_wave_interval,
+    finish_decode_round,
+)
 from batchgen.worker.deferred_readback import DeferredTokenReadbackError
-from tests.kv_capacity_source import SOURCE as KV_SOURCE, method_node
-from tests.worker_method_source import load_worker_methods
+from tests.worker.test_decode_round_deps import make_deps
+
+_real_wait = decode_engine.wait_pending_kv_append_tasks
 
 
 @pytest.fixture
@@ -150,6 +156,8 @@ def actions(monkeypatch):
         decode_engine, "time", SimpleNamespace(perf_counter=actions.perf_counter)
     )
     monkeypatch.setattr(decode_engine.torch.cuda, "synchronize", actions.synchronize)
+    monkeypatch.setattr(decode_engine, "wait_pending_kv_append_tasks", actions.wait_pending_kv_append_tasks)
+    monkeypatch.setattr(decode_engine, "teardown_decode_model_state", actions.teardown_decode_model_state)
     return actions
 
 
@@ -158,58 +166,30 @@ def finish_inputs(actions):
     actions.fwd_ring.harvest.return_value = []
     actions.fwd_ring.take_summary.return_value = ""
     return dict(
-        rank=1,
+        deps=make_deps(
+            async_dma=SimpleNamespace(clear_async_load_tensors=actions.on_async_load_complete),
+            lifecycle=SimpleNamespace(disable_decode_watchdog=actions.disable_decode_watchdog),
+            decode_state=SimpleNamespace(
+                cumulative_decode_boundaries=2,
+                cumulative_decode_iterations=8,
+                cumulative_forward_ms=40.0,
+                cumulative_boundary_ms=12.0,
+            ),
+            cb_debug=True,
+        ),
         pending_step=None,
-        wait_pending_kv_append_tasks=actions.wait_pending_kv_append_tasks,
         pending_async_task=actions.pending_async_task,
-        on_async_load_complete=actions.on_async_load_complete,
-        torch_device=object(),
         step_counters=actions.step_counters,
         step_counters_interval_s=17.0,
         step_split=[0],
         fwd_ring=actions.fwd_ring,
         profile_capture=actions.profile_capture,
-        probe=None,
-        teardown_decode_model_state=actions.teardown_decode_model_state,
-        cumulative_decode_boundaries=2,
-        cumulative_decode_iterations=8,
-        cumulative_forward_ms=40.0,
-        cumulative_boundary_ms=12.0,
-        cb_debug=True,
-        disable_decode_watchdog=actions.disable_decode_watchdog,
+        probe=None, deadline_check=None, shutdown_probe=None,
     )
 
 
 def test_decode_round_finish_direct_params_contract(finish_inputs):
-    parameters = signature(finish_decode_round).parameters
-    assert tuple(parameters) == (
-        "rank",
-        "pending_step",
-        "wait_pending_kv_append_tasks",
-        "pending_async_task",
-        "on_async_load_complete",
-        "torch_device",
-        "step_counters",
-        "step_counters_interval_s",
-        "step_split",
-        "fwd_ring",
-        "profile_capture",
-        "probe",
-        "teardown_decode_model_state",
-        "cumulative_decode_boundaries",
-        "cumulative_decode_iterations",
-        "cumulative_forward_ms",
-        "cumulative_boundary_ms",
-        "cb_debug",
-        "disable_decode_watchdog",
-        "deadline_check",
-        "shutdown_probe",
-    )
-    assert all(
-        parameter.kind is Parameter.KEYWORD_ONLY
-        and parameter.default is (None if name in ("deadline_check", "shutdown_probe") else Parameter.empty)
-        for name, parameter in parameters.items()
-    )
+    assert tuple(signature(finish_decode_round).parameters) == tuple(finish_inputs)
     assert finish_decode_round(**finish_inputs) is None
 
 
@@ -230,13 +210,13 @@ def test_normal_round_finish_call_order_on_nonzero_rank(finish_inputs, actions, 
         finish_decode_round(**finish_inputs)
 
     assert actions.mock_calls == [
-        call.wait_pending_kv_append_tasks(sync_distributed_errors=True),
+        call.wait_pending_kv_append_tasks(finish_inputs["deps"], sync_distributed_errors=True),
         call.pending_async_task.wait(),
         call.on_async_load_complete(),
         call.perf_counter(),
         call.step_counters.end_round(100.0),
         call.step_counters.maybe_emit(100.0, 17.0),
-        call.teardown_decode_model_state(),
+        call.teardown_decode_model_state(finish_inputs["deps"]),
         call.disable_decode_watchdog(),
     ]
     assert caplog.messages == []
@@ -246,14 +226,15 @@ def test_round_finish_harvests_and_logs_probe_on_rank_zero(finish_inputs, action
     actions.fwd_ring.harvest.return_value = [("first", 1.25), ("last", 2.5)]
     actions.probe.report.return_value = "decode probe report"
     finish_inputs.update(
-        rank=0, pending_async_task=None, probe=actions.probe, cb_debug=False,
+        deps=replace(finish_inputs["deps"], rank_ctx=SimpleNamespace(rank=0), cb_debug=False),
+        pending_async_task=None, probe=actions.probe,
     )
 
     with caplog.at_level(logging.INFO):
         finish_decode_round(**finish_inputs)
 
     assert actions.mock_calls == [
-        call.wait_pending_kv_append_tasks(sync_distributed_errors=True),
+        call.wait_pending_kv_append_tasks(finish_inputs["deps"], sync_distributed_errors=True),
         call.on_async_load_complete(),
         call.perf_counter(),
         call.step_counters.end_round(100.0),
@@ -262,20 +243,18 @@ def test_round_finish_harvests_and_logs_probe_on_rank_zero(finish_inputs, action
         call.probe.record("first", 1.25),
         call.probe.record("last", 2.5),
         call.probe.report(),
-        call.teardown_decode_model_state(),
+        call.teardown_decode_model_state(finish_inputs["deps"]),
         call.disable_decode_watchdog(),
     ]
     assert caplog.messages == ["decode probe report"]
 
 
 def test_round_finish_clears_pointer_only_load(finish_inputs, actions):
-    from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
-
     channel = DecodeRoundAsyncChannel()
     channel.register_async_load(None, object())
     finish_inputs.update(
         pending_async_task=channel.pending_async_load_task,
-        on_async_load_complete=channel.clear_async_load,
+        deps=replace(finish_inputs["deps"], async_dma=channel),
     )
     finish_decode_round(**finish_inputs)
     assert not channel.has_pending_async_load()
@@ -283,11 +262,9 @@ def test_round_finish_clears_pointer_only_load(finish_inputs, actions):
 
 
 def test_round_finish_retains_load_when_wait_fails(finish_inputs, actions):
-    from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
-
     channel = DecodeRoundAsyncChannel()
     channel.register_async_load(actions.pending_async_task, "pointers")
-    finish_inputs["on_async_load_complete"] = channel.clear_async_load
+    finish_inputs["deps"] = replace(finish_inputs["deps"], async_dma=channel)
     actions.pending_async_task.wait.side_effect = RuntimeError("load failed")
     with pytest.raises(RuntimeError, match="load failed"):
         finish_decode_round(**finish_inputs)
@@ -299,14 +276,13 @@ def test_round_finish_retains_load_when_wait_fails(finish_inputs, actions):
 @pytest.mark.parametrize("phase", ["append", "load"])
 @pytest.mark.parametrize("shutdown", [False, True])
 def test_finish_round_bounds_waits_and_preserves_state(finish_inputs, actions, phase, shutdown):
-    from batchgen.worker.admission.context import WaitOutcome
-
     deadline = Mock(side_effect=TimeoutError("deadline"))
     probe = Mock(return_value=shutdown)
     finish_inputs.update(deadline_check=deadline, shutdown_probe=probe)
     actions.pending_async_task.done.return_value = False
 
-    def append_wait(**kw):
+    def append_wait(deps, **kw):
+        assert deps is finish_inputs["deps"]
         assert kw == dict(sync_distributed_errors=True, defer_errors=True,
                           deadline_check=deadline, cohort_shutdown_probe=probe)
         if phase == "append":
@@ -329,8 +305,6 @@ def test_finish_round_bounds_waits_and_preserves_state(finish_inputs, actions, p
 
 
 def test_finish_round_requires_nonblocking_load_probe(finish_inputs, actions):
-    from batchgen.worker.admission.context import WaitOutcome
-
     actions.wait_pending_kv_append_tasks.return_value = WaitOutcome(0)
     load = SimpleNamespace(wait=Mock())
     finish_inputs.update(pending_async_task=load, deadline_check=Mock())
@@ -340,8 +314,6 @@ def test_finish_round_requires_nonblocking_load_probe(finish_inputs, actions):
 
 
 def test_finish_round_ready_tasks_keep_normal_cleanup(finish_inputs, actions):
-    from batchgen.worker.admission.context import WaitOutcome
-
     actions.wait_pending_kv_append_tasks.return_value = WaitOutcome(2)
     actions.pending_async_task.done.return_value = True
     deadline, probe = Mock(), Mock(return_value=False)
@@ -349,16 +321,16 @@ def test_finish_round_ready_tasks_keep_normal_cleanup(finish_inputs, actions):
     finish_decode_round(**finish_inputs)
     actions.pending_async_task.wait.assert_called_once_with()
     actions.on_async_load_complete.assert_called_once_with()
-    actions.teardown_decode_model_state.assert_called_once_with()
+    actions.teardown_decode_model_state.assert_called_once_with(finish_inputs["deps"])
     actions.disable_decode_watchdog.assert_called_once_with()
     deadline.assert_not_called()
 
 
 @pytest.fixture
 def real_kv_wait(monkeypatch):
-    # Compile the production engine body verbatim, avoiding native CUDA imports.
+    # Import the CPU-safe production KV engine directly.
     # Only CUDA events and the distributed transport are replaced; tensors,
-    # the DMA channel, the worker delegator and finish_decode_round are real.
+    # the DMA channel, the decode engine delegator and finish_decode_round are real.
     channel = DecodeRoundAsyncChannel()
     ctx = SimpleNamespace(facts=SimpleNamespace(rank=0, world_size=2, device="cuda:3"))
     event = SimpleNamespace(record=Mock(), query=Mock(return_value=True))
@@ -388,22 +360,15 @@ def real_kv_wait(monkeypatch):
         return real_to(tensor, "cpu", **kwargs)
 
     monkeypatch.setattr(torch.Tensor, "to", to)
-    namespace = dict(torch=tensor_api, dist=dist, json=json, WaitOutcome=WaitOutcome,
-                     bounded_all_gather_object=bounded.bounded_all_gather_object,
-                     drain_cuda_stream_bounded=bounded.drain_cuda_stream_bounded,
-                     time=SimpleNamespace(sleep=sleep))
-    node = method_node("_wait_pending_kv_append_tasks")
-    exec(compile(ast.Module(body=[node], type_ignores=[]), str(KV_SOURCE), "exec"), namespace)
-    engine_wait = partial(namespace[node.name], None)
-    worker = SimpleNamespace(
-        _ensure_async_dma=lambda: channel, _decode_phase_context=lambda: ctx,
-        _kv_capacity_engine=SimpleNamespace(_wait_pending_kv_append_tasks=engine_wait),
-    )
-    worker_wait = load_worker_methods([node.name], {})[node.name].__get__(worker)
+    monkeypatch.setattr(kv_capacity_engine, "torch", tensor_api)
+    monkeypatch.setattr(kv_capacity_engine, "dist", dist)
+    monkeypatch.setattr(kv_capacity_engine, "time", SimpleNamespace(sleep=sleep))
+    engine = kv_capacity_engine.KVCapacityEngine()
+    engine_wait = engine._wait_pending_kv_append_tasks
     return SimpleNamespace(
         channel=channel, ctx=ctx, cuda=cuda, event=event, dist=dist, sleep=sleep,
         tensor_api=tensor_api, transfers=transfers, wait=partial(engine_wait, ctx, async_dma=channel),
-        worker_wait=worker_wait,
+        engine=engine,
     )
 
 
@@ -433,19 +398,33 @@ def interval_cleanup(real_kv_wait, wave_inputs, monkeypatch):
         rank=0, torch_device="cuda:3", model=model, parallel_manager=pm,
         _persistent_phase_enabled=Mock(return_value=False), _unregister_fp8_weights=Mock(),
         _log_phase_memory_ledger=Mock(), _release_decode_graph_state=Mock(), _spec_runtime=None,
-        _async_dma=case.channel, _wait_pending_kv_append_tasks=case.worker_wait,
+        _async_dma=case.channel, _kv_capacity_engine=case.engine,
+        _decode_phase_context=lambda: case.ctx, _graph=Mock(),
+        loaded_model_config=None, model_config=None,
+        _phase_runtime=SimpleNamespace(phase_mem_switch_index=0, update_phase_state=Mock()),
+        _prefill_engine=SimpleNamespace(bind_runtime=Mock()),
         _decode_readback_stream=SimpleNamespace(cuda_stream=3),
-        _step_control_transport=SimpleNamespace(stream=SimpleNamespace(cuda_stream=4)),
-        _step_boundary_transport=SimpleNamespace(stream=SimpleNamespace(cuda_stream=5)),
+        _decode_state=SimpleNamespace(
+            control_transport=SimpleNamespace(stream=SimpleNamespace(cuda_stream=4)),
+            boundary_transport=SimpleNamespace(stream=SimpleNamespace(cuda_stream=5)),
+        ),
         _step_control=SimpleNamespace(stream=SimpleNamespace(cuda_stream=4)),
     )
-    methods = load_worker_methods(["_finish_decode_interval", "deep_free_model_memory"], dict(
+    worker._step_observability_engine = SimpleNamespace(_log_phase_memory_ledger=worker._log_phase_memory_ledger)
+    source = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
+    cls = next(n for n in ast.parse(source.read_text()).body
+               if isinstance(n, ast.ClassDef) and n.name == "BatchGenWorker")
+    methods = [n for n in cls.body if isinstance(n, ast.FunctionDef)
+               and n.name in ("_finish_decode_wave_model_interval", "deep_free_model_memory")]
+    namespace = dict(
         torch=case.tensor_api, PHASES=("prefill", "decode"), logging=logging,
+        unregister_fp8_weights=worker._unregister_fp8_weights, release_decode_graph_state=worker._release_decode_graph_state,
         time=SimpleNamespace(perf_counter=lambda: 0.0), gc=SimpleNamespace(collect=Mock()),
-    ))
-    for name, method in methods.items():
-        setattr(worker, name, method.__get__(worker))
-    inputs.update(finish_decode_interval=worker._finish_decode_interval, torch_device=worker.torch_device)
+    )
+    exec(compile(ast.Module(body=methods, type_ignores=[]), str(source), "exec"), namespace)
+    for node in methods:
+        setattr(worker, node.name, namespace[node.name].__get__(worker))
+    inputs.update(finish_decode_interval=worker._finish_decode_wave_model_interval, torch_device=worker.torch_device)
     barrier = Mock(return_value=True)
     monkeypatch.setattr(decode_engine, "bounded_barrier", barrier)
     return SimpleNamespace(case=case, inputs=inputs, actions=actions, worker=worker,
@@ -469,7 +448,7 @@ def test_real_interval_cleanup_checks_before_entry(interval_cleanup, entry, abor
         if entry == "finalizer":
             finalize_decode_wave_interval(**test.inputs, **hooks)
         elif entry == "interval":
-            worker._finish_decode_interval(**hooks)
+            worker._finish_decode_wave_model_interval(**hooks)
         else:
             worker.deep_free_model_memory(**hooks)
     assert worker.model is test.model
@@ -528,8 +507,8 @@ def test_real_interval_cleanup_drains_all_streams_before_free(interval_cleanup, 
         # No CUDA handle: deduplication must fall back to object identity.
         worker._step_control.stream = object()
     streams = [case.cuda.current_stream.return_value, case.cuda.default_stream.return_value,
-               worker._decode_readback_stream, worker._step_control_transport.stream,
-               worker._step_boundary_transport.stream]
+               worker._decode_readback_stream, worker._decode_state.control_transport.stream,
+               worker._decode_state.boundary_transport.stream]
     if distinct_control:
         streams.append(worker._step_control.stream)
     task = _append_task(case)
@@ -559,9 +538,9 @@ def test_real_interval_cleanup_drains_all_streams_before_free(interval_cleanup, 
     case.dist.all_gather.assert_not_called()
     assert phases.count("deep_free_model_memory") == 1 + 2 * len(streams)
     assert "decode interval cleanup" in phases
-    assert "decode teardown KV append" in phases
+    assert "KV append drain" in phases
     assert worker.model is None and worker.parallel_manager.model is None
-    worker._release_decode_graph_state.assert_called_once_with()
+    worker._release_decode_graph_state.assert_called_once_with(graph=worker._graph)
     case.cuda.current_stream.assert_called_once_with(worker.torch_device)
     case.cuda.default_stream.assert_called_once_with(worker.torch_device)
     case.cuda.synchronize.assert_not_called()
@@ -572,7 +551,7 @@ def test_real_interval_cleanup_drains_all_streams_before_free(interval_cleanup, 
 def test_deep_free_boundary_stream_abort_keeps_model(interval_cleanup, abort):
     test = interval_cleanup
     worker, case = test.worker, test.case
-    boundary = worker._step_boundary_transport.stream
+    boundary = worker._decode_state.boundary_transport.stream
 
     def query():
         assert worker.model is test.model
@@ -614,13 +593,13 @@ def test_deep_free_kv_errors_raise_before_model_release(interval_cleanup, wait_s
         outcome = (SimpleNamespace(num_tasks=1, errors=["RuntimeError: native copy failed"])
                    if wait_source == "errors" else
                    WaitOutcome(1, new_deferred_errors=("RuntimeError: native copy failed",)))
-        worker._wait_pending_kv_append_tasks = Mock(return_value=outcome)
+        worker._kv_capacity_engine._wait_pending_kv_append_tasks = Mock(return_value=outcome)
     with pytest.raises(RuntimeError, match="Rank 0: KV append/offload failed before deep_free_model_memory:") as exc:
         worker.deep_free_model_memory(**kwargs)
     assert "RuntimeError: native copy failed" in str(exc.value)
     if wait_source != "native":
-        worker._wait_pending_kv_append_tasks.assert_called_once_with(
-            sync_distributed_errors=False, defer_errors=True, device_sync=False,
+        worker._kv_capacity_engine._wait_pending_kv_append_tasks.assert_called_once_with(
+            case.ctx, async_dma=case.channel, sync_distributed_errors=False, defer_errors=True, device_sync=False,
             deadline_check=kwargs.get("deadline_check"), cohort_shutdown_probe=kwargs.get("shutdown_probe"),
         )
     else:
@@ -646,14 +625,14 @@ def test_deep_free_rejects_deferred_kv_error_after_queue_drained(interval_cleanu
     assert outcome.new_deferred_errors == ("RuntimeError: previous copy failed",)
     assert case.channel.pending_kv_append_tasks == ()
     assert case.channel.deferred_kv_append_wait_errors == outcome.new_deferred_errors
-    worker._wait_pending_kv_append_tasks = Mock(wraps=case.worker_wait)
+    worker._kv_capacity_engine._wait_pending_kv_append_tasks = Mock(wraps=case.engine._wait_pending_kv_append_tasks)
     with pytest.raises(RuntimeError, match="KV append/offload failed before deep_free_model_memory") as exc:
         worker.deep_free_model_memory(
             deadline_check=Mock() if hooks else None,
             shutdown_probe=(lambda: False) if hooks else None,
         )
     assert "previous copy failed" in str(exc.value)
-    worker._wait_pending_kv_append_tasks.assert_not_called()
+    worker._kv_capacity_engine._wait_pending_kv_append_tasks.assert_not_called()
     task.wait.assert_called_once_with()
     assert case.channel.failed_offload_keepalives == ("source", task)
     assert case.channel.deferred_kv_append_wait_errors == outcome.new_deferred_errors
@@ -679,7 +658,7 @@ def test_deep_free_rejects_failed_offload_epochs_with_empty_queue(interval_clean
     assert case.channel.failed_offload_epochs == frozenset((7, 2))
     assert case.channel.pending_kv_append_tasks == ()
     assert case.channel.deferred_kv_append_wait_errors == ()
-    worker._wait_pending_kv_append_tasks = Mock(wraps=case.worker_wait)
+    worker._kv_capacity_engine._wait_pending_kv_append_tasks = Mock(wraps=case.engine._wait_pending_kv_append_tasks)
     with pytest.raises(RuntimeError, match="offload failed before deep_free_model_memory") as exc:
         worker.deep_free_model_memory(
             deadline_check=Mock() if hooks else None,
@@ -688,7 +667,7 @@ def test_deep_free_rejects_failed_offload_epochs_with_empty_queue(interval_clean
     assert str(exc.value) == (
         "Rank 0: offload failed before deep_free_model_memory (failed_epochs=[2, 7])"
     )
-    worker._wait_pending_kv_append_tasks.assert_not_called()
+    worker._kv_capacity_engine._wait_pending_kv_append_tasks.assert_not_called()
     assert worker.model is test.model and worker.parallel_manager.model is test.model
     worker.parallel_manager.release_class_level_buffers.assert_not_called()
     worker._release_decode_graph_state.assert_not_called()
@@ -706,7 +685,7 @@ def test_real_interval_cleanup_pending_kv_abort_keeps_model(interval_cleanup, ab
 
     def deadline(phase):
         if task.done.called and abort == "deadline":
-            assert phase == "decode teardown KV append"
+            assert phase == "KV append drain"
             raise TimeoutError("KV cleanup deadline")
 
     with pytest.raises(BoundedCollectiveShutdown if abort == "shutdown" else TimeoutError,
@@ -730,7 +709,9 @@ def test_real_interval_cleanup_legacy_device_sync(interval_cleanup):
         test.worker.model is test.model or pytest.fail("model freed before synchronize")
     )
     finalize_decode_wave_interval(**test.inputs, deadline_check=None, shutdown_probe=None)
-    test.worker._unregister_fp8_weights.assert_called_once_with()
+    test.worker._unregister_fp8_weights.assert_called_once_with(
+        model=test.model, loaded_model_config=None, model_config=None,
+    )
     test.case.cuda.synchronize.assert_called_once_with(test.worker.torch_device)
     test.case.cuda.Event.assert_not_called()
     test.actions.barrier.assert_called_once_with()
@@ -742,8 +723,9 @@ def test_real_interval_cleanup_legacy_device_sync(interval_cleanup):
 def test_real_interval_cleanup_without_optional_streams(interval_cleanup, hooks, cuda_available):
     test = interval_cleanup
     worker, case = test.worker, test.case
-    for attr in ("_async_dma", "_decode_readback_stream", "_step_control_transport",
-                 "_step_boundary_transport", "_step_control"):
+    worker._decode_state.control_transport = None
+    worker._decode_state.boundary_transport = None
+    for attr in ("_async_dma", "_decode_readback_stream", "_step_control"):
         delattr(worker, attr)
     del case.cuda.default_stream
     case.cuda.is_available = lambda: cuda_available
@@ -761,8 +743,8 @@ def test_real_interval_cleanup_deduplicates_current_default_and_side_streams(int
     test = interval_cleanup
     worker, case = test.worker, test.case
     case.cuda.default_stream.return_value = SimpleNamespace(cuda_stream=1)
-    worker._decode_readback_stream = worker._step_control_transport.stream
-    worker._step_boundary_transport.stream = SimpleNamespace(cuda_stream=4)
+    worker._decode_readback_stream = worker._decode_state.control_transport.stream
+    worker._decode_state.boundary_transport.stream = SimpleNamespace(cuda_stream=4)
     finalize_decode_wave_interval(**test.inputs, shutdown_probe=lambda: False)
     assert case.event.record.call_args_list == [call(case.cuda.current_stream.return_value),
                                                call(worker._decode_readback_stream)]
@@ -1216,8 +1198,9 @@ def test_real_kv_unbounded_caller_preserves_blocking_sync(real_kv_wait):
 @pytest.mark.parametrize("phase,num_tasks", [("task", 1), ("device", 1), ("gather", 0), ("gather", 1)])
 @pytest.mark.parametrize("shutdown", [False, True])
 def test_finish_round_reaches_real_bounded_kv_wait(
-    real_kv_wait, finish_inputs, actions, phase, num_tasks, shutdown,
+    real_kv_wait, finish_inputs, actions, phase, num_tasks, shutdown, monkeypatch,
 ):
+    monkeypatch.setattr(decode_engine, "wait_pending_kv_append_tasks", _real_wait)
     case = real_kv_wait
     if num_tasks:
         task = _append_task(case)
@@ -1228,12 +1211,12 @@ def test_finish_round_reaches_real_bounded_kv_wait(
         _error_exchange(case, [None, None], stalled_phase=1)
 
     def deadline(where):
-        assert where == "decode teardown KV append"
+        assert where == "KV append drain"
         if case.sleep.called:
             raise TimeoutError("finish deadline")
 
     finish_inputs.update(
-        wait_pending_kv_append_tasks=case.worker_wait,
+        deps=replace(finish_inputs["deps"], kv_engine=case.engine, async_dma=case.channel, phase_ctx=case.ctx),
         deadline_check=deadline, shutdown_probe=lambda: shutdown and case.sleep.called,
     )
     if shutdown:

@@ -17,7 +17,7 @@ The table knows nothing about the resources a bound sequence holds (GPU KV
 pages, host-KV pages, query-book entries). See ``unbind`` for the ordering
 that callers own.
 
-Imports: stdlib only.
+Runtime imports: stdlib and the pure-data step contract.
 """
 
 from __future__ import annotations
@@ -25,7 +25,8 @@ from __future__ import annotations
 MODULE_CONTRACT = {
     "purpose": (
         "Single-writer owner of one worker rank's local slot <-> sequence uuid "
-        "bindings and monotonic decode row epoch."
+        "bindings and monotonic decode row epoch. Export and verify immutable "
+        "step rows in local slot order."
     ),
     "state_lifetime": "batch",
     "owned_mutable_state": (
@@ -36,6 +37,7 @@ MODULE_CONTRACT = {
         "SequenceTable._row_epoch",
     ),
     "allowed_collaborators": (
+        "batchgen.contracts.step_plan",
         "batchgen.worker.rank_context",
     ),
 }
@@ -54,6 +56,8 @@ from typing import (
     Optional,
     Set,
 )
+
+from batchgen.contracts.step_plan import StepPlan
 
 if TYPE_CHECKING:
     from batchgen.worker.rank_context import RankContext
@@ -226,6 +230,61 @@ class SequenceTable:
         return self._row_epoch
 
     # ----------------------------------------------------------------- reads
+
+    def export_active_rows(
+        self, seq_ids_by_uuid: Mapping[str, int]
+    ) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        """Return (active sequence IDs, local slots) in ascending slot order.
+
+        Supply the same UUID-to-sequence-ID assignment for the entire replay
+        (e.g. the batch's global indices). It may include inactive UUIDs. A
+        sequence ID identifies one UUID even after its slot has been reused.
+        """
+        if not isinstance(seq_ids_by_uuid, Mapping):
+            raise TypeError("seq_ids_by_uuid must be a mapping")
+        ids = dict(seq_ids_by_uuid)
+        for seq_id in ids.values():
+            if type(seq_id) is not int or seq_id < 0:
+                raise ValueError(
+                    f"sequence ID must be a non-negative integer: {seq_id!r}"
+                )
+        if len(set(ids.values())) != len(ids):
+            raise ValueError("duplicate sequence ID in UUID mapping")
+        if len(self._uuid_to_local) != len(self._local_to_uuid):
+            raise ValueError("sequence table indices disagree on binding count")
+
+        for slot in self._local_to_uuid:
+            if type(slot) is not int or slot < 0:
+                raise ValueError(f"slot ID must be a non-negative integer: {slot!r}")
+        slots = tuple(sorted(self._local_to_uuid))
+        active = []
+        for slot in slots:
+            uuid = self._local_to_uuid[slot]
+            reverse = self._uuid_to_local.get(uuid)
+            if type(reverse) is not int or reverse != slot:
+                raise ValueError(
+                    f"sequence table indices disagree for slot {slot} and UUID {uuid!r}"
+                )
+            if uuid not in ids:
+                raise ValueError(f"missing sequence ID for active UUID {uuid!r}")
+            active.append(ids[uuid])
+        return tuple(active), slots
+
+    def verify_step_plan(
+        self, plan: StepPlan, seq_ids_by_uuid: Mapping[str, int]
+    ) -> None:
+        """Require the plan's complete ordered row set to match the live bindings."""
+        if not isinstance(plan, StepPlan):
+            raise TypeError("plan must be a StepPlan")
+        seq_ids, slots = self.export_active_rows(seq_ids_by_uuid)
+        if plan.active_seq_ids != seq_ids:
+            raise ValueError(
+                f"active_seq_ids mismatch: expected {seq_ids}, got {plan.active_seq_ids}"
+            )
+        if plan.slot_ids != slots:
+            raise ValueError(
+                f"slot_ids mismatch: expected {slots}, got {plan.slot_ids}"
+            )
 
     @property
     def row_epoch(self) -> int:

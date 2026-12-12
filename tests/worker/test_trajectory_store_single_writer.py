@@ -200,10 +200,9 @@ def test_derived_fields_describe_the_owner():
         "trajectory_frontier_committer",
     } <= public
     ambiguous = _ambiguous_names()
-    # The worker defines a ``_recurrent_state_owner`` method of its own, so
-    # that spelling is receiver-restricted; the trajectory_* fields are
-    # unique in the package and stay checked on every receiver.
-    assert "_recurrent_state_owner" in ambiguous
+    # The worker no longer defines ``_recurrent_state_owner``, so every
+    # TrajectoryStore field name is now unique in the package.
+    assert "_recurrent_state_owner" not in ambiguous
     assert "trajectory_book" not in ambiguous
     assert "trajectory_attachments" not in ambiguous
 

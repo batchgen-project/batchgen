@@ -10,13 +10,24 @@ from unittest.mock import Mock
 
 import pytest
 
+from batchgen.composition_root import (
+    create_decode_admission_config,
+    validate_decode_options,
+)
 from batchgen.contracts.decode_step import DecodeAdmissionConfig
-from batchgen.composition_root import create_decode_admission_config, validate_decode_options
 from batchgen.sequence import SequenceBatch, SequenceEntry, SequenceStatus
-from batchgen.worker.admission.context import DecodePhaseContext, RankFacts, SchedulingState
-from batchgen.worker.boundary import BoundaryDecisionRequest, BoundaryHandler, BoundarySeqMeta
+from batchgen.worker.admission.context import (
+    DecodePhaseContext,
+    RankFacts,
+    SchedulingState,
+)
+from batchgen.worker.boundary import (
+    BoundaryDecisionRequest,
+    BoundaryHandler,
+    BoundarySeqMeta,
+)
 from batchgen.worker.decode import DecodeCapacitySnapshot, DecodeScheduler
-from tests.kv_capacity_source import load_kv_capacity, method_node
+from batchgen.worker.kv_capacity_engine import KVCapacityEngine
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -183,8 +194,7 @@ def test_decode_entry_prefix_credit_clamps_partial_tail(ctx_len, req_pages, expe
     engine = Mock()
     engine._shared_page_identity_sources.return_value = [('main', None, SimpleNamespace(build_page_table=lambda ids: [[1, 2, 3]] * len(ids)))]
     module = leaf('decode_entry')
-    module._local_decode_shared_prefix_runs.__globals__['KVCapacityEngine'] = lambda: engine
-    runs = module._local_decode_shared_prefix_runs(ctx, [s.uuid for s in seqs])
+    runs = module._local_decode_shared_prefix_runs(ctx, [s.uuid for s in seqs], kv_engine=engine)
     assert all(sum(pages for _, pages in runs.get(s.uuid, ())) == expected for s in seqs)
 
 
@@ -248,7 +258,7 @@ def test_server_args_invalid_decode_options(options):
         validate_decode_options(**options)
 
 
-def test_boundary_lifecycle_release_and_resume_order():
+def test_boundary_lifecycle_release_and_resume_order(monkeypatch):
     from batchgen.continuous_batching import BoundaryDecisions
     seqs = [sequence(i) for i in range(4)]
     for seq in seqs:
@@ -296,11 +306,12 @@ def test_boundary_lifecycle_release_and_resume_order():
     assert events.index(('gpu_free', (102,))) < events.index(('evicted', (102,)))
     assert seqs[2].gpu_pages_allocated == 0
     # Loading only notifies after the real integration changes status and pages.
-    namespace = load_kv_capacity({'DualKVCacheCoordinator': type('Dual', (), {})})
-    method = method_node('_finalize_async_load_minimal')
-    exec(compile(ast.Module([method], []), str(ROOT / 'batchgen/worker/kv_capacity_engine.py'), 'exec'), namespace)
-    loaded = namespace['KVCapacityEngine']()
-    loaded._finalize_async_load_minimal = namespace[method.name].__get__(loaded)
+    import sys
+    monkeypatch.setitem(sys.modules, 'batchgen.kv_cache.dual_kv_cache_coordinator',
+                        SimpleNamespace(DualKVCacheCoordinator=type('Dual', (), {})))
+    monkeypatch.setitem(sys.modules, 'batchgen.kv_cache.dual_host_kv_coordinator',
+                        SimpleNamespace(DualAsyncKVTask=type('DualTask', (), {})))
+    loaded = KVCapacityEngine()
     resumed = loaded._finalize_async_load_minimal(
         ctx, None, ids[2:3], [2], [102], ids[3:], [3], manager, {}, lambda: None,
     )

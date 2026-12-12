@@ -1,64 +1,37 @@
-"""KV capacity and layout behind a worker seam (S10a, KVCapacity).
+"""KV capacity and layout engine owning rank-local ``KVCapacityState``.
 
 ``KVCapacityEngine`` owns the worker rank's KV capacity and layout surface:
 GPU KV pool sizing (the fixed-address pool, the page-table capacity request,
 actual-size init and the post-capture finalize), the GPU KV pool handle,
 remap and region asserts, the node memfd identity exchange, the KV stats read
-through ``KVCacheManager``, the host-KV health line, the per-rank decode cap
-and the per-group host views.
+through ``KVCacheManager``, the host-KV health line, the per-rank decode cap,
+the per-group host views, host-KV watermark triggers, host-capacity due checks,
+collective prefill/growth capacity transactions, GPU KV page allocation and
+release (with host-identity page dedup), decode KV append/flush to host,
+host-to-GPU KV load, decode capacity snapshots, and page-table rebuilds.
 
-S10b added the host-KV watermark request and reclaimable-prefix credit, and
-the host-capacity due checks and collective transaction helpers. S10c added
-GPU KV page allocation and release (with host-identity page dedup), the
-decode KV append to host, the host-to-GPU KV load, the decode capacity
-snapshot and the page-boundary decision request. The 2026-11-14 layer ruling
-(sequence/lifespan -> X, query_book -> L3, migration -> worker types) let the
-repatriation move the 15 parked methods here; only _page_boundary_fast and
-_compute_boundary_decisions stay on the worker, leaving with the
-admission-policy seam. The frozen S5
-straddlers ``_mirror_group_host_kv`` and ``_release_host_kv_pages_for_batch``
-stay on the worker.
-
-The engine is intentionally stateless. The AS3.1 operations receive a frozen
-decode phase context. D6.1 pool operations and D6.2's host-view, decode-cap
-and deployment-length operations take frozen value contexts and keyword-only
-collaborators; worker writes return as frozen outcomes. D6.2's KV stats reads
-take the same decode phase context the free-page reads take. D6.3's watermark
-pair declares its own value context; its host-capacity due checks and its
-migration operations take the decode phase context their already-converted
-siblings take, with the one launch flag or latch each still needs arriving as
-an explicit value argument beside it. D6.4's decode append-to-host and
-host-to-GPU load operations take the decode phase context, except the deferred
-flush, whose five-attribute handoff channel from the decode forward is neither
-rank facts nor phase state and so declares its own value context. The round DMA
-channel retains tensors at launch, releases them after a successful drain, and
-pins failed sources even after their pending tasks are cleared.
-
-D6.5 converted the last seven operations, so NO operation in this file
-receives the worker any more. The prefill-admission transaction's three
-(the host-capacity vote, its reserve-time retry and the reservation plan)
-take the decode phase context their already-converted siblings take, which
-is what lets the retry call the reclaim helper and the vote directly instead
-of routing back through the worker; the vote's per-sequence KDA record pages
-stay the value parameter the delegator resolves. The node memfd identity
-exchange and the GPU pool destroy declare their own narrow value contexts:
-the first runs inside core initialization, before ``rank_ctx`` exists, and
-the second runs in the phase-transition lifecycle, where the live pool handle
-has to be read at the call rather than taken from a held phase snapshot. The
-watermark hold and the legacy host-to-GPU load take the decode phase context,
-like the decode operations around them. The worker keeps a same-name
-delegator for every moved method.
+Process-lifetime state lives in ``KVCapacityState`` and is mutated directly by
+the engine through single-writer mutators; no frozen ferry context or writeback
+outcome bags cross the engine boundary. Operations that run inside an active
+decode wave receive the shared ``DecodePhaseContext``; initialization,
+teardown, watermark, and deferred-channel operations read/write the bound
+``KVCapacityState`` directly and accept explicit scalar/collaborator keyword
+arguments. Calling a state-owning operation on an unbound engine raises a clear
+``RuntimeError`` via ``_require_kv_state()``.
 """
 
 from __future__ import annotations
 
 MODULE_CONTRACT = {
     "purpose": (
-        "Stateless worker KV capacity, GPU/Host KV pool binding, watermark, "
-        "host-KV migration, deferred KV offload, and host-to-GPU load engine."
+        "Process-lifetime worker KV capacity, GPU/Host KV pool binding, "
+        "watermark, host-KV migration, deferred KV offload, page-table "
+        "rebuild, and host-to-GPU load engine backed by KVCapacityState."
     ),
-    "state_lifetime": "stateless",
-    "owned_mutable_state": (),
+    "state_lifetime": "process",
+    "owned_mutable_state": (
+        "KVCapacityEngine._kv_state",
+    ),
     "allowed_collaborators": (
         "batchgen.worker.bounded_collective",
         "batchgen.config.max_model_len",
@@ -70,6 +43,7 @@ MODULE_CONTRACT = {
         "batchgen.kv_cache.host_kv_mananger_config",
         "batchgen.lifespan",
         "batchgen.native_loader",
+        "batchgen.phase_lifecycle",
         "batchgen.prefix_reuse.eviction",
         "batchgen.query_book",
         "batchgen.sequence",
@@ -82,6 +56,7 @@ MODULE_CONTRACT = {
         "batchgen.worker.host_rebalancer",
         "batchgen.worker.indexing",
         "batchgen.worker.kda_lifecycle",
+        "batchgen.worker.kv_capacity_state",
         "batchgen.worker.kv_manager",
         "batchgen.worker.kv_migration_types",
         "batchgen.worker.kv_plan",
@@ -91,10 +66,6 @@ MODULE_CONTRACT = {
         "batchgen.worker.step_observability_engine",
     ),
     "reads": (
-        "ctx.draft_bytes_per_token",
-        "ctx.draft_allocation_bytes",
-        "ctx.resident_draft_allocation_bytes",
-
         "async_dma.clear_pending_kv_appends",
         "async_dma.deferred_kv_append_wait_errors",
         "async_dma.pending_kv_append_tasks",
@@ -104,15 +75,8 @@ MODULE_CONTRACT = {
         "async_dma.record_kv_append",
         "async_dma.retain_failed_kv_append_keepalives",
         "async_dma.take_deferred_wait_errors",
-        "ctx._aux_layers_with_slots_cache",
-        "ctx._deployment_length_verified",
-        "ctx._gpu_kv_cached_pool_gb",
-        "ctx._gpu_kv_pool_created",
-        "ctx._gpu_kv_sizing_provisional",
-        "ctx._phase",
-        "ctx._watermark_check_counter",
-        "ctx.args",
-        "ctx.aux_coordinator",
+        "batch_sequences[].current_context_length",
+        "batch_sequences[].global_idx",
         "ctx.chunk_sizer",
         "ctx.core_engine",
         "ctx.core_engine.host_paged_kv_worker_view.allocate_pages_for_sequences",
@@ -126,18 +90,6 @@ MODULE_CONTRACT = {
         "ctx.core_engine.host_paged_kv_worker_view.register_sequences",
         "ctx.core_engine.host_paged_kv_worker_view.release_sequence_pages",
         "ctx.core_engine.host_paged_kv_worker_view.write_sequence_kv_from_cpu",
-        "ctx.deferred_batch",
-        "ctx.deferred_entries",
-        "ctx.deferred_entries_aux",
-        "ctx.deferred_worker_view",
-        "ctx.deferred_worker_view.async_append_decode_kv_to_host",
-        "ctx.deferred_worker_view.async_append_decode_kv_to_host_batched_kernel",
-        "ctx.deferred_worker_view_aux",
-        "ctx.deferred_worker_view_aux.async_append_decode_kv_to_host",
-        "ctx.deferred_worker_view_aux.async_append_decode_kv_to_host_batched_kernel",
-        "ctx.enable_decode_preemption",
-        "ctx.enable_host_kv_eviction",
-        "ctx.engine_config",
         "ctx.facts",
         "ctx.gpu_kv",
         "ctx.gpu_kv._gpu_page_table_manager",
@@ -150,17 +102,7 @@ MODULE_CONTRACT = {
         "ctx.gpu_kv.get_stats",
         "ctx.gpu_kv.is_initialized",
         "ctx.gpu_kv.rebuild_page_table",
-        "ctx.gpu_kv_cache_size_gb",
-        "ctx.gpu_memory_frac",
-        "ctx.gpu_paged_kv_cache_manager",
-        "ctx.gpu_paged_kv_cache_manager.destroy",
-        "ctx.gpu_paged_kv_cache_manager.get_stats",
-        "ctx.gpu_paged_kv_cache_manager.initialize",
-        "ctx.gpu_paged_kv_cache_manager.is_initialized",
-        "ctx.gpu_paged_kv_cache_manager.pool_is_mapped",
-        "ctx.gpu_paged_kv_cache_manager.reset_allocations",
         "ctx.gpu_resident",
-        "ctx.host_kv_watermark",
         "ctx.host_view",
         "ctx.host_view.allocate_pages_for_sequences",
         "ctx.host_view.async_load_layer_paged_kv_to_device_dual",
@@ -174,7 +116,6 @@ MODULE_CONTRACT = {
         "ctx.host_view.read_sequence_kv_to_cpu",
         "ctx.host_view.register_sequences",
         "ctx.host_view.release_sequence_pages",
-        "ctx.host_view.require_auxiliary",
         "ctx.host_view.views_by_group",
         "ctx.host_view.write_sequence_kv_from_cpu",
         "ctx.host_view_aux",
@@ -183,26 +124,11 @@ MODULE_CONTRACT = {
         "ctx.host_view_aux.release_sequence_pages",
         "ctx.host_view_aux.unregister_sequences",
         "ctx.host_view_aux.write_sequence_kv_from_cpu",
-        "ctx.huggingface_ckpt_name",
         "ctx.lifecycle_observer",
-        "ctx.local_rank",
-        "ctx.local_world_size",
-        "ctx.model_context_length",
-        "ctx.node_id",
-        "ctx.pool",
-        "ctx.pool[].current_context_length",
-        "ctx.pool[].decoded_length",
-        "ctx.pool[].global_idx",
-        "ctx.pool[].gpu_pages_allocated",
-        "ctx.pool[].had_initial_gpu_reservation",
-        "ctx.pool[].reset_gpu_allocation",
-        "ctx.pool[].status",
-        "ctx.pool[].uuid",
         "ctx.prefix_coordinator",
         "ctx.prefix_coordinator.count_releasable_pages",
         "ctx.prefix_runtime",
         "ctx.prefix_runtime.group_specs",
-        "ctx.rank",
         "ctx.sched",
         "ctx.sched.pool.get_sequence().PAGE_SIZE",
         "ctx.sched.pool.get_sequence().assign_buffer_slot",
@@ -226,19 +152,38 @@ MODULE_CONTRACT = {
         "ctx.sched.pool.get_sequence().restore_migrated_lengths",
         "ctx.sched.pool.get_sequence().status",
         "ctx.sched.pool.get_sequence().validate_metadata",
-        "ctx.torch_device",
-        "ctx.traj",
-        "ctx.traj.trajectory_book.page_count",
-        "ctx.traj.trajectory_book.page_tokens",
-        "ctx.whole_model_bucketing",
-        "ctx.world_size",
+        "engine_config.Basic_Config",
+        "engine_config.Basic_Config.num_queries",
+        "engine_config.Module_Batching_Config",
+        "engine_config.Module_Batching_Config.attn_decoding_micro_batch_size",
+        "engine_config.Module_Batching_Config.global_batch_size",
+        "global_batch.get_sequence",
+        "global_batch.get_sequence().current_context_length",
+        "global_batch.get_sequence().decoded_length",
+        "global_batch.get_sequence().get_gpu_pages_for_initial_load",
+        "global_batch.get_sequence().global_idx",
+        "global_batch.get_sequence().gpu_pages_allocated",
+        "global_batch.get_sequence().grant_gpu_pages",
+        "global_batch.get_sequence().had_initial_gpu_reservation",
+        "global_batch.get_sequence().log_event",
+        "global_batch.get_sequence().original_prompt_length",
+        "global_batch.get_sequence().prompt_length",
+        "global_batch.get_sequence().repair_context_identity",
+        "global_batch.get_sequence().status",
+        "global_batch.get_sequence().uuid",
+        "global_batch.get_sequence().validate_metadata",
         "global_candidate_info.keys",
         "gpu_manager.auxiliary",
         "gpu_manager.clear_page_table",
+        "gpu_manager.is_initialized",
         "gpu_manager.primary",
         "gpu_manager.rebuild_page_table",
+        "gpu_paged_kv_cache_manager.is_initialized",
         "k_tensor.dim",
         "k_tensor.unsqueeze",
+        "kv_worker_view.async_append_decode_kv_to_host",
+        "lifecycle_observer.on_sequences_resumed",
+        "live_phase_key.phase",
         "manager.allocate_pages_for_sequences",
         "manager.allocate_pages_for_sequences_with_page_keys",
         "manager.auxiliary",
@@ -246,10 +191,12 @@ MODULE_CONTRACT = {
         "manager.get_padded_3d_page_pointers",
         "manager.get_prefix_gpu_share_stats",
         "manager.primary",
-        "pending_async_task.wait",
+        "parallel_manager.admit",
         "pending_async_task.done",
         "pending_async_task.result",
-        "pending_migrated_query_book.pop",
+        "pending_async_task.wait",
+        "phase_state.bind_kv_append",
+        "phase_state.bind_step",
         "pointers.aux_k_ptrs",
         "pointers.aux_page_counts",
         "pointers.aux_v_ptrs",
@@ -257,23 +204,38 @@ MODULE_CONTRACT = {
         "pointers.primary_page_counts",
         "pointers.primary_v_ptrs",
         "pointers.sequence_tensor",
+        "pool.get_sequences_by_status",
+        "pool.has_evicted",
+        "pool.has_queueing",
+        "pool[].current_context_length",
+        "pool[].decoded_length",
+        "pool[].global_idx",
+        "pool[].gpu_pages_allocated",
+        "pool[].had_initial_gpu_reservation",
+        "pool[].reset_gpu_allocation",
+        "pool[].status",
+        "pool[].uuid",
         "pool_manager.config",
         "pool_manager.is_shared_page_key_mapped",
         "seq.assigned_rank",
         "seq.release_buffer_slot",
         "seq.status",
+        "sequences_with_gpu_kv.mark_resident",
         "tensor.shape",
+        "traj.trajectory_book",
+        "traj.trajectory_book.page_count",
+        "traj.trajectory_book.page_tokens",
+        "v_tensor.dim",
+        "v_tensor.unsqueeze",
         "worker_view.build_page_table",
         "worker_view.get_stats",
     ),
     "writes": (
-        "ctx.core_engine.gpu_paged_kv_manager",
-        "ctx.core_engine.gpu_paged_kv_manager_aux",
+        "core_engine.gpu_paged_kv_manager",
+        "core_engine.gpu_paged_kv_manager_aux",
     ),
     "writes_via_local": (),
-    "mutates": (
-        "pending_migrated_query_book.pop()",
-    ),
+    "mutates": (),
     "orderings": (
         "the provisional pool exists throughout graph capture; final sizing is read after capture and cached for the next pool creation.",
         "pending append tasks finish before tensor references are cleared or pages are reused; collective allocation preflight completes on every rank before its allocator mutation.",
@@ -289,30 +251,34 @@ import math
 import os
 import time
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 import torch
 import torch.distributed as dist
 
-from batchgen.worker.bounded_collective import (
-    bounded_barrier,
-    BoundedCollectiveShutdown, bounded_all_gather_object, bounded_all_gather,
-    bounded_all_reduce, drain_cuda_stream_bounded, make_wait_probe,
+from batchgen.config.max_model_len import (
+    SequenceLengthCapacity,
+    verify_max_model_len,
 )
-
-from batchgen.kv_cache.dual_host_kv_coordinator import DualAsyncKVTask, DualHostKVCoordinator
-from batchgen.kv_cache.dual_kv_cache_coordinator import DualKVCacheCoordinator, DualPoolPageKeys
-from batchgen.kv_cache.gpu_paged_kv_manager import GPUPagedKVCacheManager
 from batchgen.kv_cache.host_kv_health import format_host_kv_health
-from batchgen.config.max_model_len import SequenceLengthCapacity, verify_max_model_len
 from batchgen.lifespan import SeqEvent
-from batchgen.native_loader import core_engine
 from batchgen.query_book import (
     QueryBook,
     QueryBookPoolCapacityError,
     refresh_query_book_entry,
     release_query_book_slot,
 )
+from batchgen.sequence import SequenceEntry, SequenceStatus
+from batchgen.worker.admission.context import DecodePhaseContext, WaitOutcome
 from batchgen.worker.admission.plan import (
     StatusEdge,
     Transition,
@@ -320,18 +286,25 @@ from batchgen.worker.admission.plan import (
     apply_or_raise,
     update_batch_status,
 )
-from batchgen.worker.boundary import BoundaryDecisionRequest, BoundarySeqMeta
-from batchgen.worker.decode import DecodeCapacitySnapshot, reduce_decode_capacity_snapshot
-from batchgen.worker.decode_engine import BATCHGEN_CB_DEBUG
-from batchgen.worker.indexing import IndexLookupRequest, IndexManager
-from batchgen.worker.admission.context import WaitOutcome
 from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
-from batchgen.worker.kv_migration_types import MigrationOp
-from batchgen.worker.host_rebalancer import HostKVRebalancer
-from batchgen.worker.step_observability_engine import (
-    emit_prefix_cache_metric_for_ctx,
-    prefix_host_resource_fields_for_ctx,
+from batchgen.worker.boundary import BoundaryDecisionRequest, BoundarySeqMeta
+from batchgen.worker.bounded_collective import (
+    BoundedCollectiveShutdown,
+    bounded_all_gather,
+    bounded_all_gather_object,
+    bounded_all_reduce,
+    bounded_barrier,
+    drain_cuda_stream_bounded,
+    make_wait_probe,
 )
+from batchgen.worker.decode import (
+    DecodeCapacitySnapshot,
+    reduce_decode_capacity_snapshot,
+)
+from batchgen.worker.decode_engine import BATCHGEN_CB_DEBUG
+from batchgen.worker.host_rebalancer import HostKVRebalancer
+from batchgen.worker.indexing import IndexLookupRequest, IndexManager
+from batchgen.worker.kv_capacity_state import KVCapacityState
 from batchgen.worker.kv_manager import (
     GPU_KV_POOL_HEADROOM_GB,
     KVCacheManager,
@@ -342,6 +315,7 @@ from batchgen.worker.kv_manager import (
     PageTableCapacityRequest,
     WatermarkTriggerRequest,
 )
+from batchgen.worker.kv_migration_types import MigrationOp
 from batchgen.worker.kv_plan import (
     NodeCapacityReport,
     credit_reclaimable_pages,
@@ -357,10 +331,18 @@ from batchgen.worker.prefill import (
     prefill_host_reserve_page_deficit,
 )
 from batchgen.worker.rank_context import node_of_rank
-from batchgen.sequence import SequenceEntry, SequenceStatus
+from batchgen.worker.step_observability_engine import (
+    emit_prefix_cache_metric_for_ctx,
+    prefix_host_resource_fields_for_ctx,
+)
+
+if TYPE_CHECKING:
+    from batchgen.kv_cache.dual_host_kv_coordinator import DualAsyncKVTask
+    from batchgen.kv_cache.dual_kv_cache_coordinator import DualKVCacheCoordinator
+    from batchgen.kv_cache.gpu_paged_kv_manager import GPUPagedKVCacheManager
 
 
-# Max per-rank in-decode batch. Bounds the K2.5 MoE padded buffer (mtp = round_up(world_size *
+# Max per-rank in-decode batch. Bounds the MoE padded buffer (mtp = round_up(world_size *
 # this)) so init does not OOM on a large candidate pool, and is the per-rank admission cap so
 # the pre-reserved buffer never overflows at runtime. Raise to fill more GPU KV (memory permitting).
 _MAX_DECODE_RANK_BSZ = int(os.environ.get("BATCHGEN_MAX_DECODE_RANK_BSZ", "128"))
@@ -436,300 +418,44 @@ class _DualKVLoadPointers:
     aux_page_counts: torch.Tensor
 
 
-# D6.1: values stay in frozen snapshots; collaborators are call arguments.
-# A skipped write is distinct from writing None (the pool size starts as None).
-GPU_KV_UNCHANGED = object()
-
-
-@dataclass(frozen=True)
-class GPUKVMemoryContext:
-    rank: int
-    local_rank: int
-    torch_device: object
-    gpu_memory_frac: float
-    draft_allocation_bytes: int = 0
-    resident_draft_allocation_bytes: int = 0
-
-
-@dataclass(frozen=True)
-class GPUKVDeviceContext:
-    local_rank: object
-
-
-@dataclass(frozen=True)
-class GPUKVFixedSizeContext:
-    rank: int
-    local_rank: int
-    huggingface_ckpt_name: str
-    gpu_kv_cache_size_gb: Optional[float]
-    draft_bytes_per_token: int = 0
-
-
-@dataclass(frozen=True)
-class GPUKVBindContext:
-    core_engine: object
-
-
-@dataclass(frozen=True)
-class DeploymentContext:
-    model_context_length: Optional[int]
-
-
-@dataclass(frozen=True)
-class PageTableContext:
-    engine_config: object
-    model_config: object
-    args: object
-
-
-@dataclass(frozen=True)
-class GPUKVInitContext:
-    rank: int
-    local_rank: int
-    torch_device: object
-    gpu_memory_frac: float
-    gpu_paged_kv_cache_manager: object
-    _phase: Optional[str]
-    _gpu_kv_cached_pool_gb: Optional[float]
-    draft_allocation_bytes: int = 0
-    resident_draft_allocation_bytes: int = 0
-
-
-@dataclass(frozen=True)
-class GPUKVFinalizeContext:
-    rank: int
-    local_rank: int
-    torch_device: object
-    gpu_memory_frac: float
-    gpu_paged_kv_cache_manager: object
-    gpu_kv_cache_size_gb: float
-    _gpu_kv_sizing_provisional: bool
-    whole_model_bucketing: object
-
-
-@dataclass(frozen=True)
-class GPUKVHandleContext:
-    gpu_paged_kv_cache_manager: object
-    core_engine: object
-
-
-@dataclass(frozen=True)
-class GPUKVPoolContext:
-    rank: int
-    gpu_paged_kv_cache_manager: object
-    _gpu_kv_pool_created: bool = False
-    gpu_kv_cache_size_gb: Optional[float] = None
-
-
-@dataclass(frozen=True)
-class GPUKVSizeOutcome:
-    gpu_kv_cache_size_gb: object = GPU_KV_UNCHANGED
-
-
-@dataclass(frozen=True)
-class GPUKVBindOutcome:
-    gpu_paged_kv_cache_manager: object
-    _gpu_kv_pool_created: bool
-
-
-@dataclass(frozen=True)
-class GPUKVInitOutcome:
-    gpu_kv_cache_size_gb: float
-    _gpu_kv_sizing_provisional: object = GPU_KV_UNCHANGED
-    _gpu_kv_cached_pool_gb: object = GPU_KV_UNCHANGED
-
-
-@dataclass(frozen=True)
-class GPUKVFinalizeOutcome:
-    _gpu_kv_sizing_provisional: bool
-    _gpu_kv_cached_pool_gb: float
-
-
-# D6.2: the KV stats reads take the decode phase context the free-page reads
-# already take; the host-view, decode-cap and deployment-length operations
-# declare their own value contexts.
-@dataclass(frozen=True)
-class HostKVStatsContext:
-    host_view: object
-
-
-@dataclass(frozen=True)
-class HostKVHealthContext:
-    host_view: object
-    node_id: object
-
-
-@dataclass(frozen=True)
-class DecodeRankBszContext:
-    engine_config: object
-    args: object
-
-
-@dataclass(frozen=True)
-class DeploymentVerifyContext:
-    rank: int
-    local_rank: int
-    world_size: int
-    local_world_size: int
-    huggingface_ckpt_name: str
-    model_context_length: Optional[int]
-    args: object
-    traj: object
-    _deployment_length_verified: bool
-
-
-@dataclass(frozen=True)
-class DeploymentVerifyOutcome:
-    # The three effects of the old tail, in its order: the worker's published
-    # length, the same length inside the launch config (an object the worker
-    # owns, so the engine returns the value instead of writing through the
-    # context), and the publish latch.
-    model_context_length: int
-    engine_config_max_model_len: int
-    _deployment_length_verified: bool
-
-
-# D6.3: the watermark pair declares its own value context (its launch flags are
-# not rank facts); every other converted operation of this stage takes the
-# decode phase context, so a converted method can call its already-converted
-# sibling with the same context instead of routing back through the worker.
-@dataclass(frozen=True)
-class HostKVWatermarkContext:
-    rank: int
-    local_rank: int
-    world_size: int
-    enable_decode_preemption: bool
-    enable_host_kv_eviction: bool
-    host_kv_watermark: int
-    pool: object
-    # ``None`` is the pre-move ``hasattr`` miss: no rank has logged yet.
-    _watermark_check_counter: Optional[int]
-
-
-@dataclass(frozen=True)
-class WatermarkTriggerOutcome:
-    # The two writes of the old tail, one per branch: rank 0 stores the
-    # aggregated page stats, any other rank advances its log counter. The
-    # branch that did not run leaves its field unchanged, which is distinct
-    # from writing None (the counter starts absent).
-    _host_kv_page_stats: object = GPU_KV_UNCHANGED
-    _watermark_check_counter: object = GPU_KV_UNCHANGED
-
-
-@dataclass(frozen=True)
-class MigrationPlanOutcome:
-    # The one-shot latch behind the TP skip log, so a deployment logs it once.
-    _logged_migration_skip_tp: object = GPU_KV_UNCHANGED
-
-
-@dataclass(frozen=True)
-class KVMigrationReceiveOutcome:
-    # The destination branch's two worker writes. The old code created both
-    # containers on first use and ADDED one entry to each, so an outcome
-    # carrying the containers would drop what earlier migrations of the same
-    # round left in them. Each field carries what its write added -- the uuid
-    # for the set, the restore record for the map -- and the delegator keeps
-    # the original create-then-add statements in their order.
-    _migrated_sequences: object
-    _pending_migrated_query_book: object
-
-
-# D6.4: the deferred flush reads the decode forward's handoff channel, which is
-# neither a rank fact nor decode phase state, so it declares its own value
-# context. The flush is the channel's only consumer: it reads the queued
-# entries once and resets all five attributes, so the reads come in by value
-# and the resets go back in the outcome.
-@dataclass(frozen=True)
-class DeferredKVFlushContext:
-    # ``[]`` / ``None`` are the pre-move ``getattr`` defaults: a worker whose
-    # forward queued nothing carries none of these attributes at all.
-    deferred_entries: object
-    deferred_entries_aux: object
-    deferred_worker_view: object
-    deferred_batch: object
-    deferred_worker_view_aux: object
-
-
-@dataclass(frozen=True)
-class DeferredKVFlushOutcome:
-    # The channel reset. The early exit that drops an unusable batch wrote the
-    # two entry lists only; the tail wrote all five. A branch that reset
-    # nothing leaves its field at the sentinel, which is distinct from writing
-    # ``None`` -- the tail writes exactly that into the last three.
-    _deferred_kv_entries: object = GPU_KV_UNCHANGED
-    _deferred_kv_entries_aux: object = GPU_KV_UNCHANGED
-    _deferred_kv_batch: object = GPU_KV_UNCHANGED
-    _deferred_kv_worker_view: object = GPU_KV_UNCHANGED
-    _deferred_kv_worker_view_aux: object = GPU_KV_UNCHANGED
-
-
-@dataclass(frozen=True)
-class AuxLayerSlotsContext:
-    """The aux-slot resolution's two reads, with the pre-move defaults.
-
-    Deliberately NOT the decode phase context: this pair of reads is all the
-    body touches, and the aux layer map is resolved during startup as well as
-    during decode, before a phase context exists.
-    """
-
-    # ``None`` is the pre-move ``getattr`` default: no GPU KV coordinator is
-    # bound yet, so there is no auxiliary pool to read a layer map from.
-    aux_coordinator: object
-    # ``False`` is the pre-move ``getattr`` default, standing for "not
-    # resolved yet", which ``None`` (resolved to "no layer mapping") does not.
-    _aux_layers_with_slots_cache: object
-
-
-@dataclass(frozen=True)
-class AuxLayerSlotsOutcome:
-    # The memo behind the aux-slot map. Only the tail writes it: a cache hit
-    # returns the memo untouched, and an aux pool that is not initialized yet
-    # deliberately does NOT cache, because the layer map appears only once the
-    # pool exists. Both leave the field at the sentinel.
-    _aux_layers_with_slots_cache: object = GPU_KV_UNCHANGED
-
-
-# D6.5: two of the last operations cannot take the decode phase context, so
-# each declares the narrow value context its own body reads.
-@dataclass(frozen=True)
-class NodeMemfdIdentityContext:
-    """The identity exchange's four rank facts.
-
-    Deliberately NOT the decode phase context: this collective runs inside
-    core initialization, where ``rank_ctx`` and the scheduling state the phase
-    context carries do not exist yet. The node arithmetic therefore comes from
-    ``local_world_size`` here, exactly as the pre-move body computed it.
-    """
-
-    rank: int
-    world_size: int
-    local_world_size: int
-    torch_device: object
-
-
-@dataclass(frozen=True)
-class GPUKVDestroyContext:
-    """The pool destroy's reads, snapshotted at the call.
-
-    Deliberately NOT the decode phase context: the destroy runs in the
-    phase-transition lifecycle, around the pool bind that reassigns the
-    handle, so a held decode-phase snapshot could hand it the previous
-    phase's manager. ``pool`` is ``None`` when no batch has been built yet,
-    which is the pre-move read's own "nothing to reset" case.
-    """
-
-    rank: int
-    gpu_paged_kv_cache_manager: object
-    pool: object
-    gpu_resident: object
-
-
 class KVCapacityEngine:
-    """Stateless KV capacity and layout operations; the worker owns all state."""
+    """Process-lifetime KV capacity and layout engine owning ``KVCapacityState``."""
+
+    def __init__(
+        self,
+        kv_state: Optional[KVCapacityState] = None,
+        *,
+        seq_table: Optional[Any] = None,
+        async_dma: Optional[Any] = None,
+    ) -> None:
+        self._kv_state = kv_state
+        self._seq_table = seq_table
+        self._async_dma = async_dma
+
+    @property
+    def kv_state(self) -> Optional[KVCapacityState]:
+        return self._kv_state
+
+    def _require_kv_state(self) -> KVCapacityState:
+        if self._kv_state is None:
+            raise RuntimeError(
+                "KVCapacityEngine operation requires a bound KVCapacityState "
+                "(pass kv_state=... to KVCapacityEngine(...))"
+            )
+        return self._kv_state
 
     # ---- GPU KV pool sizing ------------------------------------------------
 
-    def _calculate_gpu_kv_cache_size(self, ctx: GPUKVMemoryContext) -> float:
+    def _calculate_gpu_kv_cache_size(
+        self,
+        *,
+        rank: int,
+        local_rank: int,
+        torch_device: Any,
+        gpu_memory_frac: float,
+        draft_allocation_bytes: int = 0,
+        resident_draft_allocation_bytes: int = 0,
+    ) -> float:
         """
         Calculate GPU KV cache size based on actual GPU memory usage.
 
@@ -747,7 +473,7 @@ class KVCapacityEngine:
         # Check for environment variable override first
         if _GPU_KV_CACHE_SIZE_OVERRIDE is not None:
             gpu_kv_cache_gb = float(_GPU_KV_CACHE_SIZE_OVERRIDE)
-            if ctx.rank == 0:
+            if rank == 0:
                 logging.info(
                     f"[GPU-KV] Size from env override: {gpu_kv_cache_gb:.2f} GB "
                     f"(BATCHGEN_GPU_KV_CACHE_SIZE_GB)"
@@ -755,61 +481,68 @@ class KVCapacityEngine:
             return gpu_kv_cache_gb
 
         # Rank 0 calculates, then broadcasts to all ranks
-        if ctx.rank == 0:
+        if rank == 0:
             # Get actual GPU memory usage (after model is loaded)
-            free_mem_bytes, total_mem_bytes = torch.cuda.mem_get_info(ctx.local_rank)
+            free_mem_bytes, total_mem_bytes = torch.cuda.mem_get_info(local_rank)
             free_mem_gb = free_mem_bytes / (1024 ** 3)
             total_mem_gb = total_mem_bytes / (1024 ** 3)
             used_mem_gb = total_mem_gb - free_mem_gb
-            used_mem_gb += (ctx.draft_allocation_bytes - ctx.resident_draft_allocation_bytes) / (1024 ** 3)
+            used_mem_gb += (draft_allocation_bytes - resident_draft_allocation_bytes) / (1024 ** 3)
 
             # Formula: gpu_kv_cache = total * frac - used (single definition:
             # kv_plan.provisional_pool_gb).
             # This reserves (1-frac) of GPU memory for activations and overhead
             calculated_gb = provisional_pool_gb(
-                total_mem_gb, ctx.gpu_memory_frac, used_mem_gb, floor_gb=None
+                total_mem_gb, gpu_memory_frac, used_mem_gb, floor_gb=None
             )
             # Ensure positive value: a non-positive remainder warns here and is
             # replaced by the 1 GB floor kv_plan substitutes.
             gpu_kv_cache_gb = provisional_pool_gb(
-                total_mem_gb, ctx.gpu_memory_frac, used_mem_gb, floor_gb=1.0
+                total_mem_gb, gpu_memory_frac, used_mem_gb, floor_gb=1.0
             )
             if calculated_gb <= 0:
                 logging.warning(
                     f"[GPU-KV] Calculated size is non-positive ({calculated_gb:.2f} GB). "
-                    f"Total: {total_mem_gb:.2f} GB × frac: {ctx.gpu_memory_frac} - used: {used_mem_gb:.2f} GB. "
+                    f"Total: {total_mem_gb:.2f} GB × frac: {gpu_memory_frac} - used: {used_mem_gb:.2f} GB. "
                     f"Using minimum 1 GB."
                 )
 
             logging.info(
                 f"[GPU-KV] Size calculated: {gpu_kv_cache_gb:.2f} GB "
-                f"(total: {total_mem_gb:.2f} GB × frac: {ctx.gpu_memory_frac} - used: {used_mem_gb:.2f} GB)"
+                f"(total: {total_mem_gb:.2f} GB × frac: {gpu_memory_frac} - used: {used_mem_gb:.2f} GB)"
             )
         else:
             gpu_kv_cache_gb = 0.0
 
         # Broadcast from rank 0 to all ranks
-        size_tensor = torch.tensor([gpu_kv_cache_gb], dtype=torch.float32, device=ctx.torch_device)
+        size_tensor = torch.tensor([gpu_kv_cache_gb], dtype=torch.float32, device=torch_device)
         dist.broadcast(size_tensor, src=0)
         gpu_kv_cache_gb = float(size_tensor.item())
 
         return gpu_kv_cache_gb
 
-    def _kv_fixed_address_pool_available(self, ctx: GPUKVDeviceContext) -> bool:
+    def _kv_fixed_address_pool_available(self, *, local_rank: Any) -> bool:
         """Whether the KV pools can be carved from a reserved virtual range.
 
         CUDA VMM is the only implementation, and it needs an indexed device.
         Every serving path has one; CPU-only unit tests that build a manager
         directly keep the allocator-backed default.
         """
-        return bool(torch.cuda.is_available() and isinstance(ctx.local_rank, int))
+        return bool(torch.cuda.is_available() and isinstance(local_rank, int))
 
-    def _initialize_gpu_kv_manager_fixed_size(self, ctx: GPUKVFixedSizeContext, *,
+    def _initialize_gpu_kv_manager_fixed_size(
+        self,
+        *,
+        rank: int,
+        local_rank: int,
+        huggingface_ckpt_name: str,
+        gpu_kv_cache_size_gb: Optional[float] = None,
         _calculate_gpu_kv_cache_size: Callable[[], float],
         _with_cuda_graph_page_table_capacity: Callable,
         _kv_fixed_address_pool_available: Callable[[], bool],
         _bind_gpu_paged_kv_manager: Callable[[object], None],
-    ) -> Tuple[GPUPagedKVCacheManager, GPUKVSizeOutcome]:
+        draft_bytes_per_token: int = 0,
+    ) -> GPUPagedKVCacheManager:
         """
         Initialize GPU KV manager with pre-determined fixed size.
         Called once at the start of decoding.
@@ -825,29 +558,31 @@ class KVCapacityEngine:
         pointers, so releasing an allocator-backed pool under it would make the
         next replay read freed memory.
         """
+        from batchgen.kv_cache.dual_kv_cache_coordinator import DualKVCacheCoordinator
         from batchgen.kv_cache.host_kv_mananger_config import (
             build_gpu_kv_config_fixed_size,
             is_dsa_model,
             _resolve_indexer_profile,
             _torch_dtype_from_string,
         )
-        from batchgen.kv_cache.gpu_paged_kv_manager import GPUPagedKVConfig
+        from batchgen.kv_cache.gpu_paged_kv_manager import GPUPagedKVConfig, GPUPagedKVCacheManager
 
-        gpu_kv_cache_size_gb = ctx.gpu_kv_cache_size_gb
-        size_outcome = GPUKVSizeOutcome()
+        state = self._require_kv_state()
 
-        # Calculate GPU KV cache size if not already done
+        # Calculate GPU KV cache size if not already provided or stored
         if gpu_kv_cache_size_gb is None:
-            gpu_kv_cache_size_gb = _calculate_gpu_kv_cache_size()
-            size_outcome = GPUKVSizeOutcome(gpu_kv_cache_size_gb)
+            gpu_kv_cache_size_gb = state.gpu_kv_cache_size_gb
+            if gpu_kv_cache_size_gb is None:
+                gpu_kv_cache_size_gb = _calculate_gpu_kv_cache_size()
+                state.update_gpu_pool_state(cache_size_gb=gpu_kv_cache_size_gb)
 
-        if is_dsa_model(ctx.huggingface_ckpt_name):
+        if is_dsa_model(huggingface_ckpt_name):
             # Split memory budget between primary MLA cache and auxiliary indexer cache.
             # Compute the ratio of bytes-per-page for primary vs auxiliary so both
             # get the same number of pages (they share the same page table).
             from batchgen.kv_cache.host_kv_mananger_config import _resolve_profile
-            primary_profile = _resolve_profile(ctx.huggingface_ckpt_name)
-            aux_profile = _resolve_indexer_profile(ctx.huggingface_ckpt_name)
+            primary_profile = _resolve_profile(huggingface_ckpt_name)
+            aux_profile = _resolve_indexer_profile(huggingface_ckpt_name)
 
             primary_bytes_per_page = primary_profile.bytes_per_page() * primary_profile.num_layers
             aux_bytes_per_page = aux_profile.bytes_per_page() * aux_profile.num_layers
@@ -855,7 +590,7 @@ class KVCapacityEngine:
 
             total_bytes = int(gpu_kv_cache_size_gb * (1024 ** 3))
             num_pages = total_bytes // (combined_bytes_per_page
-                                        + ctx.draft_bytes_per_token * primary_profile.page_size)
+                                        + draft_bytes_per_token * primary_profile.page_size)
 
             primary_config = GPUPagedKVConfig(
                 num_layers=primary_profile.num_layers,
@@ -867,12 +602,11 @@ class KVCapacityEngine:
                 v_head_dim=primary_profile.v_head_dim,
                 kv_dtype=_torch_dtype_from_string(primary_profile.kv_dtype),
                 # Engine-layer -> cache-slot map, exactly as the dense builder
-                # passes it. A fully-DSA model (GLM) has None here (engine ==
-                # physical); an interleaved model (Kimi-K3.1: 24 MLA rows among
-                # 93 engine layers) addresses BOTH regions by engine layer id,
-                # and without the map the primary pool bounds-checks engine ids
-                # against its 24 physical slots and refuses layer 27 at the
-                # first decode-graph capture.
+                # passes it. A fully-DSA model has None here (engine ==
+                # physical); an interleaved sparse/linear model addresses BOTH
+                # regions by engine layer id, and without the map the primary
+                # pool bounds-checks engine ids against its physical slots and
+                # refuses unmapped layers at the first decode-graph capture.
                 logical_to_physical_layer=(
                     list(primary_profile.logical_to_physical_layer)
                     if getattr(primary_profile, "logical_to_physical_layer", None)
@@ -901,20 +635,20 @@ class KVCapacityEngine:
             fixed_addresses = _kv_fixed_address_pool_available()
             primary = GPUPagedKVCacheManager(
                 config=primary_config,
-                device=ctx.local_rank,
+                device=local_rank,
                 fixed_address_pool=fixed_addresses,
             )
             primary.initialize()
             auxiliary = GPUPagedKVCacheManager(
                 config=aux_config,
-                device=ctx.local_rank,
+                device=local_rank,
                 fixed_address_pool=fixed_addresses,
             )
             auxiliary.initialize()
             manager = DualKVCacheCoordinator(primary, auxiliary)
             _bind_gpu_paged_kv_manager(manager)
 
-            if ctx.rank == 0:
+            if rank == 0:
                 primary_gb = (primary_bytes_per_page * num_pages) / (1024 ** 3)
                 aux_gb = (aux_bytes_per_page * num_pages) / (1024 ** 3)
                 logging.info(
@@ -922,57 +656,60 @@ class KVCapacityEngine:
                     f"{num_pages} pages, primary={primary_gb:.2f} GB (dim={primary_profile.k_head_dim}), "
                     f"auxiliary={aux_gb:.2f} GB (dim={aux_profile.k_head_dim})"
                 )
-            return manager, size_outcome
+            return manager
         else:
             config = build_gpu_kv_config_fixed_size(
-                model_name=ctx.huggingface_ckpt_name,
+                model_name=huggingface_ckpt_name,
                 gpu_kv_cache_size_gb=gpu_kv_cache_size_gb,
             )
-            if ctx.draft_bytes_per_token:
+            if draft_bytes_per_token:
                 # Target and private draft KV share one exact token budget.
                 from dataclasses import replace
                 total_bytes = int(gpu_kv_cache_size_gb * (1024 ** 3))
                 target_page_bytes = config.num_layers * (config.num_k_heads * config.k_head_dim
                     + config.num_v_heads * config.v_head_dim) * config.page_size_tokens * torch.empty((), dtype=config.kv_dtype).element_size()
                 config = replace(config, num_pages=total_bytes //
-                    (target_page_bytes + ctx.draft_bytes_per_token * config.page_size_tokens))
+                    (target_page_bytes + draft_bytes_per_token * config.page_size_tokens))
             config = _with_cuda_graph_page_table_capacity(config)
 
             manager = GPUPagedKVCacheManager(
                 config=config,
-                device=ctx.local_rank,
+                device=local_rank,
                 fixed_address_pool=_kv_fixed_address_pool_available(),
             )
             manager.initialize()
             _bind_gpu_paged_kv_manager(manager)
 
-            if ctx.rank == 0:
+            if rank == 0:
                 logging.info(
                     f"[GPU-KV] Initialized: {gpu_kv_cache_size_gb:.2f} GB, {config.num_pages} pages"
                 )
 
-            return manager, size_outcome
+            return manager
 
-    def _bind_gpu_paged_kv_manager(self, ctx: GPUKVBindContext, manager) -> GPUKVBindOutcome:
-        """Bind GPU KV manager to both worker and core_engine.
+    def _bind_gpu_paged_kv_manager(self, manager: Any, *, core_engine: Any) -> None:
+        """Bind GPU KV manager to both ``KVCapacityState`` and ``core_engine``.
 
         If manager is a DualKVCacheCoordinator, the primary manager is bound
         to existing gpu_paged_kv_manager slots and the auxiliary (indexer) is
         bound to gpu_paged_kv_manager_aux slots.
         """
-        gpu_paged_kv_cache_manager = manager
-        _gpu_kv_pool_created = True
-        if isinstance(manager, DualKVCacheCoordinator):
-            if hasattr(ctx.core_engine, "gpu_paged_kv_manager"):
-                ctx.core_engine.gpu_paged_kv_manager = manager.primary
-            if hasattr(ctx.core_engine, "gpu_paged_kv_manager_aux"):
-                ctx.core_engine.gpu_paged_kv_manager_aux = manager.auxiliary
-        else:
-            if hasattr(ctx.core_engine, "gpu_paged_kv_manager"):
-                ctx.core_engine.gpu_paged_kv_manager = manager
-        return GPUKVBindOutcome(gpu_paged_kv_cache_manager, _gpu_kv_pool_created)
+        from batchgen.kv_cache.dual_kv_cache_coordinator import DualKVCacheCoordinator
 
-    def _deployment_context_bound_tokens(self, ctx: DeploymentContext) -> int:
+        state = self._require_kv_state()
+        if isinstance(manager, DualKVCacheCoordinator):
+            if hasattr(core_engine, "gpu_paged_kv_manager"):
+                core_engine.gpu_paged_kv_manager = manager.primary
+            if hasattr(core_engine, "gpu_paged_kv_manager_aux"):
+                core_engine.gpu_paged_kv_manager_aux = manager.auxiliary
+        else:
+            if hasattr(core_engine, "gpu_paged_kv_manager"):
+                core_engine.gpu_paged_kv_manager = manager
+        state.update_gpu_pool_state(manager=manager, pool_created=True)
+
+    def _deployment_context_bound_tokens(
+        self, *, model_context_length: Optional[int]
+    ) -> int:
         """Longest context any sequence can reach for the life of this server.
 
         Admission clamps every sequence to `model_context_length`
@@ -988,13 +725,17 @@ class KVCapacityEngine:
         to the pool and capture paths. Returns 0 only before core init; the
         caller decides whether that is an error.
         """
-        return int(getattr(ctx, "model_context_length", 0) or 0)
+        return int(model_context_length or 0)
 
-    def _make_page_table_capacity_request(self, ctx: PageTableContext, *,
+    def _make_page_table_capacity_request(
+        self,
+        *,
+        engine_config: Any,
+        model_config: Any,
+        args: Any,
         _deployment_context_bound_tokens: Callable[[], int],
         _decode_graph_top_bucket: Callable[[], Optional[int]],
     ) -> PageTableCapacityRequest:
-        engine_config = getattr(ctx, "engine_config", None)
         engine_module_global_batch_size: Optional[int] = None
         engine_module_attn_decoding_micro_batch_size: Optional[int] = None
         engine_basic_num_queries: Optional[int] = None
@@ -1006,11 +747,10 @@ class KVCapacityEngine:
             engine_module_attn_decoding_micro_batch_size = module_batching.attn_decoding_micro_batch_size
             engine_basic_num_queries = basic.num_queries
             # A whole-model decode graph addresses one page-table row per
-            # sequence of its bucket; the planner's top bucket (K3 H200: the
-            # KDA slot count, 160 > the 128 arg default) must fit.
+            # sequence of its bucket; the planner's top bucket (e.g. recurrent
+            # slot count > the 128 arg default) must fit.
             graph_buckets = getattr(basic, "decode_graph_buckets", None) or ()
             engine_basic_decode_graph_max_bucket = max(graph_buckets) if graph_buckets else None
-        model_config = getattr(ctx, "model_config", None)
         # Deployment bound first, model config second. `model_context_length`
         # is what admission clamps to, and it exists even when the config class
         # does not declare `max_position_embeddings` — a config that lacks the
@@ -1021,7 +761,6 @@ class KVCapacityEngine:
         model_max_position_embeddings = _deployment_context_bound_tokens() or getattr(
             model_config, "max_position_embeddings", None
         )
-        args = getattr(ctx, "args", None)
         args_cuda_graph_max_bucket_size = getattr(args, "cuda_graph_max_bucket_size", None) if args is not None else None
         # The derived ladder can top out above the flag (at the per-rank
         # decode width); the page table must address every row of that bucket.
@@ -1038,16 +777,25 @@ class KVCapacityEngine:
             decode_graph_top_bucket=decode_graph_top_bucket,
         )
 
-    def _with_cuda_graph_page_table_capacity(self, ctx: PageTableCapacityRequest, config):
+    def _with_cuda_graph_page_table_capacity(self, request: PageTableCapacityRequest, config):
         return KVCacheManager.apply_page_table_capacity(
-            ctx, config
+            request, config
         )
 
-    def _init_gpu_kv_with_actual_size(self, ctx: GPUKVInitContext, *,
+    def _init_gpu_kv_with_actual_size(
+        self,
+        *,
+        rank: int,
+        local_rank: int,
+        torch_device: Any,
+        gpu_memory_frac: float,
+        phase: Optional[str],
         _remap_reused_kv_pool: Callable[[], None],
         _initialize_gpu_kv_manager_fixed_size: Callable[..., GPUPagedKVCacheManager],
         _verify_deployment_max_model_len: Callable[[float], None],
-    ) -> Optional[GPUKVInitOutcome]:
+        draft_allocation_bytes: int = 0,
+        resident_draft_allocation_bytes: int = 0,
+    ) -> None:
         """
         Calculate actual GPU KV size AFTER model loading and initialize the manager.
         This replaces the theoretical estimation - must be called after _load_decode_model().
@@ -1055,8 +803,11 @@ class KVCapacityEngine:
         Only runs the full calculation and initialization on the first call;
         subsequent calls skip if the manager is already initialized.
         """
+        state = self._require_kv_state()
+
         # Skip if GPU KV manager is already initialized (subsequent decode iterations)
-        if ctx.gpu_paged_kv_cache_manager is not None and ctx.gpu_paged_kv_cache_manager.is_initialized:
+        manager = state.gpu_paged_kv_cache_manager
+        if manager is not None and manager.is_initialized:
             return
 
         # The pool is sized from what is free once the decode model is in
@@ -1067,10 +818,10 @@ class KVCapacityEngine:
         # with roughly half the pages the per-batch path got. Sizing therefore
         # only happens from the decode phase, after the prefill ring and the
         # prefill model have been released.
-        if getattr(ctx, "_phase", None) != "decode":
+        if phase != "decode":
             raise RuntimeError(
-                f"Rank {ctx.rank}: GPU KV pool sizing attempted in phase "
-                f"{ctx._phase!r}; it must run from the decode phase so the "
+                f"Rank {rank}: GPU KV pool sizing attempted in phase "
+                f"{phase!r}; it must run from the decode phase so the "
                 "measurement cannot charge prefill-only residency against the "
                 "pool it then keeps"
             )
@@ -1082,7 +833,6 @@ class KVCapacityEngine:
         # already remapped inside its activation; this covers a rank that
         # rebuilds its decode instance, and keeps every rank's num_total_pages
         # identical, which the cross-rank capacity snapshot requires.
-        manager = ctx.gpu_paged_kv_cache_manager
         if manager is not None and getattr(manager, "uses_fixed_address_pool", False):
             _remap_reused_kv_pool()
             return
@@ -1091,77 +841,87 @@ class KVCapacityEngine:
         # measured, every later pool (re)creation reuses the cached size —
         # never a fresh measurement (contract invariant 1: the pool is
         # identical across decode rounds of the same server).
-        if ctx._gpu_kv_cached_pool_gb is not None:
-            gpu_kv_cache_size_gb = ctx._gpu_kv_cached_pool_gb
+        if state.gpu_kv_cached_pool_gb is not None:
+            gpu_kv_cache_size_gb = state.gpu_kv_cached_pool_gb
             # The previous pool's segments already returned to CUDA at destroy
             # (dedicated MemPool, whole-segment free). This flushes the
             # GENERAL cache's all-free segments (prefill transients) too, so
             # the full-size cudaMalloc below sees the maximum free memory. The
             # collection first drops tensors still held only by cycles, so
             # empty_cache can return their segments.
-            torch.cuda.synchronize(ctx.torch_device)
+            torch.cuda.synchronize(torch_device)
             gc.collect()
             torch.cuda.empty_cache()
             # Later residency may consume the fraction's reserved slack, but
             # the verified pool itself must still fit. Name any shortfall
             # instead of silently shrinking the deployment's capacity.
-            free_mem_gb = torch.cuda.mem_get_info(ctx.local_rank)[0] / (1024 ** 3)
+            free_mem_gb = torch.cuda.mem_get_info(local_rank)[0] / (1024 ** 3)
             KVCacheManager.check_cached_pool_fits(
-                gpu_kv_cache_size_gb, free_mem_gb, rank=ctx.rank
+                gpu_kv_cache_size_gb, free_mem_gb, rank=rank
             )
-            if ctx.rank == 0:
+            if rank == 0:
                 logging.info(
                     f"[GPU-KV] Cached pool size: {gpu_kv_cache_size_gb:.2f} GB "
                     f"(startup budget; {free_mem_gb:.2f} GB free)"
                 )
             manager = _initialize_gpu_kv_manager_fixed_size(gpu_kv_cache_size_gb=gpu_kv_cache_size_gb)
-            if ctx.rank == 0:
+            state.update_gpu_pool_state(cache_size_gb=gpu_kv_cache_size_gb)
+            if rank == 0:
                 stats = manager.get_stats()
                 logging.info(
                     f"[GPU-KV] Initialized: {gpu_kv_cache_size_gb:.2f} GB, "
                     f"{stats.num_total_pages} pages"
                 )
-            return GPUKVInitOutcome(gpu_kv_cache_size_gb)
+            return
 
         # First startup decode entry: measure after weights are resident. The
         # remaining fraction is reserved for graph and eager allocations; it
         # is not counted as KV capacity. Every later entry uses the cache.
-        torch.cuda.synchronize(ctx.torch_device)
+        torch.cuda.synchronize(torch_device)
         torch.cuda.empty_cache()
 
-        free_mem_bytes, total_mem_bytes = torch.cuda.mem_get_info(ctx.local_rank)
+        free_mem_bytes, total_mem_bytes = torch.cuda.mem_get_info(local_rank)
         free_mem_gb = free_mem_bytes / (1024 ** 3)
         total_mem_gb = total_mem_bytes / (1024 ** 3)
         used_mem_gb = total_mem_gb - free_mem_gb
-        used_mem_gb += (ctx.draft_allocation_bytes - ctx.resident_draft_allocation_bytes) / (1024 ** 3)
+        used_mem_gb += (draft_allocation_bytes - resident_draft_allocation_bytes) / (1024 ** 3)
 
         local_pool_gb = provisional_pool_gb(
-            total_mem_gb, ctx.gpu_memory_frac, used_mem_gb, floor_gb=None
+            total_mem_gb, gpu_memory_frac, used_mem_gb, floor_gb=None
         )
         _verify_deployment_max_model_len(local_pool_gb)
         # Identical page counts are required by decode admission. The tightest
         # rank supplies the common pool, rather than rank zero's residency.
-        size_tensor = torch.tensor([local_pool_gb], dtype=torch.float64, device=ctx.torch_device)
+        size_tensor = torch.tensor([local_pool_gb], dtype=torch.float64, device=torch_device)
         dist.all_reduce(size_tensor, op=dist.ReduceOp.MIN)
         gpu_kv_cache_size_gb = float(size_tensor.item())
+
+        # Initialize GPU KV manager with actual size
+        manager = _initialize_gpu_kv_manager_fixed_size(gpu_kv_cache_size_gb=gpu_kv_cache_size_gb)
         # Freeze the measured startup pool for every mode before capture. A
         # lazy capture must not change it after L has been published. The
         # fraction's slack covers graph/eager allocations until startup can
         # measure those allocations at the per-rank cap.
-        _gpu_kv_sizing_provisional = False
-
-        # Initialize GPU KV manager with actual size
-        manager = _initialize_gpu_kv_manager_fixed_size(gpu_kv_cache_size_gb=gpu_kv_cache_size_gb)
-        _gpu_kv_cached_pool_gb = gpu_kv_cache_size_gb
-
-        if ctx.rank == 0:
-            stats = manager.get_stats()
-            logging.info(f"[GPU-KV] Initialized: {gpu_kv_cache_size_gb:.2f} GB, {stats.num_total_pages} pages")
-        return GPUKVInitOutcome(
-            gpu_kv_cache_size_gb, _gpu_kv_sizing_provisional, _gpu_kv_cached_pool_gb
+        state.update_gpu_pool_state(
+            cache_size_gb=gpu_kv_cache_size_gb,
+            cached_pool_gb=gpu_kv_cache_size_gb,
+            sizing_provisional=False,
         )
 
-    def _finalize_gpu_kv_pool_after_capture(self, ctx: GPUKVFinalizeContext, gpu_manager) -> Optional[GPUKVFinalizeOutcome]:
+        if rank == 0:
+            stats = manager.get_stats()
+            logging.info(f"[GPU-KV] Initialized: {gpu_kv_cache_size_gb:.2f} GB, {stats.num_total_pages} pages")
+
+    def _finalize_gpu_kv_pool_after_capture(
+        self,
+        gpu_manager: Any,
+        *,
+        rank: int,
+        local_rank: int,
+        torch_device: Any,
+        gpu_memory_frac: float,
+        whole_model_bucketing: Any,
+    ) -> None:
         """Measure-once-cache finalization (semantic contract, POIS 2026-10-05).
 
         Called once, right after the full graph warmup/capture, while the
@@ -1193,16 +953,16 @@ class KVCapacityEngine:
         already exists), from which point the page count is identical for
         every round.
         """
-        if not ctx._gpu_kv_sizing_provisional:
+        state = self._require_kv_state()
+        if not state.gpu_kv_sizing_provisional:
             return
-        _gpu_kv_sizing_provisional = False
 
-        torch.cuda.synchronize(ctx.torch_device)
+        torch.cuda.synchronize(torch_device)
         torch.cuda.empty_cache()
-        free_mem_bytes, total_mem_bytes = torch.cuda.mem_get_info(ctx.local_rank)
+        free_mem_bytes, total_mem_bytes = torch.cuda.mem_get_info(local_rank)
         total_mem_gb = total_mem_bytes / (1024 ** 3)
         used_mem_gb = total_mem_gb - free_mem_bytes / (1024 ** 3)
-        provisional_gb = ctx.gpu_kv_cache_size_gb
+        provisional_gb = state.gpu_kv_cache_size_gb
         steady_used_gb = used_mem_gb - provisional_gb
 
         final_gb = KVCacheManager.compute_final_pool_gb(
@@ -1212,18 +972,18 @@ class KVCapacityEngine:
         )
 
         # Broadcast rank 0's decision so every rank resizes identically.
-        size_tensor = torch.tensor([final_gb], dtype=torch.float32, device=ctx.torch_device)
+        size_tensor = torch.tensor([final_gb], dtype=torch.float32, device=torch_device)
         dist.broadcast(size_tensor, src=0)
         final_gb = float(size_tensor.item())
 
         # Fail-loud floor (contract invariant 3).
-        manager = ctx.gpu_paged_kv_cache_manager
+        manager = state.gpu_paged_kv_cache_manager
         stats = manager.get_stats()
         bytes_per_page = (
             provisional_gb * (1024 ** 3) / max(stats.num_total_pages, 1)
         )
         final_pages = KVCacheManager.pool_pages_for_gb(final_gb, bytes_per_page)
-        bucket_sizes = list(getattr(ctx.whole_model_bucketing, "bucket_sizes", []) or [1])
+        bucket_sizes = list(getattr(whole_model_bucketing, "bucket_sizes", []) or [1])
         floor_pages = KVCacheManager.pool_floor_pages(max(bucket_sizes))
         if final_gb <= 0 or final_pages < floor_pages:
             raise RuntimeError(
@@ -1238,8 +998,11 @@ class KVCapacityEngine:
         # Cache only: the live round keeps the provisional pool (its sequences
         # hold pages and the captured graphs bake its addresses); every later
         # pool creation uses the cached final size.
-        _gpu_kv_cached_pool_gb = final_gb
-        if ctx.rank == 0:
+        state.update_gpu_pool_state(
+            cached_pool_gb=final_gb,
+            sizing_provisional=False,
+        )
+        if rank == 0:
             logging.info(
                 f"[GPU-KV] Finalized pool size: {final_gb:.2f} GB "
                 f"(~{final_pages} pages; steady used {steady_used_gb:.2f} GB of "
@@ -1253,25 +1016,30 @@ class KVCapacityEngine:
                 "gpu_memory_frac=%.3f bounds only the pre-capture provisional "
                 "measurement (the frac-based final size would have been %.2f GB)",
                 GPU_KV_POOL_HEADROOM_GB,
-                ctx.gpu_memory_frac,
+                gpu_memory_frac,
                 provisional_pool_gb(
-                    total_mem_gb, ctx.gpu_memory_frac, steady_used_gb, floor_gb=None
+                    total_mem_gb, gpu_memory_frac, steady_used_gb, floor_gb=None
                 ),
             )
-        return GPUKVFinalizeOutcome(_gpu_kv_sizing_provisional, _gpu_kv_cached_pool_gb)
 
     # ---- GPU KV pool handle, remap and region asserts ----------------------
 
-    def _get_cuda_graph_gpu_manager(self, ctx: GPUKVHandleContext):
+    def _get_cuda_graph_gpu_manager(self, *, core_engine: Any):
         """Return the GPU KV manager object to use for CUDA graph setup."""
-        manager = ctx.gpu_paged_kv_cache_manager
+        from batchgen.kv_cache.dual_kv_cache_coordinator import DualKVCacheCoordinator
+
+        state = self._require_kv_state()
+        manager = state.gpu_paged_kv_cache_manager
         if isinstance(manager, DualKVCacheCoordinator):
             return manager
         if manager is not None:
             return manager
-        return getattr(ctx.core_engine, "gpu_paged_kv_manager", None)
+        return getattr(core_engine, "gpu_paged_kv_manager", None)
 
-    def _release_suspended_decode_kv_pool(self, ctx: GPUKVPoolContext, *,
+    def _release_suspended_decode_kv_pool(
+        self,
+        *,
+        rank: int,
         _assert_kv_pool_addresses_are_fixed: Callable[[str], None],
         _destroy_gpu_paged_kv_cache: Callable[[], None],
     ) -> None:
@@ -1283,8 +1051,9 @@ class KVCapacityEngine:
         driver for the prefill phase, and ``_remap_reused_kv_pool`` maps it
         again on resume.
         """
+        state = self._require_kv_state()
         _assert_kv_pool_addresses_are_fixed("decode->prefill")
-        manager = ctx.gpu_paged_kv_cache_manager
+        manager = state.gpu_paged_kv_cache_manager
         pages = manager.get_stats().num_total_pages if manager is not None else 0
         start = time.perf_counter()
         _destroy_gpu_paged_kv_cache()
@@ -1292,13 +1061,16 @@ class KVCapacityEngine:
             logging.info(
                 "[GPU-KV] rank=%d released the reserved KV pool's physical "
                 "pages in %.3fs (%d pages, %.2f GB)",
-                ctx.rank,
+                rank,
                 time.perf_counter() - start,
                 pages,
-                ctx.gpu_kv_cache_size_gb,
+                state.gpu_kv_cache_size_gb,
             )
 
-    def _remap_reused_kv_pool(self, ctx: GPUKVPoolContext, *,
+    def _remap_reused_kv_pool(
+        self,
+        *,
+        rank: int,
         _assert_kv_pool_addresses_are_fixed: Callable[[str], None],
     ) -> None:
         """P->D on the default lifecycle: map the KV pool back where it was.
@@ -1313,19 +1085,20 @@ class KVCapacityEngine:
         capacity snapshot, before decode admission allocates a page and before
         a captured graph dereferences a pool pointer.
 
-        A decode instance can be built before readiness (Kimi-K3's startup
-        pass), so its first activation precedes the first pool sizing. With no
-        pool ever created in this process there is nothing to remap, and
-        ``_init_gpu_kv_with_actual_size()``, which the caller runs next from
-        the decode phase, sizes it. A pool that existed and is gone is a
+        A decode instance can be built before readiness (a pre-readiness
+        startup pass), so its first activation precedes the first pool sizing.
+        With no pool ever created in this process there is nothing to remap,
+        and ``_init_gpu_kv_with_actual_size()``, which the caller runs next
+        from the decode phase, sizes it. A pool that existed and is gone is a
         lifecycle bug and still fails here.
         """
-        manager = ctx.gpu_paged_kv_cache_manager
+        state = self._require_kv_state()
+        manager = state.gpu_paged_kv_cache_manager
         if manager is None:
-            if not ctx._gpu_kv_pool_created:
+            if not state.gpu_kv_pool_created:
                 return
             raise RuntimeError(
-                f"Rank {ctx.rank}: prefill->decode activated a reused decode "
+                f"Rank {rank}: prefill->decode activated a reused decode "
                 "instance with no GPU KV manager although this process already "
                 "created a GPU KV pool; the reserved pool must survive every "
                 "phase switch"
@@ -1340,12 +1113,12 @@ class KVCapacityEngine:
         stats = manager.get_stats()
         logging.info(
             "[GPU-KV] rank=%d remapped the reserved KV pool in %.3fs (%d pages)",
-            ctx.rank,
+            rank,
             time.perf_counter() - start,
             stats.num_total_pages,
         )
 
-    def _assert_kv_pool_addresses_are_fixed(self, ctx: GPUKVPoolContext, context: str) -> None:
+    def _assert_kv_pool_addresses_are_fixed(self, context: str, *, rank: int) -> None:
         """A reused decode instance requires an address-stable KV pool.
 
         Its captured graphs dereference the pool bases and page-pointer tables
@@ -1354,18 +1127,19 @@ class KVCapacityEngine:
         replay would read someone else's memory, so an unsupported pool fails
         the switch instead of silently taking the old destroy/recreate path.
         """
-        manager = ctx.gpu_paged_kv_cache_manager
+        state = self._require_kv_state()
+        manager = state.gpu_paged_kv_cache_manager
         if manager is None:
             return
         if not getattr(manager, "uses_fixed_address_pool", False):
             raise RuntimeError(
-                f"Rank {ctx.rank}: {context} switch would release a GPU KV "
+                f"Rank {rank}: {context} switch would release a GPU KV "
                 "pool that is not held at fixed addresses while the decode "
                 "instance is reused; its captured graphs bake the pool "
                 "pointers, so the pool must be a reserved-range pool"
             )
 
-    def _assert_kv_region_mapped(self, ctx: GPUKVPoolContext, context: str) -> None:
+    def _assert_kv_region_mapped(self, context: str, *, rank: int) -> None:
         """Before decode configure and replay the KV pool is mapped.
 
         Decode admission reads live all-rank capacity through it (#424) and the
@@ -1377,24 +1151,25 @@ class KVCapacityEngine:
         which ``_init_gpu_kv_with_actual_size()`` performs right after this
         check, before admission or capture can read it.
         """
-        manager = ctx.gpu_paged_kv_cache_manager
-        if manager is None and not ctx._gpu_kv_pool_created:
+        state = self._require_kv_state()
+        manager = state.gpu_paged_kv_cache_manager
+        if manager is None and not state.gpu_kv_pool_created:
             return
         if manager is None or not manager.is_initialized:
             raise RuntimeError(
-                f"Rank {ctx.rank}: {context} switch left the GPU KV region "
+                f"Rank {rank}: {context} switch left the GPU KV region "
                 "unmapped while phase instances are reused; decode admission "
                 "reads live capacity through it and the decode graphs bake its "
                 "pointers"
             )
         if not manager.pool_is_mapped:
             raise RuntimeError(
-                f"Rank {ctx.rank}: {context} switch left the GPU KV pool's "
+                f"Rank {rank}: {context} switch left the GPU KV pool's "
                 "physical pages unmapped at their reserved addresses; a decode "
                 "replay or capacity read would touch unmapped device memory"
             )
 
-    def _assert_kv_region_released(self, ctx: GPUKVPoolContext, context: str) -> None:
+    def _assert_kv_region_released(self, context: str, *, rank: int) -> None:
         """After decode->prefill the KV pool's physical pages are back.
 
         The addresses stay reserved — that is what lets the activation map the
@@ -1403,14 +1178,15 @@ class KVCapacityEngine:
         exists to avoid: the prefill phase would run with the whole decode KV
         pool charged against it.
         """
-        manager = ctx.gpu_paged_kv_cache_manager
+        state = self._require_kv_state()
+        manager = state.gpu_paged_kv_cache_manager
         if manager is None:
             # Never created: a lifetime whose decode phase has not sized a pool
             # yet has nothing to release.
             return
         if manager.pool_is_mapped:
             raise RuntimeError(
-                f"Rank {ctx.rank}: {context} switch left the GPU KV pool "
+                f"Rank {rank}: {context} switch left the GPU KV pool "
                 "mapped; prefill needs its physical pages back, and the "
                 "reserved addresses are what make the remap free"
             )
@@ -1418,7 +1194,14 @@ class KVCapacityEngine:
     # ---- Node memfd identity -----------------------------------------------
 
     def _exchange_node_memfd_identity(
-        self, ctx: NodeMemfdIdentityContext, pid: int, fd: int
+        self,
+        pid: int,
+        fd: int,
+        *,
+        rank: int,
+        world_size: int,
+        local_world_size: int,
+        torch_device: Any,
     ) -> Tuple[int, int]:
         """Publish this rank's ``input_ids`` memfd identity, take its node's.
 
@@ -1431,20 +1214,19 @@ class KVCapacityEngine:
 
         The all_gather did not move: it is the same single collective, in the
         same statement position, inside the same ``inference_mode(False)``
-        block. Its four inputs arrive as a frozen value context because this
-        runs before the decode phase context's state exists at all.
+        block.
         """
         # Pool allocation can run inside InferenceMode (see the buffer creation
         # in allocate_node_shared_int64); the collective writes into `gathered`.
         with torch.inference_mode(False):
             identity = torch.tensor(
-                [pid, fd], dtype=torch.int64, device=ctx.torch_device
+                [pid, fd], dtype=torch.int64, device=torch_device
             )
-            gathered = [torch.zeros_like(identity) for _ in range(ctx.world_size)]
+            gathered = [torch.zeros_like(identity) for _ in range(world_size)]
             dist.all_gather(gathered, identity)
             # Pre-`rank_ctx`: this collective runs inside core initialization.
             creator_rank = (
-                node_of_rank(ctx.rank, ctx.local_world_size) * ctx.local_world_size
+                node_of_rank(rank, local_world_size) * local_world_size
             )
             creator = gathered[creator_rank]
             return int(creator[0].item()), int(creator[1].item())
@@ -1501,8 +1283,6 @@ class KVCapacityEngine:
         preflight. Zero when the prefix cache is off.
         """
         from batchgen.worker.bounded_collective import (
-            BoundedCollectiveShutdown,
-            bounded_all_reduce,
             drain_cuda_stream_bounded,
             make_wait_probe,
         )
@@ -1578,11 +1358,12 @@ class KVCapacityEngine:
 
         return per_node_stats
 
-    def _get_host_kv_total_pages(self, ctx: HostKVStatsContext) -> int:
+    def _get_host_kv_total_pages(self) -> int:
         """This node's shared Host-KV pool size in pages."""
-        return int(ctx.host_view.get_stats().num_total_pages)
+        state = self._require_kv_state()
+        return int(state.host_paged_kv_worker_view.get_stats().num_total_pages)
 
-    def _log_host_kv_health(self, ctx: HostKVHealthContext) -> None:
+    def _log_host_kv_health(self, *, node_id: Any) -> None:
         """Log the audited health of this node's host-KV region(s).
 
         One line per region: the used-page identity, the sequence-table
@@ -1591,9 +1372,13 @@ class KVCapacityEngine:
         O(table + pages) under both region locks; call this only from the
         periodic heartbeat.
         """
-        view = ctx.host_view
+        state = self._require_kv_state()
+        view = state.host_paged_kv_worker_view
         if view is None:
             return
+
+        from batchgen.kv_cache.dual_host_kv_coordinator import DualHostKVCoordinator
+
         if isinstance(view, DualHostKVCoordinator):
             regions = (
                 ("primary", view.primary),
@@ -1601,7 +1386,6 @@ class KVCapacityEngine:
             )
         else:
             regions = (("host", view),)
-        node_id = ctx.node_id
         for name, region_view in regions:
             logging.info(
                 f"[HOST_KV] node={node_id} "
@@ -1610,16 +1394,20 @@ class KVCapacityEngine:
 
     # ---- Decode cap and host views -----------------------------------------
 
-    def _max_decode_rank_bsz(self, ctx: DecodeRankBszContext, *,
+    def _max_decode_rank_bsz(
+        self,
+        *,
+        engine_config: Any,
+        args: Any,
         _decode_attn_tp_size: Callable[[], int],
         _whole_model_decode_graphs_requested: Callable[[], bool],
     ) -> int:
         """Per-rank in-decode cap: the generic guard, lifted to the planner's
         per-node cap when a TP-group model (every rank holds the same rows)
-        plans more slots than the guard — e.g. K3 H200 with sharded latent
-        projections plans 160 rows per node.
+        plans more slots than the guard — e.g. sharded latent projections
+        planning 160 rows per node.
 
-        The legacy BATCHGEN_MAX_RANK_BSZ env name sizes the deepseek PSM
+        The legacy BATCHGEN_MAX_RANK_BSZ env name sizes legacy paged-state
         padding separately; silently diverging values corrupt the padded
         buffer contract, so both names must agree when both are set."""
         explicit = os.environ.get("BATCHGEN_MAX_DECODE_RANK_BSZ")
@@ -1630,7 +1418,7 @@ class KVCapacityEngine:
                 "must match when both are set"
             )
         planned = int(getattr(
-            ctx.engine_config.Module_Batching_Config, "MoE_decoding_micro_batch_size", 0,
+            engine_config.Module_Batching_Config, "MoE_decoding_micro_batch_size", 0,
         ) or 0)
         if _decode_attn_tp_size() > 1 and planned > _MAX_DECODE_RANK_BSZ:
             return planned
@@ -1641,7 +1429,7 @@ class KVCapacityEngine:
             # set and this width share one source). An explicit env cap or a
             # TP-planner value still wins above.
             flag_bucket = int(getattr(
-                ctx.args, "cuda_graph_max_bucket_size", 0,
+                args, "cuda_graph_max_bucket_size", 0,
             ) or 0)
             if (
                 flag_bucket > _MAX_DECODE_RANK_BSZ
@@ -1663,7 +1451,6 @@ class KVCapacityEngine:
         growth decision is identical on all ranks while ``uuids`` is not.
         """
         from batchgen.worker.bounded_collective import (
-            BoundedCollectiveShutdown,
             bounded_all_gather_object,
             make_wait_probe,
         )
@@ -1728,7 +1515,9 @@ class KVCapacityEngine:
         """
         if not uuids:
             return
-        
+
+        from batchgen.kv_cache.dual_host_kv_coordinator import DualHostKVCoordinator
+
         # Keep lifecycle mutations on the worker-owned view.  For DSA this is the
         # DualHostKVCoordinator; the engine keeps only its primary view for the
         # attention wrapper and must not be used to release a sequence by itself.
@@ -1767,9 +1556,9 @@ class KVCapacityEngine:
             # Release host KV pages through the mirrored coordinator when DSA is
             # active.  It owns both primary and auxiliary page tables.
             worker_view.release_sequence_pages(global_sequence_ids)
-            # A model with an aux region OUTSIDE the coordinator (K3 keeps its
-            # indexer keys there) releases it explicitly; the dual coordinator
-            # already mirrored its own aux above.
+            # A model with an aux region OUTSIDE the coordinator (e.g.
+            # separate indexer keys) releases it explicitly; the dual
+            # coordinator already mirrored its own aux above.
             aux_view = ctx.host_view_aux
             if aux_view is not None and not isinstance(
                 worker_view, DualHostKVCoordinator
@@ -1808,9 +1597,10 @@ class KVCapacityEngine:
             ]
             for view in self._host_views_by_group(ctx).values():
                 view.unregister_sequences(mirror_global_ids)
-            # An aux region OUTSIDE the prefix groups (K3 indexer keys) holds
-            # follower rows too; dropping only the group views would leave
-            # stale aux rows behind for the next use of the same global id.
+            # An aux region OUTSIDE the prefix groups (e.g. separate indexer
+            # keys) holds follower rows too; dropping only the group views
+            # would leave stale aux rows behind for the next use of the same
+            # global id.
             aux_view = ctx.host_view_aux
             if aux_view is not None and not isinstance(
                 ctx.host_view,
@@ -1885,6 +1675,8 @@ class KVCapacityEngine:
         (indexer keys) in the auxiliary one, so every prefix-cache Host page
         operation has to run on both. Every other model has one region.
         """
+        from batchgen.kv_cache.dual_host_kv_coordinator import DualHostKVCoordinator
+
         if isinstance(ctx.host_view, DualHostKVCoordinator):
             views = ctx.host_view.views_by_group()
         else:
@@ -1903,16 +1695,21 @@ class KVCapacityEngine:
     # ---- Host-KV watermark -------------------------------------------------
 
     def _make_watermark_trigger_request(
-        self, ctx: HostKVWatermarkContext, node_stats: List[dict]
+        self,
+        node_stats: List[dict],
+        *,
+        host_kv_watermark: int,
+        enable_host_kv_eviction: bool,
+        pool: Any,
     ) -> WatermarkTriggerRequest:
         """Snapshot the declared state `plan_watermark_trigger` consumes."""
         return WatermarkTriggerRequest(
             node_stats=tuple(node_stats),
-            host_kv_watermark=ctx.host_kv_watermark,
-            has_queued=ctx.pool.has_queueing(),
+            host_kv_watermark=host_kv_watermark,
+            has_queued=pool.has_queueing(),
             # The eviction flag stays the left operand: a deployment without
             # eviction never asks the pool whether anything was evicted.
-            has_evicted=ctx.enable_host_kv_eviction and ctx.pool.has_evicted(),
+            has_evicted=enable_host_kv_eviction and pool.has_evicted(),
         )
 
     def _credit_reclaimable_prefix_pages(
@@ -1994,8 +1791,6 @@ class KVCapacityEngine:
         if ctx.facts.world_size <= 1:
             return local_due
         from batchgen.worker.bounded_collective import (
-            BoundedCollectiveShutdown,
-            bounded_all_reduce,
             drain_cuda_stream_bounded,
             make_wait_probe,
         )
@@ -2151,15 +1946,14 @@ class KVCapacityEngine:
         the largest page count any leader reclaimed.
         """
         from batchgen.worker.bounded_collective import (
-            BoundedCollectiveShutdown,
             bounded_all_gather_object,
-            bounded_all_reduce,
             drain_cuda_stream_bounded,
             make_wait_probe,
         )
         probe = make_wait_probe(
             "boundary KV reclaim_host_prefix_pages_collective", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
         )
+        from batchgen.native_loader import core_engine
         from batchgen.prefix_reuse.eviction import (
             EvictedPageRecorder,
             reclaim_prefix_pages_for_host_admission,
@@ -2395,8 +2189,6 @@ class KVCapacityEngine:
         continuing would make scalar metadata and shared page tables disagree.
         """
         from batchgen.worker.bounded_collective import (
-            BoundedCollectiveShutdown,
-            bounded_all_reduce,
             drain_cuda_stream_bounded,
             make_wait_probe,
         )
@@ -2488,8 +2280,6 @@ class KVCapacityEngine:
     ) -> bool:
         """Require every rank to approve a GPU-KV allocation before mutation."""
         from batchgen.worker.bounded_collective import (
-            BoundedCollectiveShutdown,
-            bounded_all_reduce,
             drain_cuda_stream_bounded,
             make_wait_probe,
         )
@@ -2746,7 +2536,7 @@ class KVCapacityEngine:
         physical copy, so a credit there would charge for a copy that was
         really made.
 
-        A DSA model (GLM-5.x, DeepSeek-V3.2) runs TWO pools -- primary MLA
+        A dual-pool sparse attention model runs TWO pools -- primary MLA
         latent KV and auxiliary indexer KV -- backed by two separate Host KV
         regions. Each pool therefore gets its own Host worker view, which is
         its own key space; group 0 is the MLA region and group 1 the indexer
@@ -2755,6 +2545,10 @@ class KVCapacityEngine:
         """
         if manager is None or not ctx.facts.enable_prefix_cache:
             return None
+
+        from batchgen.kv_cache.dual_host_kv_coordinator import DualHostKVCoordinator
+        from batchgen.kv_cache.dual_kv_cache_coordinator import DualKVCacheCoordinator
+
         if isinstance(manager, DualKVCacheCoordinator):
             host_view = ctx.host_view
             if not isinstance(host_view, DualHostKVCoordinator):
@@ -2799,6 +2593,9 @@ class KVCapacityEngine:
         sources = self._shared_page_identity_sources(ctx, manager)
         if sources is None:
             return None
+
+        from batchgen.kv_cache.dual_kv_cache_coordinator import DualKVCacheCoordinator, DualPoolPageKeys
+
         rows_by_pool: Dict[str, List[List[int]]] = {}
         for pool_name, pool_manager, worker_view in sources:
             rows_by_pool[pool_name] = self._pool_host_identity_page_keys(
@@ -2918,6 +2715,8 @@ class KVCapacityEngine:
             page_keys,
         )
         if ctx.facts.prefix_cache_debug_stats:
+            from batchgen.kv_cache.dual_kv_cache_coordinator import DualPoolPageKeys
+
             sharing = manager.get_prefix_gpu_share_stats()
             new_physical_pages = {
                 int(page)
@@ -2986,7 +2785,7 @@ class KVCapacityEngine:
                     seq.release_gpu_pages()
 
     def _release_kda_state_slots(self, ctx, global_sequence_ids: List[int]) -> None:
-        """Release Kimi-Linear KDA state independently of paged GPU KV."""
+        """Release linear-attention KDA state independently of paged GPU KV."""
         ctx.sched.trajectories.free_kda_sequences(global_sequence_ids)
 
     def _release_completed_trajectory_slot(self, ctx, trajectory_slot) -> None:
@@ -3017,12 +2816,320 @@ class KVCapacityEngine:
 
     # ---- Decode KV append to host ------------------------------------------
 
+    def config_decoding_for_batch(
+        self,
+        decode_uuids: List[str],
+        local_decode_indices: List[int],
+        *,
+        live_phase_key: Any,
+        parallel_manager: Any,
+        global_batch: Any,
+        rank: int,
+        world_size: int,
+        torch_device: Any,
+        model: Any,
+        gpu_paged_kv_cache_manager: Any,
+        local_to_uuid_map: Dict[int, str],
+        sequences_with_gpu_kv: Any,
+        cb_debug: bool,
+        allocate_gpu_kv_for_decode: Callable[..., bool],
+        max_step_tokens: int = 1, crossing_reserve_pages: int = 0, lifecycle_observer=None,
+    ) -> None:
+        """Configure decoding for a batch: repair context lengths, validate, allocate GPU KV."""
+        from batchgen.phase_lifecycle import AdmitContext
+
+        start_time = time.perf_counter()
+        if live_phase_key is None or live_phase_key.phase != "decode":
+            raise RuntimeError("decode admission requires a live decode phase")
+        parallel_manager.admit(
+            live_phase_key,
+            AdmitContext(
+                uuids=list(decode_uuids),
+                local_indices=list(local_decode_indices),
+            ),
+        )
+
+        # Repair current_context_length for ALL sequences BEFORE any validation or
+        # diagnostics that read current_context_length (prevents stale ctx_len=0
+        # across decode->prefill->decode transitions and migrations).
+        ctx_len_repaired_count = 0
+        for uuid in decode_uuids:
+            seq = global_batch.get_sequence(uuid)
+            if seq is None:
+                continue
+            expected_ctx = seq.original_prompt_length + seq.decoded_length
+            if seq.current_context_length != expected_ctx:
+                old_ctx = seq.current_context_length
+                seq.log_event(
+                    SeqEvent.CTX_REPAIR,
+                    rank,
+                    f"config_decode old={old_ctx}, new={expected_ctx}",
+                )
+                seq.repair_context_identity()
+                ctx_len_repaired_count += 1
+                if old_ctx == 0 or abs(old_ctx - expected_ctx) > 100:
+                    logging.warning(
+                        f"Rank {rank}: Repaired {uuid[:8]} gid={seq.global_idx}: "
+                        f"ctx_len {old_ctx} → {expected_ctx} "
+                        f"(prompt={seq.prompt_length}, decoded={seq.decoded_length})"
+                    )
+
+        if ctx_len_repaired_count > 0:
+            logging.info(
+                f"Rank {rank}: Repaired current_context_length for "
+                f"{ctx_len_repaired_count}/{len(decode_uuids)} sequences"
+            )
+
+        for uuid in decode_uuids:
+            seq = global_batch.get_sequence(uuid)
+            if seq is None:
+                raise RuntimeError(
+                    f"Rank {rank}: decode uuid {uuid[:8]} missing at _config_decoding_for_batch entry"
+                )
+            seq.validate_metadata(f"rank {rank} _config_decoding_for_batch/entry")
+
+        # Verify decode_uuids consistency across all ranks
+        local_uuid_count = torch.tensor([len(decode_uuids)], dtype=torch.int64, device=torch_device)
+        all_uuid_counts = [torch.zeros_like(local_uuid_count) for _ in range(world_size)]
+        dist.all_gather(all_uuid_counts, local_uuid_count)
+        uuid_counts = [int(t.item()) for t in all_uuid_counts]
+
+        if len(set(uuid_counts)) > 1:
+            logging.error(
+                f"Rank {rank}: CRITICAL - decode_uuids count mismatch at "
+                f"_config_decoding_for_batch entry! Counts: {uuid_counts}."
+            )
+
+        resuming_seqs = []
+        fresh_seqs = []
+        for uuid in decode_uuids:
+            seq = global_batch.get_sequence(uuid)
+            seq_info = {
+                "uuid": seq.uuid[:8],
+                "global_idx": seq.global_idx,
+                "status": seq.status.name,
+                "decoded_length": seq.decoded_length,
+                "current_context_length": seq.current_context_length,
+                "gpu_pages_allocated": seq.gpu_pages_allocated,
+                "had_initial_gpu_reservation": seq.had_initial_gpu_reservation,
+            }
+            if seq.decoded_length > 0:
+                resuming_seqs.append(seq_info)
+            else:
+                fresh_seqs.append(seq_info)
+
+        if resuming_seqs and cb_debug:
+            logging.debug(
+                f"Rank {rank}: _config_decoding_for_batch: "
+                f"{len(resuming_seqs)} RESUMING sequences (decoded_length > 0). "
+                f"First 5: {resuming_seqs[:5]}"
+            )
+            problematic = [
+                s for s in resuming_seqs
+                if s["gpu_pages_allocated"] == 0 and s["had_initial_gpu_reservation"]
+            ]
+            if problematic:
+                logging.error(
+                    f"Rank {rank}: POTENTIAL BUG: {len(problematic)} sequences have "
+                    "decoded_length>0, gpu_pages_allocated=0, but had_initial_gpu_reservation=True! "
+                    f"First 5: {problematic[:5]}"
+                )
+
+        if fresh_seqs and rank == 0 and cb_debug:
+            logging.debug(
+                f"_config_decoding_for_batch: {len(fresh_seqs)} FRESH sequences (decoded_length=0)"
+            )
+
+        assert model is not None, (
+            "Model must be loaded before _config_decoding_for_batch(). "
+            "Ensure _load_decode_model() was called first."
+        )
+        assert gpu_paged_kv_cache_manager is not None and gpu_paged_kv_cache_manager.is_initialized, (
+            "GPU KV manager must be initialized before _config_decoding_for_batch(). "
+            "Ensure _init_gpu_kv_with_actual_size() was called first."
+        )
+
+        alloc_ok = allocate_gpu_kv_for_decode(
+            local_decode_indices,
+            load_from_host=True,
+            collective_preflight=True,
+        )
+        if alloc_ok:
+            for local_idx in local_decode_indices:
+                uuid = local_to_uuid_map[local_idx]
+                seq = global_batch.get_sequence(uuid)
+                seq.grant_gpu_pages(seq.get_gpu_pages_for_initial_load(
+                    max_step_tokens=max_step_tokens, crossing_reserve_pages=crossing_reserve_pages,
+                ), initial=True)
+                sequences_with_gpu_kv.mark_resident(uuid)
+        else:
+            raise RuntimeError(
+                f"Rank {rank}: collective GPU KV allocation preflight failed for "
+                f"{len(local_decode_indices)} locally owned sequences; "
+                "decode admission exceeded the available replica capacity"
+            )
+
+        if lifecycle_observer is not None and local_decode_indices:
+            lifecycle_observer.on_sequences_resumed(
+                [global_batch.get_sequence(local_to_uuid_map[i]).global_idx for i in local_decode_indices]
+            )
+        if rank == 0:
+            logging.info(
+                f"[DECODE] Config completed: {(time.perf_counter() - start_time) * 1000:.1f}ms, "
+                f"{len(decode_uuids)} sequences"
+            )
+
+    def install_decode_kv_append_callbacks(
+        self,
+        batch,
+        batch_sequences,
+        *,
+        kv_worker_view,
+        aux_view,
+        torch_device,
+        sync_kv: bool,
+        phase_state,
+        attn_wrapper,
+        attn_wrapper_base,
+        aux_layers_with_slots: Callable[[], Any],
+        decode_phase_context_fn: Callable[[], DecodePhaseContext],
+        ensure_async_dma: Callable[[], DecodeRoundAsyncChannel],
+    ) -> None:
+        """Install per-step primary and auxiliary decode host-KV append callbacks.
+
+        Binds the five-field deferred-KV channel directly on ``self._kv_state``.
+        """
+        state = self._require_kv_state()
+        current_batch = list(batch)
+
+        if kv_worker_view is not None:
+            # ``batch_sequences`` was resolved from this same ``batch``
+            # above and neither the batch nor the local->uuid map moves
+            # inside a step, so re-resolving every row through
+            # _local_to_uuid_map + get_sequence here was pure
+            # duplication.
+            _kv_seq_ids = []
+            _kv_seq_lengths = []
+            for seq in batch_sequences:
+                _kv_seq_ids.append(seq.global_idx)
+                _kv_seq_lengths.append(seq.current_context_length - 1)
+            deferred_entries: List[Any] = []
+            deferred_entries_aux: List[Any] = []
+            state.update_deferred_kv_channel(
+                batch=(_kv_seq_ids, _kv_seq_lengths),
+                entries=deferred_entries,
+                entries_aux=deferred_entries_aux,
+                worker_view=kv_worker_view,
+                worker_view_aux=aux_view,
+            )
+        else:
+            deferred_entries = state.deferred_kv_entries
+            deferred_entries_aux = state.deferred_kv_entries_aux
+
+        if sync_kv and kv_worker_view is not None:
+            # SYNC MODE: Immediately write each layer's KV to host (no deferral)
+            _sync_kv_seq_ids = _kv_seq_ids
+            _sync_kv_seq_lengths = _kv_seq_lengths
+            _sync_kv_worker_view = kv_worker_view
+
+            def kv_append_callback(
+                layer_idx: int,
+                k_tensor: torch.Tensor,
+                v_tensor: torch.Tensor = None,
+            ):
+                if k_tensor.dim() == 3:
+                    k_tensor = k_tensor.unsqueeze(2)
+                if v_tensor is not None and v_tensor.dim() == 3:
+                    v_tensor = v_tensor.unsqueeze(2)
+                torch.cuda.synchronize(torch_device)
+                task = _sync_kv_worker_view.async_append_decode_kv_to_host(
+                    layer_idx=layer_idx,
+                    sequence_ids=_sync_kv_seq_ids,
+                    k_tensor=k_tensor,
+                    v_tensor=v_tensor,
+                    sequence_lengths=_sync_kv_seq_lengths,
+                )
+                if task is not None:
+                    task.wait()
+        else:
+            def kv_append_callback(
+                layer_idx: int,
+                k_tensor: torch.Tensor,
+                v_tensor: torch.Tensor = None,
+            ):
+                deferred_entries.append((layer_idx, k_tensor, v_tensor))
+
+        phase_state.bind_kv_append(
+            attn_wrapper, kv_append_callback=kv_append_callback
+        )
+        # Also bind to AttnWrapperBase for models using the unified wrapper system
+        phase_state.bind_kv_append(
+            attn_wrapper_base, kv_append_callback=kv_append_callback
+        )
+
+        # DSA: auxiliary KV append callback for indexer host cache.
+        # In deferred mode (BATCHGEN_SYNC_KV=0, the default) layers push
+        # to deferred_kv_entries_aux; _flush_deferred_kv_to_host launches
+        # primary and aux appends together and the per-step
+        # [KV_APPEND_DRAIN] after the token readback completes both.
+        if aux_view is not None:
+            valid_layers = aux_layers_with_slots()
+            if sync_kv:
+                decode_ctx = decode_phase_context_fn()
+                async_dma = ensure_async_dma()
+
+                def _aux_layers_value():
+                    return valid_layers
+
+                def _wait_aux_pending() -> int:
+                    return self._wait_pending_kv_append_tasks(
+                        decode_ctx,
+                        async_dma=async_dma,
+                    ).num_tasks
+
+                def kv_append_callback_aux(
+                    layer_idx: int,
+                    k_tensor: torch.Tensor,
+                    v_tensor: torch.Tensor = None,
+                    scale_tensor: torch.Tensor = None,
+                ):
+                    self._append_decode_kv_to_host_aux_async(
+                        decode_ctx,
+                        async_dma,
+                        layer_idx,
+                        current_batch,
+                        k_tensor,
+                        v_tensor,
+                        scale_tensor,
+                        _aux_layers_with_slots=_aux_layers_value,
+                        _wait_pending_kv_append_tasks=_wait_aux_pending,
+                    )
+            else:
+                def kv_append_callback_aux(
+                    layer_idx: int,
+                    k_tensor: torch.Tensor,
+                    v_tensor: torch.Tensor = None,
+                    scale_tensor: torch.Tensor = None,
+                ):
+                    if valid_layers is not None and layer_idx not in valid_layers:
+                        return
+                    deferred_entries_aux.append(
+                        (layer_idx, k_tensor, v_tensor, scale_tensor)
+                    )
+            phase_state.bind_kv_append(
+                attn_wrapper_base, kv_append_callback_aux=kv_append_callback_aux
+            )
+        else:
+            phase_state.bind_kv_append(
+                attn_wrapper_base, kv_append_callback_aux=None
+            )
+
     def _flush_deferred_kv_to_host(
-        self, ctx: DeferredKVFlushContext,
-        async_dma: DecodeRoundAsyncChannel,
+        self,
+        async_dma: Optional[DecodeRoundAsyncChannel] = None,
         *,
         _ensure_host_kv_append_capacity: Callable[[List[int], List[int]], None],
-    ) -> DeferredKVFlushOutcome:
+    ) -> None:
         """Flush all deferred KV host offload entries accumulated during forward.
 
         Batch-launch D2H copies for all layers (primary MLA KV + the DSA
@@ -3032,37 +3139,26 @@ class KVCapacityEngine:
 
         The round DMA channel retains sources for the per-step drain.
         """
-        # The channel reset comes back in the outcome; a branch that resets
-        # nothing leaves its field at the sentinel.
-        _deferred_kv_entries = GPU_KV_UNCHANGED
-        _deferred_kv_entries_aux = GPU_KV_UNCHANGED
-        _deferred_kv_batch = GPU_KV_UNCHANGED
-        _deferred_kv_worker_view = GPU_KV_UNCHANGED
-        _deferred_kv_worker_view_aux = GPU_KV_UNCHANGED
-        entries = ctx.deferred_entries
-        entries_aux = ctx.deferred_entries_aux
+        state = self._require_kv_state()
+        dma = async_dma if async_dma is not None else self._async_dma
+        entries = state.deferred_kv_entries
+        entries_aux = state.deferred_kv_entries_aux
         if not entries and not entries_aux:
-            return DeferredKVFlushOutcome(
-                _deferred_kv_entries, _deferred_kv_entries_aux,
-                _deferred_kv_batch, _deferred_kv_worker_view,
-                _deferred_kv_worker_view_aux,
-            )
+            return
 
-        worker_view = ctx.deferred_worker_view
-        batch_info = ctx.deferred_batch
-        aux_view = ctx.deferred_worker_view_aux
+        worker_view = state.deferred_kv_worker_view
+        batch_info = state.deferred_kv_batch
+        aux_view = state.deferred_kv_worker_view_aux
         if entries_aux and aux_view is None:
             raise RuntimeError(
                 "DSA auxiliary host KV worker view is required for deferred aux KV offload"
             )
         if (worker_view is None or batch_info is None) and not aux_view:
-            _deferred_kv_entries = []
-            _deferred_kv_entries_aux = []
-            return DeferredKVFlushOutcome(
-                _deferred_kv_entries, _deferred_kv_entries_aux,
-                _deferred_kv_batch, _deferred_kv_worker_view,
-                _deferred_kv_worker_view_aux,
-            )
+            state.clear_deferred_kv_channel(reset_views=False)
+            return
+
+        if dma is None:
+            raise RuntimeError("DecodeRoundAsyncChannel is required for deferred KV flush")
 
         sequence_ids, sequence_lengths = batch_info if batch_info is not None else (None, None)
         if sequence_ids is not None and sequence_lengths is not None:
@@ -3095,13 +3191,13 @@ class KVCapacityEngine:
                     if v_tensor is not None:
                         _assert_deferred_kv_rows("primary_v", layer_idx, v_tensor)
                     _prepared_entries.append((layer_idx, k_tensor, v_tensor))
-                    async_dma.record_kv_append(None, k_tensor, v_tensor)
+                    dma.record_kv_append(None, k_tensor, v_tensor)
                 task = worker_view.async_append_decode_kv_to_host_batched_kernel(
                     entries=_prepared_entries,
                     sequence_ids=sequence_ids,
                     sequence_lengths=sequence_lengths,
                 )
-                async_dma.record_kv_append(task)
+                dma.record_kv_append(task)
 
             if entries_aux and aux_view is not None and sequence_ids is not None:
                 _prepared_aux = []
@@ -3112,13 +3208,13 @@ class KVCapacityEngine:
                         k_tensor = k_tensor.unsqueeze(2)
                     _assert_deferred_kv_rows("aux", layer_idx, k_tensor)
                     _prepared_aux.append((layer_idx, k_tensor, None, scale_tensor))
-                    async_dma.record_kv_append(None, k_tensor, scale_tensor)
+                    dma.record_kv_append(None, k_tensor, scale_tensor)
                 task = aux_view.async_append_decode_kv_to_host_batched_kernel(
                     entries=_prepared_aux,
                     sequence_ids=sequence_ids,
                     sequence_lengths=sequence_lengths,
                 )
-                async_dma.record_kv_append(task)
+                dma.record_kv_append(task)
         else:
             if entries and worker_view is not None and sequence_ids is not None:
                 for layer_idx, k_tensor, v_tensor in entries:
@@ -3138,7 +3234,7 @@ class KVCapacityEngine:
                         sequence_lengths=sequence_lengths,
                     )
 
-                    async_dma.record_kv_append(task, k_tensor, v_tensor)
+                    dma.record_kv_append(task, k_tensor, v_tensor)
 
             if entries_aux and aux_view is not None and sequence_ids is not None:
                 for layer_idx, k_tensor, v_tensor, scale_tensor in (
@@ -3157,20 +3253,13 @@ class KVCapacityEngine:
                         scale_tensor=scale_tensor,
                     )
 
-                    async_dma.record_kv_append(task, k_tensor, scale_tensor)
+                    dma.record_kv_append(task, k_tensor, scale_tensor)
 
-        # The per-step scheduler transfers these tasks and their tensor
-        # keepalives into the event ring, then polls retirement without waiting.
-        _deferred_kv_entries = []
-        _deferred_kv_entries_aux = []
-        _deferred_kv_batch = None
-        _deferred_kv_worker_view = None
-        _deferred_kv_worker_view_aux = None
-        return DeferredKVFlushOutcome(
-            _deferred_kv_entries, _deferred_kv_entries_aux,
-            _deferred_kv_batch, _deferred_kv_worker_view,
-            _deferred_kv_worker_view_aux,
-        )
+        # This function only LAUNCHES the D2H append tasks. The decode loop
+        # drains them every step right after the sampled-token readback, in
+        # a step-split slot of its own; see [KV_APPEND_DRAIN] in
+        # ``decoding_continuous`` for why that drain must stay per step.
+        state.clear_deferred_kv_channel(reset_views=True)
 
     def _ensure_host_kv_append_capacity(
         self, ctx,
@@ -3232,35 +3321,32 @@ class KVCapacityEngine:
             "planner before issuing the forward"
         )
 
-    def _aux_layers_with_slots(
-        self, ctx: AuxLayerSlotsContext,
-    ) -> Tuple[object, AuxLayerSlotsOutcome]:
+    def _aux_layers_with_slots(self) -> Optional[frozenset]:
         """Logical layer ids that have a slot in the aux (indexer) KV pools.
 
-        None = no layer mapping (every engine layer has an aux slot). GLM-5.2
-        maps only its 21 indexer layers; skip layers' index-K is never read,
-        so decode appends for them are dropped at the queueing choke points —
-        the mapped host view hard-fails on unmapped layers by design.
+        None = no layer mapping (every engine layer has an aux slot). A sparse
+        model with interleaved indexer layers maps only its active indexer
+        layers; skip layers' index-K is never read, so decode appends for them
+        are dropped at the queueing choke points — the mapped host view
+        hard-fails on unmapped layers by design.
         """
-        # Only the tail caches; the outcome field stays at the sentinel on the
-        # two exits that deliberately do not.
-        _aux_layers_with_slots_cache = GPU_KV_UNCHANGED
-        cached = ctx._aux_layers_with_slots_cache
+        state = self._require_kv_state()
+        cached = state.aux_layers_with_slots_cache
         if cached is not False:
-            return cached, AuxLayerSlotsOutcome(_aux_layers_with_slots_cache)
-        coord = ctx.aux_coordinator
+            return cached
+        coord = state.gpu_paged_kv_cache_manager
         aux_mgr = getattr(coord, "auxiliary", None)
         if aux_mgr is None:
             # aux not initialized yet; do not cache
-            return None, AuxLayerSlotsOutcome(_aux_layers_with_slots_cache)
+            return None
         aux_map = getattr(aux_mgr.config, "logical_to_physical_layer", None)
         result = None
         if aux_map is not None:
             result = frozenset(
                 l for l, p in enumerate(aux_map) if p is not None and int(p) >= 0
             )
-        _aux_layers_with_slots_cache = result
-        return result, AuxLayerSlotsOutcome(_aux_layers_with_slots_cache)
+        state.set_aux_layers_with_slots_cache(result)
+        return result
 
     def _append_decode_kv_to_host_aux_async(
         self, ctx,
@@ -3329,6 +3415,7 @@ class KVCapacityEngine:
         device_sync: bool = True,
         async_dma: DecodeRoundAsyncChannel,
         cohort_shutdown_probe: Optional[Callable[[], bool]] = None,
+        deadline_check=None,
     ) -> WaitOutcome:
         """
         Wait for all pending KV append tasks at page boundary.
@@ -3344,6 +3431,10 @@ class KVCapacityEngine:
         and error consensus regardless of whether errors are deferred. Retain
         source keepalives until task and stream completion for bounded quiesce.
         """
+        if deadline_check is not None:
+            cohort_shutdown_probe = make_wait_probe(
+                "KV append drain", deadline_check=deadline_check, shutdown_probe=cohort_shutdown_probe,
+            )
         pending_tasks = async_dma.pending_kv_append_tasks
         num_tasks = len(pending_tasks)
         local_errors = []
@@ -3440,6 +3531,8 @@ class KVCapacityEngine:
         new_global_ids: List[int],
         existing_global_ids: Optional[List[int]] = None,
     ) -> _DualKVLoadPointers:
+        from batchgen.kv_cache.dual_kv_cache_coordinator import DualKVCacheCoordinator
+
         if not isinstance(gpu_manager, DualKVCacheCoordinator):
             raise RuntimeError("DSA dual KV load requires DualKVCacheCoordinator")
         if not new_global_ids:
@@ -3487,6 +3580,8 @@ class KVCapacityEngine:
         *,
         on_primary_launched: Optional[Callable[[object], None]] = None,
     ) -> DualAsyncKVTask:
+        from batchgen.kv_cache.dual_host_kv_coordinator import DualHostKVCoordinator
+
         host_view = ctx.host_view
         if not isinstance(host_view, DualHostKVCoordinator):
             raise RuntimeError("DSA dual KV load requires DualHostKVCoordinator")
@@ -3510,6 +3605,9 @@ class KVCapacityEngine:
         """Copy prefetched host KV pages into the GPU cache."""
         if not global_sequence_ids:
             return
+
+        from batchgen.kv_cache.dual_kv_cache_coordinator import DualKVCacheCoordinator
+
         copy_start = time.perf_counter()
         worker_view = getattr(ctx.core_engine, "host_paged_kv_worker_view", None)
         if worker_view is None:
@@ -3697,8 +3795,6 @@ class KVCapacityEngine:
         call would silently drop both.
         """
         from batchgen.worker.bounded_collective import (
-            BoundedCollectiveShutdown,
-            bounded_barrier,
             make_wait_probe,
         )
         probe = make_wait_probe(
@@ -3731,26 +3827,27 @@ class KVCapacityEngine:
     # ---- Repatriated S10a (capacity and layout, layer ruling 2026-11-14) ---
 
     def _destroy_gpu_paged_kv_cache(
-        self, ctx: GPUKVDestroyContext, *,
-        empty_cuda_cache: bool = False, keep_buffers: bool = False,
+        self,
+        *,
+        rank: int,
+        pool: Any,
+        empty_cuda_cache: bool = False,
+        keep_buffers: bool = False,
     ) -> None:
         """Destroy the GPU paged KV cache manager if it is present.
 
         With ``keep_buffers`` the manager only drops every sequence; its KV
         pools and CUDA-graph page-table storage stay at their addresses.
-
-        No worker attribute is written here: the residency set and the
-        sequences are objects the worker owns and this body mutates in place,
-        exactly as before, so there is nothing for an outcome to carry.
         """
-        manager = ctx.gpu_paged_kv_cache_manager
+        state = self._require_kv_state()
+        manager = state.gpu_paged_kv_cache_manager
         if manager is None:
             return
 
         # DIAGNOSTIC: Log state before destruction for KV corruption investigation
-        if ctx.pool is not None:
+        if pool is not None:
             seqs_with_gpu_alloc = []
-            for seq in ctx.pool:
+            for seq in pool:
                 if seq.gpu_pages_allocated > 0 or seq.had_initial_gpu_reservation:
                     seqs_with_gpu_alloc.append({
                         'uuid': seq.uuid[:8],
@@ -3763,7 +3860,7 @@ class KVCapacityEngine:
                     })
             if seqs_with_gpu_alloc and BATCHGEN_CB_DEBUG:
                 logging.debug(
-                    f"Rank {ctx.rank}: _destroy_gpu_paged_kv_cache called with "
+                    f"Rank {rank}: _destroy_gpu_paged_kv_cache called with "
                     f"{len(seqs_with_gpu_alloc)} sequences having GPU allocation state. "
                     f"First 5: {seqs_with_gpu_alloc[:5]}"
                 )
@@ -3774,19 +3871,19 @@ class KVCapacityEngine:
             manager.destroy(empty_cuda_cache=empty_cuda_cache)
 
         # FIX Bug 2: Clear tracking set when GPU KV is destroyed
-        ctx.gpu_resident.drop_all()
+        state.sequences_with_gpu_kv.drop_all()
 
         # CRITICAL FIX: Reset GPU allocation state for ALL non-completed sequences
         # Without this, sequences retain stale had_initial_gpu_reservation=True,
         # causing them to get insufficient GPU buffer on resume after prefill interruption
-        if ctx.pool is not None:
+        if pool is not None:
             reset_count = 0
-            for seq in ctx.pool:
+            for seq in pool:
                 if seq.status != SequenceStatus.COMPLETED:
                     if seq.gpu_pages_allocated > 0 or seq.had_initial_gpu_reservation:
                         if BATCHGEN_CB_DEBUG:
                             logging.debug(
-                                f"Rank {ctx.rank}: Resetting GPU state for {seq.uuid[:8]} "
+                                f"Rank {rank}: Resetting GPU state for {seq.uuid[:8]} "
                                 f"(status={seq.status.name}, gpu_pages={seq.gpu_pages_allocated}, "
                                 f"had_initial={seq.had_initial_gpu_reservation})"
                             )
@@ -3794,67 +3891,83 @@ class KVCapacityEngine:
                         reset_count += 1
             if reset_count > 0:
                 logging.info(
-                    f"Rank {ctx.rank}: Reset GPU allocation state for {reset_count} sequences"
+                    f"Rank {rank}: Reset GPU allocation state for {reset_count} sequences"
                 )
 
     def _verify_deployment_max_model_len(
-        self, ctx: DeploymentVerifyContext, pool_gb: float, *,
+        self,
+        pool_gb: float,
+        *,
+        rank: int,
+        local_rank: int,
+        world_size: int,
+        local_world_size: int,
+        huggingface_ckpt_name: str,
+        model_context_length: Optional[int],
+        args: Any,
+        traj: Any,
         _decode_attn_tp_size: Callable[[], int],
         _host_views_by_group: Callable[[], dict],
-    ) -> DeploymentVerifyOutcome:
+    ) -> int:
         """Collect every region before allocating GPU pages or publishing L."""
         from batchgen.kv_cache.host_kv_mananger_config import (
             _resolve_profile, _resolve_indexer_profile, is_dsa_model,
         )
 
-        profiles = [_resolve_profile(ctx.huggingface_ckpt_name)]
-        if is_dsa_model(ctx.huggingface_ckpt_name):
-            profiles.append(_resolve_indexer_profile(ctx.huggingface_ckpt_name))
+        state = self._require_kv_state()
+        profiles = [_resolve_profile(huggingface_ckpt_name)]
+        if is_dsa_model(huggingface_ckpt_name):
+            profiles.append(_resolve_indexer_profile(huggingface_ckpt_name))
         page_bytes = [p.bytes_per_page() * p.num_layers for p in profiles]
         # This is the same split used by _initialize_gpu_kv_manager_fixed_size:
         # all regions have equal page counts, each page spans its physical layers.
         gpu_pages = max(0, int(pool_gb * (1024 ** 3))) // sum(page_bytes)
-        node = node_of_rank(ctx.rank, ctx.local_world_size)
+        node = node_of_rank(rank, local_world_size)
         capacities = []
         host_views = _host_views_by_group()
         for region, (profile, size) in enumerate(zip(profiles, page_bytes)):
             capacities.append(SequenceLengthCapacity(
-                "GPU KV", str(region), node, ctx.rank,
+                "GPU KV", str(region), node, rank,
                 profile.page_size, size, gpu_pages,
             ))
-            if ctx.local_rank == 0:
+            if local_rank == 0:
                 capacities.append(SequenceLengthCapacity(
-                    "host KV", str(region), node, ctx.rank,
+                    "host KV", str(region), node, rank,
                     profile.page_size, size,
                     int(host_views[region].get_stats().num_total_pages),
                     copies=_decode_attn_tp_size(),
                 ))
-        if ctx.local_rank == 0:
-            book = ctx.traj.trajectory_book
+        if local_rank == 0:
+            book = traj.trajectory_book
             capacities.append(SequenceLengthCapacity(
-                "input IDs", "trajectory", node, ctx.rank,
+                "input IDs", "trajectory", node, rank,
                 book.page_tokens, book.page_tokens * QueryBook.TOKEN_BYTES, book.page_count,
             ))
-        all_capacities = [None] * ctx.world_size
+        all_capacities = [None] * world_size
         dist.all_gather_object(all_capacities, capacities)
         length = verify_max_model_len(
-            ctx.model_context_length,
+            model_context_length,
             [capacity for rank_capacities in all_capacities for capacity in rank_capacities],
             auto_fit=(
-                getattr(ctx.args, "max_model_len", None) == -1
-                and not ctx._deployment_length_verified
+                getattr(args, "max_model_len", None) == -1
+                and not state.deployment_length_verified
             ),
         )
-        return DeploymentVerifyOutcome(
-            model_context_length=length,
-            engine_config_max_model_len=length,
-            _deployment_length_verified=True,
-        )
+        state.verify_deployment_length(True)
+        return length
 
     # ---- Repatriated S10b (watermark, host capacity and KV migration) ------
 
     def _check_host_kv_watermark_trigger(
-        self, ctx: HostKVWatermarkContext, *,
+        self,
+        *,
+        rank: int,
+        local_rank: int,
+        world_size: int,
+        enable_decode_preemption: bool,
+        enable_host_kv_eviction: bool,
+        host_kv_watermark: int,
+        pool: Any,
         _get_host_kv_utilization: Callable[[], Dict[str, int]],
         _credit_reclaimable_prefix_pages: Callable[
             [Dict[str, int]], Dict[str, int]
@@ -3862,7 +3975,7 @@ class KVCapacityEngine:
         deadline_check: Optional[Callable[[str], None]] = None,
         shutdown_probe: Optional[Callable[[], bool]] = None,
         device: Optional[object] = None,
-    ) -> Tuple[bool, WatermarkTriggerOutcome]:
+    ) -> bool:
         """Check if any node exceeds host KV free page watermark.
 
         Watermark = 70% FREE (underutilized).
@@ -3875,11 +3988,12 @@ class KVCapacityEngine:
         Returns:
             True if should interrupt decode and switch to prefill
         """
-        if not ctx.enable_decode_preemption:
-            return False, WatermarkTriggerOutcome()
+        state = self._require_kv_state()
+        if not enable_decode_preemption:
+            return False
 
         # Only local_rank 0 reports (one per node)
-        if ctx.local_rank == 0:
+        if local_rank == 0:
             local_stats = _credit_reclaimable_prefix_pages(
                 _get_host_kv_utilization()
             )
@@ -3887,9 +4001,8 @@ class KVCapacityEngine:
             local_stats = None
 
         # Gather stats from all local_rank 0 representatives (NCCL side effect)
-        all_stats = [None] * ctx.world_size
+        all_stats = [None] * world_size
         from batchgen.worker.bounded_collective import (
-            BoundedCollectiveShutdown,
             bounded_all_gather_object,
             make_wait_probe,
         )
@@ -3902,7 +4015,7 @@ class KVCapacityEngine:
             if device is None:
                 raise ValueError("bounded watermark gather requires a communication device")
             completed, all_stats = bounded_all_gather_object(
-                local_stats, world_size=ctx.world_size, device=device, probe=probe,
+                local_stats, world_size=world_size, device=device, probe=probe,
             )
             if not completed:
                 raise BoundedCollectiveShutdown("cohort shutdown during boundary watermark gather")
@@ -3911,33 +4024,34 @@ class KVCapacityEngine:
         node_stats = [s for s in all_stats if s is not None]
 
         if not node_stats:
-            return False, WatermarkTriggerOutcome()
+            return False
 
         # Decide: aggregate + threshold. NCCL gather + apply stay here.
-        req = self._make_watermark_trigger_request(ctx, node_stats)
+        req = self._make_watermark_trigger_request(
+            node_stats,
+            host_kv_watermark=host_kv_watermark,
+            enable_host_kv_eviction=enable_host_kv_eviction,
+            pool=pool,
+        )
         plan = KVCacheManager.plan_watermark_trigger(req)
 
         should_trigger = plan.should_trigger
         max_free_percent = plan.max_free_percent
 
-        # The two branches below write one worker attribute each; the branch
-        # that does not run leaves its field at the sentinel.
-        _host_kv_page_stats = GPU_KV_UNCHANGED
-        _watermark_check_counter = GPU_KV_UNCHANGED
         # Apply the plan: store aggregated stats + log (rank 0 only).
-        if ctx.rank == 0:
+        if rank == 0:
             gs = plan.global_stats
-            _host_kv_page_stats = {
+            state.set_host_kv_page_stats({
                 'used': gs.used,
                 'total': gs.total,
                 'free_percent': gs.free_percent,
                 'num_nodes': gs.num_nodes,
-            }
+            })
 
             if should_trigger:
                 logging.info(
-                    f"[Host KV Cache] PREFILL TRIGGER: max_node_free={max_free_percent}% > {ctx.host_kv_watermark}%, "
-                    f"queued_sequences={len(ctx.pool.get_sequences_by_status(SequenceStatus.QUEUEING))}"
+                    f"[Host KV Cache] PREFILL TRIGGER: max_node_free={max_free_percent}% > {host_kv_watermark}%, "
+                    f"queued_sequences={len(pool.get_sequences_by_status(SequenceStatus.QUEUEING))}"
                 )
                 for s in node_stats:
                     logging.info(
@@ -3946,19 +4060,14 @@ class KVCapacityEngine:
                     )
         else:
             # Log summary even when not triggering (every 10th check to avoid spam)
-            _watermark_check_counter = ctx._watermark_check_counter
-            if _watermark_check_counter is None:
-                _watermark_check_counter = 0
-            _watermark_check_counter += 1
-            if _watermark_check_counter % 10 == 0:
+            counter = state.record_watermark_check()
+            if counter % 10 == 0:
                 logging.debug(
-                    f"[Host KV Cache] Check #{_watermark_check_counter}: max_free={max_free_percent}%, "
-                    f"threshold={ctx.host_kv_watermark}%, has_queued={req.has_queued}, trigger={should_trigger}"
+                    f"[Host KV Cache] Check #{counter}: max_free={max_free_percent}%, "
+                    f"threshold={host_kv_watermark}%, has_queued={req.has_queued}, trigger={should_trigger}"
                 )
 
-        return should_trigger, WatermarkTriggerOutcome(
-            _host_kv_page_stats, _watermark_check_counter,
-        )
+        return should_trigger
 
     def _make_migration_plan_request(self, ctx, node_stats: dict) -> MigrationPlanRequest:
         """Enumerate PREFILLED / ON_HOLD candidates the planner consumes.
@@ -4069,10 +4178,12 @@ class KVCapacityEngine:
         return reservations, owner_requests
 
     def _plan_kv_migration(
-        self, ctx, logged_migration_skip_tp: bool, *,
+        self,
+        ctx,
+        *,
         _decode_attn_tp_size: Callable[[], int],
         _get_host_kv_utilization: Callable[[], Dict[str, int]],
-    ) -> Tuple[List[MigrationOp], MigrationPlanOutcome]:
+    ) -> List[MigrationOp]:
         """Plan sequence migrations to rebalance host KV across nodes.
 
         Gathers per-node host-KV stats (NCCL) then delegates the greedy
@@ -4082,6 +4193,7 @@ class KVCapacityEngine:
         Returns:
             List of MigrationOp objects describing planned migrations.
         """
+        state = self._require_kv_state()
         # Unified resident TP (G>1): a sequence is physically owned by ALL G
         # ranks of its decode_dp_group, so the legacy planner/executor -- which
         # keys from_rank/to_rank and the local-map update on the SINGLE
@@ -4092,17 +4204,14 @@ class KVCapacityEngine:
         # already balances host KV across groups, so fail safe: no migrations,
         # BEFORE any Gloo group creation or NCCL execution. G==1 is unchanged.
         G = _decode_attn_tp_size()
-        # The skip log is the only worker write on this path; it stays at the
-        # sentinel on every path that does not log.
-        _logged_migration_skip_tp = GPU_KV_UNCHANGED
         if G > 1:
-            if not logged_migration_skip_tp and ctx.facts.rank == 0:
+            if not state.logged_migration_skip_tp and ctx.facts.rank == 0:
                 logging.info(
                     f"MIGRATION: attn_tp_size={G} (>1): decode-group admission owns "
                     f"host-KV balancing; skipping legacy single-rank migration"
                 )
-                _logged_migration_skip_tp = True
-            return [], MigrationPlanOutcome(_logged_migration_skip_tp)
+                state.set_migration_skip_tp(True)
+            return []
 
         # Gather host KV stats from all local_rank 0 (NCCL side effect)
         if ctx.facts.local_rank == 0:
@@ -4118,7 +4227,7 @@ class KVCapacityEngine:
             # Only one node, no migration needed
             if ctx.facts.rank == 0:
                 logging.info("MIGRATION: Single node detected, skipping rebalancing")
-            return [], MigrationPlanOutcome(_logged_migration_skip_tp)
+            return []
 
         migrations = KVCacheManager.plan_kv_migration(
             self._make_migration_plan_request(ctx, node_stats)
@@ -4135,7 +4244,7 @@ class KVCapacityEngine:
                     logging.info(f"MIGRATION:   ... and {len(migrations)-5} more")
             else:
                 logging.info("MIGRATION: No migrations needed after planning")
-        return migrations, MigrationPlanOutcome(_logged_migration_skip_tp)
+        return migrations
 
     def _execute_kv_migrations_parallel(
         self, ctx, migrations: List[MigrationOp], *,
@@ -4216,7 +4325,7 @@ class KVCapacityEngine:
         _trajectory_tokens: Callable[..., torch.Tensor],
         _trajectory_slot: Callable[[object], int],
         _get_or_create_gloo_group: Callable[[], object],
-    ) -> Optional[KVMigrationReceiveOutcome]:
+    ) -> None:
         """Migrate KV cache for one sequence from source to dest rank.
 
         Migration path: Direct host-to-host copy via network (no GPU staging)
@@ -4227,6 +4336,9 @@ class KVCapacityEngine:
             from_rank: Source rank (current owner)
             to_rank: Destination rank (new owner)
         """
+        from batchgen.kv_cache.dual_host_kv_coordinator import DualHostKVCoordinator
+
+        state = self._require_kv_state()
         seq = ctx.sched.pool.get_sequence(uuid)
         if seq is None:
             logging.error(f"Rank {ctx.facts.rank}: Cannot migrate {uuid[:8]}... - sequence not found")
@@ -4387,29 +4499,27 @@ class KVCapacityEngine:
             )
             seq.assign_buffer_slot(destination_slot)
 
-            _migrated_sequences = uuid
-            _pending_migrated_query_book = {
-                'trajectory': trajectory_recv,
-                'prompt_length': prompt_length,
-                'decoded_length': decoded_length,
-                'turns': turns,
-                'restored': True,
-                'slot': destination_slot,
-                'kv_token_budget': seq.kv_token_budget,
-            }
+            state.record_migration_receive(
+                uuid,
+                {
+                    'trajectory': trajectory_recv,
+                    'prompt_length': prompt_length,
+                    'decoded_length': decoded_length,
+                    'turns': turns,
+                    'restored': True,
+                    'slot': destination_slot,
+                    'kv_token_budget': seq.kv_token_budget,
+                },
+            )
 
             t_total = time.perf_counter()
             logging.debug(
                 f"MIGRATION: Rank {ctx.facts.rank}: Recvd {uuid[:8]}... "
                 f"in {(t_total-t0)*1000:.1f}ms"
             )
-            return KVMigrationReceiveOutcome(
-                _migrated_sequences, _pending_migrated_query_book,
-            )
 
     def _rebalance_host_kv(
-        self, ctx, enable_decode_preemption: bool, query_book,
-        pending_migrated_query_book, *,
+        self, ctx, enable_decode_preemption: bool, query_book, *,
         _plan_kv_migration: Callable[[], List[MigrationOp]],
         _execute_kv_migrations_parallel: Callable[[List[MigrationOp]], None],
         _sync_sequence_metadata: Callable[..., None],
@@ -4426,6 +4536,7 @@ class KVCapacityEngine:
         4. Update sequence ownership metadata
         5. Barrier to ensure metadata consistency
         """
+        state = self._require_kv_state()
         if not enable_decode_preemption:
             return
 
@@ -4562,8 +4673,8 @@ class KVCapacityEngine:
 
                 # Trajectory bytes go into the reservation admission made for this
                 # UUID; slot numbers are node-local, so look it up by UUID.
-                if pending_migrated_query_book is not None and uuid in pending_migrated_query_book:
-                    pending = pending_migrated_query_book.pop(uuid)
+                pending = state.pop_pending_migration(uuid)
+                if pending is not None:
                     seq = ctx.sched.pool.get_sequence(uuid)
                     if ctx.sched.trajectories.trajectory_book is None:
                         raise QueryBookPoolCapacityError(
@@ -4653,8 +4764,6 @@ class KVCapacityEngine:
         # This ensures all ranks have consistent current_context_length values
         # which is essential for correct KV migration validation later
         from batchgen.worker.bounded_collective import (
-            BoundedCollectiveShutdown,
-            bounded_barrier,
             make_wait_probe,
         )
         probe = make_wait_probe(
@@ -4714,6 +4823,104 @@ class KVCapacityEngine:
             raise BoundedCollectiveShutdown("cohort shutdown during boundary on-hold barrier")
 
 
+    def _try_load_new_sequences(
+        self, ctx,
+        current_decode_uuids: List[str],
+        current_local_indices: List[int],
+        *,
+        _assign_decode_dp_groups: Callable[[List[object]], None],
+        _prepare_decode_batch: Callable[[], List[str]],
+        _update_batch_status: Callable[..., object],
+    ) -> Tuple[List[str], List[int]]:
+        """
+        Load PREFILLED sequences from Host KV to GPU KV if space available.
+        Maintains deterministic ordering across all ranks.
+
+        The collective allocation preflight did not move: it is the same
+        single call in the same statement position, still ahead of the status
+        transition, so every rank votes before any allocator mutation. The
+        three worker operations this body drives (the decode DP-group stamp,
+        the decode-entry selection and the status transition) arrive as
+        injected collaborators; the two index lookups resolve through
+        ``IndexManager`` from the context, as the sibling allocation does.
+        """
+        # Legacy attention modes still run on a live worker, so route their
+        # boundary admission through the same collective-capacity contract as
+        # mode 3.  The old local-free/pages-required loop could desynchronize
+        # ranks and bypass TP replication or the decode row cap.
+        # DecodeScheduler needs a TP group on every candidate, so stamp all
+        # PREFILLED/ON_HOLD candidates before taking its live capacity snapshot.
+        admission_candidates = (
+            ctx.sched.pool.get_sequences_by_status(SequenceStatus.PREFILLED)
+            + ctx.sched.pool.get_sequences_by_status(SequenceStatus.ON_HOLD)
+        )
+        _assign_decode_dp_groups(admission_candidates)
+        new_uuids = [
+            uuid for uuid in _prepare_decode_batch()
+            if uuid not in set(current_decode_uuids)
+        ]
+
+        if not new_uuids:
+            return current_decode_uuids, current_local_indices
+
+        # Get local indices for sequences belonging to THIS rank
+        new_local_indices = IndexManager.get_local_indices_for_uuids(
+            IndexLookupRequest(
+                rank=ctx.facts.rank,
+                local_to_uuid=ctx.sched.seq_table.local_to_uuid,
+                uuid_to_local=ctx.sched.seq_table.uuid_to_local,
+                global_batch=ctx.sched.pool,
+            ),
+            new_uuids,
+        )
+
+        # M2b: assign the decode DP-group before the transition (no-op for G==1).
+        _assign_decode_dp_groups(new_uuids)
+
+        # Every rank participates, including ranks with no local rows, before any
+        # allocator mutation.  A failed preflight is global and leaves statuses
+        # untouched, so the next caller can retry safely.
+        alloc_ok = self._allocate_gpu_kv_for_decode(
+            ctx,
+            new_local_indices,
+            load_from_host=True,
+            collective_preflight=True,
+        )
+        if not alloc_ok:
+            raise RuntimeError(
+                f"Rank {ctx.facts.rank}: collective GPU KV load preflight failed for "
+                f"{len(new_uuids)} legacy-mode sequences"
+            )
+
+        # Update status AFTER load completes
+        _update_batch_status(
+            new_uuids, SequenceStatus.IN_DECODE, StatusEdge.DECODE_ENTRY
+        )
+
+        # Build updated lists
+        updated_uuids = current_decode_uuids + new_uuids
+        updated_batch = current_local_indices + new_local_indices
+
+        # Final page table rebuild with ALL active sequences
+        if ctx.gpu_kv is not None and updated_batch:
+            all_global_ids = IndexManager.local_indices_to_global_seq_ids(
+                IndexLookupRequest(
+                    rank=ctx.facts.rank,
+                    local_to_uuid=ctx.sched.seq_table.local_to_uuid,
+                    uuid_to_local=ctx.sched.seq_table.uuid_to_local,
+                    global_batch=ctx.sched.pool,
+                ),
+                updated_batch,
+            )
+            ctx.gpu_kv.rebuild_page_table(all_global_ids)
+
+        logging.info(
+            f"Rank {ctx.facts.rank}: Loaded {len(new_uuids)} new sequences, "
+            f"total decode batch now {len(updated_uuids)}"
+        )
+
+        return updated_uuids, updated_batch
+
     def _finalize_async_load_minimal(
         self, ctx,
         async_task: object,
@@ -4727,6 +4934,9 @@ class KVCapacityEngine:
         on_async_load_complete: Callable[[], None],
     ) -> Tuple[List[str], List[int]]:
         """Minimal finalize without extra rebuilds - rebuild done once at end."""
+
+        from batchgen.kv_cache.dual_host_kv_coordinator import DualAsyncKVTask
+        from batchgen.kv_cache.dual_kv_cache_coordinator import DualKVCacheCoordinator
 
         if pending_local_indices and isinstance(gpu_manager, DualKVCacheCoordinator):
             if not isinstance(async_task, DualAsyncKVTask):
@@ -4833,3 +5043,60 @@ class KVCapacityEngine:
                  for i in pending_local_indices]
             )
         return updated_uuids, updated_batch
+
+    def rebuild_page_table_for_batch(
+        self,
+        batch: List[int],
+        gpu_manager: Optional[GPUPagedKVCacheManager],
+        *,
+        rank: int,
+        global_batch: Any,
+        phase_state: Any,
+        attn_wrapper: Any,
+        seq_table: Optional[Any] = None,
+    ) -> None:
+        """Consolidated page table rebuild - single place to rebuild."""
+        if gpu_manager is None or not gpu_manager.is_initialized:
+            phase_state.bind_step(attn_wrapper, cur_batch=[])
+            return
+
+        if not batch:
+            # Clear the page table to empty state when batch is empty
+            phase_state.bind_step(attn_wrapper, cur_batch=[])
+            gpu_manager.clear_page_table()
+            return
+
+        table = seq_table if seq_table is not None else self._seq_table
+        if table is None:
+            raise RuntimeError("SequenceTable is required for rebuild_page_table_for_batch")
+        global_ids = IndexManager.local_indices_to_global_seq_ids(
+            IndexLookupRequest(
+                rank=rank,
+                local_to_uuid=table.local_to_uuid,
+                uuid_to_local=table.uuid_to_local,
+                global_batch=global_batch,
+            ),
+            batch,
+        )
+        # Filter out sequences not registered in the GPU manager.
+        # During decode->prefill->decode transitions with mid-decode admission,
+        # the batch can contain sequences whose GPU KV allocation failed or was
+        # not yet registered. Passing such IDs to rebuild_page_table crashes
+        # with KeyError. Filter them here and log.
+        manager_sequences = getattr(gpu_manager, "_sequences", None)
+        if manager_sequences is not None:
+            allocated_ids = [gid for gid in global_ids if gid in manager_sequences]
+            if len(allocated_ids) < len(global_ids):
+                missing = [gid for gid in global_ids if gid not in manager_sequences]
+                logging.error(
+                    f"Rank {rank}: rebuild_page_table_for_batch: filtering "
+                    f"{len(missing)} unallocated sequences out of {len(global_ids)}: "
+                    f"first_missing={missing[:10]}"
+                )
+                global_ids = allocated_ids
+        if not global_ids:
+            phase_state.bind_step(attn_wrapper, cur_batch=[])
+            gpu_manager.clear_page_table()
+            return
+        gpu_manager.rebuild_page_table(global_ids)
+        phase_state.bind_step(attn_wrapper, cur_batch=global_ids)

@@ -64,13 +64,13 @@ from batchgen.worker.admission.context import (  # noqa: E402
     SchedulingState,
 )
 from batchgen.worker.admission.decode_entry import DecodeEntry  # noqa: E402
-from batchgen.worker.gpu_residency import GpuResidencySet  # noqa: E402
 from batchgen.worker.admission.plan import (  # noqa: E402
     StatusEdge,
     Transition,
     TransitionPlan,
     apply_or_raise,
 )
+from batchgen.worker.gpu_residency import GpuResidencySet  # noqa: E402
 from batchgen.worker.rank_context import RankContext  # noqa: E402
 from batchgen.worker.sequence_table import SequenceTable  # noqa: E402
 from batchgen.worker.trajectory_store import TrajectoryStore  # noqa: E402
@@ -433,7 +433,7 @@ def test_select_runs_from_the_context_and_the_worker_only_wires_it():
     prepare = _class_method(
         _ROOT / "batchgen" / "batchgen_worker.py",
         "BatchGenWorker",
-        "_prepare_decode_batch",
+        "_select_decode_wave_entry_batch",
     )
     select_calls = [
         node for node in ast.walk(prepare)
@@ -441,8 +441,41 @@ def test_select_runs_from_the_context_and_the_worker_only_wires_it():
         and isinstance(node.func, ast.Attribute)
         and node.func.attr == "select"
         and isinstance(node.func.value, ast.Call)
-        and isinstance(node.func.value.func, ast.Name)
-        and node.func.value.func.id == "DecodeEntry"
+        and ast.unparse(node.func.value.func) == "_decode_entry_mod.DecodeEntry"
     ]
     assert len(select_calls) == 1
     assert ast.unparse(select_calls[0].args[0]) == "self._decode_phase_context()"
+
+
+def test_decode_entry_accepts_direct_kv_engine_and_rank_ctx(monkeypatch):
+    from batchgen.worker.admission.decode_entry import (
+        assign_decode_dp_groups,
+        check_decode_dp_group_plan_identical,
+    )
+    from batchgen.worker.kv_capacity_engine import KVCapacityEngine
+    from batchgen.worker.kv_capacity_state import KVCapacityState
+
+    gpu = FakeGpuManager(num_free_pages=100, num_total_pages=100)
+    h = _context(monkeypatch, gpu)
+    _add_seq(h.pool, h.table, "s1", 10, status=SequenceStatus.PREFILLED, req_pages=2)
+    kv_engine = KVCapacityEngine(KVCapacityState())
+
+    assert DecodeEntry().select(h.ctx, 0, kv_engine=kv_engine) == ["s1"]
+
+    # Direct-owner assign_decode_dp_groups and check_decode_dp_group_plan_identical.
+    pool2 = SequenceBatch()
+    table2 = SequenceTable()
+    seq = _add_seq(pool2, table2, "g-seq", 20, status=SequenceStatus.PREFILLED, req_pages=2)
+    rank_ctx = RankContext(
+        rank=0, world_size=4, local_rank=0, local_world_size=4, decode_group_size=2
+    )
+    assign_decode_dp_groups(
+        ["g-seq"],
+        pool2,
+        rank_ctx=rank_ctx,
+        traj_store=TrajectoryStore(),
+    )
+    assert seq.decode_dp_group in (0, 1)
+    check_decode_dp_group_plan_identical(
+        ["g-seq"], pool2, device="cpu", collective=h.dist, rank_ctx=rank_ctx
+    )

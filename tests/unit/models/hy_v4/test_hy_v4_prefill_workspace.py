@@ -34,7 +34,6 @@ from batchgen.models.hy.hy_v4.model import (
 )
 from batchgen.parallel_declaration import UnsupportedLayoutError
 from batchgen.prefix_reuse.pool import pool_pages_from_budget
-from tests.worker_method_source import load_worker_methods
 
 _WORKER_PATH = Path(__file__).resolve().parents[4] / "batchgen/batchgen_worker.py"
 
@@ -56,6 +55,21 @@ def _load_worker_arg_types():
     }
     exec(compile(ast.Module(body=selected, type_ignores=[]), str(_WORKER_PATH), "exec"), scope)
     return scope["BatchGenWorkerArgs"], scope["InputArguments"]
+
+
+def _load_initialize_core_components(extra_globals):
+    tree = ast.parse(_WORKER_PATH.read_text())
+    cls = next(
+        n for n in tree.body
+        if isinstance(n, ast.ClassDef) and n.name == "BatchGenWorker"
+    )
+    fn = next(
+        n for n in cls.body
+        if isinstance(n, ast.FunctionDef) and n.name == "_initialize_core_components"
+    )
+    scope = {"__name__": __name__, **extra_globals}
+    exec(compile(ast.Module(body=[fn], type_ignores=[]), str(_WORKER_PATH), "exec"), scope)
+    return scope["_initialize_core_components"]
 
 
 @pytest.mark.parametrize("prefill_tp", [2, 8])
@@ -169,7 +183,7 @@ def test_planner_rejects_prefix_cache_without_packed_prefill_via_worker_startup(
             def Init(self, weights):
                 raise RuntimeError("STOP_AFTER_INIT_PLANNER")
 
-        initialize = load_worker_methods(["_initialize_core_components"], {
+        initialize = _load_initialize_core_components({
             "logging": logging, "math": math, "torch": torch,
             "config_torch_module_initializer": Mock(),
             "load_config": lambda name: SimpleNamespace(max_position_embeddings=4096),
@@ -184,7 +198,7 @@ def test_planner_rejects_prefix_cache_without_packed_prefill_via_worker_startup(
             "any_cuda_graph_requested": Mock(return_value=False),
             "get_parallel_strategy_manager": lambda name: Mock(),
             "verify_manager_model_hooks": Mock(),
-        })["_initialize_core_components"]
+        })
         initialize(worker, 1)
         return captured_init[0]
 

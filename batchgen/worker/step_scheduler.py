@@ -3,6 +3,11 @@
 The caller owns forward execution, pinned readback and allocator actions. This
 helper owns step-numbered consensus and the three independent completion points.
 No model implementation or speculative package is imported here.
+
+Responsibility: Drive one decode round through the shared executor interface.
+Owns: Step ordering, boundary fences and completion delivery.
+Depends on: Decode contracts, overlap controller and DMA channel.
+Out of scope: Executor construction and model selection.
 """
 from __future__ import annotations
 

@@ -9,9 +9,11 @@ through the owner's named methods (``mark_resident`` / ``drop`` /
 
 * no raw container mutation of either spelling exists anywhere in the package
   (``KNOWN_OFFENDERS`` is empty and may never grow);
-* the owner is created exactly once, in the worker's ``__init__`` — the only
-  sanctioned attribute store is ``self._sequences_with_gpu_kv =
-  GpuResidencySet()`` in ``batchgen/batchgen_worker.py``;
+* the owner is created exactly once, in the worker's ``__init__`` — since the
+  Wave 2 convergence the one sanctioned worker construction is the
+  ``gpu_residency_set=GpuResidencySet()`` keyword of the ``KVCapacityState``
+  bound to ``self._kv_state`` in ``batchgen/batchgen_worker.py`` (the state
+  owner keeps one standalone default for a worker-less ``KVCapacityState``);
 * no module other than the owner's reaches the private storage
   (``_gpu_resident_uuids``) by attribute or bare name.
 
@@ -162,24 +164,46 @@ def test_the_gpu_residency_set_is_mutated_only_through_the_owner():
 
 
 def test_the_worker_creates_the_owner_exactly_once():
-    """The sanctioned-creation exemption is a single site in the worker."""
-    creations = [
-        (path, node.lineno)
+    """The owner is constructed at a single worker site, and nowhere else.
+
+    Since the Wave 2 convergence the worker's construction is the
+    ``gpu_residency_set=GpuResidencySet()`` keyword of the ``KVCapacityState``
+    it binds to ``self._kv_state``; the only other construction in the package
+    is the state owner's standalone default in ``kv_capacity_state.py`` (taken
+    only when no set is handed in). Any new construction site fails here.
+    """
+    constructions = [
+        path
         for path, tree in _package_trees()
         for node in ast.walk(tree)
-        if isinstance(node, (ast.Assign, ast.AnnAssign))
-        for target in (
-            node.targets if isinstance(node, ast.Assign) else [node.target]
-        )
-        if isinstance(target, ast.Attribute)
-        and target.attr in TARGET_NAMES
-        and _is_owner_construction(
-            node.value if node.value is not None else None
+        if _is_owner_construction(node)
+    ]
+    assert [path.relative_to(ROOT) for path in constructions] == [
+        Path("batchgen/batchgen_worker.py"),
+        Path("batchgen/worker/kv_capacity_state.py"),
+    ]
+
+    worker_tree = next(
+        tree for path, tree in _package_trees()
+        if path.relative_to(ROOT) == Path("batchgen/batchgen_worker.py")
+    )
+    worker_bindings = [
+        node
+        for node in ast.walk(worker_tree)
+        if isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], ast.Attribute)
+        and node.targets[0].attr == "_kv_state"
+        and isinstance(node.value, ast.Call)
+        and isinstance(node.value.func, ast.Name)
+        and node.value.func.id == "KVCapacityState"
+        and any(
+            keyword.arg == "gpu_residency_set"
+            and _is_owner_construction(keyword.value)
+            for keyword in node.value.keywords
         )
     ]
-    assert [path.relative_to(ROOT) for path, _line in creations] == [
-        Path("batchgen/batchgen_worker.py")
-    ]
+    assert len(worker_bindings) == 1
 
 
 def test_no_module_but_the_owner_reaches_the_private_storage():

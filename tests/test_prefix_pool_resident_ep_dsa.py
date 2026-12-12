@@ -34,11 +34,13 @@ from batchgen.prefix_reuse.config import (
     require_prefix_cache_model_support,
 )
 from batchgen.worker.prefill_engine import (
-    MaterializedSegmentStagingContext,
+    PrefillDeploymentConfig,
     PrefillEngine,
-    PrefillPoolWaveRunContext,
-    PrefillPrefixPoolEnabledContext,
 )
+from batchgen.worker.prefill_state import PrefillRuntimeState
+from batchgen.worker.prefix_reuse_state import PrefixReuseState
+from batchgen.worker.rank_context import RankContext
+from batchgen.worker.sequence_table import SequenceTable
 
 
 def _dummy_host_kv_cfg(num_layers: int, k_head_dim: int, elem_bytes: int, page_size: int = 64):
@@ -77,7 +79,6 @@ def test_hy4_prefix_cache_config_dual_region_pool_only():
 
 
 def test_prefill_prefix_pool_enabled_allows_resident_ep_when_group_safe():
-    engine = PrefillEngine()
     engine_config = SimpleNamespace(
         Module_Batching_Config=SimpleNamespace(prefill_prefix_pool_workspace_bytes=1024)
     )
@@ -87,49 +88,51 @@ def test_prefill_prefix_pool_enabled_allows_resident_ep_when_group_safe():
             SimpleNamespace(semantic=PrefixKVGroupSemantic.DSA_INDEXER_KEYS),
         )
     )
-    pm = SimpleNamespace(
+    prefix_reuse = PrefixReuseState()
+    prefix_reuse.update_prefix_cache_state(runtime_config=prefix_runtime)
+    cfg = PrefillDeploymentConfig(enable_prefix_cache=True, prefix_integrity=False)
+
+    pm_ok = SimpleNamespace(
         prefill_uses_resident_ep=lambda: True,
         supports_resident_ep_pool_prefill=lambda: True,
+        supports_group_pool_prefill=lambda: True,
     )
-    ctx = PrefillPrefixPoolEnabledContext(
-        enable_prefix_cache=True,
+    engine = PrefillEngine(
+        config=cfg,
+        prefix_reuse=prefix_reuse,
         engine_config=engine_config,
-        prefix_runtime=prefix_runtime,
-        _prefix_integrity=False,
-        parallel_manager=pm,
+        parallel_manager=pm_ok,
     )
+    assert engine._prefill_prefix_pool_enabled(attn_group_size=8) is True
 
-    assert (
-        engine._prefill_prefix_pool_enabled(
-            ctx, attn_group_size=8, _pool_prefill_group_safe=lambda: True
-        )
-        is True
+    pm_not_group_safe = SimpleNamespace(
+        prefill_uses_resident_ep=lambda: True,
+        supports_resident_ep_pool_prefill=lambda: True,
+        supports_group_pool_prefill=lambda: False,
     )
+    engine.bind_runtime(parallel_manager=pm_not_group_safe)
     with pytest.raises(RuntimeError, match="group-safe pool prefill"):
-        engine._prefill_prefix_pool_enabled(
-            ctx, attn_group_size=8, _pool_prefill_group_safe=lambda: False
-        )
+        engine._prefill_prefix_pool_enabled(attn_group_size=8)
+
     # Without supports_resident_ep_pool_prefill, resident-EP stays refused even if group-safe.
-    pm_no_ep = SimpleNamespace(prefill_uses_resident_ep=lambda: True)
-    ctx_no_ep = PrefillPrefixPoolEnabledContext(
-        enable_prefix_cache=True,
-        engine_config=engine_config,
-        prefix_runtime=prefix_runtime,
-        _prefix_integrity=False,
-        parallel_manager=pm_no_ep,
+    pm_no_ep = SimpleNamespace(
+        prefill_uses_resident_ep=lambda: True,
+        supports_group_pool_prefill=lambda: True,
     )
+    engine.bind_runtime(parallel_manager=pm_no_ep)
     with pytest.raises(RuntimeError, match="joins cross-rank collectives"):
-        engine._prefill_prefix_pool_enabled(
-            ctx_no_ep, attn_group_size=8, _pool_prefill_group_safe=lambda: True
-        )
+        engine._prefill_prefix_pool_enabled(attn_group_size=8)
 
 
 def test_materialized_segment_loader_accepts_sparse_aux_layer_count():
-    engine = PrefillEngine()
-    ctx = MaterializedSegmentStagingContext(
-        rank=0,
-        huggingface_ckpt_name="hy4-a49b",
-        torch_device=torch.device("cpu"),
+    engine = PrefillEngine(
+        config=PrefillDeploymentConfig(
+            huggingface_ckpt_name="hy4-a49b",
+            torch_device=torch.device("cpu"),
+        ),
+        rank_ctx=RankContext(
+            rank=0, world_size=1, local_rank=0, local_world_size=1, decode_group_size=1
+        ),
     )
     primary_geom = SimpleNamespace(
         num_layers=78,
@@ -173,9 +176,8 @@ def test_materialized_segment_loader_accepts_sparse_aux_layer_count():
         },
     ):
         loaders = engine._materialized_segment_loader(
-            ctx,
             wave,
-            _host_views_by_group=lambda: {0: object(), 1: object()},
+            host_views_by_group=lambda: {0: object(), 1: object()},
         )
         assert sorted(loaders) == [0, 1]
         assert loaders[0].kwargs["num_layers"] == 78
@@ -186,14 +188,12 @@ def test_materialized_segment_loader_accepts_sparse_aux_layer_count():
         kv_cfg_mod.build_gpu_kv_config_aux = lambda *a, **kw: bad_aux
         with pytest.raises(RuntimeError, match="expected 21 pool indexer row"):
             engine._materialized_segment_loader(
-                ctx,
                 wave,
-                _host_views_by_group=lambda: {0: object(), 1: object()},
+                host_views_by_group=lambda: {0: object(), 1: object()},
             )
 
 
 def test_prefill_prepacked_pool_syncs_resident_ep_and_reads_constructed_pool_base():
-    engine = PrefillEngine()
     sync_calls = []
 
     chunk0 = SimpleNamespace(index=0)
@@ -229,6 +229,8 @@ def test_prefill_prepacked_pool_syncs_resident_ep_and_reads_constructed_pool_bas
         pool=None,
         executor=_FakeExecutor(),
         materialized=(),
+        probe_debug=None,
+        probe_debug_read=False,
         plan=SimpleNamespace(
             chunks=(chunk0,),
             prompt_tokens=4,
@@ -242,31 +244,51 @@ def test_prefill_prepacked_pool_syncs_resident_ep_and_reads_constructed_pool_bas
         row_host_targets=lambda r: ([10], [0]),
     )
 
-    def _construct(w):
-        w.pool = _FakePool()
-        # Simulate 80 GiB baseline allocated after constructing pool.
-        return (80 * 1024**3, 80 * 1024**3, 0)
+    prefill_state = PrefillRuntimeState()
+    # Stale pre-construction baseline (0, 0, 0) must be superseded by _construct's return.
+    prefill_state.update_pool_state(pool_wave=wave, pool_base=(0, 0, 0))
 
-    seq = SimpleNamespace(prompt_length=4, global_idx=10)
-    ctx = PrefillPoolWaveRunContext(
-        rank=0,
-        local_rank=0,
-        world_size=32,
+    seq = SimpleNamespace(
+        prompt_length=4,
+        global_idx=10,
+        eos_reached=False,
+        advance_one_token=lambda: None,
+    )
+    seq_table = SequenceTable()
+    seq_table.bind("u0", 0)
+    binder = SimpleNamespace(
+        _bind_prefill_pool_segments=lambda w: None,
+        _bind_prefill_pool_layer_state=lambda w, layout, offload_recorder=None: None,
+        _install_prefill_pool_rows=lambda r, ids, starts: None,
+        _drop_prefill_pool_offload_recorder=lambda: None,
+        _unbind_prefill_pool_segments=lambda: None,
+    )
+    engine = PrefillEngine(
+        prefill_state=prefill_state,
+        seq_table=seq_table,
+        rank_ctx=RankContext(
+            rank=0, world_size=32, local_rank=0, local_world_size=8, decode_group_size=1
+        ),
         engine_config=SimpleNamespace(
             Module_Batching_Config=SimpleNamespace(
                 prefill_prefix_pool_workspace_bytes=8 * 1024**3
             )
         ),
-        pool=SimpleNamespace(get_sequence=lambda u: seq),
-        local_to_uuid={0: "u0"},
+        global_batch=SimpleNamespace(get_sequence=lambda u: seq),
         parallel_manager=SimpleNamespace(prefill_uses_resident_ep=lambda: True),
-        _weight_passes=SimpleNamespace(begin=lambda **kw: None, end=lambda: None),
-        _prefill_pool_wave=wave,
-        # Stale pre-construction baseline (0, 0, 0) must be superseded by _construct's return!
-        _prefill_pool_base=(0, 0, 0),
+        weight_passes=SimpleNamespace(begin=lambda **kw: None, end=lambda: None),
+        model_binder=binder,
     )
 
+    def _construct(w, **kw):
+        w.pool = _FakePool()
+        base = (80 * 1024**3, 80 * 1024**3, 0)
+        prefill_state.update_pool_state(pool_base=base)
+        return base
+
     with (
+        patch.object(engine, "_construct_prefill_pool", side_effect=_construct),
+        patch.object(engine, "_prefill_model_pass", return_value=torch.zeros((1, 8))),
         patch("torch.cuda.mem_get_info", return_value=(10 * 1024**3, 95 * 1024**3)),
         patch("torch.cuda.memory_reserved", return_value=82 * 1024**3),
         patch("torch.cuda.max_memory_reserved", return_value=82 * 1024**3),
@@ -281,23 +303,13 @@ def test_prefill_prepacked_pool_syncs_resident_ep_and_reads_constructed_pool_bas
         ),
     ):
         out = engine._prefill_prepacked_pool(
-            ctx,
             [0],
-            _construct_prefill_pool=_construct,
-            _new_pool_epilogue_tracer=lambda w: None,
-            _bind_prefill_pool_segments=lambda w: None,
-            _bind_prefill_pool_layer_state=lambda w, layout: None,
-            _materialized_segment_loader=lambda w: None,
             feed_watchdog=lambda: None,
-            _install_prefill_pool_rows=lambda r, ids, starts: None,
-            _load_materialized_segments=lambda w, r, l: 0,
-            _prefill_model_pass=lambda ids, tails, **kw: torch.zeros((1, 8)),
-            _select_tokens=lambda logits, seqs: [torch.tensor(42)],
-            _release_recurrent_state_slots=lambda sids: None,
-            _drop_prefill_pool_offload_recorder=lambda: None,
-            _unbind_prefill_pool_segments=lambda: None,
-            _write_prefill_tokens=lambda batch, toks: toks,
-            _sync_prefill_moe_rank_counts=lambda n, reason="": sync_calls.append((n, reason)),
+            select_tokens=lambda logits, seqs: [torch.tensor(42)],
+            append_trajectory_token=lambda s, tok: None,
+            should_stop_at_eos=lambda tok, s: False,
+            release_recurrent_state_slots=lambda sids: None,
+            sync_prefill_moe_rank_counts=lambda n, reason="": sync_calls.append((n, reason)),
         )
         assert out.tolist() == [42]
         assert sync_calls == [(4, "prefill_pool_chunk_0")]

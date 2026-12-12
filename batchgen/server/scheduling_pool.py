@@ -24,10 +24,20 @@ MODULE_CONTRACT = {
 import logging
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
-from batchgen.server.intake_pool import IntakeEntry, IntakePool, Priority
+from batchgen.server.intake_pool import (
+    IntakeEntry,
+    IntakePool,
+    Priority,
+    _require_non_empty_str,
+    _require_non_negative_int,
+    _require_type,
+    _wire_list,
+    _wire_object,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +65,166 @@ class BatchTracker:
     @property
     def pending_requests(self) -> int:
         return self.total_requests - self.completed_requests - self.failed_requests
+
+
+@dataclass(frozen=True, slots=True)
+class BatchTrackerSnapshot:
+    """Immutable pure-data snapshot of one batch's SchedulingPool tracker."""
+
+    batch_id: str
+    priority: Priority
+    total_requests: int
+    completed_requests: int
+    failed_requests: int
+    pending_requests: int
+    is_complete: bool
+    is_failed: bool
+    error: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        _require_non_empty_str("batch_id", self.batch_id)
+        _require_type("priority", self.priority, Priority)
+        _require_non_negative_int("total_requests", self.total_requests)
+        _require_non_negative_int("completed_requests", self.completed_requests)
+        _require_non_negative_int("failed_requests", self.failed_requests)
+        _require_non_negative_int("pending_requests", self.pending_requests)
+        _require_type("is_complete", self.is_complete, bool)
+        _require_type("is_failed", self.is_failed, bool)
+        if self.error is not None:
+            _require_type("error", self.error, str)
+        counted = self.completed_requests + self.failed_requests + self.pending_requests
+        if counted != self.total_requests:
+            raise ValueError(
+                f"completed ({self.completed_requests}) + failed ({self.failed_requests}) + "
+                f"pending ({self.pending_requests}) != total_requests ({self.total_requests})"
+            )
+        expected_complete = self.pending_requests == 0
+        if self.is_complete != expected_complete:
+            raise ValueError(
+                f"is_complete ({self.is_complete}) disagrees with "
+                f"pending_requests ({self.pending_requests})"
+            )
+        expected_failed = self.error is not None
+        if self.is_failed != expected_failed:
+            raise ValueError(
+                f"is_failed ({self.is_failed}) disagrees with error ({self.error!r})"
+            )
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "batch_id": self.batch_id,
+            "priority": self.priority.value,
+            "total_requests": self.total_requests,
+            "completed_requests": self.completed_requests,
+            "failed_requests": self.failed_requests,
+            "pending_requests": self.pending_requests,
+            "is_complete": self.is_complete,
+            "is_failed": self.is_failed,
+            "error": self.error,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> BatchTrackerSnapshot:
+        v = _wire_object(cls, data)
+        raw_priority = v["priority"]
+        _require_type("priority", raw_priority, int)
+        return cls(
+            batch_id=v["batch_id"],
+            priority=Priority(raw_priority),
+            total_requests=v["total_requests"],
+            completed_requests=v["completed_requests"],
+            failed_requests=v["failed_requests"],
+            pending_requests=v["pending_requests"],
+            is_complete=v["is_complete"],
+            is_failed=v["is_failed"],
+            error=v["error"],
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SchedulingPoolSnapshot:
+    """Immutable pure-data snapshot of SchedulingPool slots and batch trackers."""
+
+    max_slots: int
+    free_slot_ids: Tuple[int, ...]
+    active_slot_ids: Tuple[int, ...]
+    active_request_ids: Tuple[str, ...]
+    batches: Tuple[BatchTrackerSnapshot, ...]
+
+    def __post_init__(self) -> None:
+        _require_non_negative_int("max_slots", self.max_slots)
+        _require_type("free_slot_ids", self.free_slot_ids, tuple)
+        _require_type("active_slot_ids", self.active_slot_ids, tuple)
+        _require_type("active_request_ids", self.active_request_ids, tuple)
+        _require_type("batches", self.batches, tuple)
+
+        if len(self.active_slot_ids) != len(self.active_request_ids):
+            raise ValueError(
+                f"active_slot_ids ({len(self.active_slot_ids)}) and "
+                f"active_request_ids ({len(self.active_request_ids)}) must align"
+            )
+
+        seen_slots: set[int] = set()
+        for slot_group_name, slots in (
+            ("free_slot_ids", self.free_slot_ids),
+            ("active_slot_ids", self.active_slot_ids),
+        ):
+            for slot_id in slots:
+                _require_non_negative_int(slot_group_name, slot_id)
+                if slot_id >= self.max_slots:
+                    raise ValueError(
+                        f"slot_id {slot_id} in {slot_group_name} out of range(0, {self.max_slots})"
+                    )
+                if slot_id in seen_slots:
+                    raise ValueError(
+                        f"duplicate or overlapping slot_id across free/active slots: {slot_id}"
+                    )
+                seen_slots.add(slot_id)
+
+        if len(seen_slots) != self.max_slots:
+            missing = sorted(set(range(self.max_slots)) - seen_slots)
+            raise ValueError(
+                f"free_slot_ids and active_slot_ids must partition range({self.max_slots}); "
+                f"missing {missing}"
+            )
+
+        seen_requests: set[str] = set()
+        for req_id in self.active_request_ids:
+            _require_non_empty_str("active_request_ids", req_id)
+            if req_id in seen_requests:
+                raise ValueError(f"duplicate active request_id: {req_id!r}")
+            seen_requests.add(req_id)
+
+        seen_batches: set[str] = set()
+        for batch in self.batches:
+            _require_type("batches item", batch, BatchTrackerSnapshot)
+            if batch.batch_id in seen_batches:
+                raise ValueError(f"duplicate batch_id in scheduling snapshot: {batch.batch_id!r}")
+            seen_batches.add(batch.batch_id)
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "max_slots": self.max_slots,
+            "free_slot_ids": list(self.free_slot_ids),
+            "active_slot_ids": list(self.active_slot_ids),
+            "active_request_ids": list(self.active_request_ids),
+            "batches": [batch.to_dict() for batch in self.batches],
+        }
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SchedulingPoolSnapshot:
+        v = _wire_object(cls, data)
+        free_slots = _wire_list("free_slot_ids", v["free_slot_ids"])
+        active_slots = _wire_list("active_slot_ids", v["active_slot_ids"])
+        active_reqs = _wire_list("active_request_ids", v["active_request_ids"])
+        raw_batches = _wire_list("batches", v["batches"])
+        return cls(
+            max_slots=v["max_slots"],
+            free_slot_ids=tuple(free_slots),
+            active_slot_ids=tuple(active_slots),
+            active_request_ids=tuple(active_reqs),
+            batches=tuple(BatchTrackerSnapshot.from_dict(item) for item in raw_batches),
+        )
 
 
 class SchedulingPool:
@@ -234,6 +404,17 @@ class SchedulingPool:
         with self._lock:
             return self._batch_trackers.get(batch_id)
 
+    def set_batch_error(self, batch_id: str, error: Optional[str]) -> bool:
+        """Record or clear a fatal error on a tracked batch under the pool lock."""
+        if error is not None:
+            _require_type("error", error, str)
+        with self._lock:
+            tracker = self._batch_trackers.get(batch_id)
+            if tracker is None:
+                return False
+            tracker.error = error
+            return True
+
     def remove_batch_tracker(self, batch_id: str) -> Optional[BatchTracker]:
         """Remove and return a batch tracker (e.g., after batch completes).
 
@@ -287,6 +468,47 @@ class SchedulingPool:
         return intake.drain(max_n)
 
     # -------------------- Diagnostics --------------------
+
+    def export_snapshot(self) -> SchedulingPoolSnapshot:
+        """Return an immutable, invariant-checked pure-data snapshot of pool state."""
+        with self._lock:
+            free_slot_ids = tuple(sorted(self._free_slots))
+            active_pairs = sorted(
+                (slot_id, request_id)
+                for request_id, slot_id in self._active_slots.items()
+            )
+            active_slot_ids = tuple(slot_id for slot_id, _ in active_pairs)
+            active_request_ids = tuple(request_id for _, request_id in active_pairs)
+            batch_snaps: List[BatchTrackerSnapshot] = []
+            for _, tracker in sorted(self._batch_trackers.items()):
+                # Read each primitive field once and derive pending/is_complete/is_failed
+                # from those locals so concurrent unlocked tracker mutations (e.g. setting
+                # tracker.error) can never cause torn-read invariant violations.
+                total = tracker.total_requests
+                completed = tracker.completed_requests
+                failed = tracker.failed_requests
+                error = tracker.error
+                pending = total - completed - failed
+                batch_snaps.append(
+                    BatchTrackerSnapshot(
+                        batch_id=tracker.batch_id,
+                        priority=tracker.priority,
+                        total_requests=total,
+                        completed_requests=completed,
+                        failed_requests=failed,
+                        pending_requests=pending,
+                        is_complete=pending == 0,
+                        is_failed=error is not None,
+                        error=error,
+                    )
+                )
+            return SchedulingPoolSnapshot(
+                max_slots=self._capacity,
+                free_slot_ids=free_slot_ids,
+                active_slot_ids=active_slot_ids,
+                active_request_ids=active_request_ids,
+                batches=tuple(batch_snaps),
+            )
 
     def __repr__(self) -> str:
         with self._lock:

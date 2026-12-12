@@ -1,7 +1,6 @@
 """Reject invalid budgets before waiting, loading models or starting threads."""
 import importlib.util
 import logging
-import math
 import threading
 import time
 from concurrent.futures import Future
@@ -12,8 +11,8 @@ from unittest.mock import Mock
 
 import pytest
 
+from batchgen.worker import decode_engine
 from tests.test_server_args import server_args_module as args_module
-from tests.worker_method_source import load_worker_methods
 
 ROOT = Path(__file__).resolve().parents[2]
 TIMEOUT_FIELDS = (
@@ -71,25 +70,24 @@ def test_timeout_sign_contract(field, value):
             args_module.ServerArgs(model="gpt-oss-120b", **{field: value})
 
 
-def deadline_method(clock):
-    return load_worker_methods(["_make_step_wait_deadline"], {
-        "math": math, "time": NS(monotonic=clock), "logging": logging,
-    })["_make_step_wait_deadline"]
+def deadline_method(monkeypatch, clock):
+    monkeypatch.setattr(decode_engine, "time", NS(monotonic=clock))
+    return decode_engine.make_step_wait_deadline
 
 
 @pytest.mark.parametrize("value", [*INVALID, 0, -1])
-def test_worker_deadline_rejects_invalid_budget_immediately(value):
+def test_worker_deadline_rejects_invalid_budget_immediately(monkeypatch, value):
     clock = Mock(side_effect=AssertionError("clock read before validation"))
     with pytest.raises(ValueError, match="decode_step_timeout"):
-        deadline_method(clock)(NS(_step_wait_timeout=value, rank=3), 7)
+        deadline_method(monkeypatch, clock)(NS(step_timeout=value, rank_ctx=NS(rank=3)), 7)
     clock.assert_not_called()
 
 
-def test_deadline_is_monotonic_and_freezes_rank_step_and_budget():
+def test_deadline_is_monotonic_and_freezes_rank_step_and_budget(monkeypatch):
     clock = Mock(side_effect=[100, 110, 111])
-    worker = NS(_step_wait_timeout=10, rank=3)
-    check = deadline_method(clock)(worker, 7)
-    worker.rank, worker._step_wait_timeout = 9, 99
+    worker = NS(step_timeout=10, rank_ctx=NS(rank=3))
+    check = deadline_method(monkeypatch, clock)(worker, 7)
+    worker.rank_ctx.rank, worker.step_timeout = 9, 99
     check("first phase")  # Equality is allowed; the budget uses >, not >=.
     with pytest.raises(TimeoutError) as error:
         check("second phase")
@@ -133,7 +131,7 @@ def test_deadline_and_shutdown_survive_locked_logging_handler(monkeypatch, timeo
 
     monkeypatch.setattr(threading, "Thread", warning_thread)
     clock = Mock(return_value=100)
-    check = deadline_method(clock)(NS(_step_wait_timeout=timeout, rank=3), 7)
+    check = deadline_method(monkeypatch, clock)(NS(step_timeout=timeout, rank_ctx=NS(rank=3)), 7)
 
     def poll_while_locked():
         try:
@@ -195,7 +193,7 @@ def test_stall_warning_errors_do_not_escape_or_disable_deadline(monkeypatch, err
     warning = Mock(side_effect=error("logging failed"))
     monkeypatch.setattr(logging, "warning", warning)
     clock = Mock(side_effect=[100, 106, 111])
-    check = deadline_method(clock)(NS(_step_wait_timeout=10, rank=3), 7)
+    check = deadline_method(monkeypatch, clock)(NS(step_timeout=10, rank_ctx=NS(rank=3)), 7)
     check("warning tick")
     warning.assert_called_once_with(
         "Rank %s: waiting %.1fs for %s at decode step %s", 3, 6, "warning tick", 7,
@@ -211,7 +209,7 @@ def test_stall_warning_thread_start_failure_does_not_disable_deadline(monkeypatc
     monkeypatch.setattr(threading.Thread, "start", start)
     monkeypatch.setattr(threading.Thread, "join", join)
     clock = Mock(side_effect=[100, 106, 112, 113, 121])
-    check = deadline_method(clock)(NS(_step_wait_timeout=20, rank=3), 7)
+    check = deadline_method(monkeypatch, clock)(NS(step_timeout=20, rank_ctx=NS(rank=3)), 7)
 
     check("warning tick")
     start.assert_called_once_with()

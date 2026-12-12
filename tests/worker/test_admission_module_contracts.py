@@ -346,9 +346,16 @@ def test_each_module_has_only_its_named_write_surface():
             "mutates": set(),
         },
         "decode_engine.py": {
-            # Stateless decode helpers write only caller-owned boundary timing,
-            # sequence EOS/repetition guards, and the pinned token readback slot buffer.
+            # Stateless decode helpers write only caller-owned decode state,
+            # boundary timing, sequence EOS/repetition guards, and the pinned
+            # token readback slot buffer.
             "writes": {
+                "cache_seqlens_cpu_staging[]",
+                "step.accepted_counts",
+                "seq._rep_count",
+                "seq._rep_detected",
+                "seq._rep_last_token",
+                "seq.eos_reached",
                 "timing.barrier_ms",
                 "timing.finalize_load_ms",
                 "timing.moe_buffer_update_ms",
@@ -363,33 +370,26 @@ def test_each_module_has_only_its_named_write_surface():
                 "timing.wait_kv_append_ms",
             },
             "writes_via_local": set(),
-            "mutates": set(),
+            "mutates": {"marks.append()"},
         },
+        "intake.py": {"writes": set(), "writes_via_local": set(), "mutates": set()},
+        "prefill_selection.py": {"writes": set(), "writes_via_local": set(), "mutates": set()},
         "graph_runtime.py": {
-            "writes": {
-                "ctx._graph.cuda_graph_manager",
-                "ctx._graph.whole_model_bucketing",
-                "ctx._graph.whole_model_graph",
-                "ctx._graph.whole_model_segment",
-                "ctx._graph.whole_model_segment_name",
-            },
+            "writes": {"engine_config.Basic_Config.enable_cuda_graphs"},
             "writes_via_local": set(),
             "mutates": set(),
         },
         "kv_capacity_engine.py": {
             "writes": {
-                "ctx.core_engine.gpu_paged_kv_manager",
-                "ctx.core_engine.gpu_paged_kv_manager_aux",
+                "core_engine.gpu_paged_kv_manager",
+                "core_engine.gpu_paged_kv_manager_aux",
             },
             "writes_via_local": set(),
-            "mutates": {
-                "pending_migrated_query_book.pop()",
-            },
+            "mutates": set(),
         },
         "prefill_engine.py": {
-            # Prefill engine is stateless on self; its writes land on the wave,
-            # model wrapper, prefix/trajectory state, and sequence entries it is
-            # handed by the worker.
+            # Prefill engine writes only its explicit prefix-state/wave params
+            # (single-writer state owners live on self).
             "writes": {
                 "prefix_states[]",
                 "wave.executor",
@@ -397,18 +397,7 @@ def test_each_module_has_only_its_named_write_surface():
                 "wave.probe_debug",
                 "wave.probe_debug_read",
             },
-            "writes_via_local": {
-                "ctx._prefill_pool_wave.pool.indexer",
-                "ctx._prefill_pool_wave.pool.k",
-                "ctx._prefill_pool_wave.pool.kernel_dump",
-                "ctx._prefill_pool_wave.pool.v",
-                "ctx.pool.get_sequence().eos_reached",
-                "global_batch.get_sequence()._rep_detected",
-                "global_batch.get_sequence().eos_reached",
-                "global_batch.get_sequence().evicted_token_ids",
-                "global_batch.get_sequence().max_decode_length",
-                "global_batch.get_sequence().reentry_decoded_baseline",
-            },
+            "writes_via_local": set(),
             "mutates": set(),
         },
         "rank_sync_engine.py": {
@@ -422,34 +411,25 @@ def test_each_module_has_only_its_named_write_surface():
                 "pool.get_sequence().reentry_decoded_baseline",
                 "pool.get_sequence().total_decoded_before_eviction",
             },
-            "mutates": {"decode_local_count_tensor.fill_()"},
+            "mutates": {"decode_state.decode_local_count_tensor.fill_()"},
         },
         "replica_transport_engine.py": {
-            "writes": {"ctx.replica_block_cache[]"},
+            "writes": set(),
             "writes_via_local": set(), "mutates": set(),
         },
         "step_observability_engine.py": {
-            "writes": {"graph_state.decode_graph_span_warn_monotonic"},
+            "writes": set(),
             "writes_via_local": set(), "mutates": set(),
         },
         "worker_lifecycle_engine.py": {
-            # The decode-graph release resets the graph-state object it is
-            # handed; installing a decode watchdog starts it disabled.
-            "writes": {
-                "graph.cuda_graph_manager",
-                "graph.decode_graph_captures",
-                "graph.whole_model_bucketing",
-                "graph.whole_model_graph",
-                "graph.whole_model_segment",
-                "graph.whole_model_segment_name",
-            },
+            "writes": set(),
             "writes_via_local": set(), "mutates": set(),
         },
     }
     offenders = []
     for path in _modules():
         derived = _derive(path)
-        if path.parent != PACKAGE_DIR:
+        if path.parent != PACKAGE_DIR or path.name in sibling_surfaces:
             expected = sibling_surfaces[path.name]
             for key, allowed in expected.items():
                 for name in sorted(derived[key] - allowed):

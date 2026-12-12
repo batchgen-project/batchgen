@@ -45,6 +45,7 @@ MODULE_CONTRACT = {
         "batchgen.config.graph_span_policy",
         "batchgen.prefix_reuse.metrics",
         "batchgen.worker.admission.context",
+        "batchgen.eventlog.process",
     ),
     "reads": (
         "ctx.core_engine",
@@ -58,11 +59,10 @@ MODULE_CONTRACT = {
         "decode_model.named_buffers",
         "decode_model.named_parameters",
         "graph_state.decode_graph_span_warn_monotonic",
+        "graph_state.record_span_warning",
         "residency.drain_bad_rows",
     ),
-    "writes": (
-        "graph_state.decode_graph_span_warn_monotonic",
-    ),
+    "writes": (),
     "writes_via_local": (),
     "mutates": (),
     "orderings": (
@@ -340,7 +340,7 @@ class StepObservabilityEngine:
         last = graph_state.decode_graph_span_warn_monotonic
         if last is not None and now - last < _GRAPH_SPAN_WARN_INTERVAL_S:
             return
-        graph_state.decode_graph_span_warn_monotonic = now
+        graph_state.record_span_warning(now)
         logging.warning(
             "Rank %s: the whole-model decode graph covers %d context tokens but "
             "this step's max_seqlen is %d; running the step in eager decode. The "
@@ -363,8 +363,8 @@ class StepObservabilityEngine:
     ) -> bool:
         """Start a batch-debug-gated nsys prefill capture window.
 
-        ``profile_enabled`` is the worker-resolved value of the
-        ``glm5_prefill_nsys_profile`` server debug flag.
+        ``profile_enabled`` is the worker-resolved value of the prefill
+        nsys-profile server debug flag.
         """
         if not profile_enabled:
             return False

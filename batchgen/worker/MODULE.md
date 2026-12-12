@@ -36,11 +36,14 @@ state across module boundaries.
 | Phase-scoped decode context lifecycle & GPU-KV rebind / active-phase invariants | `batchgen/worker/phase_runtime.py` | `phase` | Single writer of `held_decode_phase_context`; refuses mid-phase GPU-KV rebind |
 | Frozen admission context bundles (`RankFacts`, `SchedulingState`, `DecodePhaseContext`, `PrefillPhaseContext`) | `batchgen/worker/admission/context.py` | `phase` | Frozen dataclasses; no behavior |
 | Rank-local GPU KV residency set (`mark_resident`, `drop`, `drop_all`) | `batchgen/worker/gpu_residency.py` | `phase` | Single writer of GPU-resident sequence UUIDs |
+| GPU/host KV capacity sizing, watermarks, migration, and host-KV page states | `batchgen/worker/kv_capacity_state.py` | `process` | Single writer of KVCapacityState |
+| Rank-local prefill wave, admission selection, pool configuration, and weight stream fingerprint state | `batchgen/worker/prefill_state.py` | `phase` | Single writer of PrefillRuntimeState |
+| Rank-local round-scoped decode counters, active batch sizing, rank sync widths, replay metadata, and staging buffers | `batchgen/worker/decode_state.py` | `round` | Single writer of DecodeRuntimeState |
 | Serve-group (`G>1`) host-KV, prefix-state, segment, KDA record, and trajectory mirror collective | `batchgen/worker/prefill_mirror.py` | `phase` | CPU-importable; unconditional `all_gather_object` outside leader branch |
-| Prefill wave planning, pool construction, chunk execution, prepacked prefill driver | `batchgen/worker/prefill_engine.py` | `stateless` | Stateless engine over frozen contexts + explicit collaborators |
-| GPU/host KV capacity sizing, watermarks, migration planning/execution, host-KV reclaim | `batchgen/worker/kv_capacity_engine.py` | `stateless` | Receives `pool_segment_pages` by value (`Prefill <-> KV` cycle eliminated) |
+| Prefill wave planning, pool construction, chunk execution, prepacked prefill driver | `batchgen/worker/prefill_engine.py` | `process` | Process-lifetime engine bound directly to PrefillRuntimeState & state owners |
+| GPU/host KV capacity sizing, watermarks, migration planning/execution, host-KV reclaim | `batchgen/worker/kv_capacity_engine.py` | `process` | Receives `pool_segment_pages` by value (`Prefill <-> KV` cycle eliminated) |
 | Step observability, prefix-cache metrics, host-resource fields, drain telemetry | `batchgen/worker/step_observability_engine.py` | `process` | Owns Nsight capture window counters & phase clock; exposes `emit_prefix_cache_metric_for_ctx` |
-| Decoupled GPU decode wave driver, step replay, deferred readback/sampling harvest | `batchgen/worker/decode_engine.py` | `round` | Explicit parameters; zero worker references |
+| Decoupled GPU decode wave driver, step replay, deferred readback/sampling harvest | `batchgen/worker/decode_engine.py` | `stateless` | Pure functions over `DecodeRoundDeps` direct single-writer owners; zero worker references |
 | Round-owned async H2D/D2H DMA channel & cohort-shutdown quiesce | `batchgen/worker/async_dma_channel.py` | `round` | Owns `DecodeRoundAsyncChannel` and `quiesce_decode_for_cohort_shutdown` |
 | Per-step integer vote transport and replica consensus | `batchgen/worker/step_control_transport.py` | `round` | L3; local for one rank, side-stream NCCL for multiple ranks; one preallocated in-flight slot; non-blocking polling; waits only at explicit boundaries. |
 | Per-step CPU overlap bounds, completion delivery and lazy reclamation | `batchgen/worker/per_step_overlap_controller.py` | `round` | L3; identities and epochs guard every transition; physical release follows consensus and forward plus both offload events. Injected actions follow the fixed control order. |
@@ -71,6 +74,8 @@ state across module boundaries.
 | Lock-free shared startup phase reporter & watchdog | `batchgen/worker/startup_phases.py` | `process` | Shared between server and workers |
 | Startup decode transient device memory measurement (`StartupTransient`) | `batchgen/worker/startup_transient.py` | `process` | Measured once at startup |
 | Continuous-decode forward CUDA-event timing ring (`ForwardEventRing`) | `batchgen/worker/step_timing.py` | `round` | Drives rank-0 decode heartbeat timing |
+| Pure-data `StepPlan` assembly and shadow-mode verification over store snapshots | `batchgen/worker/step_plan_bridge.py` | `stateless` | Zero-`torch` bridge over `contracts.step_plan` and `kv_plan` |
+| Streamed weight-pass scope lifecycle, carry-over, abort, and per-scope totals (`WeightPasses`) | `batchgen/worker/weight_passes.py` | `process` | Pure Python owner of `WeightPasses` / `_WeightPasses`; zero model names |
 
 ## Admission page geometry
 

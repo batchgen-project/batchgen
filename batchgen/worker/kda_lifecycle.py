@@ -26,11 +26,15 @@ MODULE_CONTRACT = {
     "purpose": 'Worker-side per-sequence KDA recurrent host-record allocation, offload, restore, and release helpers.',
     "state_lifetime": 'stateless',
     "owned_mutable_state": (),
-    "allowed_collaborators": (),
+    "allowed_collaborators": (
+        "batchgen.kv_cache.dual_host_kv_coordinator",
+        "batchgen.prefix_reuse.kda_record_map",
+        "batchgen.prefix_reuse.trajectory_commit",
+    ),
 }
 
 import logging
-from typing import Iterable, Sequence, Tuple
+from typing import Iterable, Optional, Sequence, Tuple
 
 
 def offload_prefill_states(
@@ -105,6 +109,108 @@ def restore_decode_states(
             len(restored),
         )
     return tuple(restored)
+
+
+def offload_wave_prefill_states(
+    traj_store,
+    seq_table,
+    global_batch,
+    local_sequence_ids: Iterable[int],
+    *,
+    rank_ctx,
+    kv_state=None,
+    prefix_reuse=None,
+    core_engine=None,
+    model_context_length: Optional[int] = None,
+    parallel_manager=None,
+    logger=logging,
+) -> Tuple[int, ...]:
+    """Direct-owner prefill-end offload: write every row's KDA record, free slots."""
+    local_ids = list(local_sequence_ids)
+    if not local_ids:
+        return ()
+    store = traj_store.kda_record_store
+    if (
+        store is None
+        and kv_state is not None
+        and model_context_length is not None
+    ):
+        store = traj_store.get_or_build_kda_record_store(
+            rank_ctx=rank_ctx,
+            kv_state=kv_state,
+            prefix_reuse=prefix_reuse,
+            model_context_length=model_context_length,
+            core_engine=core_engine,
+            parallel_manager=parallel_manager,
+        )
+    if store is None:
+        return ()
+    local_to_uuid = seq_table.local_to_uuid
+    sequences = []
+    for local_idx in local_ids:
+        uuid = local_to_uuid.get(local_idx)
+        seq = global_batch.get_sequence(uuid) if uuid is not None else None
+        if seq is None:
+            continue
+        sequences.append((int(seq.global_idx), int(seq.prompt_length)))
+    return offload_prefill_states(
+        store,
+        traj_store.free_kda_sequences,
+        sequences,
+        rank=rank_ctx.rank,
+        logger=logger,
+    )
+
+
+def restore_wave_decode_states(
+    traj_store,
+    seq_table,
+    global_batch,
+    decode_uuids: Iterable[str],
+    *,
+    rank_ctx,
+    kv_state=None,
+    prefix_reuse=None,
+    core_engine=None,
+    model_context_length: Optional[int] = None,
+    parallel_manager=None,
+    logger=logging,
+) -> Tuple[int, ...]:
+    """Direct-owner decode-admission restore: hydrate first-entry rows from records."""
+    store = traj_store.kda_record_store
+    if (
+        store is None
+        and kv_state is not None
+        and model_context_length is not None
+    ):
+        store = traj_store.get_or_build_kda_record_store(
+            rank_ctx=rank_ctx,
+            kv_state=kv_state,
+            prefix_reuse=prefix_reuse,
+            model_context_length=model_context_length,
+            core_engine=core_engine,
+            parallel_manager=parallel_manager,
+        )
+    if store is None:
+        return ()
+    group_size, group_rank, _is_leader = traj_store.group_geometry(
+        decode_attn_tp_size=rank_ctx.decode_group_size,
+        rank=rank_ctx.rank,
+    )
+    uuid_to_local = seq_table.uuid_to_local
+    sequence_ids = [
+        int(global_batch.get_sequence(uuid).global_idx)
+        for uuid in decode_uuids
+        if uuid in uuid_to_local
+    ]
+    return restore_decode_states(
+        store,
+        sequence_ids,
+        group_size=group_size,
+        group_rank=group_rank,
+        rank=rank_ctx.rank,
+        logger=logger,
+    )
 
 
 def release_restart_orphans(
@@ -183,6 +289,59 @@ def release_restart_orphans(
             kept,
         )
     return released_pages
+
+
+def recover_restart_orphans(
+    *,
+    local_rank: int,
+    rank: int,
+    memfd_identity: Tuple[int, int],
+    host_view,
+    page_tokens: int,
+    host_page_bytes_all_layers: int,
+    next_pseudo_sid,
+    logger=logging,
+) -> int:
+    """Attach the persisted KDA record map on local rank 0 and release orphans."""
+    if local_rank != 0:
+        return 0
+    creator_pid, memfd_fd = memfd_identity
+    if memfd_fd < 0:
+        return 0
+    from batchgen.kv_cache.dual_host_kv_coordinator import DualHostKVCoordinator
+    from batchgen.prefix_reuse.kda_record_map import (
+        KDARecordSharedMap,
+        attach_kda_record_map_region,
+    )
+    from batchgen.prefix_reuse.trajectory_commit import (
+        HostKVSnapshotArenaAllocator,
+    )
+
+    region = attach_kda_record_map_region(
+        creator_pid=creator_pid, memfd_fd=memfd_fd
+    )
+    if region is None:
+        return 0
+    try:
+        shared_map = KDARecordSharedMap.from_existing(
+            region.buffer, lock=region
+        )
+        views = (
+            host_view.views_by_group()
+            if isinstance(host_view, DualHostKVCoordinator)
+            else {0: host_view}
+        )
+        allocator = HostKVSnapshotArenaAllocator(
+            host_views_provider=lambda: views,
+            page_tokens=page_tokens,
+            host_page_bytes_all_layers=host_page_bytes_all_layers,
+            next_pseudo_sid=next_pseudo_sid,
+        )
+        return release_restart_orphans(
+            shared_map, allocator, (), rank=rank, logger=logger
+        )
+    finally:
+        region.close()
 
 
 def release_records(

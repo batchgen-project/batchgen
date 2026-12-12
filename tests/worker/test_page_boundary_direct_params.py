@@ -1,31 +1,31 @@
 from __future__ import annotations
 
-import ast
-import logging
+import functools
 import sys
 from inspect import Parameter, signature
 from itertools import count
 from types import SimpleNamespace
-from typing import List, Optional, Tuple
 from unittest.mock import Mock, call
 
 import pytest
 
-from batchgen.lifespan import SeqEvent
-from batchgen.sequence import SequenceStatus
 from batchgen.continuous_batching import FastBoundaryTimingStats
-from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
-from batchgen.worker import decode_engine
+from batchgen.sequence import SequenceStatus
+from batchgen.worker import decode_engine, kv_capacity_engine
+from batchgen.worker.admission import boundary_executor
+from batchgen.worker.admission.boundary_executor import page_boundary_fast
 from batchgen.worker.admission.context import WaitOutcome
-from batchgen.worker.admission.plan import StatusEdge
+from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
 from batchgen.worker.bounded_collective import BoundedCollectiveShutdown
 from batchgen.worker.decode_engine import (
     PageBoundaryOutcome,
     dispatch_page_boundary,
+    finalize_async_load_minimal,
+    require_decode_tokens_read,
 )
+from batchgen.worker.decode_state import DecodeRuntimeState
 from batchgen.worker.deferred_readback import DeferredTokenReadbackError
-from tests.kv_capacity_source import SOURCE as KV_CAPACITY_SOURCE, method_node
-from tests.worker_method_source import load_worker_methods
+from batchgen.worker.sequence_table import SequenceTable
 
 
 @pytest.fixture
@@ -84,90 +84,27 @@ def inputs(actions):
     )
 
 
-@pytest.fixture(scope="module")
-def worker_methods():
-    return load_worker_methods(
-        [
-            "_page_boundary_fast", "_advance_boundary_count", "_apply_boundary_decisions",
-            "_finalize_async_load_minimal", "_require_decode_tokens_read",
-        ],
-        {
-            "List": List, "Optional": Optional, "Tuple": Tuple,
-            "GPUPagedKVCacheManager": object,
-            "FastBoundaryTimingStats": FastBoundaryTimingStats,
-            "BATCHGEN_CB_DEBUG": False,
-            "dispatch_page_boundary": dispatch_page_boundary,
-            "DeferredTokenReadbackError": DeferredTokenReadbackError,
-        },
-    )
-
-
-def test_dispatch_inputs_are_required_and_wait_hooks_optional(inputs):
+def test_all_dispatch_parameters_are_required_and_keyword_only(inputs):
     parameters = signature(dispatch_page_boundary).parameters
     assert tuple(parameters) == (*inputs, "deadline_check", "shutdown_probe")
-    assert all(parameter.kind is Parameter.KEYWORD_ONLY for parameter in parameters.values())
-    assert all(parameters[name].default is Parameter.empty for name in inputs)
-    assert parameters["deadline_check"].default is None
-    assert parameters["shutdown_probe"].default is None
+    assert all(
+        parameter.kind is Parameter.KEYWORD_ONLY and parameter.default is (
+            Parameter.empty if name in inputs else None
+        )
+        for name, parameter in parameters.items()
+    )
     assert PageBoundaryOutcome.__dataclass_params__.frozen
 
 
-@pytest.mark.parametrize("hooks", ["deadline", "shutdown", "both"])
-@pytest.mark.parametrize("outcome", [3, WaitOutcome(3)])
-def test_dispatch_bounded_kv_drain_accepts_counts_and_outcomes(inputs, actions, hooks, outcome):
-    deadline = Mock() if hooks != "shutdown" else None
-    shutdown = Mock(return_value=False) if hooks != "deadline" else None
-    actions.wait_pending_kv_append_tasks.return_value = outcome
-    inputs.update(decode_uuids=[], batch=[], world_size=1,
-                  deadline_check=deadline, shutdown_probe=shutdown)
-
-    result = dispatch_page_boundary(**inputs)
-
-    assert result.timing.num_kv_append_tasks == 3
-    actions.wait_pending_kv_append_tasks.assert_called_once_with(
-        sync_distributed_errors=True, defer_errors=True,
-        deadline_check=deadline, cohort_shutdown_probe=shutdown,
-    )
-
-
-def test_dispatch_bounded_kv_drain_accepts_retired_offload_channel(inputs):
-    inputs.update(decode_uuids=[], batch=[], world_size=1,
-                  wait_pending_kv_append_tasks=DecodeRoundAsyncChannel().require_retired_offloads,
-                  deadline_check=Mock(), shutdown_probe=Mock(return_value=False))
-    assert dispatch_page_boundary(**inputs).timing.num_kv_append_tasks == 0
-
-
-@pytest.mark.parametrize("abort", ["shutdown", "deadline"])
-def test_dispatch_kv_drain_abort_precedes_all_collectives(inputs, actions, monkeypatch, abort):
-    deadline = Mock()
-    shutdown = Mock(return_value=False)
-    gather = Mock(side_effect=AssertionError("gather after aborted drain"))
-    monkeypatch.setattr(decode_engine, "bounded_all_gather_object", gather)
-    if abort == "shutdown":
-        actions.wait_pending_kv_append_tasks.return_value = WaitOutcome(2, aborted_for_shutdown=True)
-        error, message = BoundedCollectiveShutdown, "cohort shutdown during KV append drain"
-    else:
-        actions.wait_pending_kv_append_tasks.side_effect = TimeoutError("KV deadline")
-        error, message = TimeoutError, "KV deadline"
-
-    with pytest.raises(error, match=message):
-        dispatch_page_boundary(**inputs, deadline_check=deadline, shutdown_probe=shutdown)
-
-    actions.wait_pending_kv_append_tasks.assert_called_once_with(
-        sync_distributed_errors=True, defer_errors=True,
-        deadline_check=deadline, cohort_shutdown_probe=shutdown,
-    )
-    actions.all_gather_object.assert_not_called()
-    gather.assert_not_called()
-    actions.plan_boundary.assert_not_called()
-
-
 def test_unread_tokens_raise_before_timing_or_any_other_effect(
-    inputs, actions, worker_methods, monkeypatch,
+    inputs, actions, monkeypatch,
 ):
-    worker = SimpleNamespace(rank=0, _decode_tokens_unread=True)
-    guard = worker_methods["_require_decode_tokens_read"].__get__(worker)
-    actions.require_decode_tokens_read.side_effect = guard
+    decode_state = DecodeRuntimeState()
+    decode_state.decode_tokens_unread = True
+    deps = SimpleNamespace(rank_ctx=SimpleNamespace(rank=0), decode_state=decode_state)
+    actions.require_decode_tokens_read.side_effect = functools.partial(
+        require_decode_tokens_read, deps
+    )
     monkeypatch.setattr(
         decode_engine, "time", SimpleNamespace(perf_counter=actions.perf_counter)
     )
@@ -261,10 +198,15 @@ def test_executor_empty_returns_its_rows_and_timing_without_final_steps(inputs, 
 
 
 def test_count_is_published_before_debug_summary_and_raising_watermark(
-    inputs, actions, worker_methods, caplog,
+    inputs, actions, caplog,
 ):
-    worker = SimpleNamespace(_boundary_count=9)
-    advance_count = worker_methods["_advance_boundary_count"].__get__(worker)
+    decode_state = DecodeRuntimeState()
+    decode_state.boundary_count = 9
+
+    def advance_count():
+        decode_state.boundary_count += 1
+        return decode_state.boundary_count
+
     actions.advance_boundary_count.side_effect = advance_count
     actions.plan_boundary.return_value = "decisions", None, None, 64, 3.0
     actions.apply_boundary_decisions.return_value = ["live"], [1], None, [], [], [], False
@@ -273,11 +215,11 @@ def test_count_is_published_before_debug_summary_and_raising_watermark(
     actions.get_effective_chunk_size.return_value = 64
 
     def get_stats():
-        assert worker._boundary_count == 10
+        assert decode_state.boundary_count == 10
         return SimpleNamespace(num_total_pages=10, num_free_pages=6)
 
     def watermark():
-        assert worker._boundary_count == 10
+        assert decode_state.boundary_count == 10
         assert any("[HOST_KV_SUMMARY][Iter 10]" in message for message in caplog.messages)
         raise RuntimeError("watermark check failed")
 
@@ -294,7 +236,7 @@ def test_count_is_published_before_debug_summary_and_raising_watermark(
 
     timing = actions.plan_boundary.call_args.args[2]
     assert timing.total_ms > 0
-    assert worker._boundary_count == 10
+    assert decode_state.boundary_count == 10
     assert actions.mock_calls == [
         call.require_decode_tokens_read("_page_boundary_fast"),
         call.wait_pending_kv_append_tasks(sync_distributed_errors=True),
@@ -318,58 +260,41 @@ def test_count_is_published_before_debug_summary_and_raising_watermark(
 
 
 def test_worker_tuple_projection_preserves_the_load_bundle_until_finalize(
-    inputs, actions, worker_methods, monkeypatch,
+    inputs, actions, monkeypatch,
 ):
     channel = DecodeRoundAsyncChannel()
-    worker = SimpleNamespace(
-        _ensure_async_dma=lambda: channel,
-        rank=0, world_size=1, torch_device="cpu", core_engine=inputs["core_engine"],
-        global_batch=inputs["global_batch"], _local_to_uuid_map={1: "live", 3: "pending"},
-        _boundary_count=0,
-        query_book={}, _decode_phase_context=actions.decode_phase_context,
-        _gather_completed_tokens=actions.gather_completed_tokens,
-        _report_completion=actions.report_completion,
-        _completion_outlet=lambda decode_ctx=None: SimpleNamespace(
-            gather_completed_tokens=actions.gather_completed_tokens,
-            report_completion=actions.report_completion,
-        ),
-        _bump_decode_row_epoch=actions.bump_epoch,
-    )
-    for name, method in worker_methods.items():
-        setattr(worker, name, method.__get__(worker))
-    for name in (
-        "wait_pending_kv_append_tasks", "rebuild_page_table_for_batch",
-        "local_indices_to_global_seq_ids", "plan_boundary", "sync_decode_moe_rank_counts",
-        "get_local_indices_for_uuids", "get_effective_chunk_size",
-        "check_host_kv_watermark_trigger",
-    ):
-        setattr(worker, "_" + name, inputs[name])
+    decode_state = DecodeRuntimeState()
+    seq_table = SequenceTable()
+    seq_table.bind("live", 1)
+    seq_table.bind("pending", 3)
 
     decode_uuids, batch, task = ["live"], [1], actions.task
     pending_uuids, pending_local, pending_global = ["pending"], [3], [17]
     pointer_bundle = object()
     pending_seq = Mock(assigned_rank=0, global_idx=17)
-    worker._kv_capacity_engine = actions.kv_capacity_engine
+    actions.kv_capacity_engine._get_effective_chunk_size = lambda _ctx: inputs["get_effective_chunk_size"]()
     context = SimpleNamespace(
         lifecycle_observer=None,
-        facts=SimpleNamespace(rank=0, attn_tp_size=1, world_size=1, device="cpu", max_step_tokens=1, crossing_reserve_pages=0),
+        facts=SimpleNamespace(rank=0, local_rank=0, attn_tp_size=1, world_size=1, device="cpu", max_step_tokens=1, crossing_reserve_pages=1),
         core_engine=inputs["core_engine"],
         sched=SimpleNamespace(
-            seq_table=SimpleNamespace(local_to_uuid=worker._local_to_uuid_map, uuid_to_local={"live": 1, "pending": 3}),
-            pool=SimpleNamespace(get_sequences_by_status=lambda status: [], get_sequence={"live": SimpleNamespace(global_idx=11),
-                                               "pending": pending_seq}.get),
+            seq_table=seq_table,
+            pool=SimpleNamespace(
+                get_sequences_by_status=lambda status: [],
+                get_sequence={"live": SimpleNamespace(global_idx=11), "pending": pending_seq}.get,
+            ),
         ),
         gpu_resident=actions.gpu_resident,
     )
-    actions.decode_phase_context.return_value = context
     actions.plan_boundary.return_value = "decisions", None, None, 64, 3.0
-    def apply(*args, register_async_load, **kwargs):
-        register_async_load(task, pointer_bundle)
+
+    def apply(*args, async_dma=None, register_async_load=None, **kwargs):
+        reg = register_async_load if register_async_load is not None else async_dma.register_async_load
+        reg(task, pointer_bundle)
         return (decode_uuids, batch, task, pending_uuids, pending_local,
                 pending_global, False, pointer_bundle)
 
     actions.apply.side_effect = apply
-    from batchgen.worker.admission import boundary_executor
     monkeypatch.setattr(boundary_executor.BoundaryExecutor, "apply", actions.apply)
 
     def check_load_at_barrier():
@@ -377,34 +302,126 @@ def test_worker_tuple_projection_preserves_the_load_bundle_until_finalize(
         assert channel.async_load_tensors == (pointer_bundle,)
 
     actions.barrier.side_effect = check_load_at_barrier
-    outcome = worker._page_boundary_fast(decode_uuids, batch, None, None, [], [], [])
+    outcome = page_boundary_fast(
+        context,
+        decode_uuids,
+        batch,
+        None,
+        None,
+        [],
+        [],
+        [],
+        timing=FastBoundaryTimingStats(),
+        kv_engine=actions.kv_capacity_engine,
+        decode_state=decode_state,
+        async_dma=channel,
+        completion=SimpleNamespace(
+            gather_completed_tokens=actions.gather_completed_tokens,
+            report_completion=actions.report_completion,
+        ),
+        query_book={},
+        require_decode_tokens_read=functools.partial(
+            require_decode_tokens_read,
+            SimpleNamespace(rank_ctx=SimpleNamespace(rank=0), decode_state=decode_state),
+        ),
+        wait_pending_kv_append_tasks=inputs["wait_pending_kv_append_tasks"],
+        finalize_async_load_minimal=actions.finalize_async_load_minimal,
+        rebuild_page_table_for_batch=inputs["rebuild_page_table_for_batch"],
+        plan_boundary=inputs["plan_boundary"],
+        sync_decode_moe_rank_counts=inputs["sync_decode_moe_rank_counts"],
+        check_host_kv_watermark_trigger=inputs["check_host_kv_watermark_trigger"],
+    )
 
     assert type(outcome) is tuple and len(outcome) == 8
     timing = actions.plan_boundary.call_args.args[2]
     expected = decode_uuids, batch, task, pending_uuids, pending_local, pending_global, timing, True
     assert all(actual is expected_item for actual, expected_item in zip(outcome, expected))
     assert channel.async_load_tensors == (pointer_bundle,)
+    assert decode_state.boundary_count == 1
 
     def apply_status(*args):
         assert channel.async_load_tensors == (pointer_bundle,)
 
-    # Run the real finalizer without importing the engine's native dependencies.
-    namespace = {
-        "DualKVCacheCoordinator": type("DualKVCacheCoordinator", (), {}),
-        "SeqEvent": SeqEvent,
-        "SequenceStatus": SequenceStatus,
-        "StatusEdge": StatusEdge,
-        "logging": logging,
-        "update_batch_status": apply_status,
-    }
-    finalize = method_node("_finalize_async_load_minimal")
-    module = ast.Module(body=[finalize], type_ignores=[])
-    exec(compile(module, str(KV_CAPACITY_SOURCE), "exec"), namespace)
-    engine = SimpleNamespace()
-    engine._finalize_async_load_minimal = namespace[finalize.name].__get__(engine)
-    worker._kv_capacity_engine = engine
-    updated = worker._finalize_async_load_minimal(*outcome[2:6], *outcome[:2], None)
+    monkeypatch.setitem(
+        sys.modules, "batchgen.kv_cache.dual_kv_cache_coordinator",
+        SimpleNamespace(DualKVCacheCoordinator=type("Dual", (), {})),
+    )
+    monkeypatch.setitem(
+        sys.modules, "batchgen.kv_cache.dual_host_kv_coordinator",
+        SimpleNamespace(DualAsyncKVTask=type("DualAsyncKVTask", (), {})),
+    )
+    monkeypatch.setattr(kv_capacity_engine, "update_batch_status", apply_status)
+    engine = kv_capacity_engine.KVCapacityEngine()
+    before_epoch = seq_table.row_epoch
+    deps = SimpleNamespace(
+        kv_engine=engine,
+        phase_ctx=context,
+        query_book={},
+        async_dma=channel,
+        seq_table=seq_table,
+    )
+    updated = finalize_async_load_minimal(deps, *outcome[2:6], *outcome[:2], None)
 
     assert updated == (["live", "pending"], [1, 3])
     assert not channel.has_pending_async_load()
-    actions.bump_epoch.assert_called_once_with()
+    assert seq_table.row_epoch == before_epoch + 1
+
+
+def test_dispatch_inputs_are_required_and_wait_hooks_optional(inputs):
+    parameters = signature(dispatch_page_boundary).parameters
+    assert tuple(parameters) == (*inputs, "deadline_check", "shutdown_probe")
+    assert all(parameter.kind is Parameter.KEYWORD_ONLY for parameter in parameters.values())
+    assert all(parameters[name].default is Parameter.empty for name in inputs)
+    assert parameters["deadline_check"].default is None
+    assert parameters["shutdown_probe"].default is None
+    assert PageBoundaryOutcome.__dataclass_params__.frozen
+
+
+@pytest.mark.parametrize("hooks", ["deadline", "shutdown", "both"])
+@pytest.mark.parametrize("outcome", [3, WaitOutcome(3)])
+def test_dispatch_bounded_kv_drain_accepts_counts_and_outcomes(inputs, actions, hooks, outcome):
+    deadline = Mock() if hooks != "shutdown" else None
+    shutdown = Mock(return_value=False) if hooks != "deadline" else None
+    actions.wait_pending_kv_append_tasks.return_value = outcome
+    inputs.update(decode_uuids=[], batch=[], world_size=1,
+                  deadline_check=deadline, shutdown_probe=shutdown)
+
+    result = dispatch_page_boundary(**inputs)
+
+    assert result.timing.num_kv_append_tasks == 3
+    actions.wait_pending_kv_append_tasks.assert_called_once_with(
+        sync_distributed_errors=True, defer_errors=True,
+        deadline_check=deadline, cohort_shutdown_probe=shutdown,
+    )
+
+
+def test_dispatch_bounded_kv_drain_accepts_retired_offload_channel(inputs):
+    inputs.update(decode_uuids=[], batch=[], world_size=1,
+                  wait_pending_kv_append_tasks=DecodeRoundAsyncChannel().require_retired_offloads,
+                  deadline_check=Mock(), shutdown_probe=Mock(return_value=False))
+    assert dispatch_page_boundary(**inputs).timing.num_kv_append_tasks == 0
+
+
+@pytest.mark.parametrize("abort", ["shutdown", "deadline"])
+def test_dispatch_kv_drain_abort_precedes_all_collectives(inputs, actions, monkeypatch, abort):
+    deadline = Mock()
+    shutdown = Mock(return_value=False)
+    gather = Mock(side_effect=AssertionError("gather after aborted drain"))
+    monkeypatch.setattr(decode_engine, "bounded_all_gather_object", gather)
+    if abort == "shutdown":
+        actions.wait_pending_kv_append_tasks.return_value = WaitOutcome(2, aborted_for_shutdown=True)
+        error, message = BoundedCollectiveShutdown, "cohort shutdown during KV append drain"
+    else:
+        actions.wait_pending_kv_append_tasks.side_effect = TimeoutError("KV deadline")
+        error, message = TimeoutError, "KV deadline"
+
+    with pytest.raises(error, match=message):
+        dispatch_page_boundary(**inputs, deadline_check=deadline, shutdown_probe=shutdown)
+
+    actions.wait_pending_kv_append_tasks.assert_called_once_with(
+        sync_distributed_errors=True, defer_errors=True,
+        deadline_check=deadline, cohort_shutdown_probe=shutdown,
+    )
+    actions.all_gather_object.assert_not_called()
+    gather.assert_not_called()
+    actions.plan_boundary.assert_not_called()

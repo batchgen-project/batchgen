@@ -5,15 +5,21 @@ prompt length of every member of a micro-batch, while the token cap bounds
 only the computed (suffix) tokens. The micro-batch planner therefore caps the
 transient pages of any micro-batch holding a hit against the prefill-phase
 prefix KV budget, and the temporary manager is sized by the same function.
+
+The planning seam is the real ``PrefillEngine`` (Wave 3): the engine is bound
+to its single-writer state owners (``PrefillRuntimeState`` holds the budget)
+and takes the server's one prefill ``token_cap`` as an explicit value its
+orchestrator resolves — the old worker-side ``_server_prefill_token_cap``
+accessor seam is gone with the worker shells.
 """
 
 from __future__ import annotations
 
 import ast
-import os
 from dataclasses import dataclass
+from pathlib import Path
 from types import SimpleNamespace
-from typing import List, Optional, Tuple
+from typing import Optional
 
 import pytest
 import torch
@@ -29,14 +35,14 @@ from batchgen.prefix_reuse.materialization import (
     temporary_kv_page_tokens,
     temporary_kv_pages,
 )
-from tests.worker_method_source import (
-    PREFILL_ENGINE_CLASS,
-    PREFILL_ENGINE_SOURCE,
-    WORKER_SOURCE,
-    load_prefill_engine_methods,
-    load_worker_methods,
+from batchgen.worker.prefill_engine import PrefillDeploymentConfig, PrefillEngine
+from batchgen.worker.prefill_state import PrefillRuntimeState
+from batchgen.worker.prefix_reuse_state import PrefixReuseState
+from tests.worker.worker_fakes import make_rank_context, make_sequence_table
+
+ENGINE_SOURCE = (
+    Path(__file__).resolve().parents[2] / "batchgen" / "worker" / "prefill_engine.py"
 )
-from tests.worker.worker_fakes import attach_prefix_state
 
 
 @dataclass(frozen=True)
@@ -180,208 +186,192 @@ def test_hits_and_pages_must_come_together_with_one_entry_per_sequence():
         )
 
 
-# ------------------------------------------------- worker planning seam
+# ------------------------------------------------- engine planning seam
 
 
-_PLAN = load_prefill_engine_methods(
-    [
-        "_plan_prefill_micro_batches",
-        "_prefill_model_pass_count",
-        "_measure_prefill_prefix_kv_budget",
-    ],
-    {
-        "os": os,
-        "List": List,
-        "Tuple": Tuple,
-        "build_prefill_micro_batches": build_prefill_micro_batches,
-        "logging": SimpleNamespace(info=lambda *a, **k: None),
-        "math": __import__("math"),
-    },
-)
+class _CountingKVConfig:
+    """The injected ``prefix_materialization_kv_config`` collaborator: counts
+    how often the planner resolves the temporary KV geometry."""
 
-# The worker's server-mode accessors the planning seam now reads its token
-# cap through (one cap per server, fixed by the prefill MoE mode).
-_CAP = load_worker_methods(
-    ["_server_prefill_moe_mode", "_server_prefill_token_cap"],
-    {
-        "Optional": Optional,
-        "logging": SimpleNamespace(info=lambda *a, **k: None),
-    },
-)
+    def __init__(self):
+        self.calls = 0
 
-
-class _PlanWorker:
-    def __init__(self, *, budget, attn_tp=1, token_cap=10**6):
-        self.engine_config = SimpleNamespace(
-            Module_Batching_Config=SimpleNamespace(
-                prefill_micro_batch_token_cap=token_cap,
-                prefill_prefix_pool_workspace_bytes=0,
-            )
-        )
-        self.parallel_manager = SimpleNamespace()
-        # Startup resolved the server prefill mode: every wave is streamed.
-        self._server_prefill_moe_mode_resolved = ("streamed",)
-        self._prefill_prefix_kv_budget_bytes = budget
-        self._attn_tp = attn_tp
-        self.kv_config_calls = 0
-
-    def _decode_attn_tp_size(self):
-        return self._attn_tp
-
-    def _prefill_attn_tp_size(self):
-        return self._attn_tp
-
-    def _prefix_materialization_kv_config(self, full_seq_lengths):
-        self.kv_config_calls += 1
+    def __call__(self, full_seq_lengths):
+        self.calls += 1
         return temporary_gpu_kv_config(PROFILE, full_seq_lengths)
 
-    def _plan_prefill_micro_batches(self, *args):
-        # D7.4 converted the planner, so the lifted body is already the
-        # worker's own shape: it resolves the server mode's one prefill cap
-        # and the phase's group width inline, through the two accessors below,
-        # exactly as the real delegator does. Nothing is injected here.
-        return _PLAN["_plan_prefill_micro_batches"](self, *args)
 
-    # The real once-per-process mode read and its token-cap accessor: the
-    # fake resolves the mode at construction, so no manager is consulted.
-    def _server_prefill_moe_mode(self):
-        return _CAP["_server_prefill_moe_mode"](self)
-
-    def _server_prefill_token_cap(self):
-        return _CAP["_server_prefill_token_cap"](self)
+def _plan_engine(*, budget, enable_prepack=True, seq_table=None,
+                 prefix_reuse=None, global_batch=None):
+    """A real ``PrefillEngine`` bound to real state owners for planning."""
+    prefill_state = PrefillRuntimeState()
+    prefill_state.update_pool_state(prefix_kv_budget_bytes=budget)
+    engine = PrefillEngine(
+        config=PrefillDeploymentConfig(enable_prepack=enable_prepack),
+        prefill_state=prefill_state,
+        prefix_reuse=prefix_reuse,
+        seq_table=seq_table,
+        global_batch=global_batch,
+        parallel_manager=SimpleNamespace(),
+    )
+    return engine, _CountingKVConfig()
 
 
 PAGE_BYTES = gpu_kv_page_bytes(temporary_gpu_kv_config(PROFILE, [1]))
 
 
-def test_worker_caps_hit_micro_batches_by_budget_over_page_bytes():
-    worker = _PlanWorker(budget=12 * PAGE_BYTES + PAGE_BYTES - 1)
+def test_engine_caps_hit_micro_batches_by_budget_over_page_bytes():
+    engine, kv_config = _plan_engine(budget=12 * PAGE_BYTES + PAGE_BYTES - 1)
     full = [1280] * 6  # 5 pages of 256 tokens each
     cached = [1272, 0, 1272, 1272, 0, 1272]
     suffix = [f - c for f, c in zip(full, cached)]
-    micro_batches, _, _ = worker._plan_prefill_micro_batches(suffix, full, cached)
+    micro_batches, _, _ = engine._plan_prefill_micro_batches(
+        suffix, full, cached,
+        token_cap=10**6, attn_group_size=1,
+        prefix_materialization_kv_config=kv_config,
+    )
     assert micro_batches == [(0, 2), (2, 4), (4, 6)]
     for start, end in micro_batches:
         config = temporary_gpu_kv_config(PROFILE, full[start:end])
         assert config.num_pages * gpu_kv_page_bytes(config) <= (
-            worker._prefill_prefix_kv_budget_bytes
+            engine.prefill_state.prefix_kv_budget_bytes
         )
 
 
-def test_worker_without_hits_never_reads_the_budget_or_geometry():
-    worker = _PlanWorker(budget=None)
-    micro_batches, _, _ = worker._plan_prefill_micro_batches(
-        [400, 400, 400], [400, 400, 400], [0, 0, 0]
+def test_engine_without_hits_never_reads_the_budget_or_geometry():
+    engine, kv_config = _plan_engine(budget=None)
+    micro_batches, _, _ = engine._plan_prefill_micro_batches(
+        [400, 400, 400], [400, 400, 400], [0, 0, 0],
+        token_cap=10**6, attn_group_size=1,
+        prefix_materialization_kv_config=kv_config,
     )
     assert micro_batches == build_prefill_micro_batches(
         [400, 400, 400], 10**6, l2_balance=True
     )[0]
-    assert worker.kv_config_calls == 0
+    assert kv_config.calls == 0
 
 
-def test_worker_hit_without_budget_fails_loud():
-    worker = _PlanWorker(budget=None)
+def test_engine_hit_without_budget_fails_loud():
+    engine, kv_config = _plan_engine(budget=None)
     with pytest.raises(RuntimeError, match="no prefill-phase prefix KV budget"):
-        worker._plan_prefill_micro_batches([8], [1280], [1272])
+        engine._plan_prefill_micro_batches(
+            [8], [1280], [1272],
+            token_cap=10**6, attn_group_size=1,
+            prefix_materialization_kv_config=kv_config,
+        )
 
 
-def test_worker_hit_on_a_tp_serve_group_fails_loud():
-    worker = _PlanWorker(budget=10**12, attn_tp=4)
+def test_engine_hit_on_a_tp_serve_group_fails_loud():
+    engine, kv_config = _plan_engine(budget=10**12)
     with pytest.raises(RuntimeError, match="rank-local budget"):
-        worker._plan_prefill_micro_batches([8], [1280], [1272])
+        engine._plan_prefill_micro_batches(
+            [8], [1280], [1272],
+            token_cap=10**6, attn_group_size=4,
+            prefix_materialization_kv_config=kv_config,
+        )
 
 
-def test_worker_single_sequence_above_budget_is_named_before_any_forward():
-    worker = _PlanWorker(budget=4 * PAGE_BYTES)
+def test_engine_single_sequence_above_budget_is_named_before_any_forward():
+    engine, kv_config = _plan_engine(budget=4 * PAGE_BYTES)
     with pytest.raises(PrefixMaterializationExceedsBudget):
-        worker._plan_prefill_micro_batches([8], [1280], [1272])
+        engine._plan_prefill_micro_batches(
+            [8], [1280], [1272],
+            token_cap=10**6, attn_group_size=1,
+            prefix_materialization_kv_config=kv_config,
+        )
 
 
 def test_pass_count_plans_with_the_inputs_execution_plans_with():
-    worker = _PlanWorker(budget=12 * PAGE_BYTES)
     full = [1280] * 6
     cached = [1272, 0, 1272, 1272, 0, 1272]
     seqs = {
         f"u{i}": SimpleNamespace(global_idx=100 + i, prompt_length=full[i])
         for i in range(6)
     }
-    worker._prefill_pool_wave = None
-    worker.enable_prepack = True
-    worker._local_to_uuid_map = {i: f"u{i}" for i in range(6)}
-    worker.global_batch = SimpleNamespace(get_sequence=seqs.__getitem__)
-    attach_prefix_state(worker, prefix_sequence_states={
+    prefix_reuse = PrefixReuseState(rank=0, world_size=1)
+    prefix_reuse.prefix_sequence_states.update({
         100 + i: SimpleNamespace(compute_cached_tokens=cached[i])
         for i in range(6)
         if cached[i]
     })
-    count = _PLAN["_prefill_model_pass_count"](worker, list(range(6)))
-    executed, _, _ = worker._plan_prefill_micro_batches(
-        [f - c for f, c in zip(full, cached)], full, cached
+    engine, kv_config = _plan_engine(
+        budget=12 * PAGE_BYTES,
+        seq_table=make_sequence_table([f"u{i}" for i in range(6)]),
+        prefix_reuse=prefix_reuse,
+        global_batch=SimpleNamespace(get_sequence=seqs.__getitem__),
+    )
+    assert engine.prefill_state.pool_wave is None
+    count = engine._prefill_model_pass_count(
+        list(range(6)),
+        token_cap=10**6, attn_group_size=1,
+        prefix_materialization_kv_config=kv_config,
+    )
+    executed, _, _ = engine._plan_prefill_micro_batches(
+        [f - c for f, c in zip(full, cached)], full, cached,
+        token_cap=10**6, attn_group_size=1,
+        prefix_materialization_kv_config=kv_config,
     )
     assert count == len(executed) == 3
 
 
-class _FakeCuda:
-    def __init__(self, free):
-        self.free = free
+class _MeasureEngine(PrefillEngine):
+    """The real budget measurement over overridden sibling collaborators: the
+    pool predicate and the pool page-bytes read are themselves engine methods
+    (tested elsewhere), so they are pinned here to the two scenarios."""
 
-    def synchronize(self, device):
-        pass
+    def __init__(self, *, pool_enabled, **kwargs):
+        super().__init__(**kwargs)
+        self._pool_enabled_flag = pool_enabled
 
-    def empty_cache(self):
-        pass
+    def _prefill_prefix_pool_enabled(self, *, attn_group_size=None):
+        return self._pool_enabled_flag
 
-    def mem_get_info(self, device):
-        return self.free, 4 * self.free
+    def _prefill_pool_page_bytes(self, *, host_view_is_dual=None):
+        return 2**30
+
+
+def _measure_engine(*, workspace_bytes, pool_enabled):
+    prefill_state = PrefillRuntimeState()
+    return _MeasureEngine(
+        pool_enabled=pool_enabled,
+        config=PrefillDeploymentConfig(torch_device="cuda:0"),
+        prefill_state=prefill_state,
+        rank_ctx=make_rank_context(rank=0, world_size=1, local_world_size=1),
+        engine_config=SimpleNamespace(
+            Module_Batching_Config=SimpleNamespace(
+                prefill_prefix_pool_workspace_bytes=workspace_bytes,
+            )
+        ),
+    ), prefill_state
+
+
+def _fake_cuda(monkeypatch, *, free):
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(
+        torch.cuda, "mem_get_info", lambda device=None: (free, 4 * free)
+    )
 
 
 @pytest.mark.parametrize("pool_enabled", [False, True])
-def test_budget_is_free_memory_beside_the_workspace(pool_enabled):
-    measure = load_prefill_engine_methods(
-        ["_measure_prefill_prefix_kv_budget"],
-        {
-            "torch": SimpleNamespace(cuda=_FakeCuda(free=100 * 2**30)),
-            "logging": SimpleNamespace(info=lambda *a, **k: None),
-        },
-    )["_measure_prefill_prefix_kv_budget"]
-    worker = SimpleNamespace(
-        rank=0, torch_device="cuda:0", local_rank=0,
-        engine_config=SimpleNamespace(
-            Module_Batching_Config=SimpleNamespace(
-                prefill_prefix_pool_workspace_bytes=16 * 2**30,
-            )
-        ),
-        _prefill_prefix_kv_budget_bytes=None,
-        _prefill_pool_page_budget=None,
-        _prefill_prefix_pool_enabled=lambda: pool_enabled,
-        _prefill_pool_page_bytes=lambda: 2**30,
+def test_budget_is_free_memory_beside_the_workspace(monkeypatch, pool_enabled):
+    _fake_cuda(monkeypatch, free=100 * 2**30)
+    engine, prefill_state = _measure_engine(
+        workspace_bytes=16 * 2**30, pool_enabled=pool_enabled
     )
-    measure(worker)
-    assert worker._prefill_prefix_kv_budget_bytes == 84 * 2**30
-    assert worker._prefill_pool_page_budget == (84 if pool_enabled else None)
+    engine._measure_prefill_prefix_kv_budget(attn_group_size=1)
+    assert prefill_state.prefix_kv_budget_bytes == 84 * 2**30
+    assert prefill_state.pool_page_budget == (84 if pool_enabled else None)
 
 
-def test_no_workspace_means_no_budget():
-    measure = load_prefill_engine_methods(
-        ["_measure_prefill_prefix_kv_budget"],
-        {
-            "torch": SimpleNamespace(cuda=_FakeCuda(free=100 * 2**30)),
-            "logging": SimpleNamespace(info=lambda *a, **k: None),
-        },
-    )["_measure_prefill_prefix_kv_budget"]
-    worker = SimpleNamespace(
-        rank=0, torch_device="cuda:0", local_rank=0,
-        engine_config=SimpleNamespace(
-            Module_Batching_Config=SimpleNamespace(
-                prefill_prefix_pool_workspace_bytes=0,
-            )
-        ),
-        _prefill_prefix_kv_budget_bytes=None,
-        _prefill_pool_page_budget=None,
-        _prefill_prefix_pool_enabled=lambda: False,
+def test_no_workspace_means_no_budget(monkeypatch):
+    _fake_cuda(monkeypatch, free=100 * 2**30)
+    engine, prefill_state = _measure_engine(
+        workspace_bytes=0, pool_enabled=False
     )
-    measure(worker)
-    assert worker._prefill_prefix_kv_budget_bytes is None
+    engine._measure_prefill_prefix_kv_budget(attn_group_size=1)
+    assert prefill_state.prefix_kv_budget_bytes is None
+    assert prefill_state.pool_page_budget is None
 
 
 # ------------------------------- chunked == unchunked materialization
@@ -532,19 +522,11 @@ def test_split_materialization_reaches_the_same_final_state():
 # ------------------------------------------------ structural wiring
 
 
-# S5b/R2: prefill bodies moved verbatim to PrefillEngine.
-_ENGINE_FORWARDS = {"prefill_prepacked", "_config_prefill_for_batch"}
-
-
-def _method(name):
-    source, owner = (
-        (PREFILL_ENGINE_SOURCE, PREFILL_ENGINE_CLASS) if name in _ENGINE_FORWARDS
-        else (WORKER_SOURCE, "BatchGenWorker")
-    )
-    tree = ast.parse(source.read_text())
+def _engine_method(name):
+    tree = ast.parse(ENGINE_SOURCE.read_text())
     cls = next(
         n for n in tree.body
-        if isinstance(n, ast.ClassDef) and n.name == owner
+        if isinstance(n, ast.ClassDef) and n.name == "PrefillEngine"
     )
     return next(
         n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == name
@@ -552,22 +534,31 @@ def _method(name):
 
 
 def test_prefill_sizes_the_temporary_manager_with_the_planned_function():
-    # D7.6 converted ``prefill_prepacked``: the KV-config sizer and the
-    # micro-batch planner arrive as keyword-only collaborators, so both calls
-    # are bare names. The claim -- the temporary manager is sized by the SAME
+    # Wave 3 made the engine the body's owner: the KV-config sizer arrives as
+    # an optional keyword collaborator that defaults to the engine's own
+    # ``_prefix_materialization_kv_config``, and the SAME resolved function is
+    # handed to the micro-batch planner and used to size the temporary
+    # manager. The claim -- the temporary manager is sized by the SAME
     # function the planner capped against, over the same argument -- is
     # unchanged.
-    body = ast.unparse(_method("prefill_prepacked"))
-    assert "_prefix_materialization_kv_config(batch_full_seq_lengths)" in body
+    body = ast.unparse(_engine_method("prefill_prepacked"))
     assert (
-        "_plan_prefill_micro_batches(seq_lengths_list, full_seq_lengths, "
-        "compute_cached_tokens)" in body
-    )
+        "kv_config_fn = self._prefix_materialization_kv_config "
+        "if prefix_materialization_kv_config is None "
+        "else prefix_materialization_kv_config"
+    ) in body
+    assert (
+        "self._plan_prefill_micro_batches(seq_lengths_list, full_seq_lengths, "
+        "compute_cached_tokens, token_cap=token_cap, "
+        "attn_group_size=attn_group_size, "
+        "prefix_materialization_kv_config=kv_config_fn)"
+    ) in body
+    assert "kv_config_fn(batch_full_seq_lengths)" in body
     # The old inline full-length sizing must not come back beside it.
     assert "fa_page_tokens" not in body
 
 
 def test_configure_prefill_measures_the_budget_whenever_prefix_cache_is_on():
-    body = ast.unparse(_method("_config_prefill_for_batch"))
+    body = ast.unparse(_engine_method("_config_prefill_for_batch"))
     assert "if enable_prefix_cache:\n" in body
-    assert "measure_prefill_prefix_kv_budget()" in body
+    assert "self._measure_prefill_prefix_kv_budget(" in body

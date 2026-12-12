@@ -29,53 +29,17 @@ Run: python -m pytest tests/test_decode_exit_pending_load_integration.py -x -q
 from __future__ import annotations
 
 import ast
-import copy
 import types
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List
 
-from tests.worker_method_source import delegated_method_names, worker_shaped_method_node
+from batchgen.worker import kv_capacity_engine
 
 ROOT = Path(__file__).resolve().parents[1]
-WORKER = ROOT / "batchgen" / "batchgen_worker.py"
 ENGINE = ROOT / "batchgen" / "worker" / "decode_engine.py"
 
 
-def _isolated_worker_method(function_name, globals_=None):
-    """Compile one worker method without importing the GPU/JIT-heavy module."""
-    tree = ast.parse(WORKER.read_text())
-    worker = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
-    )
-    # S10c: a delegated method compiles from its engine body (worker shape).
-    method = worker_shaped_method_node(function_name) if function_name in delegated_method_names() else copy.deepcopy(next(
-        node
-        for node in worker.body
-        if isinstance(node, ast.FunctionDef) and node.name == function_name
-    ))
-    module = ast.Module(
-        body=[ast.ClassDef(
-            name="Isolated",
-            bases=[],
-            keywords=[],
-            body=[method],
-            decorator_list=[],
-        )],
-        type_ignores=[],
-    )
-    namespace = {
-        "List": List,
-        "Optional": Optional,
-        "Tuple": Tuple,
-        **(globals_ or {}),
-    }
-    exec(compile(ast.fix_missing_locations(module), str(WORKER), "exec"), namespace)
-    return getattr(namespace["Isolated"], function_name)
-
-
-def _make_worker_and_calls():
+def _make_engine_and_calls(monkeypatch):
     calls: List[str] = []
 
     class _Task:
@@ -89,29 +53,22 @@ def _make_worker_and_calls():
         assert global_ids == [17]
         return decode_uuids + uuids, batch + local
 
-    worker = types.SimpleNamespace(
-        torch_device="cpu",
-        _finalize_async_load_minimal=_finalize,
+    monkeypatch.setattr(
+        kv_capacity_engine.torch.cuda, "synchronize",
+        lambda device: calls.append("cuda.synchronize"),
     )
-    globals_ = {
-        "torch": types.SimpleNamespace(
-            cuda=types.SimpleNamespace(
-                synchronize=lambda device: calls.append("cuda.synchronize")
-            )
-        ),
-        "dist": types.SimpleNamespace(
-            barrier=lambda: calls.append("dist.barrier")
-        ),
-    }
-    return worker, calls, _Task, globals_
+    monkeypatch.setattr(kv_capacity_engine.dist, "barrier", lambda: calls.append("dist.barrier"))
+    engine = kv_capacity_engine.KVCapacityEngine()
+    ctx = types.SimpleNamespace(facts=types.SimpleNamespace(device="cpu"))
+    return engine, ctx, _finalize, calls, _Task
 
 
-def test_integrate_pending_async_load_runs_protocol_in_order():
-    worker, calls, _Task, globals_ = _make_worker_and_calls()
-    method = _isolated_worker_method("_integrate_pending_async_load", globals_)
+def test_integrate_pending_async_load_runs_protocol_in_order(monkeypatch):
+    engine, ctx, finalize, calls, _Task = _make_engine_and_calls(monkeypatch)
 
-    decode_uuids, batch = method(
-        worker, _Task(), ["u1"], [3], [17], ["u0"], [1], object()
+    decode_uuids, batch = engine._integrate_pending_async_load(
+        ctx, _Task(), ["u1"], [3], [17], ["u0"], [1], object(),
+        _finalize_async_load_minimal=finalize,
     )
 
     assert calls == ["task.wait", "cuda.synchronize", "dist.barrier", "finalize"]
@@ -119,12 +76,12 @@ def test_integrate_pending_async_load_runs_protocol_in_order():
     assert batch == [1, 3]
 
 
-def test_integrate_pending_async_load_none_task_still_barriers_and_finalizes():
-    worker, calls, _Task, globals_ = _make_worker_and_calls()
-    method = _isolated_worker_method("_integrate_pending_async_load", globals_)
+def test_integrate_pending_async_load_none_task_still_barriers_and_finalizes(monkeypatch):
+    engine, ctx, finalize, calls, _Task = _make_engine_and_calls(monkeypatch)
 
-    decode_uuids, batch = method(
-        worker, None, ["u1"], [3], [17], [], [], object()
+    decode_uuids, batch = engine._integrate_pending_async_load(
+        ctx, None, ["u1"], [3], [17], [], [], object(),
+        _finalize_async_load_minimal=finalize,
     )
 
     assert calls == ["dist.barrier", "finalize"]
@@ -146,8 +103,8 @@ def test_watermark_exit_integrates_pending_load_before_hold():
                 for call in ast.walk(statement) if isinstance(call, ast.Call)
                 and ast.unparse(call.func) == name]
 
-    (integrate_index, integrate), = sites("integrate_pending_async_load")
-    (hold_index, hold), = sites("put_sequences_on_hold")
+    (integrate_index, integrate), = sites("deps.kv_engine._integrate_pending_async_load")
+    (hold_index, hold), = sites("deps.kv_engine._put_sequences_on_hold")
     assert watermark.body[integrate_index] is pending
     assert pending.body[0].value is integrate
     assert watermark.body[hold_index].value is hold
@@ -160,11 +117,8 @@ def test_watermark_exit_integrates_pending_load_before_hold():
         "control"
     ] == "_BOUNDARY_BREAK"
 
-    worker_tree = ast.parse((ROOT / "batchgen" / "batchgen_worker.py").read_text())
-    (engine,) = [node for node in worker_tree.body if isinstance(node, ast.ClassDef)
-                 and node.name == "BatchGenWorker"]
-    (run,) = [node for node in engine.body if isinstance(node, ast.FunctionDef)
-              and node.name == "_run_decoupled_gpu_decode"]
+    (run,) = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+              and node.name == "run_decoupled_gpu_decode"]
     (loop,) = [node for node in run.body if isinstance(node, ast.While)
                and ast.unparse(node.test) == "decode_uuids"]
     (boundary,) = [node for node in loop.body if isinstance(node, ast.If)
@@ -177,8 +131,9 @@ def test_watermark_exit_integrates_pending_load_before_hold():
                and ast.unparse(node.targets[0]) == "_decision" for node in ast.walk(boundary))
     bound = {kw.arg: ast.unparse(kw.value) for kw in caller.keywords}
     assert bound["watermark_triggered"] == "watermark_triggered"
-    assert bound["integrate_pending_async_load"] == "self._integrate_pending_async_load"
-    assert bound["put_sequences_on_hold"] == "self._put_sequences_on_hold"
+    assert ast.unparse(caller.args[0]) == "deps"
+    assert ast.unparse(integrate.args[0]) == "deps.phase_ctx"
+    assert ast.unparse(hold.args[0]) == "deps.phase_ctx"
     control = [ast.unparse(node) for node in boundary.body]
     exit_branch, = [node for node in boundary.body if isinstance(node, ast.If)
                     and ast.unparse(node.test) == "_control == _BOUNDARY_BREAK"]

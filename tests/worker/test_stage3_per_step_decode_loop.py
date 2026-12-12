@@ -10,13 +10,26 @@ import pytest
 import torch
 
 from batchgen.sequence import SequenceEntry
-from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel, NativeTaskResult
-from batchgen.worker.completion import CompletionContext, CompletionHandler, CompletionOutlet
+from batchgen.worker import decode_engine
+from batchgen.worker.async_dma_channel import (
+    DecodeRoundAsyncChannel,
+    NativeTaskResult,
+)
+from batchgen.worker.completion import (
+    CompletionContext,
+    CompletionHandler,
+    CompletionOutlet,
+)
+from batchgen.worker.decode_state import DecodeRuntimeState
 from batchgen.worker.deferred_readback import TokenReadbackRing
 from batchgen.worker.kv_plan import effective_chunk_size, host_capacity_due
-from batchgen.worker.step_control_transport import LocalSingleRankStepControlTransport
+from batchgen.worker.step_control_transport import (
+    LocalSingleRankStepControlTransport,
+)
 from batchgen.worker.step_scheduler import StepScheduler
-from tests.test_decode_deferred_token_readback import _make_worker, _namespace, FakeStream
+from batchgen.worker.trajectory_store import TrajectoryStore
+from tests.test_decode_deferred_token_readback import Book
+from tests.worker.test_decode_round_deps import make_deps
 
 
 class Event:
@@ -62,12 +75,14 @@ def sequence(i=0, *, budget=100, page_size=64):
 
 
 def worker_for(seqs, width):
-    worker = _make_worker(_namespace(), seqs, FakeStream(), [])
-    worker.max_step_tokens = width
-    worker.REPETITION_NGRAM_CHECK_INTERVAL = 64
-    # Exercise the real consumer directly, without the old simulation's log shim.
-    worker._consume_deferred_decode_tokens = _namespace()["_consume_deferred_decode_tokens"].__get__(worker)
-    return worker
+    store = TrajectoryStore()
+    store.trajectory_book = Book(seqs, first_token=lambda seq: 3 + seq.global_idx)
+    return make_deps(
+        rank_ctx=SimpleNamespace(rank=0),
+        completion_ctx=CompletionContext(frozenset({2}), 10000, 0),
+        phase_ctx=SimpleNamespace(facts=SimpleNamespace(max_step_tokens=width)),
+        decode_state=DecodeRuntimeState(), async_dma=DecodeRoundAsyncChannel(), traj_store=store,
+    )
 
 
 def ring_for(batch, width):
@@ -105,21 +120,21 @@ def test_ragged_counts_match_sequential_eos_budget_and_repetition():
     tokens = [[2**40 + i] * 16 for i in range(5)]
     tokens[1][:4] = [11, 2, 12, 13]
     tokens[3] = [9] * 16
-    pending = worker._begin_deferred_decode_step(list(range(5)), seqs, 0, 5, 1)
+    pending = decode_engine.begin_deferred_decode_step(worker, list(range(5)), seqs, 0, 5, 1)
     assert [s.decoded_length for s in seqs] == [1] * 5
-    worker._consume_deferred_decode_tokens(pending, tokens, counts)
+    decode_engine.consume_deferred_decode_tokens(worker, pending, tokens, counts)
     for column in range(16):
-        active = [i for i, seq in enumerate(refs) if column < counts[i] and not reference._is_sequence_completed(seq)]
+        active = [i for i, seq in enumerate(refs) if column < counts[i] and not CompletionHandler.is_sequence_completed(reference.completion_ctx, seq)]
         for i in active:
-            step = reference._begin_deferred_decode_step([i], [refs[i]], 0, 1, column + 1)
-            reference._consume_deferred_decode_tokens(step, [[tokens[i][column]]], [1])
+            step = decode_engine.begin_deferred_decode_step(reference, [i], [refs[i]], 0, 1, column + 1)
+            decode_engine.consume_deferred_decode_tokens(reference, step, [[tokens[i][column]]], [1])
     assert pending.accepted_counts == (1, 2, 1, 2, 0)
     for seq, ref in zip(seqs, refs):
         assert (seq.decoded_length, seq.current_context_length, seq.eos_reached, seq._rep_detected) == (
             ref.decoded_length, ref.current_context_length, ref.eos_reached, ref._rep_detected,
         )
         assert seq.current_context_length == seq.original_prompt_length + seq.decoded_length
-        assert worker._trajectory_decoded_tokens(seq).tolist() == reference._trajectory_decoded_tokens(ref).tolist()
+        assert worker.traj_store.decoded_tokens_for_sequence(seq.uuid).tolist() == reference.traj_store.decoded_tokens_for_sequence(ref.uuid).tolist()
 
 
 @pytest.mark.parametrize("ignore_eos", [False, True])
@@ -139,13 +154,13 @@ def test_eos_step_three_delivers_by_step_four_before_offload_reclamation(batch, 
     monkeypatch.setattr(torch.cuda, "synchronize", lambda *a: pytest.fail("device sync"))
     seqs = [sequence(i) for i in range(batch)]
     worker = worker_for(seqs, 1)
-    dma = worker._ensure_async_dma()
+    dma = worker.async_dma
     scheduler = StepScheduler(transport=LocalSingleRankStepControlTransport(), async_dma=dma, page_size=64)
     scheduler.bind(seqs, model_context_length=10000)
-    worker._decode_step_scheduler = scheduler
+    worker.decode_state.step_scheduler = scheduler
     queue = SimpleQueue()
     outlet = CompletionOutlet(
-        decode_ctx=SimpleNamespace(sched=SimpleNamespace(trajectories=worker._traj, prefix=SimpleNamespace(prefix_sequence_states={}))),
+        decode_ctx=SimpleNamespace(sched=SimpleNamespace(trajectories=worker.traj_store, prefix=SimpleNamespace(prefix_sequence_states={}))),
         completion_ctx=CompletionContext(frozenset({2}), 10000, 0),
         query_book={}, tokenizer=SimpleNamespace(decode=lambda ids, **kw: str(ids)),
         pad_token_id=0, detokenization_include_special_tokens=False,
@@ -161,13 +176,13 @@ def test_eos_step_three_delivers_by_step_four_before_offload_reclamation(batch, 
         scheduler.launched(plan, Event())
         if pending is not None:
             old, rows = pending
-            worker._consume_deferred_decode_tokens(old, rows, [1] * batch)
+            decode_engine.consume_deferred_decode_tokens(worker, old, rows, [1] * batch)
         task = NativeTask()
         tasks.append(task)
         dma.record_kv_append(task, object())
         scheduler.offload(step_id)
         token_rows = [[2 if step_id == 3 and i == 0 else 11 + i] for i in range(batch)]
-        pending = (worker._begin_deferred_decode_step(list(range(batch)), seqs, 0, batch, step_id), token_rows)
+        pending = (decode_engine.begin_deferred_decode_step(worker, list(range(batch)), seqs, 0, batch, step_id), token_rows)
         for item in scheduler.deliveries(step_id):
             delivered.append((item.seq_id, step_id))
             outlet.deliver_completion(seqs[item.seq_id])
@@ -221,20 +236,20 @@ def test_runway_is_step_width_and_resolved_page_size(page_size, width):
 
 
 def test_runtime_has_one_consensus_path_and_no_steady_append_wait():
-    source = (Path(__file__).resolve().parents[2] / "batchgen/batchgen_worker.py").read_text()
+    source = (Path(__file__).resolve().parents[2] / "batchgen/worker/decode_engine.py").read_text()
     tree = ast.parse(source)
     methods = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
-    run = ast.unparse(methods["_run_decoupled_gpu_decode"])
+    run = ast.unparse(methods["run_decoupled_gpu_decode"])
     assert "DECISION_INTERVAL" not in run
     assert "step_control.vote" in run and "step_control.poll_commit" in run
     assert "step_control.launched" in run and "step_control.offload" in run
-    loop = next(n for n in methods["_run_decoupled_gpu_decode"].body if isinstance(n, ast.While))
-    steady = ast.unparse(loop) + ast.unparse(methods["_finish_deferred_decode_step"]) + ast.unparse(methods["_install_decode_kv_append_callbacks"])
+    loop = next(n for n in methods["run_decoupled_gpu_decode"].body if isinstance(n, ast.While))
+    steady = ast.unparse(loop) + ast.unparse(methods["finish_deferred_decode_step"]) + ast.unparse(methods["prepare_decode_step_kv_and_profiling"])
     assert "_wait_pending_kv_append_tasks" not in steady
     assert "synchronize(" not in steady
     assert "poll_retired_offloads" in steady
-    shutdown = ast.unparse(methods["_quiesce_decode_for_cohort_shutdown"])
-    assert "self._wait_pending_kv_append_tasks" in shutdown
+    shutdown = ast.unparse(methods["handle_decode_cohort_shutdown"])
+    assert "wait_pending_kv_append_tasks" in shutdown
     assert "pending_offload_tasks" in shutdown
 
 
@@ -275,8 +290,9 @@ def test_late_offload_error_is_committed_before_boundary_mutation():
 
 
 def test_shutdown_waits_for_both_pool_fences_then_releases_ring():
-    from batchgen.worker.async_dma_channel import quiesce_decode_for_cohort_shutdown
-    from batchgen.worker.rank_sync_engine import QuiesceContext
+    from batchgen.worker.async_dma_channel import (
+        quiesce_decode_for_cohort_shutdown,
+    )
 
     dma = DecodeRoundAsyncChannel()
     primary, auxiliary = Event(), Event(False)
@@ -296,11 +312,11 @@ def test_shutdown_waits_for_both_pool_fences_then_releases_ring():
         return ready()
 
     rank_sync = SimpleNamespace(
-        record_quiesce_device_event=lambda ctx: Event(), poll_until=poll_until,
+        record_quiesce_device_event=lambda **kwargs: Event(), poll_until=poll_until,
         pending_kv_appends_done=lambda pending_tasks: all(t.done() for t in pending_tasks),
     )
     out = quiesce_decode_for_cohort_shutdown(
-        rank_sync, QuiesceContext(rank=0, torch_device="cpu", pending_kv_append_tasks=dma.pending_offload_tasks),
+        rank_sync, rank=0, torch_device="cpu", pending_kv_append_tasks=dma.pending_offload_tasks,
         pending_async_task=None,
         wait_pending_kv_append_tasks=lambda **kw: calls.append(("drain", kw)),
         disable_decode_watchdog=lambda: calls.append("watchdog"),
@@ -329,10 +345,11 @@ def test_completion_fan_in_routes_remote_owner_and_merges_migrated_logprobs():
 def test_moe_budget_counts_rows_times_maximum_step_width(rows, width):
     from batchgen.worker.decode_engine import resolve_decode_step_rank_batch_size
     maximum, counts, refreshed = resolve_decode_step_rank_batch_size(
-        batch=list(range(rows)), whole_model_graph=True, whole_model_graph_requested=False,
-        current_decode_rank_token_counts=(rows, 0), current_decode_local_batch_size=rows,
-        current_decode_max_rank_batch_size=rows,
-        max_step_tokens=width,
+        make_deps(
+            phase_ctx=SimpleNamespace(facts=SimpleNamespace(max_step_tokens=width)),
+            decode_state=SimpleNamespace(current_decode_rank_token_counts=(rows, 0),
+                current_decode_local_batch_size=rows, current_decode_max_rank_batch_size=rows),
+        ), batch=list(range(rows)),
     )
     assert (maximum, counts, refreshed) == (rows * width, (rows * width, 0), False)
 
@@ -372,18 +389,19 @@ def test_runtime_executor_shared_launch_retirement_and_rebind_guard():
 
 
 @pytest.mark.parametrize("page_size", [16, 32, 64, 128])
-def test_forward_metadata_assert_uses_resolved_page_geometry(page_size):
+def test_forward_metadata_assert_uses_resolved_page_geometry(page_size, monkeypatch):
     from batchgen.worker.decode_engine import prepare_decode_step_forward_metadata
     seq = sequence(page_size=page_size)
     seq.gpu_pages_allocated = 1
     seq.rebase_decoded_length(page_size - seq.original_prompt_length)
+    monkeypatch.setattr(decode_engine, "read_decode_step_model_metadata", lambda *a: False)
     args = dict(
-        rank=0, batch=[0], decode_uuids=[seq.uuid],
-        global_batch=SimpleNamespace(get_sequence=lambda _: seq), local_to_uuid_map={0: seq.uuid},
-        debug_sequences_for_decode_uuids=lambda _: [seq],
-        read_decode_step_model_metadata=lambda *a: False,
-        probe_adapter=None, probe_round_request=None, probe_mismatch_logged=False,
-        decode_assert_enabled=True, page_size=page_size,
+        deps=make_deps(rank_ctx=SimpleNamespace(rank=0),
+            global_batch=SimpleNamespace(get_sequence=lambda _: seq),
+            seq_table=SimpleNamespace(local_to_uuid={0: seq.uuid}),
+            phase_ctx=SimpleNamespace(facts=SimpleNamespace(page_size=page_size)), decode_assert_enabled=True),
+        batch=[0], decode_uuids=[seq.uuid], probe_adapter=None, probe_round_request=None,
+        probe_mismatch_logged=False,
     )
     assert prepare_decode_step_forward_metadata(**args).batch_sequences == [seq]
     seq.advance_tokens(1)

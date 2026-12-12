@@ -4,9 +4,9 @@ The declarations are computed from launch configuration at start-up, so each
 test drives the real method on a bare instance (``__new__`` plus exactly the
 attributes it reads). MiniMax-M2.5 and DeepSeek-V3's manager modules cannot
 be imported on a CPU-only host (their import chain needs a real triton), so
-their methods are lifted from the source files instead, the
-``tests/worker_method_source.py`` way; the ratchet below checks every
-registered manager's source either way.
+their methods are lifted straight from the source files with ``ast`` and
+compiled standalone; the ratchet below checks every registered manager's
+source either way.
 """
 
 from __future__ import annotations
@@ -53,6 +53,10 @@ REGISTERED_MANAGERS = {
     "glm-5": (
         "batchgen/models/glm/glm5/Parallel_Strategy_Manager.py",
         "GLM5ParallelStrategyManager",
+    ),
+    "hy-v4": (
+        "batchgen/models/hy/hy_v4/Parallel_Strategy_Manager.py",
+        "HyV4ParallelStrategyManager",
     ),
 }
 

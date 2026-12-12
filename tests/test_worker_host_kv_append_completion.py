@@ -13,9 +13,9 @@ ENGINE = Path(__file__).resolve().parents[1] / "batchgen" / "worker" / "decode_e
 
 
 def _method(name):
-    source = WORKER.read_text()
+    source = (ENGINE.with_name("kv_capacity_engine.py") if name == "_flush_deferred_kv_to_host" else ENGINE).read_text()
     tree = ast.parse(source)
-    target = "_run_decoupled_gpu_decode" if name == "decoding_continuous" else name
+    target = "run_decoupled_gpu_decode" if name == "decoding_continuous" else name
     return next(n for n in ast.walk(tree)
                 if isinstance(n, ast.FunctionDef)
                 and n.name == target)
@@ -57,22 +57,22 @@ def test_decode_step_polls_offloads_and_fences_them_before_page_mutation():
         and n.name == "complete_decode_step_readback"
     )
     body = rb_fn.body
-    flush = _single(body, lambda s: _stmt_calls(s, "flush_deferred_kv_to_host"),
+    flush = _single(body, lambda s: _stmt_calls(s, "deps.kv_engine._flush_deferred_kv_to_host"),
                     "host-KV append launch")
     seal = _single(body, lambda s: isinstance(s, ast.If)
                    and any(_stmt_calls(b, "seal_decode_offloads") for b in s.body),
                    "offload event registration")
-    poll = _single(body, lambda s: _stmt_calls(s, "poll_retired_offloads"),
+    poll = _single(body, lambda s: _stmt_calls(s, "deps.async_dma.poll_retired_offloads"),
                    "unconditional offload poll")
     begin = _single(body, lambda s: _stmt_calls(s, "begin_deferred_decode_step"),
                     "shared token consumer registration")
     assert flush < seal < poll < begin
     assert not any(_is_wait_call(n) for n in ast.walk(rb_fn))
 
-    consumer = _method("_finish_deferred_decode_step")
-    retired = _single(consumer.body, lambda s: _stmt_calls(s, "self._ensure_async_dma().poll_retired_offloads"),
+    consumer = _method("finish_deferred_decode_step")
+    retired = _single(consumer.body, lambda s: _stmt_calls(s, "deps.async_dma.poll_retired_offloads"),
                       "readback retirement poll")
-    consume = _single(consumer.body, lambda s: _stmt_calls(s, "self._consume_deferred_decode_tokens"),
+    consume = _single(consumer.body, lambda s: _stmt_calls(s, "consume_deferred_decode_tokens"),
                       "count-aware token consumer")
     assert retired < consume
     assert not any(_is_wait_call(n) for n in ast.walk(consumer))
@@ -85,18 +85,19 @@ def test_decode_step_polls_offloads_and_fences_them_before_page_mutation():
                     "both-pool completion fence")
     require = _single(boundary.body, lambda s: _stmt_calls(s, "async_dma.require_retired_offloads"),
                       "completed-offload assertion")
-    mutate = _single(boundary.body, lambda s: _stmt_calls(s, "self._page_boundary_fast"),
+    mutate = _single(boundary.body, lambda s: "deps.boundary_executor.page_boundary_fast(" in ast.unparse(s),
                      "page-table mutation boundary")
     assert fence < require < mutate
     assert any(_stmt_calls(s, "async_dma.poll_retired_offloads") for s in boundary.body[fence].body)
     (shutdown,) = [n for n in boundary.body[fence].body if isinstance(n, ast.If)]
     assert [ast.unparse(s) for s in shutdown.body] == [
-        "self._cohort_shutdown_observed = True",
-        "self._quiesce_decode_for_cohort_shutdown(pending_async_task)",
+        "handle_decode_cohort_shutdown(deps, pending_async_task)",
         "_step_timer.finish(_step_split)",
         "return (decode_uuids, batch)",
     ]
     shutdown_handlers = [n for n in ast.walk(run_fn) if isinstance(n, ast.If)
                          and ast.unparse(n.test) == "_rb_control == _READBACK_SHUTDOWN"]
     assert len(shutdown_handlers) == 1
-    assert "self._quiesce_decode_for_cohort_shutdown" in ast.unparse(shutdown_handlers[0])
+    assert "handle_decode_cohort_shutdown" in ast.unparse(shutdown_handlers[0])
+    shutdown_handler = _method("handle_decode_cohort_shutdown")
+    assert "deps.quiesce_decode" in ast.unparse(shutdown_handler)
