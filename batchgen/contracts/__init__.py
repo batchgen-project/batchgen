@@ -1,4 +1,10 @@
-"""Pure cross-layer protocols and value objects for BatchGen control-plane seams."""
+"""Public scheduling records for the control plane.
+
+Responsibility: Re-export the immutable records that describe a scheduling step.
+Owns: None (stateless).
+Depends on: Step plan definitions.
+Out of scope: Building or executing plans.
+"""
 
 from batchgen.contracts.step_plan import (
     AdmissionDecision,

@@ -1,4 +1,10 @@
-"""Immutable planning data for one step on one worker's phase-local KV pool."""
+"""Immutable planning data for one step on one worker's phase-local KV pool.
+
+Responsibility: Validate and serialize immutable admission, eviction and transfer records for a step.
+Owns: None (stateless).
+Depends on: Standard library collections, data classes and enums.
+Out of scope: Choosing admissions or issuing transfers.
+"""
 
 from collections.abc import Mapping
 from dataclasses import dataclass, fields

@@ -1,5 +1,10 @@
 """KV cache helpers — read-only stats + page-table capacity tiers.
 
+Responsibility: Report KV utilization, size page tables and pools, and plan watermark triggers and migrations.
+Owns: None (stateless).
+Depends on: KVStatsBackend, pool geometry, sequence metadata, admission budgets and per-node statistics.
+Out of scope: Allocating pools, gathering statistics across ranks or executing migrations.
+
 Slice 5 of the worker decouple initiative (issue #175). Sub-slice 5.1
 landed the read-only stats subset:
 
@@ -24,10 +29,8 @@ Sub-slice 5.3 adds the token-budget cache helpers:
   - ``_compute_host_kv_sequence_tokens`` (3 LOC) →
     ``KVCacheManager.compute_host_kv_sequence_tokens``
 
-The token-budget helpers memoize a per-sequence ``kv_token_budget`` on
-the ``QueryBookEntry`` passed via snapshot. That mutation is *on the
-entry object the worker passes in*, not on worker state — handler stays
-stateless w.r.t. worker.
+The token-budget helpers read the per-sequence ``kv_token_budget`` that
+admission records on each ``QueryBookEntry``.
 
 Sub-slice 5.4a adds the GPU-KV-manager allocation *planning* extracted
 from ``_ensure_gpu_paged_kv_manager``:

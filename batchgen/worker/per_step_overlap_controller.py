@@ -4,6 +4,11 @@ This module owns metadata, not tensors, page allocators or client IPC. The
 caller consumes delivery records and executes a compaction plan on the device.
 Membership actions run only after consensus and in STEP_CONTROL_ORDER; every
 transition checks the ordered identities and epochs, including empty ranks.
+
+Responsibility: Coordinate forward launches with asynchronous readback and offload.
+Owns: Per-row progress and retirement decisions.
+Depends on: Decode contracts, control transport and DMA channel.
+Out of scope: Model forward and cache allocation.
 """
 
 from __future__ import annotations

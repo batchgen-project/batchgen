@@ -6,6 +6,11 @@ creation/destruction belong to the phase boundary, never to submit/poll.
 
 Single-rank execution uses local consensus. Multi-rank execution uses only
 side-stream NCCL, with an event that covers the collective and host readback.
+
+Responsibility: Exchange step votes and expose committed actions.
+Owns: Voting handles and rank agreement checks.
+Depends on: Decode contracts and collective completion checks.
+Out of scope: Admission policy and model execution.
 """
 
 from __future__ import annotations

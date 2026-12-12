@@ -1,6 +1,12 @@
 import os
+import sys
 import uuid
 from dataclasses import replace
+
+import pytest
+
+if sys.platform != "linux":
+    pytest.skip("host paged KV backend is Linux-only", allow_module_level=True)
 
 from batchgen.native_loader import core_engine as bg
 from batchgen.prefix_reuse.commit import (
@@ -14,6 +20,12 @@ from batchgen.prefix_reuse.config import (
     create_host_prefix_cache_coordinator,
 )
 from batchgen.prefix_reuse.prefill import lookup_prefix_cache_for_prefill
+
+
+def setup_module():
+    from batchgen.composition_root import ensure_kv_catalog_initialized
+
+    ensure_kv_catalog_initialized()
 
 
 def _host_config(shm_name: str):

@@ -8,7 +8,6 @@ import types
 from pathlib import Path
 from types import SimpleNamespace
 
-
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -106,7 +105,7 @@ def test_routing_sources_include_kimi_k26():
         assert "Kimi-K2.6" in text or "kimi-k2.6" in text
 
     helper_paths = [
-        REPO_ROOT / "batchgen" / "config" / "model_registry.py",
+        REPO_ROOT / "batchgen" / "models" / "model_identifiers.py",
         REPO_ROOT / "batchgen" / "config" / "tokenizer_registry.py",
         REPO_ROOT / "batchgen" / "get_initializer.py",
         REPO_ROOT / "batchgen" / "get_parallel_strategy_manager.py",

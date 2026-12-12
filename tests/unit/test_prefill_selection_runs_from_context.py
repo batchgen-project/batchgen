@@ -5,22 +5,16 @@ file EXECUTES them from a hand-built ``PrefillPhaseContext`` — a real
 ``SequenceBatch`` pool, a real ``SequenceTable``, a real ``TrajectoryStore``
 and a real ``PrefixReuseState`` — with no stand-in worker object anywhere.
 
-Two prefill-admission methods stayed on the worker
-(``_reject_unsatisfiable_prefill_requests``: its final capacity publication is
-gated on a condition its return value does not carry;
-``_prefill_admission_guard_state``: a two-line pure read). Their branches are
-still CPU-only — the GPU acceptance legs run with the prefix cache off and
-ample host memory — so this file executes them too, compiled from the real
-worker source (``load_worker_methods``) onto a recording stub, exactly like
-the other worker-method CPU tests.
+The tests also exercise admission guard snapshots and request rejection
+through PrefillPolicy using recording collaborators.
 
 Covered, one test each:
 
 * ``_prefill_candidate_digest``: deterministic, ORDER-sensitive, and
   field-sensitive on a field the selection request reads;
-* ``_prefill_admission_guard_state``: ``None`` stays ``None``; a snapshot has
+* ``PrefillPolicy.guard_state``: ``None`` stays ``None``; a snapshot has
   the reservation outcome appended;
-* ``_reject_unsatisfiable_prefill_requests``: fits (incl. exactly-fitting),
+* ``PrefillPolicy.reject_unsatisfiable_requests``: fits (incl. exactly-fitting),
   EVICTED exemption, unknown pool total, the full rank-0 rejection (error
   completion, trajectory release, QueryBook unbind, pool removal, capacity
   publication), the non-zero rank, the missing-sequence row and the absent
@@ -31,42 +25,38 @@ Covered, one test each:
 
 Plus the source-level contract: the moved helpers take ``ctx`` first and
 never reference a worker; ``PrefillPhaseContext`` carries no callable field;
-the delegators call their same-name helper with
-``self._prefill_phase_context()``, and the ``_make_prefill_selection_request``
-delegator resolves the shared-prefix segments BEFORE the module call, in the
-original first-statement order.
+the worker binds the prefill context for both helpers and selection
+resolves shared-prefix segments before recording credit and walking candidates.
 """
 
 from __future__ import annotations
 
 import ast
-import logging
 import pathlib
 from types import SimpleNamespace
-from typing import Dict, List, Optional, Tuple
 
 import pytest
 
-from batchgen.query_book import release_query_book_slot
 from batchgen.sequence import SequenceBatch, SequenceEntry, SequenceStatus
+from batchgen.worker.admission import prefill_selection
 from batchgen.worker.admission.context import (
     PrefillPhaseContext,
     RankFacts,
     SchedulingState,
 )
-from batchgen.worker.admission import prefill_selection
 from batchgen.worker.admission.plan import (
     StatusEdge,
     Transition,
     TransitionPlan,
     apply_or_raise,
 )
+from batchgen.worker.admission.prefill_selection import PrefillPolicy
 from batchgen.worker.prefill import PrefillCandidate
+from batchgen.worker.prefill_state import PrefillRuntimeState
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker.rank_context import RankContext
 from batchgen.worker.sequence_table import SequenceTable
 from batchgen.worker.trajectory_store import TrajectoryStore
-from tests.worker_method_source import load_worker_methods
 
 _ROOT = pathlib.Path(__file__).resolve().parents[2]
 PAGE = SequenceEntry.PAGE_SIZE
@@ -172,47 +162,46 @@ def _ctx(pool, *, prefix=None, **facts_kwargs):
     )
 
 
-# The two worker-bodied methods, compiled from the real worker source onto a
-# recording stub (no live worker).
-_WORKER_METHODS = load_worker_methods(
-    ["_reject_unsatisfiable_prefill_requests", "_prefill_admission_guard_state"],
-    {
-        "List": List, "Dict": Dict, "Tuple": Tuple, "Optional": Optional,
-        "logging": logging,
-        "release_query_book_slot": release_query_book_slot,
-    },
-)
-
-
 def _stub_worker(pool, *, rank=0, table=None, query_book=None,
                  response_queue=None, trajectory_book=None,
                  admission_state=None, reservation_outcome=None):
     traj = TrajectoryStore()
     traj.trajectory_book = trajectory_book
-    worker = SimpleNamespace(
+    seq_table = table if table is not None else SequenceTable()
+    qb = query_book if query_book is not None else {}
+    publishes = []
+    ctx = PrefillPhaseContext(
+        facts=_facts(rank=rank),
+        sched=SchedulingState(
+            pool=pool, seq_table=seq_table, trajectories=traj
+        ),
+        prefix=PrefixReuseState(),
+    )
+    return SimpleNamespace(
         rank=rank,
         global_batch=pool,
-        seq_table=table if table is not None else SequenceTable(),
-        query_book=query_book if query_book is not None else {},
+        seq_table=seq_table,
+        query_book=qb,
         _traj=traj,
         _response_queue=response_queue,
         _prefill_admission_state=admission_state,
         _prefill_reservation_outcome=reservation_outcome,
-        publishes=[],
-    )
-    worker._publish_trajectory_pool_capacity = (
-        lambda: worker.publishes.append(1)
-    )
-    worker._prefill_phase_context = lambda: PrefillPhaseContext(
-        facts=_facts(rank=rank),
-        sched=SchedulingState(
-            pool=pool, seq_table=worker.seq_table, trajectories=traj
+        publishes=publishes,
+        _prefill_admission_guard_state=lambda: PrefillPolicy.guard_state(
+            admission_state, reservation_outcome
         ),
-        prefix=PrefixReuseState(),
+        _reject_unsatisfiable_prefill_requests=lambda selection, totals, required: (
+            PrefillPolicy.reject_unsatisfiable_requests(
+                ctx,
+                selection,
+                totals,
+                required,
+                query_book=qb,
+                response_queue=response_queue,
+                publish_capacity=lambda: publishes.append(1),
+            )
+        ),
     )
-    for name, function in _WORKER_METHODS.items():
-        setattr(worker, name, function.__get__(worker))
-    return worker
 
 
 def _candidate(uuid, *, node_id=0, is_evicted=False):
@@ -548,17 +537,23 @@ def test_moved_helpers_take_the_context_and_the_worker_only_wires_them():
             f"{name} is stateless and holds no worker"
         )
 
-        delegator = _class_method(worker, "BatchGenWorker", name)
-        calls = [
-            node for node in ast.walk(delegator)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == name
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == "prefill_selection"
-        ]
-        assert len(calls) == 1, name
-        assert ast.unparse(calls[0].args[0]) == "self._prefill_phase_context()", name
+    prepare = _class_method(worker, "BatchGenWorker", "_run_prefill_wave_prepare")
+    (batch,) = [
+        node for node in ast.walk(prepare)
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func) == "self._prefill_engine._prepare_prefill_batch"
+    ]
+    bindings = {kw.arg: kw.value for kw in batch.keywords}
+    assert ast.unparse(bindings["prefill_ctx"]) == "prefill_ctx"
+    assert ast.unparse(bindings["decode_ctx"]) == "decode_ctx"
+    engine = _ROOT / "batchgen" / "worker" / "prefill_engine.py"
+    method = _class_method(engine, "PrefillEngine", "_prepare_prefill_batch")
+    (digest,) = [
+        node for node in ast.walk(method)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "_prefill_candidate_digest"
+    ]
+    assert [ast.unparse(arg) for arg in digest.args] == ["prefill_ctx", "all_candidates"]
+    assert {kw.arg: ast.unparse(kw.value) for kw in digest.keywords}["pool"] == "global_batch"
 
 
 def test_the_context_carries_state_only_never_a_callable():
@@ -575,34 +570,80 @@ def test_the_context_carries_state_only_never_a_callable():
         )
 
 
-def test_the_selection_delegator_resolves_segments_before_the_module_call():
-    """The resolver call keeps its original first-statement position.
+def test_selection_resolves_segments_before_credit_and_candidate_walk():
+    engine = _ROOT / "batchgen" / "worker" / "prefill_engine.py"
+    delegator = _class_method(engine, "PrefillEngine", "_prepare_prefill_batch")
+    (module_call,) = [
+        node for node in ast.walk(delegator)
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func) == "_make_prefill_selection_request"
+    ]
+    assert [ast.unparse(arg) for arg in module_call.args[:3]] == [
+        "prefill_ctx", "all_candidates", "None",
+    ]
 
-    The worker resolves the shared-prefix segments (worker state) and passes
-    the VALUE; the module call comes after, so the statement order matches
-    the pre-move method: resolve, then latch, then the candidate walk.
-    """
-    worker = _ROOT / "batchgen" / "batchgen_worker.py"
-    delegator = _class_method(
-        worker, "BatchGenWorker", "_make_prefill_selection_request"
+    module = _ROOT / "batchgen" / "worker" / "admission" / "prefill_selection.py"
+    helper = _module_function(module, "_make_prefill_selection_request")
+    (resolve,) = [
+        node for node in helper.body
+        if isinstance(node, ast.If) and ast.unparse(node.test) == "shared_segments is None"
+    ]
+    (assign,) = resolve.body
+    assert ast.unparse(assign.targets[0]) == "shared_segments"
+    assert ast.unparse(assign.value.func) == "resolved_prefix.admission_shared_prefix_segments"
+    (credit,) = [
+        node for node in ast.walk(helper)
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func) == "resolved_prefix.note_wave_credit"
+    ]
+    (walk,) = [
+        node for node in helper.body
+        if isinstance(node, ast.For) and ast.unparse(node.iter) == "all_candidates"
+    ]
+    assert resolve.lineno < credit.lineno < walk.lineno
+
+
+def test_selection_request_resolves_shared_segments_directly_from_owners():
+    import torch
+
+    from batchgen.query_book import QueryBook
+
+    pool = SequenceBatch()
+    _add_seq(pool, "s0", 0, prompt_length=2 * PAGE, prefill_order=0)
+    _add_seq(pool, "s1", 1, prompt_length=2 * PAGE, prefill_order=1)
+
+    traj = TrajectoryStore()
+    book = QueryBook(capacity_bytes=8 * PAGE * 4, page_tokens=PAGE)
+    traj.trajectory_book = book
+    s0_slot, s1_slot = book.bind_batch(["s0", "s1"], [4 * PAGE, 4 * PAGE])
+    shared_prefix = list(range(1, PAGE + 1))
+    book.write_prompt(s0_slot, torch.tensor(shared_prefix + [100] * PAGE, dtype=torch.int32))
+    book.write_prompt(s1_slot, torch.tensor(shared_prefix + [200] * PAGE, dtype=torch.int32))
+
+    prefix = PrefixReuseState()
+    prefix.update_prefix_cache_state(shared_prefix_admission=True)
+    prefill_state = PrefillRuntimeState()
+    prefill_state.update_pool_state(pool_page_budget=8)
+    rank_ctx = RankContext(
+        rank=0, world_size=1, local_rank=0, local_world_size=1, decode_group_size=1
     )
-    resolve = [
-        node for node in ast.walk(delegator)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "_admission_shared_prefix_segments"
-    ]
-    module_call = [
-        node for node in ast.walk(delegator)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "_make_prefill_selection_request"
-        and isinstance(node.func.value, ast.Name)
-        and node.func.value.id == "prefill_selection"
-    ]
-    assert len(resolve) == 1 and len(module_call) == 1
-    assert resolve[0].lineno < module_call[0].lineno
-    args = [ast.unparse(arg) for arg in module_call[0].args]
-    assert args[:3] == [
-        "self._prefill_phase_context()", "all_candidates", "shared_segments",
-    ]
+
+    request = prefill_selection._make_prefill_selection_request(
+        _ctx(pool, prefix=prefix),
+        ["s0", "s1"],
+        None,
+        [50],
+        1,
+        PAGE,
+        rank_ctx=rank_ctx,
+        pool=pool,
+        prefix_reuse=prefix,
+        traj_store=traj,
+        prefill_state=prefill_state,
+        enable_prefix_cache=True,
+        pool_enabled=True,
+    )
+    assert prefix.shared_prefix_credit_applied is True
+    assert request.candidates[0].shared_prefix_segments == request.candidates[1].shared_prefix_segments
+    assert len(request.candidates[0].shared_prefix_segments) == 1
+    assert request.candidates[0].shared_prefix_segments[0][1] == 1

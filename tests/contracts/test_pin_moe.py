@@ -172,14 +172,15 @@ PINS = {
             "members": {
                 "num_tokens_per_rank": "None",
             },
+            # #721 added require_resident: the decode SUSPEND arena guard.
             "public_methods": ["forward", "require_resident", "set_num_tokens_per_rank"],
             "methods": {
-                "require_resident": {
-                    "params": ["self", "context"],
-                    "returns": None,
-                },
                 "set_num_tokens_per_rank": {
                     "params": ["cls", "num_tokens_per_rank"],
+                    "returns": None,
+                },
+                "require_resident": {
+                    "params": ["self", "context"],
                     "returns": None,
                 },
                 "forward": {

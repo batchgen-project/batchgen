@@ -244,9 +244,10 @@ def test_latest_only_selection_store_overwrites_in_place_without_growth(monkeypa
     assert sel[0].tolist() == [42] * 8
 
 
-def test_consume_deferred_spec_clamps_already_completed_row_to_zero():
+def test_consume_deferred_spec_clamps_already_completed_row_to_zero(monkeypatch):
     from types import SimpleNamespace
-    from tests.worker_method_source import load_worker_methods
+
+    from batchgen.worker import decode_engine
 
     harvested_calls = []
     retired_calls = []
@@ -264,17 +265,14 @@ def test_consume_deferred_spec_clamps_already_completed_row_to_zero():
         def clamp_accepted_tokens_for_sequence(ctx, seq, tokens, raw):
             return (0 if seq.done else raw, False, None)
 
-    consume = load_worker_methods(
-        ["_consume_deferred_decode_tokens"],
-        namespace={"CompletionHandler": FakeCompletionHandler, "PendingDecodeStep": object},
-    )["_consume_deferred_decode_tokens"]
-
+    FakeCompletionHandler.is_sequence_completed = staticmethod(lambda ctx, seq: seq.done)
+    monkeypatch.setattr(decode_engine, "CompletionHandler", FakeCompletionHandler)
+    monkeypatch.setattr(decode_engine, "append_decode_trajectory_tokens", lambda *args: None)
+    monkeypatch.setattr(decode_engine, "apply_decode_row_token", lambda *args: None)
+    consume = decode_engine.consume_deferred_decode_tokens
     worker = SimpleNamespace(
-        _decode_step_scheduler=DummyControl(),
-        _is_sequence_completed=lambda seq: seq.done,
-        _make_completion_context=lambda: None,
-        _append_trajectory_tokens=lambda seqs, toks: None,
-        _apply_decode_row_token=lambda seq, tok, idx, it: None,
+        decode_state=SimpleNamespace(step_scheduler=DummyControl(), batch_logprobs=None),
+        completion_ctx=None,
     )
     seq_done = SimpleNamespace(
         done=True, decoded_length=10, max_decode_length=4096,

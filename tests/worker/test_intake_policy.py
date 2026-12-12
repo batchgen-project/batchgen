@@ -220,3 +220,74 @@ def test_admitted_prompt_ids_shares_memory_and_rejects_wrong_dtype():
 
     with pytest.raises(TypeError, match="1-D int32 numpy array"):
         admitted_prompt_ids({"request_id": "r2", "input_ids": np.array([1, 2], dtype=np.int64)})
+
+
+def test_admit_sequences_from_message_direct_owners_without_callbacks():
+    from batchgen.worker.decode_state import DecodeRuntimeState
+    from batchgen.worker.prefix_reuse_state import PrefixReuseState
+    from batchgen.worker.rank_context import RankContext
+    from batchgen.worker.sequence_table import SequenceTable
+    from batchgen.worker.trajectory_store import TrajectoryStore
+
+    pool = SequenceBatch()
+    book = _FakeTrajectoryBook()
+    book.reservation_total_capacity = lambda _m: 8
+    book.reservation_free_count = lambda _m: 6
+    book.free_page_count = 6
+    book.active_count = 2
+    book.largest_free_extent_pages = 6
+
+    traj = TrajectoryStore()
+    traj.trajectory_book = book
+    prefix = PrefixReuseState()
+    prefix.mark_drain_metric_emitted()
+    decode_state = DecodeRuntimeState()
+    seq_table = SequenceTable()
+    query_book = {}
+    rank_ctx = RankContext(
+        rank=0, world_size=1, local_rank=0, local_world_size=1, decode_group_size=1
+    )
+    queue_msgs = []
+    max_inputs = []
+
+    msg = {
+        "entries": [
+            {
+                "request_id": "d1",
+                "input_ids": np.array([1, 2, 3], dtype=np.int32),
+                "max_tokens": 5,
+                "sampling_params": {"logprobs_k": 2},
+            },
+            {
+                "request_id": "d2",
+                "input_ids": np.array([4, 5], dtype=np.int32),
+                "max_tokens": 4,
+            },
+        ]
+    }
+    outcome = IntakePolicy.admit_sequences_from_message(
+        None,
+        msg,
+        rank_ctx=rank_ctx,
+        pool=pool,
+        seq_table=seq_table,
+        traj_store=traj,
+        prefix_reuse=prefix,
+        decode_state=decode_state,
+        query_book=query_book,
+        response_queue=SimpleNamespace(put=queue_msgs.append),
+        model_context_length=16,
+        assign_ranks=lambda uuids: [pool.assign_rank(u, 0) for u in uuids],
+        on_max_input_length=max_inputs.append,
+    )
+    assert outcome is not None
+    assert outcome.new_uuids == ("d1", "d2")
+    assert outcome.max_prompt_length == 3
+    assert prefix.prefix_drain_metric_emitted is False
+    assert decode_state.group_uuids == {"d1", "d2"}
+    assert decode_state.batch_logprobs is not None and "d1" in decode_state.batch_logprobs
+    assert "d2" not in decode_state.batch_logprobs
+    assert set(seq_table.uuid_to_local) == {"d1", "d2"}
+    assert len(query_book) == 2
+    assert max_inputs == [3]
+    assert any(m["type"] == "trajectory_pool_capacity" for m in queue_msgs)

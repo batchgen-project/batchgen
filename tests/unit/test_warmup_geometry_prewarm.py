@@ -18,22 +18,26 @@ Covers, through the real sources (ast-lifted, never re-implemented):
 """
 
 import ast
+import functools
 import pathlib
 from types import SimpleNamespace
 
 import pytest
 
+from batchgen.worker.decode_state import DecodeRuntimeState
 from batchgen_kernels import post_readiness
-from tests.worker_method_source import load_worker_methods
+from tests.worker.worker_fakes import make_graph_state
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
+WORKER = REPO / "batchgen" / "batchgen_worker.py"
 GLM5_PSM = REPO / "batchgen" / "models" / "glm" / "glm5" / "Parallel_Strategy_Manager.py"
 MAIN_LOOP = REPO / "batchgen" / "server_worker_main_loop.py"
 
 
 def load_class_methods(path, class_name, names, namespace):
-    """Lift methods out of a class body in ``path`` (worker_method_source's
-    technique for modules that cannot import on a CPU-only machine)."""
+    """Lift methods out of a class body in ``path``, compiled from the real
+    source (for modules that cannot import on a CPU-only machine, and for the
+    worker's own kept orchestrator methods)."""
     wanted = set(names)
     tree = ast.parse(path.read_text(), filename=str(path))
     out = {}
@@ -52,35 +56,47 @@ def load_class_methods(path, class_name, names, namespace):
 
 
 # ---------------------------------------------------------------------------
-# Worker seam
+# Worker seam (the startup orchestrator methods kept on BatchGenWorker)
 # ---------------------------------------------------------------------------
 
 
 def _worker_methods():
-    return load_worker_methods(
+    """Lift the kept startup orchestrator methods from the real worker source.
+
+    Load the worker bindings to exercise the real GraphRuntime on CPU.
+    """
+    return load_class_methods(
+        WORKER, "BatchGenWorker",
         ["_capture_startup_decode_graphs", "_prewarm_startup_decode_jit",
          "_prewarm_decode_jit", "arm_late_compile_guard_at_readiness"],
-        {"post_readiness": post_readiness},
+        {"functools": functools, "post_readiness": post_readiness},
     )
 
 
 def _capture_worker(methods, events, manager):
     worker = SimpleNamespace(
         rank=0,
+        core_engine=None,
         parallel_manager=manager,
-        _graph=SimpleNamespace(decode_graph_captures=0),
-        _sync_decode_moe_rank_counts=lambda *a, **k: events.append("sync"),
-        _bind_decode_attention_metadata_for_graph_config=(
+        # Real single-writer state owners: the capture reads the graph
+        # counter/state and the prewarm pins the decode width through them.
+        _graph=make_graph_state(),
+        _decode_state=DecodeRuntimeState(),
+        _decode_phase_context=lambda: "decode-ctx",
+        _rank_sync_engine=SimpleNamespace(
+            sync_decode_moe_rank_counts=lambda *a, **k: events.append("sync")),
+        _bind_decode_graph_config_metadata=(
             lambda _: events.append("bind")),
-        _get_cuda_graph_gpu_manager=lambda: "gpu-manager",
+        _kv_capacity_engine=SimpleNamespace(
+            _get_cuda_graph_gpu_manager=lambda core_engine=None: "gpu-manager"),
         _whole_model_decode_graphs_requested=lambda: True,
         _decode_graph_bucket_sizes=lambda: [1, 2, 4],
-        _decode_graph_state_present=lambda: True,
     )
 
     def warmed():
         events.append("capture")
         worker._graph.decode_graph_captures += 1
+        worker._graph.cuda_graph_manager = "captured-graphs"
 
     worker._warmup_cuda_graphs = warmed
     worker._prewarm_decode_jit = (
@@ -130,10 +146,13 @@ def test_prewarm_jit_passes_buckets_only_for_whole_model_graphs():
     methods = _worker_methods()
     calls = []
     worker = SimpleNamespace(
+        _graph=make_graph_state(),
+        core_engine=None,
         parallel_manager=SimpleNamespace(
             prewarm_decode_graphs=lambda gpu, decode_buckets: calls.append(
                 (gpu, decode_buckets))),
-        _get_cuda_graph_gpu_manager=lambda: "gpu-manager",
+        _kv_capacity_engine=SimpleNamespace(
+            _get_cuda_graph_gpu_manager=lambda core_engine=None: "gpu-manager"),
         _whole_model_decode_graphs_requested=lambda: False,
         _decode_graph_bucket_sizes=lambda: [1, 2],
     )

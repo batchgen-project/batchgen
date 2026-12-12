@@ -19,16 +19,19 @@ Invariants pinned here:
 * A requested startup capture that produces no graph fails the startup
   instead of silently moving the capture back to the first decode configure.
 
-The worker module cannot be imported on a CPU-only machine, so its methods
-are compiled from the real source (``tests.worker_method_source``).
+The worker module cannot be imported on a CPU-only machine, so its kept
+startup and graph-decision methods are compiled from ``batchgen/batchgen_worker.py``.
 """
 
 from __future__ import annotations
 
+import ast
+import functools
 import logging
 import os
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
+from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 from typing import Callable, Optional
@@ -36,21 +39,27 @@ from typing import Callable, Optional
 import pytest
 
 import batchgen.cuda_graph as cuda_graph_module
-from batchgen.config.cuda_graph_flag_policy import (
+from batchgen.composition_root import (
     any_cuda_graph_requested,
-    cli_enables_whole_model_graph,
+    get_wrapper_phase_bridge,
     should_warmup_decode_graphs_before_decode,
     whole_model_cuda_graph_requested,
 )
+from batchgen.config.cuda_graph_flag_policy import cli_enables_whole_model_graph
+from batchgen.contracts import phase_state
 from batchgen.cuda_graph import BatchSizeBucketing
-from batchgen.eventlog import process as eventlog_process
 from batchgen.cuda_graph.buckets import check_decode_width_within_buckets
+from batchgen.eventlog import process as eventlog_process
 from batchgen.models.wrappers import AttnWrapperBase
 from batchgen.phase_lifecycle import ExitMode, PhaseKey
 from batchgen.worker import startup_transient as st
+from batchgen.worker.decode_state import DecodeRuntimeState
+from batchgen.worker.graph_runtime import GraphRuntime
+from batchgen.worker.phase_runtime import PhaseRuntime
+from batchgen.worker.prefill_state import PrefillRuntimeState
 from tests.unit.test_startup_transient import FakeCuda
-from tests.worker.worker_fakes import make_graph_state
-from tests.worker_method_source import load_worker_methods
+
+_WORKER_SRC = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
 
 MiB = 1024 * 1024
 GLM5 = "zai-org/GLM-5.3-FP8"
@@ -66,26 +75,34 @@ _METHOD_NAMES = [
     "_capture_startup_decode_graphs",
     "_phase_exit_mode",
     "_probe_startup_transient",
-    "_decode_graph_state_present",
-    "_assert_decode_graph_state_kept",
     "_warmup_cuda_graphs",
-    "_setup_cuda_graphs",
     "_decode_graph_capture_needed_at_configure",
-    "_assert_decode_graph_capture_allowed",
-    "_record_decode_graph_capture",
     "_whole_model_decode_graphs_requested",
-    "_manager_decode_graphs_persist",
-    "_manager_verify_graphs_persist",
-    "_manager_decode_prewarm_compiles_kernels",
     "_prewarm_startup_decode_jit",
+    "_prewarm_decode_jit",
     "_prewarm_startup_spec_graphs",
+    "_manager_verify_graphs_persist",
 ]
 
 
-def _load(cuda=None, dist=None):
+def _load(cuda=None, dist=None, dual_type=type("Dual", (), {})):
     torch = SimpleNamespace(cuda=cuda if cuda is not None else SimpleNamespace())
     torch.cuda.is_available = lambda: cuda is not None
-    return load_worker_methods(_METHOD_NAMES, {
+    tree = ast.parse(_WORKER_SRC.read_text())
+    cls = next(
+        node for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
+    )
+    wanted = set(_METHOD_NAMES)
+    selected = [
+        node for node in cls.body
+        if isinstance(node, ast.FunctionDef) and node.name in wanted
+    ]
+    assert len(selected) == len(wanted), wanted - {n.name for n in selected}
+    scope = {
+        "__name__": __name__,
+        "functools": functools,
+        "DualKVCacheCoordinator": dual_type,
         "os": os,
         "logging": logging,
         "Optional": Optional,
@@ -95,9 +112,7 @@ def _load(cuda=None, dist=None):
         "_startup_transient": st,
         "ExitMode": ExitMode,
         "PhaseKey": PhaseKey,
-        "AttnWrapperBase": AttnWrapperBase,
-        "DualKVCacheCoordinator": type("DualKVCacheCoordinator", (), {}),
-        "post_readiness": SimpleNamespace(GRAPH_CAPTURE="graph_capture", record=lambda *args: None),
+        "wrapper_phase": get_wrapper_phase_bridge(),
         "any_cuda_graph_requested": any_cuda_graph_requested,
         "cli_enables_whole_model_graph": cli_enables_whole_model_graph,
         "should_warmup_decode_graphs_before_decode": (
@@ -105,7 +120,18 @@ def _load(cuda=None, dist=None):
         ),
         "whole_model_cuda_graph_requested": whole_model_cuda_graph_requested,
         "check_decode_width_within_buckets": check_decode_width_within_buckets,
-    })
+        "_bind_graph_capture_kv_manager": lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("retained-instance setup must return or refuse before calling capture helpers")
+        ),
+        "_bind_graph_capture_kv_managers": lambda *a, **k: (_ for _ in ()).throw(
+            AssertionError("retained-instance setup must return or refuse before calling capture helpers")
+        ),
+    }
+    exec(
+        compile(ast.Module(body=selected, type_ignores=[]), str(_WORKER_SRC), "exec"),
+        scope,
+    )
+    return {name: scope[name] for name in _METHOD_NAMES}
 
 
 class Manager:
@@ -137,21 +163,91 @@ class FakeGraphManager:
         return True
 
 
-def _record_capture(worker, gpu_manager):
-    """What the real whole-model capture tail of ``_setup_cuda_graphs`` leaves
-    set once its ladder is captured (manager, flags, signature, counter)."""
+def _record_capture(graph, gpu_manager):
+    """What the real whole-model capture tail of
+    ``GraphRuntime.setup_cuda_graphs`` leaves set once its ladder is captured
+    (manager, flags, signature, counter)."""
     bucketing = BatchSizeBucketing(BUCKETS)
-    worker._graph.cuda_graph_manager = FakeGraphManager(bucketing)
-    worker._graph.whole_model_graph = True
-    worker._graph.whole_model_bucketing = bucketing
-    worker._graph.whole_model_segment = SimpleNamespace(max_seqlen=1 << 17)
-    adapter = worker._graph.cuda_graph_adapter
+    graph.cuda_graph_manager = FakeGraphManager(bucketing)
+    graph.whole_model_graph = True
+    graph.whole_model_bucketing = bucketing
+    graph.whole_model_segment = SimpleNamespace(max_seqlen=1 << 17)
+    adapter = graph.cuda_graph_adapter
     if adapter is not None:
         adapter._whole_model_active = True
         adapter._capture_attempted = True
         adapter._table_sig = ("page-tables", None)
         adapter._ctx = SimpleNamespace(max_seqlen_cap=1 << 17)
-    worker._graph.decode_graph_captures += 1
+    graph.decode_graph_captures += 1
+
+
+class SpyGraphRuntime(GraphRuntime):
+    """The worker's real ``GraphRuntime`` with ``setup_cuda_graphs`` spied.
+
+    The first call records what the real capture tail leaves behind (no GPU
+    here); every later call runs the REAL ``GraphRuntime.setup_cuda_graphs``,
+    which must never capture again for a retained instance. ``GraphRuntime``
+    declares ``__slots__``, so the spy's own state is declared the same way.
+    """
+
+    __slots__ = ("setup_calls", "events", "capture_produces_graphs")
+
+    def __init__(self, *, events, capture_produces_graphs):
+        super().__init__()
+        self.setup_calls = 0
+        self.events = events
+        self.capture_produces_graphs = capture_produces_graphs
+
+    def setup_cuda_graphs(self, gpu_manager, **kwargs):
+        self.setup_calls += 1
+        self.events.append("graph_setup")
+        if self.setup_calls == 1:
+            if self.capture_produces_graphs:
+                _record_capture(self, gpu_manager)
+            return
+        super().setup_cuda_graphs(gpu_manager, **kwargs)
+
+
+class FakeRankSyncEngine:
+    """``_rank_sync_engine``: the communicator init is one recorded event."""
+
+    def __init__(self, worker, events):
+        self._worker = worker
+        self._events = events
+        self.comm = object()
+
+    def ensure_pynccl_communicator(self, *, rank, world_size, local_rank, torch_device):
+        w = self._worker
+        assert (rank, world_size, local_rank, torch_device) == (
+            w.rank, w.world_size, w.local_rank, w.torch_device)
+        self._events.append("comm")
+        return self.comm
+
+    def sync_decode_moe_rank_counts(self, ctx, batch, *, reason, decode_state):
+        self._events.append(("sync_counts", reason))
+        decode_state.update_batch_sizing(
+            local_batch_size=len(batch), max_rank_batch_size=0,
+        )
+        return 0
+
+
+class FakeKVCapacityEngine:
+    """``_kv_capacity_engine``: the graph KV manager and the post-capture pool
+    finalization the warmup tail runs."""
+
+    def __init__(self, events):
+        self._events = events
+        self.gpu_manager = object()
+
+    def _get_cuda_graph_gpu_manager(self, *, core_engine):
+        return self.gpu_manager
+
+    def _finalize_gpu_kv_pool_after_capture(
+        self, gpu_manager, *, rank, local_rank, torch_device, gpu_memory_frac,
+        whole_model_bucketing,
+    ):
+        assert gpu_manager is self.gpu_manager
+        self._events.append("pool_finalized")
 
 
 def _worker(model_name, *, retains_decode, graphs, cuda=None, dist=None,
@@ -159,59 +255,55 @@ def _worker(model_name, *, retains_decode, graphs, cuda=None, dist=None,
             manager_graphs_persist=False):
     """A worker whose startup and graph-decision methods are the real ones.
 
-    ``_setup_cuda_graphs`` is a spy: its first call records what the real
-    capture tail leaves behind; every later call runs the REAL method, which
-    must never capture again for a retained instance.
+    Its ``_graph`` is a ``SpyGraphRuntime``: the first graph setup records
+    what the real capture tail leaves behind; every later setup runs the REAL
+    ``GraphRuntime.setup_cuda_graphs``, which must never capture again for a
+    retained instance. ``_phase_runtime`` and ``_decode_state`` are the real
+    owned state objects.
     """
     methods = _load(cuda=cuda, dist=dist)
     events = []
-    real_setup = methods.pop("_setup_cuda_graphs")
-    Worker = type("Worker", (), {
-        **methods,
-        "startup_transient": property(
-            lambda self: self._startup_probe.deployment,
-            lambda self, value: setattr(self._startup_probe, "deployment", value),
-        ),
-    })
+    Worker = type("Worker", (), dict(methods))
     worker = Worker()
     worker._spec_settings = None
 
     def unexpected_capture_helper(*args, **kwargs):
         raise AssertionError("retained-instance setup must return or refuse before calling capture helpers")
 
-    def setup(gpu_manager):
-        worker.setup_calls += 1
-        events.append("graph_setup")
-        if worker.setup_calls == 1:
-            if capture_produces_graphs:
-                _record_capture(worker, gpu_manager)
-            return
-        real_setup(worker, gpu_manager)
-
     def load_decode_model(comm=None):
+        assert comm is worker._rank_sync_engine.comm
         events.append("decode_build")
         # The decode key derives its mode from the one server constant, the
         # same value every prefill key carries: no per-entry priming exists,
         # so no entry order can turn the resumable exit into RETIRE.
-        worker._live_phase_key = worker._desired_phase_key("decode")
-        worker._phase = "decode"
-        worker._decode_padding_bsz = 8
+        worker._phase_runtime.update_phase_state(
+            live_phase_key=worker._desired_phase_key("decode"),
+            phase="decode",
+            decode_padding_bsz=8,
+        )
 
     def transition(key):
         # The real _transition_phase asks the same exit-mode question.
-        events.append(("to_prefill", worker._phase_exit_mode(worker._live_phase_key, key)))
-        worker._live_phase_key = key
+        events.append(("to_prefill", worker._phase_exit_mode(
+            worker._phase_runtime.live_phase_key, key)))
+        worker._phase_runtime.update_phase_state(live_phase_key=key)
 
     def sync_counts(batch, *, reason):
         events.append(("sync_counts", reason))
-        worker._current_decode_local_batch_size = len(batch)
-        worker._current_decode_max_rank_batch_size = 0
+        worker._decode_state.update_batch_sizing(
+            local_batch_size=len(batch), max_rank_batch_size=0,
+        )
 
-    graph_state = make_graph_state()
+    graph_state = SpyGraphRuntime(
+        events=events, capture_produces_graphs=capture_produces_graphs,
+    )
+    graph_state.decode_graph_ladder_logged = True
     if "glm" in model_name.lower():
-        from batchgen.models.glm.glm5.cuda_graph_adapter import Glm5CudaGraphAdapter
+        from batchgen.models.glm.glm5.cuda_graph_adapter import (
+            Glm5CudaGraphAdapter,
+        )
         adapter = Glm5CudaGraphAdapter(
-            model_config=SimpleNamespace(num_hidden_layers=36),
+            model_config=SimpleNamespace(),
             engine_config=SimpleNamespace(Basic_Config=SimpleNamespace(enable_cuda_graphs=graphs)),
             world_size=1,
             rank=0,
@@ -222,16 +314,18 @@ def _worker(model_name, *, retains_decode, graphs, cuda=None, dist=None,
         )
         graph_state.cuda_graph_adapter = adapter
     elif "gpt-oss" in model_name.lower():
-        from batchgen.models.openai.gpt_oss_120b.cuda_graph_adapter import GptOssCudaGraphAdapter
+        from batchgen.models.openai.gpt_oss_120b.cuda_graph_adapter import (
+            GptOssCudaGraphAdapter,
+        )
         graph_state.cuda_graph_adapter = GptOssCudaGraphAdapter(
-            model_config=SimpleNamespace(num_hidden_layers=36),
+            model_config=SimpleNamespace(),
             engine_config=SimpleNamespace(Basic_Config=SimpleNamespace(enable_cuda_graphs=graphs)),
             world_size=1,
             rank=0,
         )
 
     worker.__dict__.update(
-        rank=0, local_rank=0, world_size=1, comm=object(), model_name=model_name,
+        rank=0, local_rank=0, world_size=1, model_name=model_name,
         args=SimpleNamespace(
             enable_cuda_graph=graphs, disable_cuda_graphs=not graphs,
             cuda_graph_max_bucket_size=8, cuda_graph_num_buckets=4,
@@ -239,36 +333,41 @@ def _worker(model_name, *, retains_decode, graphs, cuda=None, dist=None,
         engine_config=SimpleNamespace(Basic_Config=SimpleNamespace(enable_cuda_graphs=graphs)),
         parallel_manager=Manager(retains_decode, probe_step=probe_step,
                                  graphs_persist=manager_graphs_persist),
-        torch_device="cpu", model_context_length=4096, _startup_probe=st.StartupProbe(),
+        torch_device="cpu", model_context_length=4096, gpu_memory_frac=0.9,
         enable_prefix_cache=False,
-        _core_initialized=True, _live_phase_key=None, _phase=None,
-        _decode_padding_bsz=None,
-        _decode_graph_ladder_logged=True,
+        _worker_lifecycle_engine=SimpleNamespace(
+            _startup_phase=lambda *, name: nullcontext(),
+            core_initialized=True,
+            startup_probe=st.StartupProbe(),
+        ),
+        _rank_sync_engine=FakeRankSyncEngine(worker, events),
+        _kv_capacity_engine=FakeKVCapacityEngine(events),
+        _phase_runtime=PhaseRuntime(),
+        _decode_state=DecodeRuntimeState(),
+        _prefill_state=PrefillRuntimeState(),
+        _step_observability_engine=SimpleNamespace(
+            _warn_decode_graph_span_exceeded=unexpected_capture_helper,
+        ),
         # S2: the decode-graph state is GraphRuntime's (its defaults are the
         # former None/False/0/set() fixtures).
         _graph=graph_state,
-        _criticality_probe_recapture=False,
-        _current_decode_local_batch_size=0, _current_decode_max_rank_batch_size=0,
-        setup_calls=0, events=events,
-        _startup_phase=lambda name: nullcontext(),
-        _ensure_pynccl_communicator=lambda: events.append("comm"),
+        events=events,
         _persistent_phase_enabled=lambda: False,
-        # Startup resolves the empty wave's debug flags before the key.
-        _begin_prefill_wave=lambda uuids: None,
+        _adopt_debug_state=lambda phase: None,
+        _debug_state_values=None,
+        _decode_phase_context=lambda: None,
         _desired_phase_key=lambda phase, wave_uuids=(): PhaseKey(phase, "streamed", ()),
         _load_decode_model=load_decode_model,
         _init_gpu_kv_with_actual_size=lambda: events.append("pool_sized"),
         _transition_phase=transition,
-        set_phase=lambda phase: setattr(worker, "_phase", phase),
+        set_phase=lambda phase: worker._phase_runtime.update_phase_state(phase=phase),
         _install_prefill_weight_copy_pipeline=lambda flag: None,
         _sync_decode_moe_rank_counts=sync_counts,
-        _bind_decode_attention_metadata_for_graph_config=(
+        _bind_decode_graph_config_metadata=(
             lambda batch: events.append(("bind_metadata", tuple(batch)))),
         _prewarm_decode_jit=lambda: events.append("jit_prewarm"),
-        _get_cuda_graph_gpu_manager=lambda: object(),
-        _finalize_gpu_kv_pool_after_capture=lambda gpu_manager: events.append("pool_finalized"),
-        _setup_cuda_graphs=setup,
-        model_config=SimpleNamespace(num_hidden_layers=36),
+        _debug_values=lambda: None,
+        model_config=SimpleNamespace(),
         model=None, core_engine=None, glm5_disable_decode_host_kv_staging=False,
         _bind_graph_capture_kv_manager=unexpected_capture_helper,
         _bind_graph_capture_kv_managers=unexpected_capture_helper,
@@ -281,16 +380,23 @@ def _worker(model_name, *, retains_decode, graphs, cuda=None, dist=None,
         # is the real probe's final act, so the loaded probe reaches it here.
         _snapshot_server_config=lambda: None,
     )
+    worker._kv_state = SimpleNamespace(gpu_paged_kv_cache_manager=worker._kv_capacity_engine.gpu_manager)
     return worker
+
+
+def _set_decode_batch(worker, *, local=None, max_rank):
+    sizing = {"max_rank_batch_size": max_rank}
+    if local is not None:
+        sizing["local_batch_size"] = local
+    worker._decode_state.update_batch_sizing(**sizing)
 
 
 def _decode_interval(worker, *, max_rank_batch):
     """One decode configure of the reuse lifecycle, as generate() runs it:
     the reuse switch asserts the graphs survived, then the real warmup
     trigger decides whether this configure captures."""
-    worker._assert_decode_graph_state_kept("prefill->decode")
-    worker._current_decode_local_batch_size = max_rank_batch
-    worker._current_decode_max_rank_batch_size = max_rank_batch
+    worker._graph.assert_state_kept("prefill->decode", rank=worker.rank)
+    _set_decode_batch(worker, local=max_rank_batch, max_rank=max_rank_batch)
     if worker._decode_graph_capture_needed_at_configure(has_queueing=False):
         worker._warmup_cuda_graphs()
 
@@ -301,6 +407,15 @@ def _attention_statics(monkeypatch):
     monkeypatch.setattr(ps, "max_seqlen", 512, raising=False)
     monkeypatch.setattr(ps, "cur_batch", [], raising=False)
     monkeypatch.setattr(cuda_graph_module, "CUDAGraphManager", FakeGraphManager)
+
+
+def test_worker_bindings_share_the_attention_state():
+    bridge = get_wrapper_phase_bridge()
+    state = AttnWrapperBase.current_phase_state()
+    assert bridge.current_phase_state() is state
+    batch = [42]
+    phase_state.bind_step(bridge, cur_batch=batch)
+    assert state.cur_batch is batch
 
 
 # ---- the retained GLM-5 instance captures at startup, once --------------------
@@ -321,9 +436,9 @@ def test_retained_instance_captures_inside_the_probe_before_the_prefill_switch()
     assert worker._graph.cuda_graph_manager is not None
     # No CUDA here: the capture still ran exactly once, and the flavor names why
     # it carries no value.
-    assert worker.startup_transient[1]["flavor"] == st.FLAVOR_CAPTURE
-    assert worker.startup_transient[1]["seam"] == st.SEAM_DEPLOYMENT_PREPARE
-    assert worker.startup_transient[1]["unavailable"] == "CUDA is unavailable"
+    assert worker._worker_lifecycle_engine.startup_probe.deployment[1]["flavor"] == st.FLAVOR_CAPTURE
+    assert worker._worker_lifecycle_engine.startup_probe.deployment[1]["seam"] == st.SEAM_DEPLOYMENT_PREPARE
+    assert worker._worker_lifecycle_engine.startup_probe.deployment[1]["unavailable"] == "CUDA is unavailable"
 
 
 def test_first_two_decode_intervals_reuse_the_startup_graphs():
@@ -331,7 +446,7 @@ def test_first_two_decode_intervals_reuse_the_startup_graphs():
     worker.prepare_deployment()
     _decode_interval(worker, max_rank_batch=3)
     _decode_interval(worker, max_rank_batch=8)
-    assert worker.setup_calls == 1
+    assert worker._graph.setup_calls == 1
     assert worker._graph.decode_graph_captures == 1
     assert worker.events.count("graph_setup") == 1
 
@@ -340,17 +455,16 @@ def test_without_the_startup_capture_the_first_configure_would_capture():
     # Control for the test above: the trigger is live, so "no capture at the
     # first configure" is the startup capture's doing, not a dead trigger.
     worker = _worker(GLM5, retains_decode=True, graphs=True)
-    worker._current_decode_max_rank_batch_size = 3
+    _set_decode_batch(worker, max_rank=3)
     assert worker._decode_graph_capture_needed_at_configure(has_queueing=False)
 
 
 def test_real_setup_reentered_with_the_graphs_present_captures_nothing():
     worker = _worker(GLM5, retains_decode=True, graphs=True)
     worker.prepare_deployment()
-    worker._current_decode_local_batch_size = 0
-    worker._current_decode_max_rank_batch_size = 2
+    _set_decode_batch(worker, local=0, max_rank=2)
     worker._warmup_cuda_graphs()
-    assert worker.setup_calls == 2
+    assert worker._graph.setup_calls == 2
     assert worker._graph.decode_graph_captures == 1
 
 
@@ -364,21 +478,23 @@ def test_real_setup_refuses_to_recapture_a_torn_down_retained_instance():
     worker._graph.whole_model_segment = None
     # The reuse switch names the teardown first ...
     with pytest.raises(RuntimeError, match="tore down the captured decode graph state"):
-        worker._assert_decode_graph_state_kept("prefill->decode")
+        worker._graph.assert_state_kept("prefill->decode", rank=worker.rank)
     # ... and should a configure still reach the setup, it refuses to capture.
-    worker._current_decode_max_rank_batch_size = 2
+    _set_decode_batch(worker, max_rank=2)
     assert worker._decode_graph_capture_needed_at_configure(has_queueing=False)
     with pytest.raises(RuntimeError, match="its graphs are captured once per process"):
         worker._warmup_cuda_graphs()
-    assert worker.setup_calls == 2
+    assert worker._graph.setup_calls == 2
     assert worker._graph.decode_graph_captures == 1
 
 
 def test_capture_flavor_is_measured_on_the_default_lifecycle():
     cuda = FakeCuda()
+    gathered = []
 
-    def all_gather_object(*args, **kwargs):
-        pytest.fail("single rank entered all_gather_object")
+    def all_gather_object(out, local):
+        gathered.append(local)
+        out[:] = [local]
 
     worker = _worker(
         GLM5, retains_decode=True, graphs=True, cuda=cuda,
@@ -393,8 +509,8 @@ def test_capture_flavor_is_measured_on_the_default_lifecycle():
 
     worker._warmup_cuda_graphs = capture_with_footprint
     worker.prepare_deployment()
-    eager, captured = worker.startup_transient
-    assert worker.world_size == 1
+    eager, captured = worker._worker_lifecycle_engine.startup_probe.deployment
+    assert not gathered  # Single-rank probes use the local measurements.
     assert captured["flavor"] == st.FLAVOR_CAPTURE
     assert captured["seam"] == st.SEAM_DEPLOYMENT_PREPARE
     assert captured["padding_bsz"] == 8
@@ -442,10 +558,10 @@ def test_no_startup_capture_without_a_retained_instance_and_requested_graphs(
     assert worker.events == [
         "comm", "decode_build", "pool_sized", ("to_prefill", exit_mode),
     ]
-    assert worker.setup_calls == 0
+    assert worker._graph.setup_calls == 0
     assert worker._graph.decode_graph_captures == 0
     assert worker._graph.cuda_graph_manager is None
-    assert worker.startup_transient[1] == st.StartupTransient.missing(
+    assert worker._worker_lifecycle_engine.startup_probe.deployment[1] == st.StartupTransient.missing(
         st.FLAVOR_CAPTURE, st.SEAM_DEPLOYMENT_PREPARE, 8, NO_STARTUP_CAPTURE,
     ).as_dict()
 
@@ -456,7 +572,7 @@ def test_a_rebuilt_instance_keeps_capturing_at_its_first_decode_configure(model_
     # decode instance: the first configure's trigger still fires.
     worker = _worker(model_name, retains_decode=False, graphs=True)
     worker.prepare_deployment()
-    worker._current_decode_max_rank_batch_size = 3
+    _set_decode_batch(worker, max_rank=3)
     assert worker._decode_graph_capture_needed_at_configure(has_queueing=False)
 
 
@@ -476,7 +592,7 @@ def test_a_manager_owned_ladder_captures_before_readiness_without_whole_model_gr
     ]
     # The manager's prewarm IS the capture: the worker runs no whole-model
     # capture and its own counter stays at zero.
-    assert worker.setup_calls == 0
+    assert worker._graph.setup_calls == 0
     assert worker._graph.decode_graph_captures == 0
 
 
@@ -488,7 +604,7 @@ def test_a_manager_without_persistent_graphs_captures_nothing_at_startup():
                      manager_graphs_persist=False)
     worker.prepare_deployment()
     assert "jit_prewarm" not in worker.events
-    assert worker.setup_calls == 0
+    assert worker._graph.setup_calls == 0
     assert worker._graph.decode_graph_captures == 0
 
 
@@ -518,13 +634,13 @@ def test_a_manager_whose_decode_prewarm_compiles_kernels_prewarms_before_readine
         ("to_prefill", exit_mode),
     ]
     # Compiling kernels captures no graph.
-    assert worker.setup_calls == 0
+    assert worker._graph.setup_calls == 0
     assert worker._graph.decode_graph_captures == 0
 
 
 def test_a_manager_without_the_declaration_still_prewarms_nothing_at_startup():
     worker = _worker(GLM5, retains_decode=True, graphs=False)
-    assert not worker._manager_decode_prewarm_compiles_kernels()
+    assert not getattr(worker.parallel_manager, "decode_prewarm_compiles_kernels", False)
     worker.prepare_deployment()
     assert "jit_prewarm" not in worker.events
 
@@ -552,16 +668,14 @@ def test_speculative_startup_captures_through_runtime_and_counts_it():
     events = []
     class Dual:
         primary, auxiliary = object(), object()
-    method = load_worker_methods(["_prewarm_startup_spec_graphs"], {
-        "DualKVCacheCoordinator": Dual,
-    })["_prewarm_startup_spec_graphs"]
+    method = _load(dual_type=Dual)["_prewarm_startup_spec_graphs"]
     runtime = SimpleNamespace(prewarm_verify_graphs=lambda **kw: events.append(("capture", kw)) or True)
     worker = SimpleNamespace(
         _ensure_spec_runtime=lambda: events.append("ensure"), _spec_runtime=runtime,
-        _manager_decode_prewarm_compiles_kernels=lambda: False,
-        gpu_paged_kv_cache_manager=Dual(), model_context_length=128,
-        _bind_decode_attention_metadata_for_graph_config=lambda rows: events.append(("bind", rows)),
-        _record_decode_graph_capture=lambda: events.append("record"))
+        parallel_manager=SimpleNamespace(),
+        _kv_state=SimpleNamespace(gpu_paged_kv_cache_manager=Dual()), model_context_length=128,
+        _bind_decode_graph_config_metadata=lambda rows: events.append(("bind", rows)),
+        _graph=SimpleNamespace(record_capture=lambda: events.append("record")))
     method(worker)
     assert events == ["ensure", ("bind", []), ("capture", dict(
         primary=Dual.primary, auxiliary=Dual.auxiliary, max_seqlen=128)), "record"]
@@ -578,23 +692,19 @@ def test_speculative_startup_captures_manager_verify_ladder_when_runtime_decline
     events = []
     class Dual:
         primary, auxiliary = object(), object()
-    methods = load_worker_methods(["_prewarm_startup_spec_graphs", "_manager_verify_graphs_persist"], {
-        "DualKVCacheCoordinator": Dual,
-    })
+    methods = _load(dual_type=Dual)
     runtime = SimpleNamespace(prewarm_verify_graphs=lambda **kw: events.append(("runtime", kw)) or None)
     adapter = SimpleNamespace(verify_enabled=True)
-    pm = SimpleNamespace(decode_step_graph=lambda: adapter)
+    pm = SimpleNamespace(decode_graphs_persist_across_suspend=True, decode_step_graph=lambda: adapter)
     worker = SimpleNamespace(
         _ensure_spec_runtime=lambda: events.append("ensure"),
         _spec_runtime=runtime,
-        gpu_paged_kv_cache_manager=Dual(),
+        _kv_state=SimpleNamespace(gpu_paged_kv_cache_manager=Dual()),
         model_context_length=128,
         parallel_manager=pm,
-        _manager_decode_prewarm_compiles_kernels=lambda: False,
-        _manager_decode_graphs_persist=lambda: True,
-        _bind_decode_attention_metadata_for_graph_config=lambda rows: events.append(("bind", rows)),
+        _bind_decode_graph_config_metadata=lambda rows: events.append(("bind", rows)),
         _prewarm_startup_decode_jit=lambda: events.append("manager_prewarm"),
-        _record_decode_graph_capture=lambda: events.append("record"),
+        _graph=SimpleNamespace(record_capture=lambda: events.append("record")),
     )
     worker._manager_verify_graphs_persist = lambda: methods["_manager_verify_graphs_persist"](worker)
     methods["_prewarm_startup_spec_graphs"](worker)
@@ -610,8 +720,6 @@ def test_speculative_startup_captures_manager_verify_ladder_when_runtime_decline
 @pytest.mark.parametrize("runtime_graphs,manager_graphs", [(False, False), (True, False), (False, True)])
 def test_speculative_geometry_prewarm_completes_before_readiness(runtime_graphs, manager_graphs):
     worker = _worker(GLM5, retains_decode=True, graphs=False)
-    worker.gpu_paged_kv_cache_manager = object()
-    worker._get_cuda_graph_gpu_manager = lambda: worker.gpu_paged_kv_cache_manager
     worker._spec_settings = object()
     worker.parallel_manager.decode_prewarm_compiles_kernels = True
     worker._ensure_spec_runtime = lambda: None
@@ -620,13 +728,13 @@ def test_speculative_geometry_prewarm_completes_before_readiness(runtime_graphs,
         prewarm_verify_graphs=lambda **kw: worker.events.append("verify_prewarm") or runtime_graphs,
     )
     # Use the same geometry hook as vanilla, including the manager invocation.
-    worker._prewarm_decode_jit = load_worker_methods(["_prewarm_decode_jit"], {})["_prewarm_decode_jit"].__get__(worker)
+    worker._prewarm_decode_jit = type(worker)._prewarm_decode_jit.__get__(worker)
     worker.parallel_manager.prewarm_decode_graphs = lambda manager, **kw: worker.events.append(
-        ("geometry_prewarm", manager, kw, worker._current_decode_max_rank_batch_size))
+        ("geometry_prewarm", manager, kw, worker._decode_state.current_decode_max_rank_batch_size))
     worker.prepare_deployment()
     worker.events.append("ready")
     geometry = [event for event in worker.events if isinstance(event, tuple) and event[0] == "geometry_prewarm"]
-    assert geometry == [("geometry_prewarm", worker._get_cuda_graph_gpu_manager(), {"decode_buckets": None}, 1)]
+    assert geometry == [("geometry_prewarm", worker._kv_capacity_engine.gpu_manager, {"decode_buckets": None}, 1)]
     assert worker.events.index(geometry[0]) < worker.events.index("verify_prewarm") < worker.events.index("ready")
     assert worker._graph.decode_graph_captures == int(runtime_graphs or manager_graphs)
 
@@ -634,13 +742,12 @@ def test_speculative_geometry_prewarm_completes_before_readiness(runtime_graphs,
 @pytest.mark.parametrize("result", [False, 0.0, None, True])
 def test_startup_prewarm_rejects_only_explicit_false(result):
     worker = _worker(GLM5, retains_decode=True, graphs=False)
-    worker.gpu_paged_kv_cache_manager = object()
     worker._spec_settings = object()
     worker.parallel_manager.decode_prewarm_compiles_kernels = True
     worker.parallel_manager.prewarm_decode_graphs = lambda *a, **kw: result
     worker._ensure_spec_runtime = lambda: None
     worker._spec_runtime = SimpleNamespace(prewarm_verify_graphs=lambda **kw: worker.events.append("verify"))
-    worker._prewarm_decode_jit = load_worker_methods(["_prewarm_decode_jit"], {})["_prewarm_decode_jit"].__get__(worker)
+    worker._prewarm_decode_jit = type(worker)._prewarm_decode_jit.__get__(worker)
     if result is False:
         with pytest.raises(RuntimeError, match="startup decode JIT prewarm reported incomplete/failure"):
             worker.prepare_deployment()
@@ -657,7 +764,7 @@ def test_speculative_startup_requires_bound_gpu_manager():
     worker._spec_settings = object()
     worker.parallel_manager.decode_prewarm_compiles_kernels = True
     worker._ensure_spec_runtime = lambda: None
-    worker._get_cuda_graph_gpu_manager = lambda: None
+    worker._kv_capacity_engine.gpu_manager = None
     with pytest.raises(RuntimeError, match="startup decode JIT prewarm requires a bound GPU KV manager"):
         worker.prepare_deployment()
         worker.events.append("ready")
@@ -678,8 +785,7 @@ def test_startup_respects_graph_optional_manager_prewarm_contract(compiles_kerne
         return False
 
     worker.parallel_manager.prewarm_decode_graphs = prewarm
-    worker._prewarm_decode_jit = load_worker_methods(
-        ["_prewarm_decode_jit"], {})["_prewarm_decode_jit"].__get__(worker)
+    worker._prewarm_decode_jit = type(worker)._prewarm_decode_jit.__get__(worker)
     if compiles_kernels or raises:
         with pytest.raises(RuntimeError) as exc:
             worker.prepare_deployment()
@@ -704,11 +810,10 @@ def test_glm5_real_manager_completion_or_failure_controls_startup(monkeypatch, s
     h = glm5_prewarm_harness(monkeypatch)
     worker = _worker(GLM5, retains_decode=True, graphs=False)
     worker._spec_settings = object()
-    worker.gpu_paged_kv_cache_manager = object()
     worker._ensure_spec_runtime = lambda: None
     worker.parallel_manager.decode_prewarm_compiles_kernels = True
     worker._spec_runtime = SimpleNamespace(prewarm_verify_graphs=lambda **kw: worker.events.append("verify"))
-    worker._prewarm_decode_jit = load_worker_methods(["_prewarm_decode_jit"], {})["_prewarm_decode_jit"].__get__(worker)
+    worker._prewarm_decode_jit = type(worker)._prewarm_decode_jit.__get__(worker)
     worker.parallel_manager.prewarm_decode_graphs = h.manager.prewarm_decode_graphs
     if state.startswith("decode_"):
         worker.parallel_manager.prewarm_decode_graphs = lambda *a, **kw: h.manager._prewarm_triton_kernels(h.tp.PHASE_DECODE)
@@ -754,7 +859,8 @@ def test_multirank_probe_forward_failure_propagates_before_capture(monkeypatch, 
     manager.model.probe_recorder = forward
     dist = SimpleNamespace(is_initialized=lambda: True)
     worker = _worker(K3, retains_decode=True, graphs=True, cuda=FakeCuda(), dist=dist)
-    worker.world_size, worker._phase, worker._decode_padding_bsz = 2, "decode", 4
+    worker.world_size = 2
+    worker._phase_runtime.update_phase_state(phase="decode", decode_padding_bsz=4)
     worker.parallel_manager = manager if prepared else SimpleNamespace(
         startup_decode_probe_step=manager.startup_decode_probe_step)
 
@@ -767,7 +873,7 @@ def test_multirank_probe_forward_failure_propagates_before_capture(monkeypatch, 
         worker._probe_startup_transient(seam="startup", capture=lambda: events.append("capture"))
     assert events == (["consensus", "forward"] if prepared else ["forward"])
     assert slots.snapshot() == initial_slots
-    assert worker.startup_transient is None
+    assert worker._worker_lifecycle_engine.startup_probe.deployment is None
 
 
 @pytest.mark.parametrize("refused", [False, True])
@@ -826,7 +932,8 @@ def test_probe_publishes_before_paused_root_handler(monkeypatch, caplog, refused
         captured.set()
 
     worker = _worker(K3, retains_decode=True, graphs=True, cuda=cuda, dist=dist)
-    worker.world_size, worker._phase, worker._decode_padding_bsz = 2, "decode", 4
+    worker.world_size = 2
+    worker._phase_runtime.update_phase_state(phase="decode", decode_padding_bsz=4)
     worker.parallel_manager.prepare_startup_decode_probe = prepare
     records = []
 
@@ -848,7 +955,7 @@ def test_probe_publishes_before_paused_root_handler(monkeypatch, caplog, refused
                 assert paused.wait(timeout=2.0)
                 assert captured.is_set()
                 task.result(timeout=2.0)
-                eager, graph = worker.startup_transient
+                eager, graph = worker._worker_lifecycle_engine.startup_probe.deployment
                 assert (eager["unavailable"] is not None) == refused
                 assert graph["unavailable"] is None
             finally:
@@ -905,9 +1012,15 @@ def test_probe_prepare_consensus_reuses_cpu_group_with_nccl_default(monkeypatch)
 
 def _run_model_probe_rank(rank, rendezvous, model_name):
     from datetime import timedelta
+
     import torch.distributed as dist
-    from tests.unit.test_glm5_startup_probe import _build_probe_manager as glm_manager
-    from tests.unit.test_gptoss_startup_probe import _build_probe_manager as gpt_manager
+
+    from tests.unit.test_glm5_startup_probe import (
+        _build_probe_manager as glm_manager,
+    )
+    from tests.unit.test_gptoss_startup_probe import (
+        _build_probe_manager as gpt_manager,
+    )
 
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2,
                             timeout=timedelta(seconds=30))
@@ -924,14 +1037,14 @@ def _run_model_probe_rank(rank, rendezvous, model_name):
             worker = _worker(model_name, retains_decode=True, graphs=True, cuda=FakeCuda(), dist=dist)
             worker.parallel_manager = manager
             worker.rank, worker.world_size = rank, 2
-            worker._phase, worker._decode_padding_bsz = "decode", 2
+            worker._phase_runtime.update_phase_state(phase="decode", decode_padding_bsz=2)
             captures = []
 
             def capture():
                 captures.append(True)
 
             worker._probe_startup_transient(seam="startup", capture=capture)
-            eager, captured = worker.startup_transient
+            eager, captured = worker._worker_lifecycle_engine.startup_probe.deployment
             assert eager["unavailable"] == "rank 1: probe prepare failed (StartupDecodeProbeError)"
             assert eager["allocator_gib"] is None
             assert captured["unavailable"] is None and captures == [True]
@@ -945,7 +1058,7 @@ def _run_model_probe_rank(rank, rendezvous, model_name):
                 layer.mlp.non_persistent_expert_indices = []
 
             worker._probe_startup_transient(seam="startup", capture=capture)
-            assert worker.startup_transient[0]["unavailable"] is None
+            assert worker._worker_lifecycle_engine.startup_probe.deployment[0]["unavailable"] is None
             assert (model.calls if model_name == GLM5 else len(calls)) == 3
 
             def fail_forward(*args, **kwargs):
@@ -955,10 +1068,10 @@ def _run_model_probe_rank(rank, rendezvous, model_name):
                 model.probe_recorder = fail_forward
             else:
                 patch.setattr(manager.model, "forward", fail_forward)
-            worker.startup_transient = None
+            worker._worker_lifecycle_engine.startup_probe = st.StartupProbe()
             with pytest.raises(RuntimeError, match="injected EP forward failure"):
                 worker._probe_startup_transient(seam="startup", capture=capture)
-            assert worker.startup_transient is None and captures == [True, True]
+            assert worker._worker_lifecycle_engine.startup_probe.deployment is None and captures == [True, True]
     finally:
         dist.destroy_process_group()
 
@@ -985,7 +1098,8 @@ def test_cold_loggers_do_not_block_capture_or_gloo_gather(monkeypatch, caplog):
                            get_backend=lambda group: "gloo", all_gather_object=gather)
     monkeypatch.setattr(st, "dist", dist)
     worker = _worker(K3, retains_decode=True, graphs=True, cuda=FakeCuda(), dist=dist)
-    worker.world_size, worker._phase, worker._decode_padding_bsz = 2, "decode", 4
+    worker.world_size = 2
+    worker._phase_runtime.update_phase_state(phase="decode", decode_padding_bsz=4)
     monkeypatch.setattr(graph_manager.torch.cuda, "graph_pool_handle", lambda: None)
     manager = graph_manager.CUDAGraphManager(BatchSizeBucketing([1]))
     manager.register_segment("test", object())

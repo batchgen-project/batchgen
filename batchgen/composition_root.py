@@ -1,26 +1,39 @@
 """Sole process composition root for model providers and decode-step executors.
 
-All model-specific imports and family bindings stay inside ``batchgen/models/composition.py``.
-Authorized server and worker entrypoints import narrow factory callables from this
-module rather than importing concrete model packages directly.
+Responsibility: Expose model and decode-step factories and metadata queries to server and worker entry points.
+Owns: None (stateless).
+Depends on: Model and speculative provider registries and factory bindings.
+Out of scope: Selecting model implementations or managing their lifetimes.
 """
 
 from __future__ import annotations
 
-from batchgen.contracts.decode_step import DecodeAdmissionConfig, DecodeStepExecutor
-
+from batchgen.contracts.decode_step import (
+    DecodeAdmissionConfig,
+    DecodeStepExecutor,
+)
 from batchgen.models.composition import (
     UnknownModelByteSizeError,
+    any_cuda_graph_requested,
     create_local_parameter_server,
     ensure_kv_catalog_initialized,
+    get_debug_key_registry,
     get_declared_host_weight_budgets,
     get_distributed_weight_store_adapter,
     get_model_byte_size,
+    get_model_initializer,
     get_model_launch_capabilities,
+    get_model_parallel_strategy_manager,
+    get_wrapper_phase_bridge,
     load_distributed_weight_store_config,
+    load_model_config,
+    load_model_tokenizer,
     preload_spec_target,
     require_cuda_graph_flag_supported,
+    runs_startup_before_readiness,
+    should_warmup_decode_graphs_before_decode,
     verify_published_distributed_weight_store,
+    whole_model_cuda_graph_requested,
 )
 from batchgen.speculative.composition import (
     compose_model_decode_executor,
@@ -98,12 +111,17 @@ def create_decode_admission_config(
 
 def resolve_serving_spec_settings(**kwargs):
     """Resolve the same serving contract for CLI validation and worker startup."""
-    from batchgen.speculative.serving import resolve_serving_spec_settings as resolve
+    from batchgen.speculative.serving import (
+        resolve_serving_spec_settings as resolve,
+    )
     return resolve(**kwargs)
 
 
 def create_serving_spec_runtime(**kwargs):
-    from batchgen.models.spec_verify_contexts import ServingVerifyContexts, create_native_spec_resources
+    from batchgen.models.spec_verify_contexts import (
+        ServingVerifyContexts,
+        create_native_spec_resources,
+    )
     from batchgen.speculative.serving import ServingSpecRuntime
     return ServingSpecRuntime(contexts_factory=ServingVerifyContexts,
                               native_resources_factory=create_native_spec_resources, **kwargs)
@@ -121,12 +139,16 @@ def native_spec_manager_options(settings):
 
 
 def capture_prefill_hidden(model, layer_indices, **kwargs):
-    from batchgen.models.spec_verify_contexts import capture_prefill_hidden as capture
+    from batchgen.models.spec_verify_contexts import (
+        capture_prefill_hidden as capture,
+    )
     return capture(model, layer_indices, **kwargs)
 
 
 def bind_serving_spec_counts(**kwargs):
-    from batchgen.models.spec_verify_contexts import bind_serving_spec_counts as bind
+    from batchgen.models.spec_verify_contexts import (
+        bind_serving_spec_counts as bind,
+    )
     return bind(**kwargs)
 
 
@@ -166,14 +188,24 @@ __all__ = [
     "create_spec_scheduling_policy",
     "list_spec_algorithms",
     "UnknownModelByteSizeError",
+    "any_cuda_graph_requested",
     "create_local_parameter_server",
     "ensure_kv_catalog_initialized",
+    "get_debug_key_registry",
     "get_declared_host_weight_budgets",
     "get_distributed_weight_store_adapter",
     "get_model_byte_size",
+    "get_model_initializer",
     "get_model_launch_capabilities",
+    "get_model_parallel_strategy_manager",
+    "get_wrapper_phase_bridge",
     "load_distributed_weight_store_config",
+    "load_model_config",
+    "load_model_tokenizer",
     "preload_spec_target",
     "require_cuda_graph_flag_supported",
+    "runs_startup_before_readiness",
+    "should_warmup_decode_graphs_before_decode",
     "verify_published_distributed_weight_store",
+    "whole_model_cuda_graph_requested",
 ]

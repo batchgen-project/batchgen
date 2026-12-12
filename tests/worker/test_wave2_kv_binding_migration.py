@@ -7,7 +7,7 @@ Verifies:
 3. BoundaryExecutor accepts and uses an injected KVCapacityEngine instead of
    constructing a throwaway instance.
 4. BatchGenWorker no longer defines a _get_or_create_gloo_group relay; migration
-   wiring passes RankSyncEngine._get_or_create_gloo_group directly.
+   wiring passes RankSyncEngine.get_or_create_gloo_group directly.
 """
 
 from __future__ import annotations
@@ -67,6 +67,12 @@ def test_worker_has_no_gloo_group_relay():
         node.name for node in cls.body if isinstance(node, ast.FunctionDef)
     }
     assert "_get_or_create_gloo_group" not in methods
+    assert "get_or_create_gloo_group" not in methods
+    assert any(
+        isinstance(node, ast.Attribute)
+        and ast.unparse(node) == "self._rank_sync_engine.get_or_create_gloo_group"
+        for node in ast.walk(cls)
+    )
 
 
 def test_boundary_executor_accepts_injected_kv_capacity_engine():

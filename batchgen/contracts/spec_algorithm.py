@@ -3,6 +3,11 @@
 Device tensors, weight references and engine views remain opaque to this layer.
 Plugins own draft KV and must drop/re-prime it on eviction/resume. Acceptance
 updates device state without CPU readback; only accepted tokens reach host KV.
+
+Responsibility: Define inputs and outputs for speculative algorithms.
+Owns: Draft, capture and verification interfaces.
+Depends on: Python dataclasses and typing.
+Out of scope: Model implementations and device scheduling.
 """
 
 from __future__ import annotations

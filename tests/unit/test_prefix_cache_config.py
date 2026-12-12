@@ -5,7 +5,6 @@ from types import SimpleNamespace
 
 import pytest
 
-
 _CONFIG_PATH = (
     Path(__file__).parents[2] / "batchgen" / "prefix_reuse" / "config.py"
 )
@@ -23,6 +22,12 @@ prefix_reuse_requires_prefill_pool = _CONFIG.prefix_reuse_requires_prefill_pool
 require_prefix_cache_model_support = _CONFIG.require_prefix_cache_model_support
 
 _SHM = "batchgen_lane_0123.prefix_cache"
+
+
+def setup_module():
+    from batchgen.composition_root import ensure_kv_catalog_initialized
+
+    ensure_kv_catalog_initialized()
 
 
 def _host_config(**overrides):

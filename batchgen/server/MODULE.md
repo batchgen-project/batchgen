@@ -235,7 +235,7 @@ Every server-layer (`batchgen/server/`, L1) module is forbidden from importing
 | HTTP API, including `/v1/models`, `/v1/workers/*`, and `/v1/admin/debug-state` | `batchgen/server/http_server.py` | `process` |
 | Capacity-limited priority-partitioned pool of raw incoming batch requests | `batchgen/server/intake_pool.py` | `process` |
 | Pydantic HTTP request/response schemas and batch object builders for the server API | `batchgen/server/io_struct.py` | `stateless` |
-| Process lifecycle, hugepage sizing, and host-weight byte budgets from `batchgen/models/host_weight_budgets.py` via the composition root | `batchgen/server/process_utils.py` | `stateless` |
+| Process cleanup, worker signal exports, hugepage sizing, and host-weight byte budgets from `batchgen/models/host_weight_budgets.py` via the composition root | `batchgen/server/process_utils.py` | `stateless` |
 | Multi-node coordinated worker-pool restart protocol over the control store | `batchgen/server/restart_coordinator.py` | `process` |
 | Immutable run identity and shared-memory/IPC namespace names for one server instance | `batchgen/server/runtime_identity.py` | `process` |
 | Validation and lifetime ownership of launcher-transferred GPU lane leases | `batchgen/server/runtime_lease.py` | `process` |
@@ -244,10 +244,10 @@ Every server-layer (`batchgen/server/`, L1) module is forbidden from importing
 | CLI parsing and validation, CUDA graph policy, and distributed-store preflight via `ModelLaunchCapabilities` and the composition root | `batchgen/server/server_args.py` | `process` |
 | Persistent batch/file metadata, output files, and orphaned-batch recovery | `batchgen/server/storage.py` | `process` |
 | Route registration for `/v1/turns` and `/v1/sessions` | `batchgen/server/turn_api.py` | `stateless` |
-| Lock-free watchdog timers for detecting hung worker processes | `batchgen/server/watchdog.py` | `process` |
+| Re-export shared watchdog timers | `batchgen/server/watchdog.py` | `stateless` |
 | Distributed weight store staging, NUMA interleave, `use.lock`, `COMPLETE` publication, and run/resident lifecycle via `DistributedWeightStoreAdapter` | `batchgen/server/weight_store_staging.py` | `process` |
 | Worker supervision, parameter-server and host-KV bootstrap, rollback, restart, and teardown. Parameter server construction lives in `batchgen/models/composition.py` | `batchgen/server/worker_manager.py` | `process` |
-| Node-local worker readiness signaling helpers | `batchgen/server/worker_readiness.py` | `stateless` |
+| Re-export the node-local worker readiness signal | `batchgen/server/worker_readiness.py` | `stateless` |
 
 ## Decode admission options
 

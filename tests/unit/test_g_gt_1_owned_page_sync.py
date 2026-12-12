@@ -2,20 +2,26 @@
 
 Only the leader of a serve group attaches cached prefix pages and retains
 committed prompt pages out of a sequence's Host chain, so only its
-``host_owned_pages`` carries those deductions. The post-prefill
-``_sync_sequence_metadata`` must hand the leader's counters to the followers
-(which hold the row locally) and to the ranks outside the group (which used to
-take whichever group rank merged last), and the decode boundary must refuse a
-group whose ranks still disagree.
+``host_owned_pages`` carries those deductions. The post-prefill metadata sync
+must hand the leader's counters to the followers (which hold the row locally)
+and to the ranks outside the group (which used to take whichever group rank
+merged last), and the decode boundary must refuse a group whose ranks still
+disagree.
 
-The worker methods are compiled from the real source onto fakes, so nothing
-here needs CUDA, NCCL or the compiled core engine.
+Migrated to the real engines: the sync under test is the module-level
+``sync_sequence_metadata`` seam in ``batchgen/worker/rank_sync_engine.py``,
+driven with direct state owners (a real ``RankContext`` supplies the
+ownership predicate, a real ``TrajectoryStore`` the trajectory reads), so
+nothing here needs CUDA, NCCL or the compiled core engine.
 """
 
 from __future__ import annotations
 
-import logging
+import ast
+import inspect
+import re
 import types
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -25,11 +31,16 @@ from batchgen.continuous_batching import (
     validate_boundary_payload_alignment,
 )
 from batchgen.sequence import SequenceEntry
-from tests.worker.worker_fakes import attach_identity, attach_trajectory_state
-from tests.worker_method_source import WORKER_SOURCE, load_worker_methods, attention_group_layout
+from batchgen.worker.rank_sync_engine import sync_sequence_metadata
+from batchgen.worker.trajectory_store import TrajectoryStore
+from tests.worker.worker_fakes import make_rank_context
 
 PAGE_TOKENS = 64
 HOST_PAGES = 6
+
+WORKER_SOURCE = (
+    Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
+)
 
 
 class _Captured(Exception):
@@ -57,7 +68,7 @@ class _GatheredDist:
 
 
 class FakeSeq:
-    """The fields ``_sync_sequence_metadata`` reads and writes, plus the bound
+    """The fields ``sync_sequence_metadata`` reads and writes, plus the bound
     checks of ``SequenceEntry.validate_metadata`` on the Host counters."""
 
     def __init__(self, uuid, group, owned):
@@ -109,48 +120,45 @@ class FakeSeq:
         pass
 
 
-_METHODS = load_worker_methods(
-    ["_sync_sequence_metadata", "_owns_host_kv", "_decode_attn_tp_size"],
-    {
-        "List": list,
-        "logging": logging,
-        "SeqEvent": SimpleNamespace(CTX_REPAIR="CTX_REPAIR"),
-        "host_kv_owner_reports": host_kv_owner_reports,
-    },
-)
+class _Rank:
+    """One rank's direct state owners for the metadata sync."""
+
+    def __init__(self, rank, *, world_size, attn_tp_size, seqs, held):
+        self.rank_ctx = make_rank_context(
+            rank=rank,
+            world_size=world_size,
+            local_world_size=world_size,
+            decode_group_size=attn_tp_size,
+        )
+        self.seqs = seqs
+        self.uuid_to_local = {uuid: index for index, uuid in enumerate(held)}
+
+    def sync(self, uuids, collective):
+        sync_sequence_metadata(
+            uuids,
+            SimpleNamespace(get_sequence=self.seqs.get),
+            self.uuid_to_local,
+            TrajectoryStore(),
+            self.rank_ctx.rank,
+            self.rank_ctx.world_size,
+            decode_group_size=lambda: self.rank_ctx.decode_group_size,
+            sync_trajectory_metadata=lambda seq, state: None,
+            owns_host_kv=self.rank_ctx.owns_host_kv,
+            collective=collective,
+            owner_reports=host_kv_owner_reports,
+        )
 
 
-def _worker(rank, *, world_size, attn_tp_size, seqs, held):
-    worker = SimpleNamespace(
-        parallel_manager=SimpleNamespace(attn_tp_size=attn_tp_size),
-        _server_layout=attention_group_layout(attn_tp_size),
-        global_batch=SimpleNamespace(get_sequence=seqs.get),
-        _sync_trajectory_metadata=lambda seq, state: None,
-    )
-    attach_identity(
-        worker,
-        rank=rank, world_size=world_size, local_world_size=world_size,
-        decode_group_size=attn_tp_size,
-        bound={uuid: index for index, uuid in enumerate(held)},
-    )
-    attach_trajectory_state(worker, trajectory_book=None)
-    for name, function in _METHODS.items():
-        setattr(worker, name, types.MethodType(function, worker))
-    return worker
-
-
-def _run_sync(workers, uuids):
-    """Run one world-wide ``_sync_sequence_metadata`` over sequential fakes."""
-    namespace = _METHODS["_sync_sequence_metadata"].__globals__
+def _run_sync(ranks, uuids):
+    """Run one world-wide ``sync_sequence_metadata`` over sequential fakes."""
     slots = []
-    namespace["dist"] = _CaptureDist()
-    for worker in workers:
+    for rank in ranks:
         with pytest.raises(_Captured) as captured:
-            worker._sync_sequence_metadata(uuids)
+            rank.sync(uuids, _CaptureDist())
         slots.append(captured.value.payload)
-    namespace["dist"] = _GatheredDist(slots)
-    for worker in workers:
-        worker._sync_sequence_metadata(uuids)
+    gathered = _GatheredDist(slots)
+    for rank in ranks:
+        rank.sync(uuids, gathered)
     return slots
 
 
@@ -164,12 +172,12 @@ def _g2_world(*, a_owned, b_owned):
         }
         for rank in range(4)
     }
-    workers = [
-        _worker(rank, world_size=4, attn_tp_size=2, seqs=seqs_by_rank[rank],
-                held=["a"] if rank < 2 else ["b"])
+    ranks = [
+        _Rank(rank, world_size=4, attn_tp_size=2, seqs=seqs_by_rank[rank],
+              held=["a"] if rank < 2 else ["b"])
         for rank in range(4)
     ]
-    return workers, seqs_by_rank
+    return ranks, seqs_by_rank
 
 
 # --------------------------------------------------------------------------- #
@@ -182,12 +190,12 @@ def test_leader_retain_deduction_reaches_followers_and_other_groups():
     # own fewer pages; the followers (1 and 3) still hold the reservation
     # commit's count. Rank 1 reports ``a`` LAST, so a last-writer merge would
     # hand ranks 2 and 3 the follower's 5 -- the overcount under test.
-    workers, seqs_by_rank = _g2_world(
+    ranks, seqs_by_rank = _g2_world(
         a_owned={0: 3, 1: 5, 2: 5, 3: 5},
         b_owned={0: 6, 1: 6, 2: 4, 3: 6},
     )
 
-    slots = _run_sync(workers, ["a", "b"])
+    slots = _run_sync(ranks, ["a", "b"])
 
     # The payload names the group, so receivers can find its leader's report.
     assert slots[1]["a"]["decode_dp_group"] == 0
@@ -206,11 +214,11 @@ def test_leader_retain_deduction_reaches_followers_and_other_groups():
 
 
 def test_synced_group_passes_the_boundary_equality_check():
-    workers, seqs_by_rank = _g2_world(
+    ranks, seqs_by_rank = _g2_world(
         a_owned={0: 3, 1: 5, 2: 5, 3: 5},
         b_owned={0: 6, 1: 6, 2: 4, 3: 6},
     )
-    _run_sync(workers, ["a", "b"])
+    _run_sync(ranks, ["a", "b"])
 
     payloads = [
         {
@@ -333,12 +341,12 @@ def test_owner_reports_g1_is_the_single_reporter():
 def test_g1_sync_owner_keeps_and_peer_adopts():
     seqs_by_rank = {rank: {"a": FakeSeq("a", None, 6 if rank else 3)}
                     for rank in range(2)}
-    workers = [
-        _worker(rank, world_size=2, attn_tp_size=1, seqs=seqs_by_rank[rank],
-                held=["a"] if rank == 0 else [])
+    ranks = [
+        _Rank(rank, world_size=2, attn_tp_size=1, seqs=seqs_by_rank[rank],
+              held=["a"] if rank == 0 else [])
         for rank in range(2)
     ]
-    _run_sync(workers, ["a"])
+    _run_sync(ranks, ["a"])
     assert seqs_by_rank[0]["a"].host_owned_pages == 3
     assert seqs_by_rank[1]["a"].host_owned_pages == 3
     assert not any(
@@ -353,16 +361,29 @@ def test_g1_sync_owner_keeps_and_peer_adopts():
 
 def test_post_prefill_sync_follows_the_prefix_commit():
     source = WORKER_SOURCE.read_text()
-    generate = source[source.index("\tdef generate(self):"):]
-    generate = generate[: generate.index("\n\tdef ", 1)]
-    commit = generate.index("self._commit_prefix_cache_for_prefill(")
-    finish = generate.index(
-        "finish_prefill_completed_sequences("
+    tree = ast.parse(source)
+    worker_cls = next(
+        node for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
     )
-    assert commit < finish
+    gen_node = next(
+        node for node in worker_cls.body
+        if isinstance(node, ast.FunctionDef) and node.name == "generate"
+    )
+    generate = ast.get_source_segment(source, gen_node)
+    assert generate is not None
+    # The commit's spelling changes as the worker shells are stripped
+    # (``self._commit_prefix_cache_for_prefill`` -> the ``PrefixReuseState``
+    # owner's ``commit_for_prefill``); the pin is the ORDER against the
+    # completion seam, which runs the metadata sync.
+    commit = re.search(
+        r"commit_prefix_cache_for_prefill\(|commit_for_prefill\(", generate
+    )
+    assert commit is not None, "generate() lost its prefix-commit call"
+    finish = generate.index("finish_prefill_completed_sequences(")
+    assert commit.start() < finish
 
     from batchgen.worker.completion import finish_prefill_completed_sequences
-    import inspect
 
     body = inspect.getsource(finish_prefill_completed_sequences)
     assert body.index("sync_metadata(prefill_uuids)") < body.index("completed_uuids = []")
