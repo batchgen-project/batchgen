@@ -5,7 +5,7 @@ from unittest.mock import Mock, call
 
 import pytest
 
-from batchgen.worker import prefill_engine as prefill_engine_mod
+from batchgen.worker import prefill_engine as prefill_engine_mod, prefill_mirror
 from batchgen.worker.phase_runtime import PhaseRuntime
 from batchgen.worker.prefill_engine import PrefillDeploymentConfig, PrefillEngine
 from batchgen.worker.prefill_state import PrefillRuntimeState
@@ -286,6 +286,8 @@ def test_prefill_config_reads_rebound_flags_and_keeps_slot_callable(
     wait = Mock()
     slot = Mock(side_effect=[20, 21])
     mirror = Mock()
+    monkeypatch.setattr(prefill_mirror, "mirror_group_host_kv", mirror)
+    monkeypatch.setattr(prefill_engine_mod, "bind_query_book_slot", Mock(side_effect=[10, 11]))
 
     prefix_reuse = PrefixReuseState(rank=0, world_size=1)
     traj_store = SimpleNamespace(trajectory_book=book, reset_pass_mirror=Mock())
@@ -307,29 +309,27 @@ def test_prefill_config_reads_rebound_flags_and_keeps_slot_callable(
         query_book={},
     )
 
+    dma = SimpleNamespace(pending_kv_append_tasks=[object()] if pending else ())
+    engine.bind_runtime(
+        async_dma=dma, kv_engine=SimpleNamespace(_wait_pending_kv_append_tasks=wait), obs=Mock(),
+    )
     engine._config_prefill_for_batch(
         ["first", "second"],
         token_cap=16,
         attn_group_size=1,
-        pending_kv_append_tasks=[object()] if pending else (),
+        decode_ctx=None,
         phase_prefill_profile=read_profile,
         phase_prefill_debug=read_debug,
         assign_decode_dp_groups=Mock(),
-        bind_local_sequence_to_query_book=Mock(side_effect=[10, 11]),
         check_local_binding_matches_group=Mock(),
         desired_phase_key=desired_phase_key,
         install_prefill_weight_copy_pipeline=install,
-        log_phase_memory_ledger=Mock(),
-        log_prefill_entry_hbm=Mock(),
-        mirror_group_host_kv=mirror,
         owns_local_sequence=Mock(return_value=True),
         persistent_phase_enabled=Mock(return_value=False),
         request_phase_instance_reuse=Mock(),
-        sync_prefill_moe_rank_counts=Mock(),
         trajectory_commit_requested=Mock(),
         trajectory_slot=slot,
         transition_phase=transition_phase,
-        wait_pending_kv_append_tasks=wait,
         set_phase=Mock(),
     )
 
@@ -341,11 +341,9 @@ def test_prefill_config_reads_rebound_flags_and_keeps_slot_callable(
         call(20, prompt_length=4),
         call(21, prompt_length=4),
     ]
-    mirror.assert_called_once_with(
-        ["first", "second"], prefix_reuse.prefix_sequence_states, trajectory=False
-    )
+    mirror.assert_not_called()  # A single-rank group needs no mirror.
     if pending:
-        wait.assert_called_once_with()
+        wait.assert_called_once_with(None, async_dma=dma)
         cuda.synchronize.assert_called_once_with("cuda:0")
     else:
         wait.assert_not_called()

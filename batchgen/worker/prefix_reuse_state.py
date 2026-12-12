@@ -1,11 +1,7 @@
-"""Owned prefix-reuse state and admission digest helpers.
-
-``PrefixReuseState`` is a non-leaf worker component by design.  It owns the
-prefix sequence states, pool pseudo-sid namespace/refcounts, digest cache and
-credit latches.  It imports ``PrefixCacheSequenceState`` because that object is
-the prefix-cache state representation, so this component is deliberately not
-an invariant-5 leaf.  It never resolves worker identities: callers pass plain
-global ids, candidate ids, live-id collections and token accessors.
+"""Responsibility: Track prefix reuse and report cache metrics for a worker rank.
+Owns: Sequence states, pool membership, digests and credit latches.
+Depends on: Prefix cache operations, metrics and the decode phase context.
+Out of scope: Worker identity resolution and profiling windows.
 """
 
 from __future__ import annotations
@@ -36,7 +32,9 @@ MODULE_CONTRACT = {
         "batchgen.prefix_reuse.commit",
         "batchgen.prefix_reuse.config",
         "batchgen.prefix_reuse.eviction",
+        "batchgen.prefix_reuse.metrics",
         "batchgen.prefix_reuse.prefill",
+        "batchgen.worker.admission.context",
     ),
 }
 
@@ -48,7 +46,36 @@ from typing import Any, Callable, Collection, Dict, Iterable, Iterator, List, Ma
 
 import numpy as np
 
+from batchgen.worker.admission.context import DecodePhaseContext
+
 _UNSET: Any = object()
+
+
+def emit_prefix_cache_metric_for_ctx(
+    ctx: DecodePhaseContext, phase: str, **fields
+) -> None:
+    """Stateless helper emitting one prefix-cache metric row for ``ctx``."""
+    if not ctx.facts.prefix_cache_debug_stats:
+        return
+    from batchgen.prefix_reuse.metrics import emit_prefix_cache_metric
+
+    emit_prefix_cache_metric(
+        phase=phase,
+        rank=ctx.facts.rank,
+        **fields,
+    )
+
+
+def prefix_host_resource_fields_for_ctx(
+    ctx: DecodePhaseContext,
+) -> dict[str, int]:
+    """Stateless helper collecting host prefix-cache resource counters."""
+    from batchgen.prefix_reuse.metrics import host_resource_fields
+
+    return host_resource_fields(
+        coordinator=ctx.prefix_coordinator,
+        worker_view=ctx.core_engine.host_paged_kv_worker_view,
+    )
 
 
 class PrefixSequenceStateMissingError(KeyError):

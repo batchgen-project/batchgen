@@ -13,8 +13,8 @@ from pathlib import Path
 
 import pytest
 
-from batchgen.models.wrappers import phase_state
-from batchgen.models.wrappers.phase_state import (
+from batchgen.contracts import phase_state
+from batchgen.contracts.phase_state import (
     claim_process_phase_state,
     release_process_phase_state,
 )
@@ -33,6 +33,17 @@ def _no_claim_leaks_between_tests():
     phase_state._owner_ref = None
     yield
     phase_state._owner_ref = None
+
+
+def test_wrapper_and_worker_share_one_owner():
+    from batchgen.models.wrappers import phase_state as wrapper_state
+
+    first = _Owner()
+    wrapper_state.claim_process_phase_state(first)
+    with pytest.raises(RuntimeError, match="already owns"):
+        claim_process_phase_state(_Owner())
+    release_process_phase_state(first)
+    wrapper_state.claim_process_phase_state(_Owner())
 
 
 def test_a_second_live_owner_is_refused():

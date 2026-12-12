@@ -19,7 +19,7 @@
 """``phase_state`` is the only module that writes the per-phase class state.
 
 Fails if any file under ``batchgen/`` other than
-``batchgen/models/wrappers/phase_state.py`` assigns, augments, deletes or
+``batchgen/contracts/phase_state.py`` assigns, augments, deletes or
 ``setattr``/``delattr``s one of the phase attributes on one of the wrapper
 base classes (or a module-local alias of one). The attribute list comes from
 the module itself (``PHASE_STATE_FIELDS``), so a group added there is guarded
@@ -34,7 +34,7 @@ import pathlib
 import sys
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
-PHASE_STATE_PATH = REPO / "batchgen" / "models" / "wrappers" / "phase_state.py"
+PHASE_STATE_PATH = REPO / "batchgen" / "contracts" / "phase_state.py"
 
 # The wrapper base classes (and their canonical module-level aliases) whose
 # per-phase attributes the module owns. Subclass-private attributes (for
@@ -108,6 +108,6 @@ def test_phase_state_is_the_single_writer():
                 )
     assert not offenders, (
         "phase-state class attributes must be written through "
-        "batchgen/models/wrappers/phase_state.py only; found:\n"
+        "batchgen/contracts/phase_state.py only; found:\n"
         + "\n".join(offenders)
     )

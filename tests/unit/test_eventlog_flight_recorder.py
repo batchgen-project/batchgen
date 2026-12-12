@@ -324,7 +324,7 @@ _native_kernel_launch()
 
 _HANG_BODY = """
 wd = tu.import_under_stub_packages(
-    "batchgen.server.watchdog", ("batchgen", "batchgen.server"))
+    "batchgen.contracts.watchdog", ("batchgen", "batchgen.contracts"))
 watchdog = wd.Watchdog.create(
     debug_name="decode-0", watchdog_timeout=0.3, soft=True,
     dump_info=recorder.watchdog_dump_info("decode-0"))

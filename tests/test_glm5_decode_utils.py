@@ -930,16 +930,19 @@ def test_glm5_moe_graph_capacity_validates_world_size():
         )
 
 
-def test_glm5_gpu_kv_config_uses_actual_prompt_for_graph_page_table():
+def test_glm5_gpu_kv_config_uses_deployment_context_for_graph_page_table():
     from batchgen.batchgen_worker import BatchGenWorker
+    from batchgen.worker.kv_capacity_engine import KVCapacityEngine
     from batchgen.kv_cache.gpu_paged_kv_manager import (
         GPUPagedKVCacheManager,
         GPUPagedKVConfig,
     )
 
     worker = object.__new__(BatchGenWorker)
-    worker.max_input_length = 65355
-    worker.max_decoding_length = 4096
+    worker.model_context_length = 65355 + 4096
+    worker.model_config = None
+    worker._kv_capacity_engine = KVCapacityEngine()
+    worker._whole_model_decode_graphs_requested = lambda: False
     worker.engine_config = None
     worker.args = types.SimpleNamespace(cuda_graph_max_bucket_size=64)
     config = GPUPagedKVConfig(
@@ -968,11 +971,13 @@ def test_glm5_gpu_kv_config_uses_actual_prompt_for_graph_page_table():
 
 def test_glm5_gpu_kv_config_uses_model_max_for_graph_page_table():
     from batchgen.batchgen_worker import BatchGenWorker
+    from batchgen.worker.kv_capacity_engine import KVCapacityEngine
     from batchgen.kv_cache.gpu_paged_kv_manager import GPUPagedKVConfig
 
     worker = object.__new__(BatchGenWorker)
-    worker.max_input_length = 0
-    worker.max_decoding_length = 0
+    worker.model_context_length = None
+    worker._kv_capacity_engine = KVCapacityEngine()
+    worker._whole_model_decode_graphs_requested = lambda: False
     worker.engine_config = None
     worker.model_config = types.SimpleNamespace(max_position_embeddings=131072)
     worker.args = types.SimpleNamespace(cuda_graph_max_bucket_size=64)
@@ -2128,8 +2133,13 @@ def test_max_decode_rank_bsz_env_name_mismatch_raises(monkeypatch):
                 MoE_decoding_micro_batch_size=0
             )
         ),
-        _decode_attn_tp_size=lambda: 1,
-        # D6.2: the delegator hands the engine both width collaborators.
+        args=None,
+        _kv_capacity_engine=worker_mod.KVCapacityEngine(),
+        _phase_runtime=types.SimpleNamespace(
+            server_layout=types.SimpleNamespace(
+                decode=types.SimpleNamespace(attention=types.SimpleNamespace(group_size=1))
+            )
+        ),
         _whole_model_decode_graphs_requested=lambda: False,
     )
     monkeypatch.setenv("BATCHGEN_MAX_DECODE_RANK_BSZ", "128")

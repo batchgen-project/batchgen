@@ -55,11 +55,12 @@ def load_rank_sync(namespace):
     tree = ast.parse(ENGINE.read_text())
     nodes = [node for node in tree.body
              if isinstance(node, (ast.ClassDef, ast.FunctionDef))
-             or (isinstance(node, ast.ImportFrom) and node.module == "__future__")
+             or (isinstance(node, ast.ImportFrom) and node.module in (
+                 "__future__", "batchgen.worker.quiesce_types"
+             ))
              or (isinstance(node, ast.Assign)
                  and any(isinstance(target, ast.Name)
-                         and (target.id.startswith("_COHORT_QUIESCE_")
-                              or target.id == "COHORT_QUIESCE_DEADLINE_S")
+                         and target.id.startswith("_COHORT_QUIESCE_")
                          for target in node.targets))]
     dma_tree = ast.parse(ASYNC_DMA.read_text())
     dma_nodes = [
@@ -67,9 +68,7 @@ def load_rank_sync(namespace):
         if isinstance(node, ast.FunctionDef)
         and node.name == "quiesce_decode_for_cohort_shutdown"
     ]
-    from typing import Protocol
-    for name, value in dict(__name__=__name__, dataclass=dataclasses.dataclass,
-                            Protocol=Protocol, gc=gc,
+    for name, value in dict(__name__=__name__, gc=gc,
                             logging=logging, os=os, socket=socket, time=time).items():
         namespace.setdefault(name, value)
     exec(compile(ast.Module(body=nodes + dma_nodes, type_ignores=[]), str(ENGINE), "exec"), namespace)
@@ -91,7 +90,7 @@ def _binding(namespace):
     init = ast.parse("def __init__(self, args):\n    pass").body[0]
     init.body = [copy.deepcopy(builds[0])]
     names = {"set_cohort_shutdown_probe",
-             "_cohort_shutdown_requested", "_ensure_pynccl_communicator",
+             "_ensure_pynccl_communicator",
              "_check_and_reinit_pynccl"}
     # The probe is engine-owned state: the worker must not re-grow a
     # ``_cohort_shutdown_probe`` mirror (property or method).
@@ -110,7 +109,7 @@ def _binding(namespace):
 
 def test_engine_never_receives_or_retains_a_worker():
     tree = ast.parse(ENGINE.read_text())
-    owned = {"_nccl_group", "_nccl_port", "_pynccl_port_base", "_pynccl_port_span",
+    owned = {"_rank", "_world_size", "_nccl_group", "_nccl_port", "_pynccl_port_base", "_pynccl_port_span",
              "comm", "_sync_coordinator",
              "_gloo_migration_group", "_nvshmem_initialized_this_run",
              "_cohort_shutdown_probe_value", "_cohort_shutdown_observed"}
@@ -141,6 +140,60 @@ def test_engine_never_receives_or_retains_a_worker():
             assert ast.unparse(node.func) != "os._exit"
 
 
+def test_bound_migration_group_uses_world_once():
+    calls = []
+    group = object()
+
+    def new_group(**kwargs):
+        calls.append(kwargs)
+        return group
+
+    namespace = load_rank_sync({"dist": SimpleNamespace(new_group=new_group)})
+    engine = namespace["RankSyncEngine"]()
+    engine.bind_runtime(rank=1, world_size=3)
+    get_group = engine.get_or_create_gloo_group
+    assert get_group() is get_group() is group
+    assert calls == [{"ranks": [0, 1, 2], "backend": "gloo"}]
+
+
+def test_prefill_rank_counts_use_integer_group_size():
+    import torch
+
+    def gather(counts, local):
+        counts.copy_(torch.tensor([5, 5, 3, 3]))
+        assert local.tolist() == [5]
+
+    namespace = load_rank_sync({
+        "torch": torch,
+        "dist": SimpleNamespace(all_gather_into_tensor=gather),
+    })
+    widths = []
+    engine = namespace["RankSyncEngine"]()
+    assert engine.sync_prefill_moe_rank_counts(
+        rank=0, world_size=4, torch_device="cpu", local_token_count=5,
+        parallel_manager=SimpleNamespace(set_num_tokens_per_rank=widths.append),
+        reason="prefill", decode_attn_tp_size=2,
+    ) == 3
+    assert widths == [3]
+
+
+def test_metadata_sync_forwards_integer_group_size_to_owner_selection():
+    namespace = load_rank_sync({})
+    sizes = []
+
+    def owner_reports(states, *, group_size):
+        sizes.append(group_size)
+        return {}
+
+    namespace["sync_sequence_metadata"](
+        ["remote"], None, {}, None, 0, 2, decode_group_size=2,
+        sync_trajectory_metadata=None, owns_host_kv=None,
+        collective=SimpleNamespace(all_gather_object=lambda states, local: None),
+        owner_reports=owner_reports,
+    )
+    assert sizes == [2]
+
+
 def test_engine_reuses_comm_and_stores_port_range():
     namespace = load_rank_sync({"dist": SimpleNamespace(is_initialized=lambda: False)})
     engine = namespace["RankSyncEngine"](
@@ -168,17 +221,17 @@ def test_probe_property_covers_uninitialised_fixtures_and_keeps_identity():
     # A freshly built worker is unarmed and holds no worker-side mirror.
     assert engine._cohort_shutdown_probe_value is None
     assert not hasattr(worker, "_cohort_shutdown_probe")
-    assert worker._cohort_shutdown_requested() is False
+    assert engine._cohort_shutdown_requested() is False
     probe = lambda: True
     worker.set_cohort_shutdown_probe(probe)
     assert engine._cohort_shutdown_probe_value is probe
     assert "_cohort_shutdown_probe" not in vars(worker)
     assert not hasattr(worker, "_cohort_shutdown_probe")
-    assert worker._cohort_shutdown_requested() is True
+    assert engine._cohort_shutdown_requested() is True
     worker.set_cohort_shutdown_probe(None)
     assert engine._cohort_shutdown_probe_value is None
     assert worker._rank_sync_engine is engine
-    assert worker._cohort_shutdown_requested() is False
+    assert engine._cohort_shutdown_requested() is False
 
 
 def test_quiesce_outcome_is_frozen_and_ferry_dataclasses_are_deleted():

@@ -273,8 +273,8 @@ def test_every_admission_module_declares_a_contract():
 def _compare(key, label):
     wrong = []
     for path in _modules():
-        # The package entry point only re-exports names. Its four-key K15
-        # contract implies an empty effect set, still checked against the AST.
+        # The package entry point only re-exports names. Its module boundary
+        # contract implies no effects, which we still check against the AST.
         declared = set() if path.name == "__init__.py" else set(_contract(path)[key])
         actual = _derive(path)[key]
         for extra in sorted(actual - declared):
@@ -347,13 +347,6 @@ def test_each_module_has_only_its_named_write_surface():
             # token readback slot buffer.
             "writes": {
                 "cache_seqlens_cpu_staging[]",
-                "deps.decode_state.cumulative_boundary_ms",
-                "deps.decode_state.cumulative_decode_boundaries",
-                "deps.decode_state.cumulative_decode_iterations",
-                "deps.decode_state.cumulative_forward_ms",
-                "deps.decode_state.decode_metadata_batch_key",
-                "deps.decode_state.decode_metadata_cpu_seqlens",
-                "deps.decode_state.step_counters",
                 "seq._rep_count",
                 "seq._rep_detected",
                 "seq._rep_last_token",

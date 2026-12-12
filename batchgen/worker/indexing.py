@@ -1,16 +1,11 @@
-"""UUID ↔ local_idx ↔ global_idx mapping helpers.
+"""Sequence identifier and slot lookups.
 
-Slice 1 of the worker decouple initiative (issue #171). Ports the five
-pure-index methods previously inlined on ``BatchGenWorker``
-(``_local_to_uuid``, ``_uuid_to_local``, ``_local_indices_to_global_seq_ids``,
-``_get_my_sequences_by_status``, ``_get_local_indices_for_uuids``) into a
-single sibling module so the worker no longer carries them.
+Responsibility: Resolve sequence UUIDs, local slots and global indices from a lookup request.
+Owns: None (stateless).
+Depends on: Slot mappings and sequence batch queries.
+Out of scope: Binding slots or changing sequence status.
 
-Design follows the Phase A/B/C cuda-graph adapter pattern: a frozen
-``IndexLookupRequest`` snapshot carries everything a call consumes, and
-``IndexManager`` is a namespace of stateless static methods. The worker
-remains the canonical owner of the underlying maps; ``IndexLookupRequest``
-is a typed view, not a state copy.
+The frozen IndexLookupRequest holds views of the underlying mappings.
 """
 
 from __future__ import annotations

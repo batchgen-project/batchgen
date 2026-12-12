@@ -7,7 +7,7 @@ independent guards (the server-side startup-phase watchdog, the
 --startup-timeout whole-startup deadline, the restart coordinator's peer
 heartbeats). The hang watchdog's job is the SERVING phase only.
 
-Behaviour contract, run against the REAL batchgen/server/watchdog.py with
+Behaviour contract, run against the REAL batchgen/contracts/watchdog.py with
 real timing in subprocesses (the watchdog kills by SIGQUIT to its parent, so
 each lifecycle runs under a disposable parent-harness process):
 
@@ -39,7 +39,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 MAIN_LOOP = ROOT / "batchgen" / "server_worker_main_loop.py"
-WATCHDOG = ROOT / "batchgen" / "server" / "watchdog.py"
+WATCHDOG = ROOT / "batchgen" / "contracts" / "watchdog.py"
 
 # Small enough for fast tests, large enough that scheduler jitter on a loaded
 # CI host cannot starve a feeding loop past it.
@@ -58,7 +58,7 @@ _CHILD_PRELUDE = """\
 import importlib.util, os, sys, time
 
 spec = importlib.util.spec_from_file_location(
-    "batchgen_server_watchdog", {watchdog_path!r})
+    "batchgen_contracts_watchdog", {watchdog_path!r})
 wd = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(wd)
 TIMEOUT = {timeout}
@@ -240,7 +240,7 @@ def test_restart_window_is_disarmed_and_rearms_when_serving_resumes(tmp_path):
 
 def _load_watchdog_module():
     spec = importlib.util.spec_from_file_location(
-        "batchgen_server_watchdog_inproc", str(WATCHDOG))
+        "batchgen_contracts_watchdog_inproc", str(WATCHDOG))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -446,7 +446,7 @@ if __debug__:
     sys.exit(3)  # not running under -O: the check would prove nothing
 
 spec = importlib.util.spec_from_file_location(
-    "batchgen_server_watchdog_opt", {watchdog_path!r})
+    "batchgen_contracts_watchdog_opt", {watchdog_path!r})
 wd = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(wd)
 

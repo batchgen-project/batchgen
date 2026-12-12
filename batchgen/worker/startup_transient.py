@@ -1,5 +1,10 @@
 """Startup decode transient: device memory a decode step costs above steady state.
 
+Responsibility: Measure temporary decode memory use and combine startup samples across ranks.
+Owns: The startup probe's deployment result.
+Depends on: CUDA memory statistics, measured workloads and distributed collectives.
+Out of scope: Sizing or allocating the KV pool.
+
 The GPU KV pool is sized from what is free once the decode model is resident;
 the memory fraction's slack is what currently absorbs everything a decode
 step or a graph capture allocates later. This module measures that transient
@@ -197,7 +202,7 @@ def measure_eager(
     External value: non-allocator growth across the warm run and both
     measured runs together.
 
-    Slice-1 deviation from the design: a mismatch is logged at ERROR and the
+    A mismatch is logged at ERROR and the
     struct records ``deterministic=False``; it does not fail startup, because
     nothing sizes from this value yet. Once the reservation feeds the pool
     budget, a mismatch must fail startup.

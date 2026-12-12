@@ -1,19 +1,7 @@
-"""Prefill wave planning, prefix-pool construction, admission, and execution engine.
-
-``PrefillEngine`` is a process-lifetime worker control-plane engine bound
-directly to single-writer state owners (``PrefillRuntimeState``,
-``KVCapacityState``, ``PrefixReuseState``, ``TrajectoryStore``,
-``SequenceTable``, and ``PhaseRuntime``), an immutable
-``PrefillDeploymentConfig``, and runtime collaborators attached via
-``bind_runtime(...)``.  No frozen ferry contexts or outcome bags cross the
-engine boundary, and no ``worker`` reference ever enters this module.
-
-Sibling engine operations call ``self.*`` directly, and mutations to prefill
-wave, pool, budget, admission, and prefix-cost-profile state land directly on
-their single owning stores in place.  Model-wrapper class-state bindings go
-through :class:`PrefillModelStateBinder` (implemented by
-:class:`AttentionWrapperPrefillModelStateBinder`), keeping this L3 module free
-of L4 model-package imports.
+"""Responsibility: Plan prefill waves and execute admitted sequences.
+Owns: Pool construction, budget measurement and prefill execution order.
+Depends on: Admission and completion policies, state owners, model hooks and injected engine interfaces.
+Out of scope: Decode execution and model-specific implementations.
 
 All ordering, collective, and synchronization invariants are preserved:
 - Pool construction (``dist.all_reduce`` in ``_construct_prefill_pool``) and
@@ -71,7 +59,14 @@ MODULE_CONTRACT = {
         "batchgen.prefix_reuse.wave_runtime",
         "batchgen.query_book",
         "batchgen.sequence",
-        "batchgen.worker.decode_engine",
+        "batchgen.worker.admission.context",
+        "batchgen.worker.admission.decode_entry",
+        "batchgen.worker.admission.prefill_selection",
+        "batchgen.worker.async_dma_channel",
+        "batchgen.worker.completion",
+        "batchgen.worker.decode_state",
+        "batchgen.worker.protocols",
+        "batchgen.worker.server_config",
         "batchgen.worker.kv_capacity_state",
         "batchgen.worker.phase_runtime",
         "batchgen.worker.prefill",
@@ -95,9 +90,11 @@ MODULE_CONTRACT = {
         "core_engine.start_h2d_worker",
         "core_engine.stop_h2d_worker",
         "cross_transport.install_plan",
+        "cross_transport.install_replica_transport",
         "cross_transport.plan",
         "cross_transport.start",
         "cross_transport.stop",
+        "cross_transport.uninstall_replica_transport",
         "drops.get",
         "geometry.k_head_dim",
         "geometry.num_k_heads",
@@ -120,6 +117,8 @@ MODULE_CONTRACT = {
         "plan.chunks[].items[].token_start",
         "plan.chunks[].release_after",
         "plan.segments",
+        "prefix_reuse.prefix_cache_coordinator",
+        "prefix_reuse.prefix_cache_coordinator.get_stats",
         "prefix_states.get",
         "rows.cu_seqlens_q",
         "rows.items",
@@ -131,6 +130,7 @@ MODULE_CONTRACT = {
         "rows.materialized[].tokens",
         "rows.max_seqlen_q",
         "rows.position_ids",
+        "selection.num_nodes",
         "seq.decode_dp_group",
         "seq.prompt_length",
         "seq.uuid",
@@ -150,6 +150,7 @@ MODULE_CONTRACT = {
         "wave.segment_sids",
         "wave.total_pages",
         "wave.uuids",
+        "weight_copy_task.items",
         "weight_copy_task.values",
         "weight_passes.close",
     ),
@@ -197,10 +198,27 @@ from batchgen.prefill.prepack import (
 )
 from batchgen.query_book import (
     QueryBookPoolCapacityError,
+    bind_query_book_slot,
     refresh_query_book_entry,
 )
 from batchgen.sequence import SequenceStatus
-from batchgen.worker.decode_engine import BATCHGEN_CB_DEBUG
+from batchgen.worker.admission.context import DecodePhaseContext, PrefillPhaseContext
+from batchgen.worker.admission.decode_entry import check_decode_dp_group_plan_identical
+from batchgen.worker.admission.prefill_selection import (
+    PrefillPolicy,
+    _make_prefill_selection_request,
+    _prefill_candidate_digest,
+)
+from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
+from batchgen.worker.completion import CompletionContext, CompletionHandler
+from batchgen.worker.decode_state import DecodeRuntimeState
+from batchgen.worker.protocols import (
+    PrefillKVProtocol,
+    PrefillObservabilityProtocol,
+    PrefillRankSyncProtocol,
+    PrefillTransportProtocol,
+)
+from batchgen.worker.server_config import BATCHGEN_CB_DEBUG
 from batchgen.worker.kv_capacity_state import KVCapacityState
 from batchgen.worker.phase_runtime import PhaseRuntime
 from batchgen.worker.prefill import (
@@ -209,6 +227,8 @@ from batchgen.worker.prefill import (
     PrefillAdmissionStalled,
     PrefillAdmissionStateDivergence,
     PrefillScheduler,
+    PrefillSelectionRequest,
+    describe_prefill_blockers,
     PrefillWaveCapRecord,
     prefill_reclaim_target_pages,
     record_prefill_binding_cap,
@@ -220,6 +240,40 @@ from batchgen.worker.trajectory_store import TrajectoryStore
 
 native_core_engine = None
 _RUNTIME_UNSET: Any = object()
+
+
+def _describe_prefill_admission_blockers(
+    selection: Optional[PrefillSelectionRequest], totals: Optional[Tuple[int, ...]]
+) -> str:
+    if selection is None:
+        return "no admission snapshot"
+    if totals is None or len(totals) != selection.num_nodes or any(int(v) < 0 for v in totals):
+        totals = None
+    return describe_prefill_blockers(selection, total_pages_by_node=totals)
+
+
+def _prefill_prefix_pressure(enable_prefix_cache: bool, prefix_reuse: PrefixReuseState) -> Tuple[int, int, int]:
+    coordinator = prefix_reuse.prefix_cache_coordinator
+    if not enable_prefix_cache or coordinator is None:
+        return (-1, -1, -1)
+    try:
+        stats = coordinator.get_stats()
+        return (int(stats.resident_nodes), int(stats.active_attachments), int(stats.pending_load_entries) + int(stats.pending_load_refs))
+    except Exception:
+        logging.exception("[PREFILL] prefix cache pressure unavailable for the admission state")
+        return (-1, -1, -1)
+
+
+def _prefill_sequence_limits(parallel_manager) -> dict:
+    method = getattr(parallel_manager, "prefill_sequence_limits", None)
+    if method is None:
+        return {}
+    limits = method()
+    if limits is None:
+        return {}
+    if not isinstance(limits, dict):
+        raise TypeError("parallel_manager.prefill_sequence_limits() must return a dict")
+    return limits
 
 
 def _reentry_history_length(
@@ -602,11 +656,11 @@ class PrefillEngine:
         engine_config: Optional[Any] = None,
         global_batch: Optional[Any] = None,
         query_book: Optional[Any] = None,
-        kv_engine: Optional[Any] = None,
-        rank_sync: Optional[Any] = None,
-        obs: Optional[Any] = None,
+        kv_engine: Optional[PrefillKVProtocol] = None,
+        rank_sync: Optional[PrefillRankSyncProtocol] = None,
+        obs: Optional[PrefillObservabilityProtocol] = None,
         weight_passes: Optional[Any] = None,
-        cross_transport: Optional[Any] = None,
+        cross_transport: Optional[PrefillTransportProtocol] = None,
         model_binder: Optional[PrefillModelStateBinder] = None,
     ) -> None:
         self._config = config if config is not None else PrefillDeploymentConfig()
@@ -630,6 +684,19 @@ class PrefillEngine:
         self._cross_transport = cross_transport
         self._model_binder = model_binder
 
+        self._decode_state: Optional[DecodeRuntimeState] = None
+        self._async_dma: Optional[DecodeRoundAsyncChannel] = None
+        self._response_queue: Optional[Any] = None
+        self._model_context_length: Optional[int] = None
+        self._publish_capacity: Optional[Callable[[], None]] = None
+        self._select_tokens: Optional[Callable[..., torch.Tensor]] = None
+        self._close_prefix_materialization: Optional[Callable[..., None]] = None
+        self._new_prefill_temporary_gpu_kv_manager: Optional[Callable[[int, object], object]] = None
+
+    def current_model(self):
+        """Return the model active at the time the attention binder runs."""
+        return self._model
+
     def bind_runtime(
         self,
         *,
@@ -641,12 +708,20 @@ class PrefillEngine:
         engine_config: Any = _RUNTIME_UNSET,
         global_batch: Any = _RUNTIME_UNSET,
         query_book: Any = _RUNTIME_UNSET,
-        kv_engine: Any = _RUNTIME_UNSET,
-        rank_sync: Any = _RUNTIME_UNSET,
-        obs: Any = _RUNTIME_UNSET,
+        kv_engine: Optional[PrefillKVProtocol] = _RUNTIME_UNSET,
+        rank_sync: Optional[PrefillRankSyncProtocol] = _RUNTIME_UNSET,
+        obs: Optional[PrefillObservabilityProtocol] = _RUNTIME_UNSET,
         weight_passes: Any = _RUNTIME_UNSET,
-        cross_transport: Any = _RUNTIME_UNSET,
+        cross_transport: Optional[PrefillTransportProtocol] = _RUNTIME_UNSET,
         model_binder: Any = _RUNTIME_UNSET,
+        decode_state: DecodeRuntimeState = _RUNTIME_UNSET,
+        async_dma: DecodeRoundAsyncChannel = _RUNTIME_UNSET,
+        response_queue: Any = _RUNTIME_UNSET,
+        model_context_length: int = _RUNTIME_UNSET,
+        publish_capacity: Callable[[], None] = _RUNTIME_UNSET,
+        select_tokens: Callable[..., torch.Tensor] = _RUNTIME_UNSET,
+        close_prefix_materialization: Callable[..., None] = _RUNTIME_UNSET,
+        new_prefill_temporary_gpu_kv_manager: Callable[[int, object], object] = _RUNTIME_UNSET,
     ) -> "PrefillEngine":
         """Bind or refresh runtime collaborators after startup construction."""
         if config is not _RUNTIME_UNSET:
@@ -679,6 +754,22 @@ class PrefillEngine:
             self._cross_transport = cross_transport
         if model_binder is not _RUNTIME_UNSET:
             self._model_binder = model_binder
+        if decode_state is not _RUNTIME_UNSET:
+            self._decode_state = decode_state
+        if async_dma is not _RUNTIME_UNSET:
+            self._async_dma = async_dma
+        if response_queue is not _RUNTIME_UNSET:
+            self._response_queue = response_queue
+        if model_context_length is not _RUNTIME_UNSET:
+            self._model_context_length = model_context_length
+        if publish_capacity is not _RUNTIME_UNSET:
+            self._publish_capacity = publish_capacity
+        if select_tokens is not _RUNTIME_UNSET:
+            self._select_tokens = select_tokens
+        if close_prefix_materialization is not _RUNTIME_UNSET:
+            self._close_prefix_materialization = close_prefix_materialization
+        if new_prefill_temporary_gpu_kv_manager is not _RUNTIME_UNSET:
+            self._new_prefill_temporary_gpu_kv_manager = new_prefill_temporary_gpu_kv_manager
         return self
 
     # ---- Bound owner accessors and require guards --------------------------
@@ -2593,15 +2684,39 @@ class PrefillEngine:
 
     # ---- Execution paths ---------------------------------------------------
 
+    def _sync_prefill_moe_rank_counts(self, local_token_count: int, *, reason: str) -> int:
+        rank_ctx = self._require_rank_ctx()
+        return self._rank_sync.sync_prefill_moe_rank_counts(
+            rank=rank_ctx.rank,
+            world_size=rank_ctx.world_size,
+            torch_device=self._config.torch_device,
+            parallel_manager=self._parallel_manager,
+            local_token_count=local_token_count,
+            reason=reason,
+            decode_attn_tp_size=rank_ctx.decode_group_size,
+        )
+
+    def _select_prefill_tokens(self, logits, sequences, completion_ctx, attn_group_size):
+        return self._select_tokens(
+            logits, sequences,
+            attn_tp_size=self._attn_group_size(attn_group_size),
+            model=self._model,
+            rank_ctx=self._rank_ctx,
+            phase_runtime=self._phase_runtime,
+            parallel_manager=self._parallel_manager,
+            decode_state=self._decode_state,
+            global_batch=self._global_batch,
+            seq_table=self._seq_table,
+            completion_ctx=completion_ctx,
+        )
+
     def prefill(
         self,
         batch: list[int],
         *,
-        prepare_model_attention_for_phase: Callable[[str], None],
         feed_watchdog: Callable[[], None],
-        select_tokens: Callable[..., torch.Tensor],
-        append_trajectory_batch: Callable[..., None],
-        should_stop_at_eos: Callable[..., bool],
+        completion_ctx: CompletionContext,
+        attn_group_size: int,
         trajectory_tokens: Optional[Callable[..., torch.Tensor]] = None,
     ):
         """Handle the padded (non-prepacked) prefill forward for a batch.
@@ -2613,7 +2728,7 @@ class PrefillEngine:
         binder = self._require_model_binder()
         binder._bind_prefill_host_views()
 
-        prepare_model_attention_for_phase("prefill")
+        self._parallel_manager.prepare_model_attention_for_phase(self._model, "prefill")
 
         local_to_uuid = self._require_seq_table().local_to_uuid
         tokens_fn = (
@@ -2722,8 +2837,8 @@ class PrefillEngine:
                         self._global_batch.get_sequence(local_to_uuid[local_idx])
                         for local_idx in cur_batch_local
                     ]
-                    new_tokens = select_tokens(
-                        outputs.logits[:, -1, :], cur_batch_sequences
+                    new_tokens = self._select_prefill_tokens(
+                        outputs.logits[:, -1, :], cur_batch_sequences, completion_ctx, attn_group_size
                     )
                     self._weight_passes.end()
                     output_tokens.append(new_tokens)
@@ -2731,13 +2846,19 @@ class PrefillEngine:
         new_tokens = torch.cat(output_tokens, dim=0)
 
         new_tokens_cpu = new_tokens.cpu()
-        append_trajectory_batch(batch, new_tokens_cpu)
+        self._require_traj_store().append_tokens_for_batch(
+            batch, new_tokens_cpu,
+            seq_table=self._seq_table, global_batch=self._global_batch,
+            rank_ctx=self._rank_ctx, batch_logprobs=self._decode_state.batch_logprobs,
+        )
         for i, local_idx in enumerate(batch):
             uuid = local_to_uuid[local_idx]
             seq = self._global_batch.get_sequence(uuid)
             seq.advance_one_token()
 
-            if should_stop_at_eos(new_tokens_cpu[i].item(), seq):
+            if CompletionHandler.should_stop_at_eos(
+                completion_ctx, new_tokens_cpu[i].item(), getattr(seq, "ignore_eos", False)
+            ):
                 seq.eos_reached = True
 
         return new_tokens
@@ -2861,19 +2982,10 @@ class PrefillEngine:
         batch: list[int],
         *,
         token_cap: int,
-        prepare_model_attention_for_phase: Callable[[str], None],
         feed_watchdog: Callable[[], None],
-        select_tokens: Callable[..., torch.Tensor],
-        append_trajectory_token: Callable[..., None],
-        should_stop_at_eos: Callable[..., bool],
-        close_prefix_materialization: Callable[..., None],
-        emit_prefill_profile_log: Callable[[list], None],
-        log_prefill_timing: Callable[[], None],
-        new_prefill_temporary_gpu_kv_manager: Optional[
-            Callable[[object], object]
-        ] = None,
+        completion_ctx: CompletionContext,
+        decode_ctx: DecodePhaseContext,
         prefix_materialization_kv_config: Optional[Callable[[list], object]] = None,
-        sync_prefill_moe_rank_counts: Optional[Callable[..., None]] = None,
         release_recurrent_state_slots: Optional[Callable[[list], None]] = None,
         trajectory_tokens: Optional[Callable[..., torch.Tensor]] = None,
         attn_group_size: Optional[int] = None,
@@ -2896,17 +3008,14 @@ class PrefillEngine:
                 return self._prefill_prepacked_pool(
                     batch,
                     feed_watchdog=feed_watchdog,
-                    select_tokens=select_tokens,
-                    append_trajectory_token=append_trajectory_token,
-                    should_stop_at_eos=should_stop_at_eos,
+                    completion_ctx=completion_ctx,
                     release_recurrent_state_slots=release_recurrent_state_slots,
-                    sync_prefill_moe_rank_counts=sync_prefill_moe_rank_counts,
                     attn_group_size=attn_group_size,
                     host_view_is_dual=host_view_is_dual,
                     host_views_by_group=host_views_by_group,
                 )
 
-        prepare_model_attention_for_phase("prefill")
+        self._parallel_manager.prepare_model_attention_for_phase(self._model, "prefill")
 
         rank = self._rank()
         world_size = self._world_size()
@@ -3133,12 +3242,7 @@ class PrefillEngine:
                     hasattr(self._parallel_manager, "prefill_uses_resident_ep")
                     and self._parallel_manager.prefill_uses_resident_ep()
                 ):
-                    if sync_prefill_moe_rank_counts is None:
-                        raise RuntimeError(
-                            f"Rank {rank}: resident-EP prefill requires "
-                            "sync_prefill_moe_rank_counts collaborator"
-                        )
-                    sync_prefill_moe_rank_counts(
+                    self._sync_prefill_moe_rank_counts(
                         int(batch_input_ids_flat.numel()),
                         reason=f"prefill_microbatch_{batch_idx}",
                     )
@@ -3188,8 +3292,8 @@ class PrefillEngine:
                         prefix_runtime.group_specs[0].raw_page_tokens
                     )
                     gpu_config = kv_config_fn(batch_full_seq_lengths)
-                    temporary_manager = new_prefill_temporary_gpu_kv_manager(
-                        gpu_config
+                    temporary_manager = self._new_prefill_temporary_gpu_kv_manager(
+                        self._local_rank(), gpu_config
                     )
                     temporary_manager.initialize()
                     prefix_materialization = _materialize_prefixes(
@@ -3277,7 +3381,9 @@ class PrefillEngine:
                     self._global_batch.get_sequence(local_to_uuid[local_idx])
                     for local_idx in batch_local_indices
                 ]
-                batch_new_tokens = select_tokens(logits, batch_sequences)
+                batch_new_tokens = self._select_prefill_tokens(
+                    logits, batch_sequences, completion_ctx, attn_group_size
+                )
                 if batch_new_tokens.shape[0] != batch_num_seqs:
                     raise RuntimeError(
                         f"Rank {rank}: prefill token selection shape mismatch, "
@@ -3301,8 +3407,9 @@ class PrefillEngine:
                         device=device,
                         reason="before releasing prefix materialization",
                     )
-                    close_prefix_materialization(
+                    self._close_prefix_materialization(
                         prefix_materialization,
+                        prefix_reuse=prefix_reuse, obs=self._obs, decode_ctx=decode_ctx,
                         empty_cuda_cache=True,
                     )
                     prefix_reuse.end_materialization(prefix_materialization)
@@ -3338,7 +3445,10 @@ class PrefillEngine:
                         "values": top_values.cpu().tolist(),
                     }
                 )
-            emit_prefill_profile_log(_prefill_profile_topk)
+            self._parallel_manager.emit_prefill_profile_log(
+                _prefill_profile_topk, rank=rank, local_rank=self._local_rank(),
+                core_engine=self._core_engine, weight_passes=self._weight_passes,
+            )
 
         legacy_full_attention_pairs = sum(
             (int(seq_len) * (int(seq_len) + 1)) // 2
@@ -3382,14 +3492,13 @@ class PrefillEngine:
         )
 
         binder._reset_prefill_prepack_metadata()
-        log_prefill_timing()
+        self._parallel_manager.log_prefill_timing()
 
         new_tokens = torch.cat(output_tokens, dim=0)
         return self._write_prefill_tokens(
             batch,
             new_tokens,
-            append_trajectory_token=append_trajectory_token,
-            should_stop_at_eos=should_stop_at_eos,
+            completion_ctx=completion_ctx,
         )
 
     def _prefill_prepacked_pool(
@@ -3397,11 +3506,8 @@ class PrefillEngine:
         batch: list[int],
         *,
         feed_watchdog: Callable[[], None],
-        select_tokens: Callable[..., torch.Tensor],
-        append_trajectory_token: Callable[..., None],
-        should_stop_at_eos: Callable[..., bool],
+        completion_ctx: CompletionContext,
         release_recurrent_state_slots: Optional[Callable[[list], None]] = None,
-        sync_prefill_moe_rank_counts: Optional[Callable[..., object]] = None,
         attn_group_size: Optional[int] = None,
         host_view_is_dual: Optional[Callable[[], bool]] = None,
         host_views_by_group: Optional[Callable[[], dict]] = None,
@@ -3489,12 +3595,7 @@ class PrefillEngine:
                     hasattr(self._parallel_manager, "prefill_uses_resident_ep")
                     and self._parallel_manager.prefill_uses_resident_ep()
                 ):
-                    if sync_prefill_moe_rank_counts is None:
-                        raise RuntimeError(
-                            f"Rank {rank}: resident-EP pool prefill requires "
-                            "sync_prefill_moe_rank_counts collaborator"
-                        )
-                    sync_prefill_moe_rank_counts(
+                    self._sync_prefill_moe_rank_counts(
                         int(rows.input_ids.numel()),
                         reason=f"prefill_pool_chunk_{chunk_index}",
                     )
@@ -3505,12 +3606,13 @@ class PrefillEngine:
                     trace=epilogue_trace,
                 )
                 if rows.tail_wave_indices:
-                    selected = select_tokens(
+                    selected = self._select_prefill_tokens(
                         logits,
                         [
                             self._global_batch.get_sequence(wave.uuids[i])
                             for i in rows.tail_wave_indices
                         ],
+                        completion_ctx, attn_group_size,
                     )
                     for row, index in enumerate(rows.tail_wave_indices):
                         tokens_by_index[index] = selected[row]
@@ -3625,8 +3727,7 @@ class PrefillEngine:
         return self._write_prefill_tokens(
             batch,
             new_tokens,
-            append_trajectory_token=append_trajectory_token,
-            should_stop_at_eos=should_stop_at_eos,
+            completion_ctx=completion_ctx,
         )
 
     def _write_prefill_tokens(
@@ -3634,8 +3735,7 @@ class PrefillEngine:
         batch: list[int],
         new_tokens: torch.Tensor,
         *,
-        append_trajectory_token: Callable[..., None],
-        should_stop_at_eos: Callable[..., bool],
+        completion_ctx: CompletionContext,
     ) -> torch.Tensor:
         """Store each sequence's first generated token (batch order).
 
@@ -3654,10 +3754,15 @@ class PrefillEngine:
         for i, local_idx in enumerate(batch):
             uuid = local_to_uuid[local_idx]
             seq = self._global_batch.get_sequence(uuid)
-            append_trajectory_token(seq, int(new_tokens_cpu[i].item()))
+            self._require_traj_store().append_token_for_seq(
+                seq, int(new_tokens_cpu[i].item()),
+                rank_ctx=self._rank_ctx, batch_logprobs=self._decode_state.batch_logprobs,
+            )
             seq.advance_one_token()
 
-            if should_stop_at_eos(new_tokens_cpu[i].item(), seq):
+            if CompletionHandler.should_stop_at_eos(
+                completion_ctx, new_tokens_cpu[i].item(), getattr(seq, "ignore_eos", False)
+            ):
                 seq.eos_reached = True
 
         return new_tokens
@@ -3668,20 +3773,8 @@ class PrefillEngine:
         self,
         *,
         assign_decode_dp_groups: Callable,
-        check_decode_dp_group_plan_identical: Callable,
-        describe_prefill_admission_blockers: Callable,
-        get_effective_chunk_size: Callable,
-        get_host_kv_free_pages: Callable,
-        get_host_kv_total_pages: Callable,
-        make_prefill_selection_request: Callable,
-        prefill_candidate_digest: Callable,
-        prefill_prefix_pressure: Callable,
-        prefill_sequence_limits: Callable,
-        reject_unsatisfiable_prefill_requests: Callable,
-        emit_prefix_cache_metric: Optional[Callable] = None,
-        prefix_host_resource_fields: Optional[Callable] = None,
-        host_views_by_group: Optional[Callable] = None,
-        trajectory_frontier_eviction_hook: Optional[Callable] = None,
+        decode_ctx: DecodePhaseContext,
+        prefill_ctx: PrefillPhaseContext,
         trajectory_tokens: Optional[Callable] = None,
         attn_group_size: Optional[int] = None,
     ) -> List[str]:
@@ -3765,8 +3858,8 @@ class PrefillEngine:
             prefill_state.record_wave(wave_ordinal=wave_ordinal)
             return []
 
-        chunk_size = get_effective_chunk_size()
-        sequence_limits = prefill_sequence_limits()
+        chunk_size = self._kv_engine._get_effective_chunk_size(decode_ctx)
+        sequence_limits = _prefill_sequence_limits(self._parallel_manager)
         node_sequence_free = sequence_limits.get("max_sequences_per_node")
         rank_sequence_free = sequence_limits.get("max_sequences_per_rank")
         if node_sequence_free is not None and rank_sequence_free is not None:
@@ -3783,15 +3876,15 @@ class PrefillEngine:
             limit_scope = 0
             local_sequence_free = -1
 
-        local_host_free = get_host_kv_free_pages()
+        local_host_free = self._kv_engine._get_host_kv_free_pages(decode_ctx)
         local_live = (
             global_batch.has_prefilled()
             or global_batch.has_in_decode()
             or global_batch.has_on_hold()
         )
-        candidate_digest = prefill_candidate_digest(all_candidates)
+        candidate_digest = _prefill_candidate_digest(prefill_ctx, all_candidates, pool=global_batch)
         prefix_pressure = (
-            prefill_prefix_pressure()
+            _prefill_prefix_pressure(enable_prefix_cache, prefix_reuse)
             if local_rank == 0 and not local_live
             else (-1, -1, -1)
         )
@@ -3808,7 +3901,7 @@ class PrefillEngine:
         report_node = rank_ctx.node_of(rank)
         report_host_free = local_host_free if local_rank == 0 else -1
         report_host_total = (
-            get_host_kv_total_pages() if local_rank == 0 else -1
+            self._kv_engine._get_host_kv_total_pages() if local_rank == 0 else -1
         )
         free_tensor = torch.tensor(
             [
@@ -3910,16 +4003,23 @@ class PrefillEngine:
                 )
 
         assign_decode_dp_groups(all_candidates)
-        check_decode_dp_group_plan_identical(all_candidates)
+        check_decode_dp_group_plan_identical(
+            all_candidates, pool=global_batch, device=device, collective=dist, rank_ctx=rank_ctx,
+        )
 
-        selection = make_prefill_selection_request(
-            all_candidates,
+        selection = _make_prefill_selection_request(
+            prefill_ctx, all_candidates, None,
             per_node_host_free,
             num_nodes,
             chunk_size,
             per_rank_sequence_free=per_rank_sequence_free,
             per_node_sequence_free=per_node_sequence_free,
             per_node_host_reclaimable=per_node_host_reclaimable,
+            rank_ctx=rank_ctx, pool=global_batch, prefix_reuse=prefix_reuse,
+            traj_store=self._traj_store, kv_state=self._kv_state, prefill_state=prefill_state,
+            enable_prefix_cache=enable_prefix_cache, pool_enabled=self._prefill_prefix_pool_enabled,
+            model_context_length=self._model_context_length, core_engine=self._core_engine,
+            parallel_manager=self._parallel_manager,
         )
         required_pages = {
             candidate.uuid: PrefillScheduler.required_host_pages(
@@ -3927,8 +4027,12 @@ class PrefillEngine:
             )
             for candidate in selection.candidates
         }
-        rejected_uuids = reject_unsatisfiable_prefill_requests(
-            selection, per_node_host_total, required_pages
+        rejected_uuids = PrefillPolicy.reject_unsatisfiable_requests(
+            prefill_ctx, selection, per_node_host_total, required_pages,
+            query_book=self._query_book, response_queue=self._response_queue,
+            rank_ctx=rank_ctx, pool=global_batch, seq_table=self._seq_table,
+            traj_store=self._traj_store, decode_state=self._decode_state,
+            model_context_length=self._model_context_length, publish_capacity=self._publish_capacity,
         )
         if rejected_uuids:
             admission_state = None
@@ -4067,7 +4171,7 @@ class PrefillEngine:
             if not any_node_can_fit:
                 raise PrefillAdmissionStalled(
                     "no prefix-cache request fits the total Host KV pool: "
-                    + describe_prefill_admission_blockers(
+                    + _describe_prefill_admission_blockers(
                         selection, admission_totals
                     )
                 )
@@ -4080,11 +4184,7 @@ class PrefillEngine:
             failure = 0
             updated_local_free = -1
             updated_local_releasable = -1
-            local_frontier_hook = (
-                self._require_traj_store().trajectory_frontier_eviction_hook()
-                if trajectory_frontier_eviction_hook is None
-                else trajectory_frontier_eviction_hook()
-            )
+            local_frontier_hook = self._require_traj_store().trajectory_frontier_eviction_hook()
             reclaimed_pages = EvictedPageRecorder(local_frontier_hook)
             if local_rank == 0:
                 try:
@@ -4104,15 +4204,13 @@ class PrefillEngine:
                         released = reclaim_prefix_pages_for_host_admission(
                             core_engine_module=_core_mod,
                             coordinator=prefix_cache_coordinator,
-                            worker_views_by_group=self._resolve_host_views_by_group(
-                                host_views_by_group
-                            ),
+                            worker_views_by_group=self._kv_engine._host_views_by_group(decode_ctx),
                             group_id=0,
                             page_target=page_target,
                             max_scan_nodes=prefix_cache_runtime_config.max_nodes,
                             frontier_hook=reclaimed_pages,
                         )
-                        updated_local_free = get_host_kv_free_pages()
+                        updated_local_free = self._kv_engine._get_host_kv_free_pages(decode_ctx)
                         updated_local_releasable = (
                             prefix_cache_coordinator.count_releasable_pages(0)
                         )
@@ -4124,13 +4222,10 @@ class PrefillEngine:
                             updated_local_free,
                             required,
                         )
-                        if prefix_cache_debug_stats and emit_prefix_cache_metric is not None:
-                            resource_fields = (
-                                {}
-                                if prefix_host_resource_fields is None
-                                else prefix_host_resource_fields()
-                            )
-                            emit_prefix_cache_metric(
+                        if prefix_cache_debug_stats:
+                            resource_fields = self._obs._prefix_host_resource_fields(decode_ctx)
+                            self._obs._emit_prefix_cache_metric(
+                                decode_ctx,
                                 "prefix_reclaim",
                                 reason="host_admission",
                                 node=int(report_node),
@@ -4213,7 +4308,7 @@ class PrefillEngine:
                 raise PrefillAdmissionStalled(
                     "prefix cache prefill admission made no progress after "
                     "eviction with no live sequence: "
-                    + describe_prefill_admission_blockers(
+                    + _describe_prefill_admission_blockers(
                         selection, admission_totals
                     )
                 )
@@ -4270,26 +4365,29 @@ class PrefillEngine:
         prefill_state.record_wave(wave_ordinal=wave_ordinal)
         return prefill_batch
 
+    def _adopt_mirrored_trajectory_arenas(self, arenas: dict) -> None:
+        traj = self._require_traj_store()
+        committer = traj.get_or_build_committer(
+            rank_ctx=self._rank_ctx, kv_state=self._kv_state,
+            prefix_reuse=self._prefix_reuse, core_engine=self._core_engine,
+            parallel_manager=self._parallel_manager,
+        )
+        traj.adopt_mirrored_arenas(arenas, committer=committer)
+
     def _config_prefill_for_batch(
         self,
         prefill_uuids: List[str],
         *,
         token_cap: int,
         assign_decode_dp_groups: Callable,
-        bind_local_sequence_to_query_book: Callable,
+        decode_ctx: DecodePhaseContext,
         desired_phase_key: Callable,
         install_prefill_weight_copy_pipeline: Callable,
-        log_phase_memory_ledger: Callable,
-        log_prefill_entry_hbm: Callable,
         persistent_phase_enabled: Callable,
         request_phase_instance_reuse: Callable,
-        sync_prefill_moe_rank_counts: Callable,
         transition_phase: Callable,
-        wait_pending_kv_append_tasks: Callable,
-        pending_kv_append_tasks=(),
         phase_prefill_profile: Optional[Callable] = None,
         phase_prefill_debug: Optional[Callable] = None,
-        mirror_group_host_kv: Optional[Callable] = None,
         trajectory_commit_requested: Optional[Callable] = None,
         trajectory_slot: Optional[Callable] = None,
         check_local_binding_matches_group: Optional[Callable] = None,
@@ -4297,7 +4395,6 @@ class PrefillEngine:
         set_phase: Optional[Callable] = None,
         attn_group_size: Optional[int] = None,
         host_view_is_dual: Optional[Callable[[], bool]] = None,
-        host_views_by_group: Optional[Callable[[], dict]] = None,
     ) -> None:
         """Configure prefill phase for a batch of sequences."""
         start_time = time.perf_counter()
@@ -4362,21 +4459,27 @@ class PrefillEngine:
                     f"had_initial={seq.had_initial_gpu_reservation}"
                 )
 
+        pending_kv_append_tasks = self._async_dma.pending_kv_append_tasks
         if pending_kv_append_tasks:
             logging.info(
                 f"Rank {rank}: Flushing {len(pending_kv_append_tasks)} pending KV append tasks before prefill config"
             )
-            wait_pending_kv_append_tasks()
+            self._kv_engine._wait_pending_kv_append_tasks(decode_ctx, async_dma=self._async_dma)
             torch.cuda.synchronize(device)
 
+        decode_model = self._model
+        switch_index = phase_rt.phase_mem_switch_index
         assign_decode_dp_groups(prefill_uuids)
         if phase_rt.live_phase_key != desired_key:
-            log_prefill_entry_hbm("BEFORE")
+            self._obs._log_prefill_entry_hbm(decode_ctx, "BEFORE")
         phase_changed, resumed = transition_phase(desired_key)
         if phase_changed:
-            log_prefill_entry_hbm("AFTER")
+            self._obs._log_prefill_entry_hbm(decode_ctx, "AFTER")
         if phase_changed and not resumed:
-            log_phase_memory_ledger("after_configure_prefill")
+            self._obs._log_phase_memory_ledger(
+                decode_ctx, "after_configure_prefill",
+                decode_model=decode_model, phase_mem_switch_index=switch_index,
+            )
         if phase_changed:
             if set_phase is None:
                 phase_rt.update_phase_state(phase="prefill")
@@ -4429,7 +4532,7 @@ class PrefillEngine:
                 ),
                 default=0,
             )
-            moe_ntp = sync_prefill_moe_rank_counts(
+            moe_ntp = self._sync_prefill_moe_rank_counts(
                 local_max_tokens,
                 reason="prefill_output_preallocate",
             )
@@ -4518,7 +4621,9 @@ class PrefillEngine:
             if owns_seq_fn(seq):
                 my_prefill_uuids.append(uuid)
                 if uuid not in uuid_to_local_map:
-                    new_local_idx = bind_local_sequence_to_query_book(uuid)
+                    new_local_idx = bind_query_book_slot(
+                        uuid, seq, query_book=self._query_book, table=seq_table,
+                    )
                     logging.debug(
                         f"Rank {rank}: Added new sequence {uuid[:8]}... to local maps "
                         f"(local_idx={new_local_idx})"
@@ -4551,29 +4656,21 @@ class PrefillEngine:
                 [global_batch.get_sequence(uuid) for uuid in prefill_uuids]
             )
         )
-        if mirror_group_host_kv is not None:
-            mirror_group_host_kv(
-                my_prefill_uuids,
-                prefix_reuse.prefix_sequence_states,
-                trajectory=mirror_trajectory,
-            )
-        elif decode_group_size > 1:
+        if decode_group_size > 1:
             from batchgen.worker.prefill_mirror import (
                 mirror_group_host_kv as _mirror_group_host_kv,
             )
 
-            model_context_length = getattr(
-                getattr(self._engine_config, "Basic_Config", None),
-                "max_model_len",
-                None,
-            )
             _mirror_group_host_kv(
                 uuids=my_prefill_uuids,
                 trajectory=mirror_trajectory,
                 rank_ctx=rank_ctx,
                 global_batch=global_batch,
-                host_views=self._resolve_host_views_by_group(
-                    host_views_by_group
+                host_views=traj.host_views_by_group(
+                    kv_state=self._kv_state, prefix_reuse=prefix_reuse, core_engine=self._core_engine,
+                ),
+                adopt_mirrored_trajectory_arenas=(
+                    self._adopt_mirrored_trajectory_arenas if mirror_trajectory else None
                 ),
                 prefill_state=self._prefill_state,
                 prefix_reuse=prefix_reuse,
@@ -4582,7 +4679,8 @@ class PrefillEngine:
                 kv_state=self._kv_state,
                 core_engine=self._core_engine,
                 parallel_manager=self._parallel_manager,
-                model_context_length=model_context_length,
+                model_context_length=self._model_context_length,
+                prefix_states=prefix_reuse.prefix_sequence_states,
                 dist_module=dist,
             )
 
@@ -4602,13 +4700,15 @@ def install_prefill_weight_copy_pipeline(
     core_engine,
     parallel_manager,
     weight_passes,
-    cross_transport,
+    cross_transport: PrefillTransportProtocol,
     weight_copy_task,
     streamed_sp8_h2d_installed: bool,
     streamed_sp8_weight_copy_fingerprint,
     weight_copy_task_fingerprint: Callable[[object], object],
-    uninstall_replica_transport: Callable[[], None],
-    install_replica_transport: Callable[[], object],
+    daemon_weight_source: bool,
+    num_prefill_module_buffer: int,
+    shm_prefix: str,
+    exchange: Callable[[int, int], Tuple[int, int]],
 ) -> Tuple[bool, Optional[object]]:
     """Point the H2D copy engine at the prefill weight-copy schedule.
 
@@ -4623,7 +4723,7 @@ def install_prefill_weight_copy_pipeline(
     weight_passes.close()
     core_engine.stop_h2d_worker()
     cross_transport.stop()
-    uninstall_replica_transport()
+    cross_transport.uninstall_replica_transport(engine=core_engine, rank=rank)
     fingerprint = weight_copy_task_fingerprint(weight_copy_task)
     if sp8_reentry:
         if fingerprint != streamed_sp8_weight_copy_fingerprint:
@@ -4637,6 +4737,18 @@ def install_prefill_weight_copy_pipeline(
     core_engine.reset_weight_stream_profile(prefill_profile_enabled)
     parallel_manager.reset_prefill_profile(prefill_profile_enabled)
     core_engine.set_weight_copy_queue(weight_copy_task)
+
+    def install_replica_transport() -> bool:
+        sorted_task = {key: sorted(names) for key, names in weight_copy_task.items()}
+        return cross_transport.install_replica_transport(
+            rank=rank, world_size=world_size,
+            local_rank=local_rank, local_world_size=local_world_size,
+            parallel_manager=parallel_manager, daemon_weight_source=daemon_weight_source,
+            weight_copy_fingerprint=str(weight_copy_task_fingerprint(sorted_task)),
+            engine=core_engine, num_prefill_module_buffer=num_prefill_module_buffer,
+            shm_prefix=shm_prefix, exchange=exchange,
+        )
+
     if not streamed_sp8 and any(weight_copy_task.values()):
         install_replica_transport()
     if streamed_sp8 and any(weight_copy_task.values()):

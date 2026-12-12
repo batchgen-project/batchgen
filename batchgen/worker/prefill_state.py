@@ -1,8 +1,9 @@
-"""Owned prefill wave, admission selection, pool, and binding runtime state.
+"""Prefill admission and pool state for one worker rank.
 
-``PrefillRuntimeState`` exclusively owns the 18 prefill wave, admission, and pool
-fields formerly scattered on ``BatchGenWorker``. It is a phase-lifetime state owner
-collaborating with prefill engines and admission policies.
+Responsibility: Record prefill admissions, pool configuration and wave progress on one rank.
+Owns: Selections, reservations, budgets, wave identifiers, counters and weight copy fingerprint.
+Depends on: Prefill scheduling results and pool layout data.
+Out of scope: Selecting candidates or streaming weights.
 """
 
 from __future__ import annotations

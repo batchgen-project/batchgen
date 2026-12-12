@@ -1,14 +1,13 @@
-"""Round-owned async DMA channel and bounded cohort-shutdown quiesce orchestrator.
+"""Round-scoped asynchronous KV transfers.
 
-``DecodeRoundAsyncChannel`` is the single owner of one decode round's in-flight
-host-KV append tasks, tensor keepalives, deferred append-wait errors, and
-the async host-to-GPU load task and its pointer bundle. The channel retains
-buffers until the corresponding drain finishes.
-
-``quiesce_decode_for_cohort_shutdown`` coordinates non-blocking readiness
-probes (through ``RankSyncEngine``) with local KV append and async load drains
-on cohort-shutdown decode exits, breaking the ``RankSync <-> KV``
-responsibility cycle.
+Responsibility:
+    Retain transfer buffers until the drain finishes and bound local shutdown waits.
+Owns:
+    Pending append and load tasks, tensor references and deferred append errors.
+Depends on:
+    KV append and readiness protocols, shared shutdown deadline and result type.
+Out of scope:
+    Implementing rank synchronization probes or exiting the process.
 """
 
 from __future__ import annotations
@@ -28,14 +27,16 @@ MODULE_CONTRACT = {
         "DecodeRoundAsyncChannel._async_load_tensors",
     ),
     "allowed_collaborators": (
-        "batchgen.worker.rank_sync_engine",
+        "batchgen.worker.protocols",
+        "batchgen.worker.quiesce_types",
     ),
 }
 
 import time
 from typing import Any, Callable, List, Sequence
 
-from batchgen.worker.rank_sync_engine import (
+from batchgen.worker.protocols import KVAppendWaiter
+from batchgen.worker.quiesce_types import (
     COHORT_QUIESCE_DEADLINE_S,
     QuiesceOutcome,
     QuiesceProbeProtocol,
@@ -166,7 +167,10 @@ def quiesce_decode_for_cohort_shutdown(
     torch_device: Any,
     pending_kv_append_tasks: Any = (),
     pending_async_task: Any = None,
-    wait_pending_kv_append_tasks: Callable[..., Any],
+    kv_engine: KVAppendWaiter | None = None,
+    decode_ctx: Any = None,
+    async_dma: DecodeRoundAsyncChannel | None = None,
+    wait_pending_kv_append_tasks: Callable[..., Any] | None = None,
     disable_decode_watchdog: Callable[[], None],
     take_deferred_wait_errors: Callable[[], Sequence[str]],
     on_async_load_drained: Callable[[], None] | None = None,
@@ -226,7 +230,15 @@ def quiesce_decode_for_cohort_shutdown(
     if quiesced:
         try:
             if pending_kv_append_tasks:
-                wait_pending_kv_append_tasks(defer_errors=True, device_sync=False)
+                if kv_engine is not None and async_dma is not None and decode_ctx is not None:
+                    kv_engine._wait_pending_kv_append_tasks(
+                        decode_ctx, async_dma=async_dma, defer_errors=True, device_sync=False,
+                    )
+                elif wait_pending_kv_append_tasks is not None:
+                    # Decode rounds supply an already bound append drain.
+                    wait_pending_kv_append_tasks(defer_errors=True, device_sync=False)
+                else:
+                    raise RuntimeError("Missing KV append drain for pending tasks")
             # The normal append drain defers task.wait() errors for a collective.
             # Shutdown has no later collective, so report them here before exiting.
             errors = take_deferred_wait_errors()

@@ -1,29 +1,7 @@
-"""Step observability behind a worker seam (S7, StepObservability).
-
-``StepObservabilityEngine`` owns what a worker rank logs and measures about
-its own steps: the per-batch and per-phase log lines (batch statistics, HBM and
-parameter residency, the phase memory ledger, the captured-span warning), the
-Nsight Systems capture windows around prefill and decode forwards, the
-phase-switch clock, and the prefix-cache metrics.
-
-The engine never receives the worker (phase D2). It is a small real class
-that owns the observability state the worker used to carry — the Nsight
-decode-capture counters and the phase-switch clock — and every other input
-arrives as a frozen ``DecodePhaseContext`` or as an explicit value the
-worker's same-name delegator resolves. State the worker side still owns is
-reached through the passed state object's own API (the prefix drain latch
-through ``PrefixReuseState.mark_drain_metric_emitted``, the span-warn clock
-through the ``GraphRuntime`` state object), never through the worker.
-
-The engine-owned state is why this stays a class rather than the D1
-module-function shape: a decode capture window and the phase clock persist
-across calls, and their single owner is this engine instance (one per worker,
-built in the worker's ``__init__`` and respawned with the worker pool exactly
-as the former worker attributes were). The context stays the shared
-``DecodePhaseContext`` from ``admission/context.py`` — unlike D1's
-transport-local install inputs, every worker-owned object these methods read
-is already a declared field there, so a module-local context would only
-duplicate that declaration.
+"""Responsibility: Report step statistics, phase memory usage and prefix metrics.
+Owns: Nsight capture counters and the phase clock for one rank.
+Depends on: Decode phase inputs, prefix metric helpers and graph policy.
+Out of scope: KV reclamation and scheduling decisions.
 """
 
 from __future__ import annotations
@@ -43,15 +21,13 @@ MODULE_CONTRACT = {
     ),
     "allowed_collaborators": (
         "batchgen.config.graph_span_policy",
-        "batchgen.prefix_reuse.metrics",
         "batchgen.worker.admission.context",
+        "batchgen.worker.prefix_reuse_state",
     ),
     "reads": (
-        "ctx.core_engine",
         "ctx.facts",
         "ctx.gpu_kv",
         "ctx.parallel_manager",
-        "ctx.prefix_coordinator",
         "ctx.sched",
         "ctx.sched.pool[].decoded_length",
         "ctx.sched.pool[].prompt_length",
@@ -82,6 +58,10 @@ import torch.distributed as dist
 
 from batchgen.config.graph_span_policy import GRAPH_CONTEXT_STATICS_BUDGET_BYTES
 from batchgen.worker.admission.context import DecodePhaseContext
+from batchgen.worker.prefix_reuse_state import (
+    emit_prefix_cache_metric_for_ctx,
+    prefix_host_resource_fields_for_ctx,
+)
 
 
 # Seconds between two "step exceeds the captured span" warnings. The condition
@@ -107,33 +87,6 @@ def _parse_nsys_controller_ranks() -> Set[int]:
 BATCHGEN_NSYS_DECODE_PROFILE_CONTROLLER_RANKS = _parse_nsys_controller_ranks()
 if BATCHGEN_NSYS_DECODE_PROFILE and not BATCHGEN_NSYS_DECODE_PROFILE_CONTROLLER_RANKS:
     raise ValueError("BATCHGEN_NSYS_DECODE_PROFILE_CONTROLLER_RANKS must not be empty")
-
-
-def emit_prefix_cache_metric_for_ctx(
-    ctx: DecodePhaseContext, phase: str, **fields
-) -> None:
-    """Stateless helper emitting one prefix-cache metric row for ``ctx``."""
-    if not ctx.facts.prefix_cache_debug_stats:
-        return
-    from batchgen.prefix_reuse.metrics import emit_prefix_cache_metric
-
-    emit_prefix_cache_metric(
-        phase=phase,
-        rank=ctx.facts.rank,
-        **fields,
-    )
-
-
-def prefix_host_resource_fields_for_ctx(
-    ctx: DecodePhaseContext,
-) -> dict[str, int]:
-    """Stateless helper collecting host prefix-cache resource counters."""
-    from batchgen.prefix_reuse.metrics import host_resource_fields
-
-    return host_resource_fields(
-        coordinator=ctx.prefix_coordinator,
-        worker_view=ctx.core_engine.host_paged_kv_worker_view,
-    )
 
 
 class StepObservabilityEngine:

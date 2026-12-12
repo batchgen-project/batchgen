@@ -1,7 +1,7 @@
-"""Intake and prefix-sharing placement policy behind the admission seam.
-
-This module owns the four worker intake and sharing-placement operations under
-``IntakePolicy``:
+"""Responsibility: Admit queued prompts and place sequences across ranks.
+Owns: Prompt validation, trajectory reservations and sharing decisions.
+Depends on: Sequence storage, query bindings, prefix state and rank collectives.
+Out of scope: Prefill wave selection and model execution.
 
 - ``admit_sequences_from_message`` validates each entry's decode budget,
   creates ``SequenceEntry`` objects, binds their prompt tokens into the
@@ -200,6 +200,7 @@ class IntakePolicy:
         response_queue: Any = None,
         model_context_length: Optional[int] = None,
         prefill_prefix_pool_enabled: Any = False,
+        packing_mode_enabled: Optional[Callable[[List[Any]], bool]] = None,
         stamp_prefix_prefill_order: Optional[Callable[[List[str]], None]] = None,
         assign_ranks: Optional[Callable[[List[str]], None]] = None,
         assign_decode_dp_groups: Optional[Callable[[List[str]], None]] = None,
@@ -295,6 +296,7 @@ class IntakePolicy:
                 model_context_length=resolved_mctx,
                 response_queue=response_queue,
                 prefill_prefix_pool_enabled=prefill_prefix_pool_enabled,
+                packing_mode_enabled=packing_mode_enabled,
                 stamp_prefix_prefill_order=stamp_prefix_prefill_order,
                 assign_ranks=assign_ranks,
                 assign_decode_dp_groups=assign_decode_dp_groups,
@@ -359,6 +361,7 @@ class IntakePolicy:
         model_context_length: Optional[int] = None,
         publish_capacity: Optional[Callable[[], None]] = None,
         prefill_prefix_pool_enabled: Any = False,
+        packing_mode_enabled: Optional[Callable[[List[Any]], bool]] = None,
         stamp_prefix_prefill_order: Optional[Callable[[List[str]], None]] = None,
         assign_ranks: Optional[Callable[[List[str]], None]] = None,
         assign_decode_dp_groups: Optional[Callable[[List[str]], None]] = None,
@@ -441,8 +444,14 @@ class IntakePolicy:
             if callable(prefill_prefix_pool_enabled)
             else bool(prefill_prefix_pool_enabled)
         )
-        if is_pool_enabled and stamp_prefix_prefill_order is not None:
-            stamp_prefix_prefill_order(valid_uuids)
+        if is_pool_enabled:
+            if stamp_prefix_prefill_order is not None:
+                stamp_prefix_prefill_order(valid_uuids)
+            elif packing_mode_enabled is not None:
+                prefix_reuse.stamp_prefix_prefill_order(
+                    valid_uuids, global_batch=resolved_pool, traj_store=resolved_traj,
+                    packing_mode_enabled=packing_mode_enabled,
+                )
         if assign_ranks is not None:
             assign_ranks(valid_uuids)
         if assign_decode_dp_groups is not None:
@@ -818,16 +827,10 @@ def assign_admitted_sequences_to_ranks(
     world_size=None,
     *,
     rank_ctx=None,
-    prefix_enabled,
-    assign_for_sharing,
 ):
-    """Assign pending sequences by prefix sharing, squared prompt length or row count."""
+    """Balance pending sequences by squared prompt length or row count."""
     resolved_rank = rank if rank is not None else rank_ctx.rank
     resolved_world_size = world_size if world_size is not None else rank_ctx.world_size
-    is_prefix = prefix_enabled() if callable(prefix_enabled) else bool(prefix_enabled)
-    if is_prefix:
-        assign_for_sharing(uuids)
-        return
     use_l2 = os.environ.get("BATCHGEN_L2_BALANCE", "1") == "1"
 
     if use_l2:

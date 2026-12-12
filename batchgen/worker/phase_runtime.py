@@ -1,5 +1,10 @@
 """Phase-scoped decode context lifecycle and invariants for one worker rank.
 
+Responsibility: Guard decode context entry, exit and GPU KV rebinding for a worker rank.
+Owns: The held context, phase keys, layout, profiling settings and padding size.
+Depends on: Caller-provided phase identifiers, contexts and configuration.
+Out of scope: Building models or remapping GPU memory.
+
 ``PhaseRuntime`` is the single writer of ``held_decode_phase_context`` across
 a decode wave:
 

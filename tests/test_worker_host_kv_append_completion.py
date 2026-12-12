@@ -26,15 +26,6 @@ WORKER = Path(__file__).resolve().parents[1] / "batchgen" / "batchgen_worker.py"
 ENGINE = Path(__file__).resolve().parents[1] / "batchgen" / "worker" / "decode_engine.py"
 
 
-def _method(name):
-    source = WORKER.read_text()
-    tree = ast.parse(source)
-    target = "_run_decoupled_gpu_decode" if name == "decoding_continuous" else name
-    return next(n for n in ast.walk(tree)
-                if isinstance(n, ast.FunctionDef)
-                and n.name == target)
-
-
 def _is_wait_call(node):
     return (
         isinstance(node, ast.Call)
@@ -59,7 +50,9 @@ def _single(body, predicate, what):
 def test_flush_only_launches_appends():
     # A wait inside the flush would put the device-sync drain back into the
     # launch slot of the decode step split.
-    fn = _method("_flush_deferred_kv_to_host")
+    tree = ast.parse(ENGINE.with_name("kv_capacity_engine.py").read_text())
+    fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)
+              and n.name == "_flush_deferred_kv_to_host")
     assert not [n for n in ast.walk(fn) if _is_wait_call(n)]
 
 
@@ -137,6 +130,31 @@ def test_decode_step_drains_appends_after_readback_without_a_count_threshold():
         and ast.unparse(n.test) == "_rb_control == _READBACK_SHUTDOWN"
     ]
     assert len(shutdown_handlers) == 1
-    assert "cbs.on_cohort_shutdown" in ast.unparse(shutdown_handlers[0])
-    shutdown_handler = _method("_handle_decode_cohort_shutdown")
-    assert "self._quiesce_decode_for_cohort_shutdown" in ast.unparse(shutdown_handler)
+    assert "handle_decode_cohort_shutdown(deps, pending_async_task)" in ast.unparse(shutdown_handlers[0])
+    shutdown_handler = next(
+        n for n in engine_tree.body
+        if isinstance(n, ast.FunctionDef) and n.name == "handle_decode_cohort_shutdown"
+    )
+    assert "deps.quiesce_decode(" in ast.unparse(shutdown_handler)
+    assert any(
+        isinstance(n, ast.keyword) and n.arg == "quiesce_decode"
+        and ast.unparse(n.value) == "quiesce_decode_for_cohort_shutdown"
+        for n in ast.walk(ast.parse(WORKER.read_text()))
+    )
+
+
+def test_worker_shutdown_passes_the_engine_and_live_channel_directly():
+    tree = ast.parse(WORKER.read_text())
+    shutdown = next(
+        node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+        and node.name == "_quiesce_decode_for_cohort_shutdown"
+    )
+    call, = (
+        node for node in ast.walk(shutdown) if isinstance(node, ast.Call)
+        and ast.unparse(node.func) == "quiesce_decode_for_cohort_shutdown"
+    )
+    bindings = {kw.arg: ast.unparse(kw.value) for kw in call.keywords}
+    assert bindings["kv_engine"] == "self._kv_capacity_engine"
+    assert bindings["decode_ctx"] == "self._decode_phase_context()"
+    assert bindings["pending_kv_append_tasks"] == bindings["async_dma"] + ".pending_kv_append_tasks"
+    assert "wait_pending_kv_append_tasks" not in bindings

@@ -1,4 +1,9 @@
-"""Required manager contract of the phase-lifecycle refactor.
+"""Phase lifecycle contracts for parallel strategy managers.
+
+Responsibility: Define phase contexts and verify manager hooks for entry, admission, exit and retention.
+Owns: None (stateless).
+Depends on: Model hook validation and Python introspection.
+Out of scope: Holding model instances or switching worker resources.
 
 Every parallel strategy manager implements exactly four hooks:
 
@@ -109,10 +114,9 @@ class ExitMode(enum.Enum):
     only while the model it references is live: holding never pins a model
     past its retirement. ``deep_free_model_memory`` is that retirement and
     refuses to run under any hold, and a manager must not build a new
-    model skeleton while it still holds an instance of the previous one --
-    a hold that coexisted with the next ``_load_model_skeleton`` kept the
-    prior instances' device memory mapped under the new build and OOMed
-    the K3.1 4-node H20 startup. Release (RETIRE) every hold first.
+    model skeleton while it holds a previous instance. Release every hold
+    with RETIRE first so the old device mappings cannot exhaust memory
+    during the next build.
 
     RETIRE: full deep free; nothing of the instance survives. This is
     today's rebuild path: ``deep_free_model_memory()`` before a prefill or

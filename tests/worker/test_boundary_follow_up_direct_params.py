@@ -41,6 +41,7 @@ _DISPATCH_THROUGH_REBIND = """
     deps.phase_ctx, decode_uuids, batch, gpu_manager,
     pending_async_task, pending_load_uuids, pending_load_local, pending_load_global,
     timing=deps.boundary_timing_factory(),
+    dispatch_page_boundary=dispatch_page_boundary,
     kv_engine=deps.kv_engine,
     decode_state=deps.decode_state,
     kv_state=deps.kv_state,

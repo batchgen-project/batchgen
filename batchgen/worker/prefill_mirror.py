@@ -1,13 +1,7 @@
-"""Serve-group host-KV, prefix-state, segment, and trajectory mirroring for prefill.
-
-Moves the G>1 serve-group mirror collective out of ``BatchGenWorker`` into a
-CPU-importable L3 module bound directly to single-writer state owners
-(``RankContext``, ``PrefillRuntimeState``, ``PrefixReuseState``, and
-``TrajectoryStore``) with a declared K15 contract. Every rank participates in
-the ``all_gather_object`` outside the leader branch, folds committed trajectory
-session summaries before the leader's early return, and followers install their
-leader's page tables, pooled segments, prefix states, recurrent record arenas,
-and frontier mirror payloads.
+"""Responsibility: Mirror host KV and trajectory data within each prefill group.
+Owns: Collective ordering and installation of leader data on followers.
+Depends on: Rank context, host views, prefix state and trajectory storage.
+Out of scope: Rank assignment and prefill scheduling.
 """
 
 from __future__ import annotations

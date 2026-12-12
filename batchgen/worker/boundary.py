@@ -1,29 +1,11 @@
-"""Page-boundary scheduling — the rank-0 boundary decision.
+"""Rank-zero scheduling at decode page boundaries.
 
-Slice 8 of the worker decouple initiative (issue #175). Extracts
-``_compute_boundary_decisions`` — the single rank-0-only function that,
-at each decode page boundary, decides for the whole cluster: which
-sequences completed, which need host-KV growth, which to evict from host
-KV, which to put ON_HOLD (GPU eviction), which need GPU page extension,
-and which to async-load. The result (``BoundaryDecisions``) is broadcast
-to all ranks, which then execute their local portion.
+Responsibility: Plan completions, KV growth, evictions, holds and loads on rank zero.
+Owns: None (stateless).
+Depends on: Continuous batching policies, decode capacity and sequence metadata.
+Out of scope: Collecting rank data, broadcasting decisions or moving pages.
 
-The decision is already centralized to rank 0 with explicit dict inputs,
-so it ports cleanly to a pure handler. The only worker couplings replaced
-here:
-
-  - ``self.global_batch.get_sequence(uuid).{global_idx,priority}`` → the
-    ``seq_meta`` snapshot map (rank 0's global_batch has every sequence's
-    static ``global_idx``; this avoids enlarging the broadcast payload).
-  - ``self._get_node_for_rank(rank)`` → ``rank // num_gpus_per_node``
-    (equivalent: the single-node case collapses to 0).
-  - ``self.{world_size, enable_host_kv_eviction}`` → request fields.
-
-The actual per-node growth/eviction math and the loading selection are
-the pre-existing pure helpers ``plan_host_kv_growth_evictions`` and
-``select_sequences_for_loading`` from ``batchgen.continuous_batching``.
-The NCCL gather/broadcast around this decision and the execution of the
-returned plan stay on the worker.
+All ranks execute their local portion after the caller broadcasts the decision.
 """
 
 from __future__ import annotations

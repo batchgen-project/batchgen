@@ -331,21 +331,27 @@ def test_the_provisional_measurement_still_bounds_itself_with_the_fraction():
     assert "KVCacheManager.provisional_pool_gb" not in body
 
 
-def _cached_path_setup(cached_gb):
+def _cached_path_setup(monkeypatch, cached_gb):
     created = []
     state = KVCapacityState()
     state.update_gpu_pool_state(cached_pool_gb=cached_gb)
 
-    def initialize(*, gpu_kv_cache_size_gb):
+    def initialize(self, *, gpu_kv_cache_size_gb, **kwargs):
         created.append(gpu_kv_cache_size_gb)
         return _manager(int(gpu_kv_cache_size_gb * GIB / BYTES_PER_PAGE))
 
+    monkeypatch.setattr(KVCapacityEngine, "_initialize_gpu_kv_manager_fixed_size", initialize)
+    monkeypatch.setattr(
+        KVCapacityEngine, "_remap_reused_kv_pool",
+        lambda self, **kw: pytest.fail("allocator pool remapped"),
+    )
     kwargs = dict(
         rank=0, local_rank=0, torch_device="cuda:0", phase="decode",
         gpu_memory_frac=0.93,
-        _initialize_gpu_kv_manager_fixed_size=initialize,
+        huggingface_ckpt_name="model",
+        _with_cuda_graph_page_table_capacity=lambda config: config,
+        _bind_gpu_paged_kv_manager=lambda manager: None,
         _verify_deployment_max_model_len=lambda size: pytest.fail("cached pool reverified"),
-        _remap_reused_kv_pool=lambda: pytest.fail("allocator pool remapped"),
     )
     return state, kwargs, created
 
@@ -358,7 +364,7 @@ def test_every_later_round_creates_the_pool_at_the_one_cached_size(monkeypatch):
     # Rounds 2 and 3, with different free memory each time (prefill leaves a
     # different allocator state behind): the pool must not follow it.
     for free_gb in (TOTAL_GB - STEADY_GB, TOTAL_GB - STEADY_GB - 1.5):
-        state, kwargs, created = _cached_path_setup(cached)
+        state, kwargs, created = _cached_path_setup(monkeypatch, cached)
         init, _, recorder = _callable(
             monkeypatch,
             "_init_gpu_kv_with_actual_size", free_gb, TOTAL_GB, kv_state=state
@@ -374,7 +380,7 @@ def test_a_cached_pool_that_no_longer_fits_fails_loud_instead_of_shrinking(monke
         TOTAL_GB, STEADY_GB + PROVISIONAL_GB, PROVISIONAL_GB
     )
     # Residency grew by 3 GB after the measurement: more than the headroom.
-    state, kwargs, created = _cached_path_setup(cached)
+    state, kwargs, created = _cached_path_setup(monkeypatch, cached)
     init, _, _ = _callable(
         monkeypatch,
         "_init_gpu_kv_with_actual_size", cached - 1.0, TOTAL_GB, kv_state=state

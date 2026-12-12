@@ -261,33 +261,20 @@ def _migrate(workers, migrations):
         fake.bind_rank(rank)
         w = workers[rank]
         try:
+            w.kv_engine._plan_kv_migration = lambda ctx: list(migrations)
+            w.kv_engine._get_host_kv_utilization = lambda ctx: {
+                "node_id": 0,
+                "num_used_pages": 0,
+                "num_total_pages": 1,
+                "free_percent": 100,
+            }
             w.kv_engine._rebalance_host_kv(
                 w.ctx,
                 True,
                 w.query_book,
-                _plan_kv_migration=lambda: list(migrations),
-                _execute_kv_migrations_parallel=lambda migs: w.kv_engine._execute_kv_migrations_parallel(
-                    w.ctx,
-                    migs,
-                    _get_or_create_gloo_group=lambda: None,
-                    _execute_single_kv_migration=lambda uuid, from_rank, to_rank: w.kv_engine._execute_single_kv_migration(
-                        w.ctx,
-                        uuid,
-                        from_rank,
-                        to_rank,
-                        _trajectory_tokens=w._traj.tokens,
-                        _trajectory_slot=w._traj.slot_for_sequence,
-                        _get_or_create_gloo_group=lambda: None,
-                    ),
-                ),
+                _get_or_create_gloo_group=lambda: None,
                 _sync_sequence_metadata=lambda uuids: None,
                 _bump_decode_row_epoch=w.seq_table.bump_row_epoch,
-                _get_host_kv_utilization=lambda: {
-                    "node_id": 0,
-                    "num_used_pages": 0,
-                    "num_total_pages": 1,
-                    "free_percent": 100,
-                },
             )
         except BaseException as exc:  # surfaced below with the rank
             errors[rank] = exc

@@ -1,12 +1,7 @@
-"""Gather, decision and broadcast of a page boundary.
-
-``BoundaryPlanner.plan`` runs, on one rank, the part of a page boundary that
-ends with every rank holding the same decisions: the single batched gather of
-per-rank state, the merge, the rank-0 decision (``BoundaryHandler``), and the
-broadcast. It reads the rank's state from the decode context. Whether a
-sequence has completed is decided by the caller's completion rules and comes
-in as a callable.
-"""
+"""Responsibility: Coordinate page-boundary decisions across decode ranks.
+Owns: State gathering, rank-zero planning and decision broadcast.
+Depends on: Decode context, KV capacity queries and caller completion rules.
+Out of scope: Applying decisions and transferring KV pages."""
 
 from __future__ import annotations
 
@@ -28,7 +23,7 @@ MODULE_CONTRACT = {
         "batchgen.sequence",
         "batchgen.worker.boundary",
         "batchgen.worker.decode",
-        "batchgen.worker.kv_capacity_engine",
+        "batchgen.worker.protocols",
     ),
     "reads": (
         "ctx.core_engine",
@@ -65,6 +60,8 @@ MODULE_CONTRACT = {
         "gpu_manager.get_stats",
         "gpu_manager.is_initialized",
         "kv._make_boundary_decision_request",
+        "kv_engine._gather_host_kv_stats_by_node",
+        "kv_engine._get_effective_chunk_size",
         "kv_state.gpu_paged_kv_cache_manager",
         "kv_state.gpu_paged_kv_cache_manager.get_stats",
         "kv_state.gpu_paged_kv_cache_manager.is_initialized",
@@ -107,7 +104,7 @@ from batchgen.worker.boundary import (
     validate_boundary_payload_alignment,
 )
 from batchgen.worker.decode import reduce_decode_capacity_snapshot
-from batchgen.worker.kv_capacity_engine import KVCapacityEngine
+from batchgen.worker.protocols import KVCapacityPlannerProtocol
 
 
 def _trajectory_slot(ctx, seq) -> int:
@@ -168,7 +165,7 @@ class BoundaryPlanner:
         timing,
         t0: float,
         *,
-        kv_engine: Optional[Any] = None,
+        kv_engine: Optional[KVCapacityPlannerProtocol] = None,
         phase_runtime: Optional[Any] = None,
         kv_state: Optional[Any] = None,
     ):
@@ -179,7 +176,9 @@ class BoundaryPlanner:
         carry-out reads, the host view the decision was computed against, the
         effective host chunk size, and the timer mark for the next section.
         """
-        kv = kv_engine if kv_engine is not None else KVCapacityEngine()
+        if kv_engine is None:
+            raise ValueError("BoundaryPlanner.plan requires kv_engine")
+        kv = kv_engine
         resolved_max_rank_bsz = (
             int(max_rank_bsz)
             if max_rank_bsz is not None

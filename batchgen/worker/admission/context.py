@@ -1,4 +1,10 @@
-"""Frozen state bundles passed across the decode admission seam."""
+"""Frozen inputs and outcomes for worker admission.
+
+Responsibility: Bundle rank facts, scheduling inputs, phase contexts and wait results in frozen records.
+Owns: None (stateless).
+Depends on: Caller-supplied rank and phase data.
+Out of scope: Mutating referenced state or making admission decisions.
+"""
 
 from __future__ import annotations
 

@@ -23,16 +23,22 @@ loader used to override the compiled namespace.
 import ast
 import logging
 import sys
-
-import batchgen.decode_dp_group as _dp_group
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import torch
 
+import batchgen.decode_dp_group as _dp_group
 import batchgen.worker.prefill_engine as prefill_engine_module
 from batchgen.config.config import prefill_token_cap_for_mode
 from batchgen.kv_cache.dual_host_kv_coordinator import DualHostKVCoordinator
+from batchgen.prefix_reuse import wave_runtime
+from batchgen.prefix_reuse.config import PrefixKVGroupSemantic
+from batchgen.prefix_reuse.executor import PoolChunkExecutor
+from batchgen.prefix_reuse.pool import PrefillPrefixPool
+from batchgen.prefix_reuse.prefill import PrefixCacheSequenceState
+from batchgen.prefix_reuse.wave_plan import plan_wave_prefix_sharing
 from batchgen.worker.admission.context import (
     DecodePhaseContext,
     RankFacts,
@@ -41,7 +47,10 @@ from batchgen.worker.admission.context import (
 from batchgen.worker.kv_capacity_engine import KVCapacityEngine
 from batchgen.worker.kv_capacity_state import KVCapacityState
 from batchgen.worker.phase_runtime import PhaseRuntime
-from batchgen.worker.prefill_engine import PrefillDeploymentConfig, PrefillEngine
+from batchgen.worker.prefill_engine import (
+    PrefillDeploymentConfig,
+    PrefillEngine,
+)
 from batchgen.worker.prefill_mirror import mirror_group_host_kv
 from batchgen.worker.prefill_state import PrefillRuntimeState
 from tests.worker.worker_fakes import (
@@ -49,14 +58,12 @@ from tests.worker.worker_fakes import (
     attach_prefix_state,
     attach_trajectory_state,
 )
-import torch
 
-from batchgen.prefix_reuse import wave_runtime
-from batchgen.prefix_reuse.config import PrefixKVGroupSemantic
-from batchgen.prefix_reuse.executor import PoolChunkExecutor
-from batchgen.prefix_reuse.pool import PrefillPrefixPool
-from batchgen.prefix_reuse.prefill import PrefixCacheSequenceState
-from batchgen.prefix_reuse.wave_plan import plan_wave_prefix_sharing
+
+def setup_module():
+    from batchgen.composition_root import ensure_kv_catalog_initialized
+
+    ensure_kv_catalog_initialized()
 
 
 ENGINE = (
