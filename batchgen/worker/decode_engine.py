@@ -26,7 +26,7 @@ MODULE_CONTRACT = {
         "batchgen.worker.admission.context",
         "batchgen.worker.async_dma_channel",
         "batchgen.worker.completion",
-        "batchgen.worker.debug_flags",
+        "batchgen.worker.server_config",
         "batchgen.worker.decode_profile",
         "batchgen.worker.decode_state",
         "batchgen.worker.deferred_readback",
@@ -281,7 +281,7 @@ from batchgen.lifespan import SeqEvent
 from batchgen.prefill.batch_order import local_indices_to_uuid_order
 from batchgen.sequence import SequenceEntry, SequenceStatus
 from batchgen.worker.completion import CompletionHandler
-from batchgen.worker.debug_flags import BATCHGEN_CB_DEBUG, BATCHGEN_MULTI_BATCH_DIAG
+from batchgen.worker.server_config import BATCHGEN_CB_DEBUG, BATCHGEN_MULTI_BATCH_DIAG
 from batchgen.worker.decode_profile import (
     DecodeProfileCapture,
     open_torch_decode_profiler,

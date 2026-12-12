@@ -59,7 +59,7 @@ MODULE_CONTRACT = {
         "batchgen.prefix_reuse.wave_runtime",
         "batchgen.query_book",
         "batchgen.sequence",
-        "batchgen.worker.debug_flags",
+        "batchgen.worker.server_config",
         "batchgen.worker.kv_capacity_state",
         "batchgen.worker.phase_runtime",
         "batchgen.worker.prefill",
@@ -188,7 +188,7 @@ from batchgen.query_book import (
     refresh_query_book_entry,
 )
 from batchgen.sequence import SequenceStatus
-from batchgen.worker.debug_flags import BATCHGEN_CB_DEBUG
+from batchgen.worker.server_config import BATCHGEN_CB_DEBUG
 from batchgen.worker.kv_capacity_state import KVCapacityState
 from batchgen.worker.phase_runtime import PhaseRuntime
 from batchgen.worker.prefill import (

@@ -19,7 +19,6 @@ state across module boundaries.
 |------------------|---------------|----------|----------------|
 | Parent-death protection and termination signals | `batchgen/worker/process_lifecycle.py` | `process` | Installs worker signal handlers and arms Linux parent-death protection |
 | Node-local startup notification | `batchgen/worker/readiness.py` | `stateless` | Local rank zero sets the manager's readiness event |
-| Shared continuous batching and multi-batch diagnostic flags | `batchgen/worker/debug_flags.py` | `stateless` | Reads the environment once at import |
 | Shutdown deadline, probe interface and drain outcome | `batchgen/worker/quiesce_types.py` | `stateless` | Shared by rank synchronization and DMA |
 | Admission collaborator interfaces | `batchgen/worker/protocols.py` | `stateless` | Structural types for injected KV operations |
 | Worker process watchdogs, startup-phase reporting, manager hook/phase contract verification, ordered runtime teardown | `batchgen/worker/worker_lifecycle_engine.py` | `process` | CPU-importable; `server_worker_main_loop._shutdown_worker_runtime` delegates here |

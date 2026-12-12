@@ -34,7 +34,7 @@ MODULE_CONTRACT = {
         "batchgen.distributed.device_communicators.pynccl",
         "batchgen.distributed.utils",
         "batchgen.worker.admission.context",
-        "batchgen.worker.debug_flags",
+        "batchgen.worker.server_config",
         "batchgen.worker.decode_state",
         "batchgen.worker.quiesce_types",
         "batchgen.worker.sync",
@@ -119,7 +119,7 @@ import torch.distributed as dist
 from batchgen.distributed.device_communicators.pynccl import PyNcclCommunicator
 from batchgen.distributed.utils import StatelessProcessGroup
 from batchgen.worker.admission.context import DecodePhaseContext
-from batchgen.worker.debug_flags import BATCHGEN_MULTI_BATCH_DIAG
+from batchgen.worker.server_config import BATCHGEN_MULTI_BATCH_DIAG
 from batchgen.worker.decode_state import DecodeRuntimeState
 from batchgen.worker.quiesce_types import (
     COHORT_QUIESCE_DEADLINE_S,

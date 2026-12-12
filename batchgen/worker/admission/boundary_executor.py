@@ -24,7 +24,7 @@ MODULE_CONTRACT = {
         "batchgen.sequence",
         "batchgen.worker.admission.boundary_planner",
         "batchgen.worker.admission.plan",
-        "batchgen.worker.debug_flags",
+        "batchgen.worker.server_config",
         "batchgen.worker.deferred_readback",
         "batchgen.worker.indexing",
         "batchgen.worker.kda_lifecycle",
@@ -118,7 +118,7 @@ from batchgen.worker.admission.plan import (
     apply_or_raise,
     update_batch_status,
 )
-from batchgen.worker.debug_flags import BATCHGEN_CB_DEBUG
+from batchgen.worker.server_config import BATCHGEN_CB_DEBUG
 from batchgen.worker.indexing import IndexLookupRequest, IndexManager
 from batchgen.worker.protocols import KVCapacityExecutorProtocol, KVPageBoundaryProtocol
 

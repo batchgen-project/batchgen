@@ -44,7 +44,7 @@ MODULE_CONTRACT = {
         "batchgen.worker.async_dma_channel",
         "batchgen.worker.boundary",
         "batchgen.worker.decode",
-        "batchgen.worker.debug_flags",
+        "batchgen.worker.server_config",
         "batchgen.worker.host_rebalancer",
         "batchgen.worker.indexing",
         "batchgen.worker.kda_lifecycle",
@@ -258,7 +258,7 @@ from batchgen.worker.admission.plan import (
 )
 from batchgen.worker.boundary import BoundaryDecisionRequest, BoundarySeqMeta
 from batchgen.worker.decode import DecodeCapacitySnapshot, reduce_decode_capacity_snapshot
-from batchgen.worker.debug_flags import BATCHGEN_CB_DEBUG
+from batchgen.worker.server_config import BATCHGEN_CB_DEBUG
 from batchgen.worker.indexing import IndexLookupRequest, IndexManager
 from batchgen.worker.admission.context import DecodePhaseContext, WaitOutcome
 from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
