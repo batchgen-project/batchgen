@@ -63,6 +63,7 @@ state across module boundaries.
 | Lock-free shared startup phase reporter & watchdog | `batchgen/worker/startup_phases.py` | `process` | Shared between server and workers |
 | Startup decode transient device memory measurement (`StartupTransient`) | `batchgen/worker/startup_transient.py` | `process` | Measured once at startup |
 | Continuous-decode forward CUDA-event timing ring (`ForwardEventRing`) | `batchgen/worker/step_timing.py` | `round` | Drives rank-0 decode heartbeat timing |
+| Pure-data `StepPlan` assembly and shadow-mode verification over store snapshots | `batchgen/worker/step_plan_bridge.py` | `stateless` | Zero-`torch` bridge over `contracts.step_plan` and `kv_plan` |
 
 ## Boundary Rules (Enforced Statically)
 

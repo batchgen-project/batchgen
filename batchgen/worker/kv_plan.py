@@ -19,6 +19,8 @@ in some cases twice:
 * the page-rounded effective host-KV chunk size (``effective_chunk_size``).
 * the "this row has no next-token runway" predicate
   (``host_capacity_due``).
+* pure-data CSR KV page-table projection and validation
+  (``project_csr_page_table``, ``validate_csr_page_table``).
 
 What it deliberately does NOT own: collectives (all_gather / all_reduce),
 tensor ``.item()`` conversions, allocator transactions, coordinator reads and
@@ -39,15 +41,19 @@ Imports: stdlib only (no torch, no batchgen).
 from __future__ import annotations
 
 MODULE_CONTRACT = {
-    "purpose": 'Pure host and GPU KV capacity arithmetic and per-node capacity verdicts.',
-    "state_lifetime": 'stateless',
+    "purpose": (
+        "Pure host and GPU KV capacity arithmetic, per-node capacity verdicts, "
+        "and CSR KV page-table projection."
+    ),
+    "state_lifetime": "stateless",
     "owned_mutable_state": (),
     "allowed_collaborators": (),
 }
 
 import math
+from collections.abc import Sequence as SequenceABC
 from dataclasses import dataclass
-from typing import Dict, Iterable, Mapping, Optional, Tuple
+from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 
 # ----------------------------------------------------- node capacity verdict
@@ -246,3 +252,132 @@ def effective_chunk_size(
 def host_capacity_due(host_token_capacity: int, current_context_length: int) -> bool:
     """Whether a decode row has no host-KV runway for its next token."""
     return host_token_capacity <= current_context_length
+
+
+# ------------------------------------------------------- CSR KV page tables
+
+
+def validate_csr_page_table(
+    num_rows: int,
+    kv_page_table_flat: Tuple[int, ...],
+    kv_page_offsets: Tuple[int, ...],
+) -> None:
+    """Validate immutable CSR page-table invariants for ``num_rows`` rows."""
+    if type(num_rows) is not int:
+        raise TypeError(f"num_rows must be int, got {type(num_rows).__name__}")
+    if num_rows < 0:
+        raise ValueError(f"num_rows must be non-negative: {num_rows}")
+    if type(kv_page_table_flat) is not tuple:
+        raise TypeError(
+            f"kv_page_table_flat must be tuple, got {type(kv_page_table_flat).__name__}"
+        )
+    if type(kv_page_offsets) is not tuple:
+        raise TypeError(
+            f"kv_page_offsets must be tuple, got {type(kv_page_offsets).__name__}"
+        )
+    for page_id in kv_page_table_flat:
+        if type(page_id) is not int:
+            raise TypeError(
+                f"kv_page_table_flat entries must be int, got {type(page_id).__name__}"
+            )
+        if page_id < 0:
+            raise ValueError(
+                f"kv_page_table_flat entries must be non-negative: {page_id}"
+            )
+    for offset in kv_page_offsets:
+        if type(offset) is not int:
+            raise TypeError(
+                f"kv_page_offsets entries must be int, got {type(offset).__name__}"
+            )
+        if offset < 0:
+            raise ValueError(
+                f"kv_page_offsets entries must be non-negative: {offset}"
+            )
+    if len(kv_page_offsets) != num_rows + 1:
+        raise ValueError(
+            f"kv_page_offsets length {len(kv_page_offsets)} must equal "
+            f"num_rows + 1 ({num_rows + 1})"
+        )
+    if kv_page_offsets[0] != 0 or kv_page_offsets[-1] != len(kv_page_table_flat):
+        raise ValueError("kv_page_offsets must span the entire kv_page_table_flat")
+    if any(
+        left > right
+        for left, right in zip(kv_page_offsets, kv_page_offsets[1:])
+    ):
+        raise ValueError("kv_page_offsets must be non-decreasing")
+
+
+def project_csr_page_table(
+    active_seq_ids: Tuple[int, ...],
+    page_tables: Mapping[int, Sequence[int]],
+) -> Tuple[Tuple[int, ...], Tuple[int, ...]]:
+    """Pack per-sequence device KV page lists into immutable CSR tuples.
+
+    Rows follow the exact order of ``active_seq_ids``, and pages within each
+    row preserve their logical order. ``page_tables`` keys must match
+    ``active_seq_ids`` exactly with no missing or surplus entries.
+    """
+    if type(active_seq_ids) is not tuple:
+        raise TypeError(
+            f"active_seq_ids must be tuple, got {type(active_seq_ids).__name__}"
+        )
+    if not isinstance(page_tables, Mapping):
+        raise TypeError("page_tables must be a mapping")
+
+    seen_active: set[int] = set()
+    for seq_id in active_seq_ids:
+        if type(seq_id) is not int:
+            raise TypeError(
+                f"active seq_id must be int, got {type(seq_id).__name__}"
+            )
+        if seq_id < 0:
+            raise ValueError(f"active seq_id must be non-negative: {seq_id}")
+        if seq_id in seen_active:
+            raise ValueError(f"duplicate active seq_id: {seq_id}")
+        seen_active.add(seq_id)
+
+    table_keys: set[int] = set()
+    for key in page_tables:
+        if type(key) is not int:
+            raise TypeError(
+                f"page_tables key must be int, got {type(key).__name__}"
+            )
+        if key < 0:
+            raise ValueError(f"page_tables key must be non-negative: {key}")
+        table_keys.add(key)
+
+    if table_keys != seen_active:
+        missing = sorted(seen_active - table_keys)
+        extra = sorted(table_keys - seen_active)
+        raise ValueError(
+            f"page_tables keys mismatch active_seq_ids: "
+            f"missing={missing}, extra={extra}"
+        )
+
+    flat: List[int] = []
+    offsets: List[int] = [0]
+    for seq_id in active_seq_ids:
+        row = page_tables[seq_id]
+        if not isinstance(row, SequenceABC) or isinstance(
+            row, (str, bytes, bytearray)
+        ):
+            raise TypeError(
+                f"page table for seq_id {seq_id} must be an ordered sequence of ints"
+            )
+        for page_id in row:
+            if type(page_id) is not int:
+                raise TypeError(
+                    f"page ID for seq_id {seq_id} must be int, "
+                    f"got {type(page_id).__name__}"
+                )
+            if page_id < 0:
+                raise ValueError(
+                    f"page ID for seq_id {seq_id} must be non-negative: {page_id}"
+                )
+            flat.append(page_id)
+        offsets.append(len(flat))
+
+    flat_tuple = tuple(flat)
+    offsets_tuple = tuple(offsets)
+    validate_csr_page_table(len(active_seq_ids), flat_tuple, offsets_tuple)
+    return flat_tuple, offsets_tuple
