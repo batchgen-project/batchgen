@@ -12,11 +12,13 @@ from __future__ import annotations
 import ast
 import copy
 import gc
+import inspect
 import logging
 import multiprocessing as mp
 import fcntl
 import os
 import sys
+import textwrap
 from pathlib import Path
 from typing import Any, Dict
 from uuid import uuid4
@@ -138,9 +140,10 @@ def test_allocator_creates_no_name_and_unlinks_nothing():
 
 def test_identity_exchange_is_exactly_one_collective():
     # The exchange runs on KVCapacityEngine with explicit rank/device args.
-    from tests.kv_capacity_source import method_node
+    from batchgen.worker.kv_capacity_engine import KVCapacityEngine
 
-    exchange = method_node("_exchange_node_memfd_identity")
+    source = inspect.getsource(KVCapacityEngine._exchange_node_memfd_identity)
+    exchange = ast.parse(textwrap.dedent(source))
 
     assert _calls_to(exchange, "dist") == ["all_gather"]
 

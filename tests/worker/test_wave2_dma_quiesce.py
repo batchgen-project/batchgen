@@ -25,8 +25,7 @@ from batchgen.worker.async_dma_channel import (
     DecodeRoundAsyncChannel,
     quiesce_decode_for_cohort_shutdown,
 )
-
-from tests.kv_capacity_source import method_node
+from batchgen.worker import kv_capacity_engine
 
 ROOT = Path(__file__).resolve().parents[2]
 ASYNC_DMA = ROOT / "batchgen" / "worker" / "async_dma_channel.py"
@@ -216,15 +215,22 @@ def test_quiesce_requests_self_exit_after_a_ready_drain_raises(failed_drain):
 
 def _engine_wait(channel, synchronize, sleep=None, dist=None, world_size=1):
     # Exercise the production wait with a CPU stand-in for the CUDA device.
-    node = method_node("_wait_pending_kv_append_tasks")
-    ns = {"WaitOutcome": WaitOutcome,
-          "torch": SimpleNamespace(cuda=SimpleNamespace(synchronize=synchronize)),
-          "time": SimpleNamespace(sleep=sleep or (lambda _: pytest.fail("unexpected sleep")))}
-    if dist is not None:
-        ns["dist"] = dist
-    exec(compile(ast.Module(body=[node], type_ignores=[]), node.name, "exec"), ns)
     ctx = SimpleNamespace(facts=SimpleNamespace(rank=0, device="cpu", world_size=world_size))
-    return lambda **kw: ns[node.name](None, ctx, async_dma=channel, **kw)
+    engine = kv_capacity_engine.KVCapacityEngine()
+
+    def wait(**kw):
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(kv_capacity_engine, "torch", SimpleNamespace(
+                cuda=SimpleNamespace(synchronize=synchronize),
+            ))
+            patch.setattr(kv_capacity_engine, "time", SimpleNamespace(
+                sleep=sleep or (lambda _: pytest.fail("unexpected sleep")),
+            ))
+            if dist is not None:
+                patch.setattr(kv_capacity_engine, "dist", dist)
+            return engine._wait_pending_kv_append_tasks(ctx, async_dma=channel, **kw)
+
+    return wait
 
 
 def test_engine_releases_append_sources_only_after_wait_and_device_sync():

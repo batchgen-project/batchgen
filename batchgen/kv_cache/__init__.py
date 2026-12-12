@@ -14,18 +14,6 @@ MODULE_CONTRACT = {
     ),
 }
 
-from batchgen.kv_cache.compressed_ratio_gpu_paged_kv_manager import (
-    CompressedRatioGPUPagedKVCacheManager,
-)
-from batchgen.kv_cache.compressed_state_gpu_manager import (
-    CompressedStateGPUConfig,
-    CompressedStateGPUManager,
-    CompressedStateGPUStats,
-)
-from batchgen.kv_cache.swa_gpu_paged_kv_manager import (
-    SWAGPUPagedKVCacheManager,
-)
-
 __all__ = [
     "CompressedRatioGPUPagedKVCacheManager",
     "CompressedStateGPUConfig",
@@ -33,3 +21,20 @@ __all__ = [
     "CompressedStateGPUStats",
     "SWAGPUPagedKVCacheManager",
 ]
+
+
+def __getattr__(name):
+    """Keep GPU kernel dependencies out of CPU-only submodule imports."""
+    if name == "CompressedRatioGPUPagedKVCacheManager":
+        from batchgen.kv_cache import compressed_ratio_gpu_paged_kv_manager as module
+    elif name in ("CompressedStateGPUConfig", "CompressedStateGPUManager", "CompressedStateGPUStats"):
+        from batchgen.kv_cache import compressed_state_gpu_manager as module
+    elif name == "SWAGPUPagedKVCacheManager":
+        from batchgen.kv_cache import swa_gpu_paged_kv_manager as module
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return getattr(module, name)
+
+
+def __dir__():
+    return sorted(set(globals()) | set(__all__))

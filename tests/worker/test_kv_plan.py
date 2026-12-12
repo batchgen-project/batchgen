@@ -14,17 +14,19 @@ identical gathered rows: the parity tests compare the whole tuple
 from __future__ import annotations
 
 import ast
+import inspect
 import itertools
 import math
 import random
 import sys
+import textwrap
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Dict, Tuple
 
 import pytest
 
-from batchgen.worker import kv_plan
+from batchgen.worker import kv_capacity_engine, kv_plan
 from batchgen.worker.kv_plan import (
     NodeCapacityReport,
     NodeCapacityVerdict,
@@ -35,8 +37,6 @@ from batchgen.worker.kv_plan import (
     provisional_pool_gb,
     verdict_node_capacity,
 )
-from tests.kv_capacity_source import SOURCE as KV_ENGINE_SOURCE
-from tests.kv_capacity_source import method_node as kv_engine_method_node
 
 ROOT = Path(__file__).resolve().parents[2]
 PAGE = 64
@@ -746,7 +746,8 @@ def test_growth_pages_owner_caps_only_outside_the_reachable_domain():
 def test_append_site_calls_the_owner_and_no_inline_ceil():
     # S10c: the append-capacity check runs in KVCapacityEngine; pin its real
     # body straight from the engine source.
-    fn = kv_engine_method_node("_ensure_host_kv_append_capacity")
+    method = kv_capacity_engine.KVCapacityEngine._ensure_host_kv_append_capacity
+    fn = ast.parse(textwrap.dedent(inspect.getsource(method)))
     calls = [ast.unparse(n.func) for n in ast.walk(fn) if isinstance(n, ast.Call)]
     assert calls.count("seq.get_host_growth_pages") == 1
     assert "math.ceil" not in calls
@@ -773,16 +774,6 @@ def test_kv_plan_imports_stdlib_only():
 # --------------------------------------------------------------------------- #
 #  Engine collectives: real KVCapacityEngine bodies driven over fakes
 # --------------------------------------------------------------------------- #
-
-
-def _compile_engine_method(name, namespace):
-    # S10b: the host-capacity collectives run in KVCapacityEngine; compile the
-    # real engine body straight from its source (triton-free on CPU).
-    module = ast.fix_missing_locations(
-        ast.Module(body=[kv_engine_method_node(name)], type_ignores=[])
-    )
-    exec(compile(module, str(KV_ENGINE_SOURCE), "exec"), namespace)
-    return namespace[name]
 
 
 class _Dist:
@@ -812,7 +803,7 @@ class _Dist:
             tensor.copy_(self.torch.minimum(tensor, self.torch.tensor(peer, dtype=tensor.dtype)))
 
 
-def _capacity_engine(torch, dist, *, rank, world, local_world, free, total, fail=False):
+def _capacity_engine(monkeypatch, dist, *, rank, world, local_world, free, total, fail=False):
     def get_stats():
         if fail:
             raise RuntimeError("stats down")
@@ -832,31 +823,20 @@ def _capacity_engine(torch, dist, *, rank, world, local_world, free, total, fail
         host_view=SimpleNamespace(get_stats=get_stats),
         core_engine=None,
     )
-    ns = {
-        "logging": SimpleNamespace(exception=lambda *a, **k: None),
-        "torch": torch, "dist": dist,
-        "NodeCapacityReport": NodeCapacityReport,
-        "prefill_owner_demand_pages": prefill_owner_demand_pages,
-        "verdict_node_capacity": verdict_node_capacity,
-    }
-    prefill_ok = _compile_engine_method(
-        "_collective_prefill_host_capacity_ok", dict(ns)
-    )
-    growth_ok = _compile_engine_method(
-        "_collective_host_kv_growth_capacity_ok", dict(ns)
-    )
+    monkeypatch.setattr(kv_capacity_engine, "dist", dist)
+    engine = kv_capacity_engine.KVCapacityEngine()
+    prefill_ok = engine._collective_prefill_host_capacity_ok
+    growth_ok = engine._collective_host_kv_growth_capacity_ok
     # 方案甲: the preflight charges each owned sequence's KDA record pages and
     # the wave's pooled segments; both values arrive as plain integers from the
     # caller. Zero models a deployment without recurrent state or a pool.
     return SimpleNamespace(
         _collective_prefill_host_capacity_ok=lambda reqs, local_error=False: prefill_ok(
-            None, ctx, reqs, local_error,
+            ctx, reqs, local_error,
             kda_record_pages_per_sequence=0,
             pool_segment_pages=0,
         ),
-        _collective_host_kv_growth_capacity_ok=lambda reqs: growth_ok(
-            None, ctx, reqs
-        ),
+        _collective_host_kv_growth_capacity_ok=lambda reqs: growth_ok(ctx, reqs),
     )
 
 
@@ -875,10 +855,10 @@ def _capacity_engine(torch, dist, *, rank, world, local_world, free, total, fail
         ([[0, 1, -1, -1, 0]], [[1, 0]], (True, None)),
     ],
 )
-def test_prefill_collective_shapes_the_reduced_decision(peer_rows, peer_decisions, expected):
+def test_prefill_collective_shapes_the_reduced_decision(monkeypatch, peer_rows, peer_decisions, expected):
     torch = pytest.importorskip("torch")
     dist = _Dist(torch, 0, peer_rows, peer_decisions)
-    engine = _capacity_engine(torch, dist, rank=0, world=2, local_world=2, free=10, total=20)
+    engine = _capacity_engine(monkeypatch, dist, rank=0, world=2, local_world=2, free=10, total=20)
     assert engine._collective_prefill_host_capacity_ok([("a", 2 * PAGE)]) == expected
 
 
@@ -891,19 +871,19 @@ def test_prefill_collective_shapes_the_reduced_decision(peer_rows, peer_decision
         ([[0, 1, -1, -1, 0]], [[0]], False),  # a peer vetoes
     ],
 )
-def test_growth_collective_reduces_a_single_ok(peer_rows, peer_decisions, expected):
+def test_growth_collective_reduces_a_single_ok(monkeypatch, peer_rows, peer_decisions, expected):
     torch = pytest.importorskip("torch")
     dist = _Dist(torch, 0, peer_rows, peer_decisions)
-    engine = _capacity_engine(torch, dist, rank=0, world=2, local_world=2, free=10, total=20)
+    engine = _capacity_engine(monkeypatch, dist, rank=0, world=2, local_world=2, free=10, total=20)
     assert engine._collective_host_kv_growth_capacity_ok([(1, 2)]) is expected
 
 
-def test_single_rank_collectives_keep_their_early_returns():
+def test_single_rank_collectives_keep_their_early_returns(monkeypatch):
     torch = pytest.importorskip("torch")
     dist = _Dist(torch, 0, [], [])
-    ok_engine = _capacity_engine(torch, dist, rank=0, world=1, local_world=1, free=10, total=20)
+    ok_engine = _capacity_engine(monkeypatch, dist, rank=0, world=1, local_world=1, free=10, total=20)
     assert ok_engine._collective_prefill_host_capacity_ok([("a", 2 * PAGE)]) == (True, {0: (2, 10)})
     assert ok_engine._collective_host_kv_growth_capacity_ok([(1, 11)]) is False
-    bad = _capacity_engine(torch, dist, rank=0, world=1, local_world=1, free=10, total=20, fail=True)
+    bad = _capacity_engine(monkeypatch, dist, rank=0, world=1, local_world=1, free=10, total=20, fail=True)
     assert bad._collective_prefill_host_capacity_ok([("a", 1)]) == (False, None)
     assert bad._collective_host_kv_growth_capacity_ok([(1, 1)]) is False

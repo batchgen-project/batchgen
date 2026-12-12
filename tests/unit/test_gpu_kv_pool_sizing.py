@@ -14,27 +14,23 @@ tests pin the arithmetic, the round-stability (the same number whatever pool
 the measurement saw, and the same number every round), the headroom being the
 only free remainder, and the fail-loud paths.
 
-Torch-free by construction: ``batchgen.worker.kv_manager`` imports no torch,
-and the two ``KVCapacityEngine`` methods are compiled from their real engine
-source (``tests/kv_capacity_source.py``) and executed against fake
-``torch``/``dist``/``logging`` modules (the pattern of
-tests/unit/test_phase_memory_ledger.py), so the real sizing code runs on a
-plain CPU host.
+The real capacity engine runs on CPU with device and distributed calls
+patched for each test.
 """
 
 from __future__ import annotations
 
 import ast
+import inspect
+import textwrap
 from types import SimpleNamespace
 
 import pytest
 
+from batchgen.worker import kv_capacity_engine
+from batchgen.worker.kv_capacity_engine import KVCapacityEngine
 from batchgen.worker.kv_capacity_state import KVCapacityState
 from batchgen.worker.kv_manager import GPU_KV_POOL_HEADROOM_GB, KVCacheManager
-from batchgen.worker.kv_plan import provisional_pool_gb
-from tests.kv_capacity_source import load_kv_capacity, method_node
-
-_KV = load_kv_capacity()
 
 GIB = 1024 ** 3
 
@@ -198,22 +194,18 @@ def _fake_torch(free_gb: float, total_gb: float):
     )
 
 
-def _callable(name, free_gb, total_gb, kv_state=None):
-    """Load the engine against device fakes; returns (method, kv_state, recorder)."""
+def _callable(monkeypatch, name, free_gb, total_gb, kv_state=None):
     recorder = _Recorder()
-    collections = []
-    namespace = {
-        "torch": _fake_torch(free_gb, total_gb),
-        "gc": SimpleNamespace(collect=lambda: collections.append(1)),
-        "dist": SimpleNamespace(broadcast=lambda tensor, src=0: None),
-        "logging": recorder,
-        "KVCacheManager": KVCacheManager,
-        "GPU_KV_POOL_HEADROOM_GB": GPU_KV_POOL_HEADROOM_GB,
-        "provisional_pool_gb": provisional_pool_gb,
-    }
-    ns = load_kv_capacity(namespace)
+    monkeypatch.setattr(kv_capacity_engine, "torch", _fake_torch(free_gb, total_gb))
+    monkeypatch.setattr(kv_capacity_engine, "gc", SimpleNamespace(collect=lambda: None))
+    monkeypatch.setattr(kv_capacity_engine, "dist", SimpleNamespace(broadcast=lambda tensor, src=0: None))
+    monkeypatch.setattr(kv_capacity_engine, "logging", recorder)
     state = kv_state if kv_state is not None else KVCapacityState()
-    return getattr(ns["KVCapacityEngine"](state), name), state, recorder
+    return getattr(KVCapacityEngine(state), name), state, recorder
+
+
+def method_node(method):
+    return ast.parse(textwrap.dedent(inspect.getsource(method))).body[0]
 
 
 def _manager(num_total_pages: int):
@@ -243,10 +235,11 @@ def _finalize_setup(provisional_gb=PROVISIONAL_GB, max_bucket=128):
     return state, mgr, kwargs
 
 
-def test_finalize_caches_the_measured_size_and_reports_the_headroom():
+def test_finalize_caches_the_measured_size_and_reports_the_headroom(monkeypatch):
     used = STEADY_GB + PROVISIONAL_GB
     state, mgr, kwargs = _finalize_setup()
     finalize, state, recorder = _callable(
+        monkeypatch,
         "_finalize_gpu_kv_pool_after_capture", TOTAL_GB - used, TOTAL_GB, kv_state=state
     )
     finalize(mgr, **kwargs)
@@ -273,9 +266,10 @@ def test_finalize_caches_the_measured_size_and_reports_the_headroom():
     assert "10.44 GB" in log
 
 
-def test_finalize_is_idempotent_so_a_later_capture_cannot_resize_the_pool():
+def test_finalize_is_idempotent_so_a_later_capture_cannot_resize_the_pool(monkeypatch):
     state, mgr, kwargs = _finalize_setup()
     finalize, state, _ = _callable(
+        monkeypatch,
         "_finalize_gpu_kv_pool_after_capture",
         TOTAL_GB - (STEADY_GB + PROVISIONAL_GB),
         TOTAL_GB,
@@ -289,12 +283,13 @@ def test_finalize_is_idempotent_so_a_later_capture_cannot_resize_the_pool():
     assert state.gpu_kv_cached_pool_gb == cached
 
 
-def test_finalize_fails_loud_when_the_steady_state_leaves_no_usable_pool():
+def test_finalize_fails_loud_when_the_steady_state_leaves_no_usable_pool(monkeypatch):
     # Residency grew to within 2.1 GB of the device: the remainder after the
     # headroom cannot even hold the largest decode bucket.
     used = TOTAL_GB - 2.1
     state, mgr, kwargs = _finalize_setup(provisional_gb=1.0)
     finalize, state, _ = _callable(
+        monkeypatch,
         "_finalize_gpu_kv_pool_after_capture", TOTAL_GB - used, TOTAL_GB, kv_state=state
     )
     # Provisional pool of 1 GB inside that residency: the 1.1 GB remainder is
@@ -313,7 +308,7 @@ def test_finalize_does_not_pass_the_memory_fraction_to_the_sizing_helper():
     # headroom constant replaced.
     call = next(
         node
-        for node in ast.walk(method_node("_finalize_gpu_kv_pool_after_capture"))
+        for node in ast.walk(method_node(KVCapacityEngine._finalize_gpu_kv_pool_after_capture))
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
         and node.func.attr == "compute_final_pool_gb"
@@ -328,7 +323,7 @@ def test_the_provisional_measurement_still_bounds_itself_with_the_fraction():
     # The formula ``total * frac - used`` has one definition,
     # kv_plan.provisional_pool_gb; this site must still feed it the fraction
     # and keep its fail-loud policy (no floor).
-    body = ast.unparse(method_node("_init_gpu_kv_with_actual_size"))
+    body = ast.unparse(method_node(KVCapacityEngine._init_gpu_kv_with_actual_size))
     assert (
         "provisional_pool_gb(total_mem_gb, gpu_memory_frac, used_mem_gb, floor_gb=None)"
         in body
@@ -355,7 +350,7 @@ def _cached_path_setup(cached_gb):
     return state, kwargs, created
 
 
-def test_every_later_round_creates_the_pool_at_the_one_cached_size():
+def test_every_later_round_creates_the_pool_at_the_one_cached_size(monkeypatch):
     cached = KVCacheManager.compute_final_pool_gb(
         TOTAL_GB, STEADY_GB + PROVISIONAL_GB, PROVISIONAL_GB
     )
@@ -365,6 +360,7 @@ def test_every_later_round_creates_the_pool_at_the_one_cached_size():
     for free_gb in (TOTAL_GB - STEADY_GB, TOTAL_GB - STEADY_GB - 1.5):
         state, kwargs, created = _cached_path_setup(cached)
         init, _, recorder = _callable(
+            monkeypatch,
             "_init_gpu_kv_with_actual_size", free_gb, TOTAL_GB, kv_state=state
         )
         init(**kwargs)
@@ -373,13 +369,14 @@ def test_every_later_round_creates_the_pool_at_the_one_cached_size():
     assert sizes == [[cached], [cached]]
 
 
-def test_a_cached_pool_that_no_longer_fits_fails_loud_instead_of_shrinking():
+def test_a_cached_pool_that_no_longer_fits_fails_loud_instead_of_shrinking(monkeypatch):
     cached = KVCacheManager.compute_final_pool_gb(
         TOTAL_GB, STEADY_GB + PROVISIONAL_GB, PROVISIONAL_GB
     )
     # Residency grew by 3 GB after the measurement: more than the headroom.
     state, kwargs, created = _cached_path_setup(cached)
     init, _, _ = _callable(
+        monkeypatch,
         "_init_gpu_kv_with_actual_size", cached - 1.0, TOTAL_GB, kv_state=state
     )
     with pytest.raises(RuntimeError) as excinfo:

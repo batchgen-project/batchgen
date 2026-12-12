@@ -8,12 +8,10 @@ before IN_PREFILL or model/re-entry configuration can mutate worker state.
 from __future__ import annotations
 
 import ast
+import inspect
 from pathlib import Path
 
-from tests.kv_capacity_source import (
-    SOURCE as KV_CAPACITY_SOURCE,
-    method_node as kv_method_node,
-)
+from batchgen.worker.kv_capacity_engine import KVCapacityEngine
 
 
 _WORKER = Path(__file__).parents[2] / "batchgen" / "batchgen_worker.py"
@@ -30,11 +28,7 @@ _PREFILL_POLICY = (
 
 
 def _kv_engine_source(method_name: str) -> str:
-    text = ast.get_source_segment(
-        KV_CAPACITY_SOURCE.read_text(), kv_method_node(method_name)
-    )
-    assert text is not None, method_name
-    return text
+    return inspect.getsource(getattr(KVCapacityEngine, method_name))
 
 
 def _source() -> str:

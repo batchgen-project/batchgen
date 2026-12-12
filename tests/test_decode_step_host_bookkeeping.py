@@ -27,8 +27,8 @@ from pathlib import Path
 
 from batchgen.worker import decode_engine
 from batchgen.worker.admission.intake import IntakePolicy
+from batchgen.worker.kv_capacity_engine import KVCapacityEngine
 from batchgen.worker.trajectory_store import TrajectoryStore
-from tests.kv_capacity_source import method_node as kv_method_node
 
 WORKER = Path(__file__).resolve().parents[1] / "batchgen" / "batchgen_worker.py"
 ENGINE = Path(__file__).resolve().parents[1] / "batchgen" / "worker" / "decode_engine.py"
@@ -70,7 +70,8 @@ def _assign_to(node, target):
 # ---------------------------------------------------------------- gid index
 
 def test_host_kv_append_capacity_uses_the_maintained_gid_index():
-    fn = kv_method_node("_ensure_host_kv_append_capacity")
+    source = inspect.getsource(KVCapacityEngine._ensure_host_kv_append_capacity)
+    fn = ast.parse(textwrap.dedent(source))
     assert not [n for n in ast.walk(fn) if isinstance(n, ast.DictComp)], (
         "the per-step gid dict rebuild is back"
     )
@@ -80,13 +81,8 @@ def test_host_kv_append_capacity_uses_the_maintained_gid_index():
 def test_decode_step_resolves_host_kv_metadata_from_batch_sequences():
     # batch_sequences is resolved once per step for the forward; re-resolving
     # the same rows for the host-KV append metadata was pure duplication.
-    # Slice 3 moved the KV metadata producer to KVCapacityEngine.install_decode_kv_append_callbacks.
-    kv_engine = Path(__file__).resolve().parents[1] / "batchgen" / "worker" / "kv_capacity_engine.py"
-    kv_tree = ast.parse(kv_engine.read_text())
-    fn = next(
-        n for n in ast.walk(kv_tree)
-        if isinstance(n, ast.FunctionDef) and n.name == "install_decode_kv_append_callbacks"
-    )
+    source = inspect.getsource(KVCapacityEngine.install_decode_kv_append_callbacks)
+    fn = ast.parse(textwrap.dedent(source))
     assert len(_assign_to(fn, "_kv_seq_ids")) == 1
     loop = next(
         n for n in ast.walk(fn)

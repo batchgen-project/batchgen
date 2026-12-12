@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -15,8 +14,7 @@ from batchgen.worker.async_dma_channel import (
     DecodeRoundAsyncChannel,
     quiesce_decode_for_cohort_shutdown,
 )
-
-from tests.kv_capacity_source import method_node
+from batchgen.worker.kv_capacity_engine import KVCapacityEngine
 from tests.test_dual_host_kv_coordinator import _load_coordinator_type
 
 
@@ -57,11 +55,7 @@ def _launch_runtime(*, aux_failure, registered):
         SimpleNamespace(async_load_layer_paged_kv_to_device=primary_launch),
         SimpleNamespace(async_load_layer_paged_kv_to_device=aux_launch),
     )
-    node = method_node("_launch_dual_host_kv_load")
-    ns = {"DualHostKVCoordinator": coordinator_type}
-    exec(compile(ast.Module(body=[node], type_ignores=[]), node.name, "exec"), ns)
-    engine = SimpleNamespace()
-    engine._launch_dual_host_kv_load = ns[node.name].__get__(engine)
+    engine = KVCapacityEngine()
     return SimpleNamespace(
         channel=channel, events=events, ready=ready, primary=primary, auxiliary=auxiliary,
         pointers=pointers, failure=failure, host=host, engine=engine,
@@ -70,6 +64,11 @@ def _launch_runtime(*, aux_failure, registered):
 
 def _boundary_call(runtime, monkeypatch, *, upgrade):
     """Run the real facade, executor and engine launch with CPU allocators."""
+    monkeypatch.setitem(
+        sys.modules, "batchgen.kv_cache.dual_host_kv_coordinator",
+        SimpleNamespace(DualHostKVCoordinator=type(runtime.host)),
+    )
+
     class DualGPU:
         is_initialized = True
 
