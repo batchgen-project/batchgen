@@ -9,14 +9,12 @@ so nothing here needs CUDA; the packer and the L^2 balancer are the real ones.
 """
 
 import ast
-from tests.worker_method_source import delegated_method_names, worker_shaped_method_node
 import functools
-import logging
 import itertools
 import sys
 from pathlib import Path
 from types import MethodType, SimpleNamespace
-from typing import List, Optional
+from typing import List
 
 import pytest
 import torch
@@ -25,17 +23,20 @@ from batchgen.decode_dp_group import (
     assign_decode_dp_groups,
     evict_from_decode_dp_group,
 )
-from batchgen.sequence import SequenceEntry, SequenceStatus
 from batchgen.prefix_reuse.rank_packing import (
     _feature_score,
     pack_groups_for_sharing,
     pack_wave_ranks,
     unit_features,
 )
-from batchgen.worker.gpu_residency import GpuResidencySet
 from batchgen.prefix_reuse.wave_plan import _build_tree
-from tests.worker.worker_fakes import attach_trajectory_state
-
+from batchgen.sequence import SequenceEntry, SequenceStatus
+from batchgen.worker.admission import decode_entry
+from batchgen.worker.gpu_residency import GpuResidencySet
+from batchgen.worker.prefill_engine import (
+    PrefillDeploymentConfig,
+    PrefillEngine,
+)
 
 WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
 
@@ -50,34 +51,14 @@ def _worker_class():
                 and node.name == "BatchGenWorker")
 
 
-def _worker_methods(*names):
-    wanted = [worker_shaped_method_node(name) if name in delegated_method_names()
-              else next(node for node in _worker_class().body
-                        if isinstance(node, ast.FunctionDef) and node.name == name)
-              for name in names]
-    assert len(wanted) == len(names), [node.name for node in wanted]
-    module = ast.fix_missing_locations(ast.Module(body=wanted, type_ignores=[]))
-    namespace = {"List": List, "Optional": Optional, "torch": torch,
-                 "SequenceStatus": SequenceStatus, "logging": logging}
+@functools.lru_cache(maxsize=1)
+def _assignment_method():
+    method = next(node for node in _worker_class().body
+                  if isinstance(node, ast.FunctionDef) and node.name == "_assign_decode_dp_groups")
+    module = ast.Module(body=[method], type_ignores=[])
+    namespace = {"List": List, "_decode_entry_mod": decode_entry}
     exec(compile(module, str(WORKER), "exec"), namespace)
-    return {name: namespace[name] for name in names}
-
-
-_METHODS = (
-    "_assign_decode_dp_groups",
-    # The residency input the balancer consults first; these fakes carry no
-    # session map, so it returns nothing and assignment is unchanged.
-    "_trajectory_session_residency",
-    "_pack_decode_dp_groups_for_sharing",
-    "_prefix_rank_packing_mode",
-    "_cached_prefix_rank_cost_profile",
-    # The A/B arm is a launch parameter; these fakes run the default (profile)
-    # arm.
-    "_prefix_rank_cost_profile_disabled",
-    # Placement scores with the server mode's prefill token cap.
-    "_server_prefill_token_cap",
-    "_server_prefill_moe_mode",
-)
+    return namespace[method.name]
 
 
 class _Batch:
@@ -96,8 +77,7 @@ class _Batch:
 def _seq(uuid, tokens, *, status=SequenceStatus.QUEUEING, group=None):
     seq = SimpleNamespace(
         uuid=uuid, tokens=list(tokens), prompt_length=len(tokens), status=status,
-        decode_dp_group=group, evicted_token_ids=None,
-        evicted_from_dp_group=group if status == SequenceStatus.EVICTED else None,
+        decode_dp_group=group, evicted_token_ids=None, evicted_from_dp_group=None,
     )
     # The resource-scalar writes are owned by SequenceEntry methods; bind the
     # real ones (never re-implemented here) so the production code paths the
@@ -126,35 +106,28 @@ def _reader_refusing(*uuids):
 
 
 def _worker(seqs, *, world_size=16, G=8, packing=True, pool=True, profile=None):
-    worker = SimpleNamespace(
-        rank=0,
-        world_size=world_size,
-        global_batch=_Batch(seqs),
-        # Preset: the cached lookup never reaches the CUDA device query.
-        # Pre-seeded cache (keyed by the A/B arm, False = profile arm),
-        # so no fake needs a CUDA device query.
-        _prefix_rank_cost_profiles={False: profile},
-        prefix_cache_runtime_config=SimpleNamespace(
-            group_specs=[SimpleNamespace(raw_page_tokens=B)]),
-        engine_config=SimpleNamespace(
-            Module_Batching_Config=SimpleNamespace(prefill_micro_batch_token_cap=CHUNK)),
-        # Startup resolved the server prefill mode: every wave is streamed.
-        _server_prefill_moe_mode_resolved=("streamed",),
-        # The launch parameters the worker's delegators hand to the engine.
-        args=SimpleNamespace(
+    engine = PrefillEngine(
+        config=PrefillDeploymentConfig(
             prefix_rank_assignment_mode="packing_v2" if packing else "global_idx",
             prefix_rank_cost_profile="on",
-        ),
-        _decode_attn_tp_size=lambda: G,
-        _prefill_attn_tp_size=lambda: G,
-        _prefill_prefix_pool_enabled=lambda: pool,
-        _trajectory_tokens=lambda seq, length=None, **_: torch.tensor(
-            seq.tokens[:length], dtype=torch.int32
-        ),
+        )
     )
-    attach_trajectory_state(worker, trajectory_session_groups=None)
-    for name, method in _worker_methods(*_METHODS).items():
-        setattr(worker, name, MethodType(method, worker))
+    worker = SimpleNamespace(
+        rank_ctx=SimpleNamespace(rank=0, world_size=world_size, decode_group_size=G),
+        global_batch=_Batch(seqs),
+        enable_prefix_cache=pool,
+        _debug_state_values={},
+        _prefix=SimpleNamespace(prefix_cache_runtime_config=SimpleNamespace(
+            group_specs=[SimpleNamespace(raw_page_tokens=B)])),
+        _prefill_engine=SimpleNamespace(
+            _prefix_rank_packing_mode=engine._prefix_rank_packing_mode,
+            _prefill_prefix_pool_enabled=lambda: pool,
+            prefix_rank_cost_profile_for_seqs=lambda seqs: profile,
+        ),
+        _server_prefill_token_cap=lambda: CHUNK,
+        _traj=SimpleNamespace(trajectory_session_groups=None, tokens=_reader_refusing()),
+    )
+    worker._assign_decode_dp_groups = MethodType(_assignment_method(), worker)
     return worker
 
 
@@ -312,7 +285,7 @@ def test_evicted_reentry_returns_to_its_group_and_repels_new_placement():
     assert (evicted.decode_dp_group, evicted.evicted_from_dp_group) == (None, 1)
     fresh = _make("n", [_singleton(1, 10), _singleton(2, 10)])
     worker = _worker([evicted] + fresh)
-    worker._trajectory_tokens = _reader_refusing("e")
+    worker._traj.tokens = _reader_refusing("e")
     worker._assign_decode_dp_groups(["e", "n0", "n1"])
 
     assert evicted.decode_dp_group == 1
@@ -330,7 +303,7 @@ def test_reentry_without_a_recorded_group_is_refused():
     evicted = _seq("e", _singleton(1, 4), status=SequenceStatus.EVICTED)
     fresh = _make("n", [_singleton(2, 4)])
     worker = _worker([evicted] + fresh)
-    worker._trajectory_tokens = _reader_refusing("e")
+    worker._traj.tokens = _reader_refusing("e")
     with pytest.raises(RuntimeError, match="re-entering sequence e has no recorded"):
         worker._assign_decode_dp_groups(["e", "n0"])
     assert evicted.decode_dp_group is None and fresh[0].decode_dp_group is None
@@ -340,7 +313,7 @@ def test_packing_double_eviction_round_trip():
     seq = _evicted("e", _singleton(1, 6), decoded_on=1)
     other = _make("n", [_singleton(2, 6)])
     worker = _worker([seq] + other)
-    worker._trajectory_tokens = _reader_refusing("e")
+    worker._traj.tokens = _reader_refusing("e")
     worker._assign_decode_dp_groups(["e", "n0"])
     assert (seq.decode_dp_group, seq.evicted_from_dp_group) == (1, None)
 
@@ -409,7 +382,7 @@ def test_gate_off_keeps_the_l2_assignment(monkeypatch, gate):
     seqs = _l2_wave(num_dp)
     uuids = [seq.uuid for seq in seqs[1:]]
     worker = _worker(seqs, **gate)
-    worker._trajectory_tokens = must_not_pack
+    worker._traj.tokens = must_not_pack
     expected = _l2_expected(seqs, uuids, num_dp)
     worker._assign_decode_dp_groups(uuids)
     assert _assigned(seqs[1:]) == expected
@@ -452,7 +425,7 @@ def test_l2_restamps_evicted_reentry_and_counts_it_as_prior_load():
     decoding = _seq("d", _singleton(8, 5), status=SequenceStatus.IN_DECODE, group=1)
     fresh = _make("n", [_singleton(1, 10), _singleton(2, 10)])
     worker = _worker([decoding, evicted] + fresh, packing=False)
-    worker._trajectory_tokens = _reader_refusing("e", "n0", "n1", "d")
+    worker._traj.tokens = _reader_refusing("e", "n0", "n1", "d")
     worker._assign_decode_dp_groups(["e", "n0", "n1"])
 
     assert (evicted.decode_dp_group, evicted.evicted_from_dp_group) == (0, None)
@@ -498,7 +471,7 @@ def test_redundant_eviction_keeps_the_saved_group():
     assert (seq.decode_dp_group, seq.evicted_from_dp_group) == (None, 1)
 
     worker = _worker([seq])
-    worker._trajectory_tokens = _reader_refusing("e")
+    worker._traj.tokens = _reader_refusing("e")
     worker._assign_decode_dp_groups(["e"])
     assert (seq.decode_dp_group, seq.evicted_from_dp_group) == (1, None)
 
@@ -506,8 +479,7 @@ def test_redundant_eviction_keeps_the_saved_group():
 def _completion_cleanup_loops():
     """Every all-ranks scalar cleanup loop over completed sequences."""
     loops = []
-    # Prefill completions live in the worker, decode-entry completions in
-    # decode_engine, and page-boundary completions in boundary_executor.
+    # Exercise the cleanup on prefill completion, decode entry and the page boundary.
     decode_engine_tree = ast.parse(
         (WORKER.parent / "worker" / "decode_engine.py").read_text()
     )
@@ -538,20 +510,16 @@ def test_completion_cleanup_clears_the_saved_group():
         resident = GpuResidencySet()
         resident.mark_resident("c")
         batch = _Batch([seq])
-        # The worker's loop reads self.*, decode_engine reads explicit params,
-        # and the executor's loop reads the context.
-        fake = SimpleNamespace(global_batch=batch, _sequences_with_gpu_kv=resident)
         ctx = SimpleNamespace(sched=SimpleNamespace(pool=batch), gpu_resident=resident)
         module = ast.fix_missing_locations(ast.Module(body=[loop], type_ignores=[]))
         exec(
             compile(module, str(WORKER), "exec"),
             {
-                "self": fake,
                 "ctx": ctx,
                 "global_batch": batch,
+                "global_seq_state": {},
                 "pool": batch,
                 "gpu_resident": resident,
-                "global_seq_state": {},
                 "sequences_with_gpu_kv": resident,
                 loop.iter.id: ["c"],
             },

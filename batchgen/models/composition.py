@@ -11,9 +11,23 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Union
 
 from batchgen.config.cuda_graph_flag_policy import (
+    any_cuda_graph_requested as any_cuda_graph_requested,
+)
+from batchgen.config.cuda_graph_flag_policy import (
     require_cuda_graph_flag_supported as _require_cuda_graph_flag_supported,
 )
-from batchgen.config.model_name_utils import is_kimi_k25_backend_model
+from batchgen.config.cuda_graph_flag_policy import (
+    should_warmup_decode_graphs_before_decode as should_warmup_decode_graphs_before_decode,
+)
+from batchgen.config.cuda_graph_flag_policy import (
+    whole_model_cuda_graph_requested as whole_model_cuda_graph_requested,
+)
+from batchgen.config.model_name_utils import (
+    is_kimi_k25_backend_model,
+)
+from batchgen.config.model_name_utils import (
+    runs_startup_before_readiness as runs_startup_before_readiness,
+)
 from batchgen.contracts.distributed_weight_store import (
     DistributedWeightStoreAdapter,
 )
@@ -22,16 +36,29 @@ from batchgen.contracts.parameter_server import (
     LocalParameterServerProtocol,
     LocalParameterServerRequest,
 )
+from batchgen.contracts.prefix_reuse import (
+    PREFIX_REUSE_CATALOG_LOCK,
+    is_prefix_reuse_catalog_installed,
+)
 from batchgen.contracts.server_launch import (
     DistributedWeightStorePreflightRequest,
     ModelLaunchCapabilities,
 )
+from batchgen.contracts.worker_model import WrapperPhaseBridge
 from batchgen.models.host_weight_budgets import (
     MODEL_BYTE_SIZES,
+)
+from batchgen.models.host_weight_budgets import (
     UnknownModelByteSizeError as UnknownModelByteSizeError,
+)
+from batchgen.models.host_weight_budgets import (
     get_model_byte_size as get_model_byte_size,
 )
 from batchgen.models.kv_profiles import ensure_default_kv_catalog
+from batchgen.models.prefix_reuse_profiles import (
+    install_default_prefix_reuse_catalog,
+)
+from batchgen.server_debug_state import Registry
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +68,11 @@ MODULE_CONTRACT = {
     "owned_mutable_state": [],
     "allowed_collaborators": [
         "batchgen/models/",
+        "batchgen/contracts/worker_model.py",
+        "batchgen/server_debug_state.py",
+        "batchgen/config/tokenizer_registry.py",
+        "batchgen/get_initializer.py",
+        "batchgen/get_parallel_strategy_manager.py",
         "batchgen/config/model_name_utils.py",
         "batchgen/config/model_registry.py",
         "batchgen/config/cuda_graph_flag_policy.py",
@@ -54,8 +86,16 @@ _SHARED_RUNTIME_QUALIFIED_EXACT_ID = "openai/gpt-oss-120b"
 
 
 def ensure_kv_catalog_initialized() -> HostKVCatalog:
-    """Install and return the frozen default model Host/GPU KV profile catalog."""
-    return ensure_default_kv_catalog()
+    """Bind both validated snapshots before any prefix lookup can proceed."""
+    with PREFIX_REUSE_CATALOG_LOCK:
+        # Check an existing binding before mutating either catalog. If unset,
+        # publish only after the KV installation has succeeded.
+        if is_prefix_reuse_catalog_installed():
+            install_default_prefix_reuse_catalog()
+            return ensure_default_kv_catalog()
+        catalog = ensure_default_kv_catalog()
+        install_default_prefix_reuse_catalog()
+        return catalog
 
 
 def get_declared_host_weight_budgets() -> Dict[str, int]:
@@ -155,12 +195,12 @@ def get_distributed_weight_store_adapter() -> DistributedWeightStoreAdapter:
     )
     from batchgen.models.moonshotai.kimi_linear.store_builder import (
         DEFAULT_READ_BUFFER_BYTES,
-        K3StoreBuilderError,
-        K3StoreManifestError,
         MANIFEST_FILE_NAME,
         METADATA_FILE_NAME,
         STAGED_COMPLETE_FILE_NAME,
         STORE_FILE_NAME,
+        K3StoreBuilderError,
+        K3StoreManifestError,
         complete_staged_store,
         hash_store_segment,
         manifest_segment_spans,
@@ -386,3 +426,41 @@ def create_local_parameter_server(
         )
 
     raise NotImplementedError(f"Model type for {model_name} not supported")
+
+
+def get_wrapper_phase_bridge() -> WrapperPhaseBridge:
+    from batchgen.models.wrappers.bridge import DefaultWrapperPhaseBridge
+
+    return DefaultWrapperPhaseBridge()
+
+
+def get_debug_key_registry() -> Registry:
+    from batchgen.config.model_registry import DEBUG_KEY_REGISTRY
+
+    return DEBUG_KEY_REGISTRY
+
+
+def load_model_config(model_name: str) -> Any:
+    from batchgen.config.model_registry import load_config
+
+    return load_config(model_name)
+
+
+def load_model_tokenizer(model_name: str) -> Any:
+    from batchgen.config.tokenizer_registry import load_tokenizer
+
+    return load_tokenizer(model_name)
+
+
+def get_model_initializer(model_name: str) -> type:
+    from batchgen.get_initializer import get_initializer
+
+    return get_initializer(model_name)
+
+
+def get_model_parallel_strategy_manager(model_name: str) -> type:
+    from batchgen.get_parallel_strategy_manager import (
+        get_parallel_strategy_manager,
+    )
+
+    return get_parallel_strategy_manager(model_name)

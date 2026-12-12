@@ -2,6 +2,11 @@
 
 All row metadata is keyed by both sequence identity and row epoch. Device handles
 are opaque: constructing or validating a contract never reads a device value.
+
+Responsibility: Define the exchange between a scheduler and a step executor.
+Owns: Step plans, control flags and admission invariants.
+Depends on: Python dataclasses, enums and typing.
+Out of scope: Device allocation and model execution.
 """
 
 from __future__ import annotations

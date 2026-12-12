@@ -1,5 +1,10 @@
 """GPU KV residency set of one ``BatchGenWorker`` rank.
 
+Responsibility: Track which sequences hold GPU KV pages on this rank.
+Owns: The set of resident sequence UUIDs for the phase.
+Depends on: Sequence identifiers supplied by the caller.
+Out of scope: Allocating, copying or freeing KV pages.
+
 ``GpuResidencySet`` exclusively owns the set of sequence uuids that currently
 hold GPU KV pages. It replaces the bare worker set ``_sequences_with_gpu_kv``;
 the worker attribute keeps that name but now holds this owner, and the

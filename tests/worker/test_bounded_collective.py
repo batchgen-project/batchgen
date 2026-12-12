@@ -494,7 +494,7 @@ def test_boundary_admission_broadcasts_are_bounded(transport, phase, abort):
     poll = load_engine_method("../batchgen_worker.py", "BatchGenWorker", "_poll_admissions")
     received = Mock(return_value=True)
     message = {"type": "admit"}
-    worker = NS(rank=0, torch_device="cpu", _shutdown_requested=False,
+    worker = NS(rank=0, torch_device="cpu", _worker_lifecycle_engine=NS(shutdown_requested=False, set_shutdown_requested=Mock()),
                 _admission_queue=NS(get_nowait=lambda: message),
                 _QUEUE_MESSAGE_TYPES=("admit", "debug_state"), _take_queue_message=received)
     calls = []
@@ -523,10 +523,15 @@ def test_boundary_admission_broadcasts_are_bounded(transport, phase, abort):
 @pytest.mark.parametrize("phase", [1, 2])
 @pytest.mark.parametrize("abort", [None, "deadline", "shutdown"])
 def test_on_hold_metadata_gather_is_bounded(transport, phase, abort):
-    sync = load_engine_method("../batchgen_worker.py", "BatchGenWorker", "_sync_sequence_metadata",
-                              host_kv_owner_reports=lambda states, group_size: {})
-    worker = NS(_uuid_to_local_map={}, world_size=2, torch_device="cpu",
-                _decode_attn_tp_size=lambda: 1)
+    from batchgen.worker.rank_sync_engine import sync_sequence_metadata
+
+    def sync(worker, uuids, **hooks):
+        return sync_sequence_metadata(
+            uuids, NS(), {}, NS(), 0, 2, device="cpu", collective=transport,
+            decode_group_size=lambda: 1, sync_trajectory_metadata=Mock(),
+            owns_host_kv=Mock(), owner_reports=lambda states, group_size: {}, **hooks,
+        )
+    worker = NS()
     calls = []
     def gather(outputs, local, **kwargs):
         assert kwargs == dict(group=None, async_op=True)
@@ -568,9 +573,10 @@ def test_boundary_executor_passes_wait_hooks_to_completion():
 
 @pytest.mark.parametrize('abort', [None, 'deadline', 'shutdown'])
 def test_moe_count_sync_uses_bounded_gather_and_retains_exact_counts(transport, abort):
-    from batchgen.worker.admission.context import MoeCountsOutcome
-    sync = load_engine_method('rank_sync_engine.py', 'RankSyncEngine', '_sync_decode_moe_rank_counts',
-                              MoeCountsOutcome=MoeCountsOutcome)
+    from batchgen.worker.decode_state import DecodeRuntimeState
+    from batchgen.worker.rank_sync_engine import RankSyncEngine
+    sync = RankSyncEngine.sync_decode_moe_rank_counts
+    state = DecodeRuntimeState()
     work = done_work()
     work.is_completed.return_value = abort is None
     def gather(outputs, local, **kwargs):
@@ -584,8 +590,7 @@ def test_moe_count_sync_uses_bounded_gather_and_retains_exact_counts(transport, 
         if abort == 'deadline' and transport.all_gather.called:
             raise TimeoutError(phase)
     ctx = NS(facts=NS(device='cpu', rank=0, world_size=2), parallel_manager=None)
-    kwargs = dict(reason='page_boundary', decode_local_count_tensor=None, decode_all_rank_counts=None,
-                  previous_max=0, deadline_check=deadline,
+    kwargs = dict(reason='page_boundary', decode_state=state, deadline_check=deadline,
                   shutdown_probe=lambda: abort == 'shutdown' and transport.all_gather.called)
     if abort:
         with pytest.raises(TimeoutError if abort == 'deadline' else bc.BoundedCollectiveShutdown):
@@ -593,9 +598,9 @@ def test_moe_count_sync_uses_bounded_gather_and_retains_exact_counts(transport, 
         work.wait.assert_not_called()
     else:
         result = sync(None, ctx, [0], **kwargs)
-        assert result.max_batch_size == 4
-        assert result.rank_token_counts.tolist() == [1, 4]
-        assert result.current_local_batch_size == 1
+        assert result == state.current_decode_max_rank_batch_size == 4
+        assert state.current_decode_rank_token_counts.tolist() == [1, 4]
+        assert state.current_decode_local_batch_size == 1
 
 
 @pytest.mark.parametrize('method,phase', [

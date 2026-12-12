@@ -140,35 +140,59 @@ def test_prepare_deployment_measures_prefix_kv_budget_when_prefix_cache_enabled(
         fake_ns,
     )
 
+    comm = object()
     worker = types.SimpleNamespace(
-        _core_initialized=True,
+        rank=0,
+        world_size=1,
+        local_rank=0,
+        torch_device="cpu",
         enable_prefix_cache=True,
-        comm=object(),
         model_context_length=73728,
-        _begin_prefill_wave=lambda uuids: calls.append(("begin_wave", uuids)),
-        _startup_phase=lambda name: _DummyCtx(),
-        _ensure_pynccl_communicator=lambda: calls.append(("pynccl",)),
+        # Wave 2: startup phases and core-init state live on the lifecycle
+        # engine; the communicator lives on the rank-sync engine.
+        _worker_lifecycle_engine=types.SimpleNamespace(
+            core_initialized=True,
+            _startup_phase=lambda name: _DummyCtx(),
+        ),
+        _rank_sync_engine=types.SimpleNamespace(
+            comm=comm,
+            ensure_pynccl_communicator=lambda **kw: calls.append(("pynccl",)),
+        ),
+        _adopt_debug_state=lambda phase: None,
+        _debug_state_values={},
+        _prefill_state=types.SimpleNamespace(record_wave=lambda **kwargs: None),
+        _phase_runtime=types.SimpleNamespace(
+            update_phase_state=lambda **kwargs: None,
+            server_layout=types.SimpleNamespace(prefill=types.SimpleNamespace(
+                attention=types.SimpleNamespace(group_size=2),
+            )),
+        ),
         _persistent_phase_enabled=lambda: False,
         _desired_phase_key=lambda phase, wave_uuids=(): ("prefill", "resident_ep"),
-        _load_decode_model=lambda comm=None: calls.append(("load_decode",)),
+        _load_decode_model=lambda comm=None: calls.append(("load_decode", comm)),
         _init_gpu_kv_with_actual_size=lambda: calls.append(("init_gpu_kv",)),
         _startup_decode_graph_capture=lambda key: ("capture", key),
         _probe_startup_transient=lambda **kw: calls.append(("probe",)),
         _transition_phase=lambda key: calls.append(("transition", key)),
         set_phase=lambda phase: calls.append(("set_phase", phase)),
         _install_prefill_weight_copy_pipeline=lambda flag: calls.append(("pipeline", flag)),
-        _measure_prefill_prefix_kv_budget=lambda: calls.append(("measure_budget",)),
+        _prefill_engine=types.SimpleNamespace(
+            _measure_prefill_prefix_kv_budget=lambda *, attn_group_size: calls.append(
+                ("measure_budget", attn_group_size)
+            ),
+        ),
     )
 
     prepare_deployment(worker)
-    assert ("measure_budget",) in calls
-    assert calls.index(("pipeline", False)) < calls.index(("measure_budget",))
+    assert ("measure_budget", 2) in calls
+    assert calls.index(("pipeline", False)) < calls.index(("measure_budget", 2))
+    assert calls.index(("pynccl",)) < calls.index(("load_decode", comm))
 
     # Disabled prefix cache skips measurement cleanly.
     calls.clear()
     worker.enable_prefix_cache = False
     prepare_deployment(worker)
-    assert ("measure_budget",) not in calls
+    assert not any(call[0] == "measure_budget" for call in calls)
 
 
 def test_hy4_decode_graph_release_destroys_pynccl_communicators():

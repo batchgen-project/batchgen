@@ -303,3 +303,128 @@ def test_reserve_host_kv_plan_error_still_reaches_collective_and_raises():
         )
     assert collective_calls == [True]
     assert released_att == [40]
+
+
+def test_reserve_host_kv_direct_owners_commit_and_rollback():
+    from batchgen.worker.decode_state import DecodeRuntimeState
+    from batchgen.worker.kv_capacity_state import KVCapacityState
+    from batchgen.worker.prefill_state import PrefillRuntimeState
+    from batchgen.worker.prefix_reuse_state import PrefixReuseState
+    from batchgen.worker.rank_context import RankContext
+    from batchgen.worker.trajectory_store import TrajectoryStore
+
+    PrefillPolicy = _load_prefill_policy()
+    seq = _FakeSequence("u-dir", 55)
+    pool = _FakePool([seq])
+    host_view = _FakeHostView()
+    kv_state = KVCapacityState()
+    kv_state.update_host_kv_views(worker_view=host_view)
+    prefill_state = PrefillRuntimeState()
+    prefix = PrefixReuseState()
+    prefix.note_wave_credit(True)
+    reserved_ids = []
+    rolled_ids = []
+    traj = TrajectoryStore()
+    traj.kda_record_store = SimpleNamespace(
+        record_pages=4,
+        reserve=reserved_ids.append,
+        rollback_reserved=rolled_ids.extend,
+    )
+    rank_ctx = RankContext(
+        rank=0, world_size=1, local_rank=0, local_world_size=1, decode_group_size=1
+    )
+    released_attachments = []
+    kv_engine = SimpleNamespace(
+        _prefill_host_reservation_plan=lambda ctx, uuids, _owns_host_kv: (
+            {"u-dir": (2, 128)},
+            [("u-dir", 128)],
+        ),
+        _collective_prefill_host_capacity_ok=lambda ctx, reqs, err, **kw: (
+            not err and kw["kda_record_pages_per_sequence"] == 4,
+            [],
+        ),
+        _retry_prefill_host_capacity_after_reclaim=lambda *a, **kw: False,
+        _release_prefix_cache_attachments=lambda ctx, gids: released_attachments.extend(gids),
+        _host_views_by_group=lambda ctx: {0: host_view},
+    )
+    ctx = _make_ctx(pool, enable_prefix_cache=False)
+    ctx.facts.rank_ctx = rank_ctx
+
+    outcome = PrefillPolicy.reserve_host_kv(
+        ctx,
+        ["u-dir"],
+        prefill_state=prefill_state,
+        kv_state=kv_state,
+        prefix_reuse=prefix,
+        traj_store=traj,
+        kv_engine=kv_engine,
+        rank_ctx=rank_ctx,
+    )
+    assert outcome.committed is True
+    assert prefill_state.reservation_outcome == "committed"
+    assert seq.kda_record_pages == 4
+    assert reserved_ids == [55]
+
+    # Failure rollback clears prefill_state.pool_wave and rolls back KDA records directly.
+    seq_fail = _FakeSequence("u-fail", 66)
+    pool_fail = _FakePool([seq_fail])
+    failing_view = _FakeHostView(fail_allocate=True)
+    kv_state_fail = KVCapacityState()
+    kv_state_fail.update_host_kv_views(worker_view=failing_view)
+    prefill_state_fail = PrefillRuntimeState()
+    prefill_state_fail.pool_wave = SimpleNamespace(global_ids=[66], segment_sids={})
+    prefix_fail = PrefixReuseState()
+    prefix_fail.note_wave_credit(True)
+    ctx_fail = _make_ctx(pool_fail, enable_prefix_cache=False)
+    ctx_fail.facts.rank_ctx = rank_ctx
+    kv_engine_fail = SimpleNamespace(
+        _prefill_host_reservation_plan=lambda ctx, uuids, _owns_host_kv: (
+            {"u-fail": (2, 128)},
+            [("u-fail", 128)],
+        ),
+        _collective_prefill_host_capacity_ok=lambda ctx, reqs, err, **kw: (not err, []),
+        _retry_prefill_host_capacity_after_reclaim=lambda *a, **kw: False,
+        _release_prefix_cache_attachments=lambda ctx, gids: released_attachments.extend(gids),
+        _host_views_by_group=lambda ctx: {0: failing_view},
+    )
+    outcome_fail = PrefillPolicy.reserve_host_kv(
+        ctx_fail,
+        ["u-fail"],
+        prefill_state=prefill_state_fail,
+        kv_state=kv_state_fail,
+        prefix_reuse=prefix_fail,
+        traj_store=traj,
+        kv_engine=kv_engine_fail,
+        rank_ctx=rank_ctx,
+    )
+    assert outcome_fail.committed is False
+    assert prefill_state_fail.pool_wave is None
+    assert prefill_state_fail.reservation_outcome == "rolled_back_after_allocator_failure"
+    assert rolled_ids == [66]
+    assert released_attachments == [66]
+    assert prefix_fail.shared_prefix_credit_suspended is True
+
+    # apply_unsatisfiable_rejections drops decode_state.batch_logprobs directly.
+    from batchgen.worker.sequence_table import SequenceTable
+
+    decode_state = DecodeRuntimeState()
+    decode_state.batch_logprobs = {"u-fail": object()}
+    selection = SimpleNamespace(
+        candidates=(SimpleNamespace(uuid="u-fail", node_id=0, is_evicted=False),)
+    )
+    rejected = PrefillPolicy.reject_unsatisfiable_requests(
+        ctx_fail,
+        selection,
+        [1],
+        {"u-fail": 5},
+        query_book={},
+        response_queue=None,
+        rank_ctx=rank_ctx,
+        pool=pool_fail,
+        seq_table=SequenceTable(),
+        traj_store=traj,
+        decode_state=decode_state,
+        model_context_length=128,
+    )
+    assert rejected == ["u-fail"]
+    assert "u-fail" not in decode_state.batch_logprobs

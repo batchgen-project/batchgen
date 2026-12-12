@@ -12,9 +12,8 @@ from types import SimpleNamespace
 
 import pytest
 
-
 ROOT = Path(__file__).resolve().parents[1]
-PROCESS_UTILS = ROOT / "batchgen" / "server" / "process_utils.py"
+PROCESS_LIFECYCLE = ROOT / "batchgen" / "worker" / "process_lifecycle.py"
 MAIN_LOOP = ROOT / "batchgen" / "server_worker_main_loop.py"
 WORKER_MANAGER = ROOT / "batchgen" / "server" / "worker_manager.py"
 
@@ -23,10 +22,10 @@ linux_only = pytest.mark.skipif(
 )
 
 
-def _load_process_utils():
-    """Load process_utils by path: importing the package pulls in the server."""
+def _load_process_lifecycle():
+    """Load an isolated copy of the worker signal helpers for patching."""
     spec = importlib.util.spec_from_file_location(
-        "batchgen_process_utils_under_test", PROCESS_UTILS
+        "batchgen_process_lifecycle_under_test", PROCESS_LIFECYCLE
     )
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -41,13 +40,13 @@ import multiprocessing
 import os
 import time
 
-_spec = importlib.util.spec_from_file_location("process_utils", {process_utils!r})
-_process_utils = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(_process_utils)
+_spec = importlib.util.spec_from_file_location("process_lifecycle", {process_lifecycle!r})
+_process_lifecycle = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_process_lifecycle)
 
 
 def child(pid_file):
-    _process_utils.die_with_parent()
+    _process_lifecycle.die_with_parent()
     with open(pid_file, "w") as handle:
         handle.write(str(os.getpid()))
     time.sleep(300)
@@ -88,7 +87,7 @@ def test_child_dies_when_spawning_process_is_killed(tmp_path):
     script = tmp_path / "parent.py"
     script.write_text(
         _PARENT_SCRIPT.format(
-            process_utils=str(PROCESS_UTILS), pid_file=str(pid_file)
+            process_lifecycle=str(PROCESS_LIFECYCLE), pid_file=str(pid_file)
         )
     )
 
@@ -126,7 +125,7 @@ def _patch_linux(monkeypatch, module):
 
 
 def test_exits_when_parent_died_before_the_signal_was_armed(monkeypatch):
-    module = _load_process_utils()
+    module = _load_process_lifecycle()
     _patch_linux(monkeypatch, module)
     monkeypatch.setattr(module.os, "getppid", lambda: 1)
     monkeypatch.setattr(
@@ -144,7 +143,7 @@ def test_exits_when_parent_died_before_the_signal_was_armed(monkeypatch):
 
 
 def test_returns_when_the_parent_is_still_alive(monkeypatch):
-    module = _load_process_utils()
+    module = _load_process_lifecycle()
     _patch_linux(monkeypatch, module)
     monkeypatch.setattr(module.os, "getppid", lambda: 4242)
     monkeypatch.setattr(

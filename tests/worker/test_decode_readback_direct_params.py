@@ -29,7 +29,7 @@ class _FakeSeq:
         self.advanced += 1
 
 
-def _base_kwargs(**overrides):
+def _base_kwargs(monkeypatch, **overrides):
     defaults = dict(
 
         new_tokens=torch.tensor([[11], [22]], dtype=torch.long),
@@ -51,6 +51,18 @@ def _base_kwargs(**overrides):
         poll_retired_offloads=lambda **kw: 0,
     )
     defaults.update(overrides)
+    finish = defaults.pop("finish_deferred_decode_step")
+    begin = defaults.pop("begin_deferred_decode_step")
+    flush = defaults.pop("flush_deferred_kv_to_host")
+    monkeypatch.setattr(decode_engine, "finish_deferred_decode_step",
+                        lambda deps, *a, **kw: finish(*a, **kw))
+    monkeypatch.setattr(decode_engine, "begin_deferred_decode_step",
+                        lambda deps, *a: begin(*a))
+    defaults["deps"] = SimpleNamespace(
+        torch_device=defaults.pop("torch_device"),
+        kv_engine=SimpleNamespace(_flush_deferred_kv_to_host=lambda *a, **kw: flush()),
+        async_dma=SimpleNamespace(poll_retired_offloads=defaults.pop("poll_retired_offloads")),
+    )
     return defaults
 
 
@@ -59,6 +71,9 @@ def test_complete_decode_step_readback_signature_takes_no_worker():
     assert "worker" not in sig.parameters
     assert "self" not in sig.parameters
     for param in sig.parameters.values():
+        if param.name == "deps":
+            assert param.annotation in ("DecodeRoundDeps", decode_engine.DecodeRoundDeps)
+            continue
         assert param.kind is inspect.Parameter.KEYWORD_ONLY
         if param.name not in {"new_token_counts", "record_decode_launch", "seal_decode_offloads", "deadline_check"}:
             assert param.default is inspect.Parameter.empty
@@ -66,8 +81,7 @@ def test_complete_decode_step_readback_signature_takes_no_worker():
 
 @pytest.mark.parametrize("rows", [0, 1, 3])
 def test_worker_readback_rejects_missing_or_extra_rows(rows):
-    from tests.worker_method_source import load_worker_methods
-    consume = load_worker_methods(["_consume_deferred_decode_tokens"], {"PendingDecodeStep": object})["_consume_deferred_decode_tokens"]
+    consume = decode_engine.consume_deferred_decode_tokens
     step = SimpleNamespace(bs=2, batch_sequences=[object(), object()])
     with pytest.raises(RuntimeError, match="readback rows do not match"):
         consume(SimpleNamespace(), step, [[11]] * rows, [1] * rows)
@@ -85,7 +99,7 @@ def test_count_readback_stays_pending_after_flush(monkeypatch):
         events.append(("finish", step, overlapped))
         return _DECODE_WAIT_COMPLETED
 
-    out = complete_decode_step_readback(**_base_kwargs(
+    out = complete_decode_step_readback(**_base_kwargs(monkeypatch,
         readback_ring=ring, new_token_counts=counts,
         begin_deferred_decode_step=lambda *a: "current",
         finish_deferred_decode_step=finish,
@@ -102,7 +116,7 @@ def test_abandoned_readback_preserves_offloads(monkeypatch):
     monkeypatch.setattr(decode_engine.torch.cuda, "current_stream", lambda _d: "s")
     channel = DecodeRoundAsyncChannel()
     channel.record_kv_append("pending")
-    out = complete_decode_step_readback(**_base_kwargs(
+    out = complete_decode_step_readback(**_base_kwargs(monkeypatch,
         pending_step="previous",
         finish_deferred_decode_step=lambda *a, **kw: _DECODE_WAIT_ABANDONED,
     ))
@@ -121,7 +135,7 @@ def test_deferred_readback_overlaps_and_propagates_shutdown(monkeypatch):
         return _DECODE_WAIT_COMPLETED
 
     out = complete_decode_step_readback(
-        **_base_kwargs(
+        **_base_kwargs(monkeypatch,
 
             pending_step="prev_step",
             readback_ring=SimpleNamespace(
@@ -144,7 +158,7 @@ def test_deferred_readback_overlaps_and_propagates_shutdown(monkeypatch):
     ]
 
     out_sd = complete_decode_step_readback(
-        **_base_kwargs(
+        **_base_kwargs(monkeypatch,
 
             pending_step="prev_step",
             finish_deferred_decode_step=lambda *a, **kw: _DECODE_WAIT_ABANDONED,
@@ -169,7 +183,7 @@ def test_shared_consumer_shutdown_is_not_retried_or_followed_by_retirement(monke
         events.append("finish")
         return status
 
-    out = complete_decode_step_readback(**_base_kwargs(
+    out = complete_decode_step_readback(**_base_kwargs(monkeypatch,
 
         pending_step="previous",
         finish_deferred_decode_step=finish,

@@ -15,15 +15,14 @@ from tests.worker.test_stage3_per_step_decode_loop import ring_for
 
 
 def enable_logprobs(worker, seqs, runtime):
-    worker._batch_logprobs = {s.uuid: TokenLogprobHistory(3) for s in seqs}
-    worker._owns_host_kv = lambda seq: True
-    worker._commit_trajectory_logprobs = worker_method('_commit_trajectory_logprobs').__get__(worker)
+    worker._decode_state.batch_logprobs = {s.uuid: TokenLogprobHistory(3) for s in seqs}
+    worker.rank_ctx.owns_host_kv = lambda seq: True
     book = worker._traj.trajectory_book
     book.metadata = lambda slot: NS(decoded_length=len(book.tokens[slot]))
     expected = {}
     for seq in seqs:
         # The prefill sample already occupies generated position zero.
-        history = worker._batch_logprobs[seq.uuid]
+        history = worker._decode_state.batch_logprobs[seq.uuid]
         token = book.tokens[seq.uuid][0]
         history.stage(0, torch.arange(32).float(), torch.tensor(token))
         history.commit(0, token)
@@ -37,7 +36,7 @@ def enable_logprobs(worker, seqs, runtime):
         rows = []
         for row, seq in enumerate(seqs):
             probs = torch.log_softmax(verify.logits[row].float(), -1)
-            values, ids = torch.topk(probs, worker._batch_logprobs[seq.uuid].k)
+            values, ids = torch.topk(probs, worker._decode_state.batch_logprobs[seq.uuid].k)
             rows.append([(int(token), probs[col, token].item(), ids[col].tolist(), values[col].tolist())
                          for col, token in enumerate(accepted.tokens[row]) if token >= 0])
         staged[view.plan.step_id] = rows
@@ -70,7 +69,7 @@ def retire(worker, seqs, launched, expected, staged):
 def assert_rendered(worker, seqs, expected, scheduler_module):
     tokenizer = NS(decode=lambda ids, **kw: ''.join(chr(65 + i) for i in ids))
     for seq in seqs:
-        history = worker._batch_logprobs[seq.uuid]
+        history = worker._decode_state.batch_logprobs[seq.uuid]
         entries = [history.records[i] for i in range(seq.decoded_length)]
         assert entries == expected[seq.uuid]
         assert all(entry is not None for entry in entries)
@@ -105,7 +104,7 @@ def test_multitoken_acceptance_reaches_batch_api(tmp_path, monkeypatch, schedule
         runtime.executor.forward_fn = reject_second_draft
     launched = launch(worker, control, seqs, 0)
     assert launched[2] == [2 if replacement else 4] * len(seqs)
-    assert not any(h.pending for h in worker._batch_logprobs.values())
+    assert not any(h.pending for h in worker._decode_state.batch_logprobs.values())
     retire(worker, seqs, launched, expected, staged)
     assert not runtime.pending_logprobs
     assert_rendered(worker, seqs, expected, scheduler_module)
@@ -124,10 +123,10 @@ def test_depth_one_overlap_and_cpu_truncated_tail(tmp_path, monkeypatch, schedul
     following = launch(worker, control, seqs, 1)
     assert set(runtime.pending_logprobs) == {0, 1}
     assert seqs[0].decoded_length == 1
-    assert not worker._batch_logprobs[seqs[0].uuid].pending
+    assert not worker._decode_state.batch_logprobs[seqs[0].uuid].pending
     assert retire(worker, seqs, previous, expected, staged) == ((2,) if repetition else (4,))
     assert set(runtime.pending_logprobs) == {1}
-    assert not worker._batch_logprobs[seqs[0].uuid].pending
+    assert not worker._decode_state.batch_logprobs[seqs[0].uuid].pending
     assert retire(worker, seqs, following, expected, staged) == ((0,) if repetition else (4,))
     assert not runtime.pending_logprobs
     assert_rendered(worker, seqs, expected, scheduler_module)
@@ -139,9 +138,8 @@ def test_no_logprob_tensor_work_without_owned_request(tmp_path, monkeypatch, loo
     if lookup == 'none':
         runtime.logprobs_lookup = None
     elif lookup == 'nonowner':
-        worker._batch_logprobs = {seqs[0].uuid: TokenLogprobHistory(3)}
-        worker._owns_host_kv = lambda seq: False
-        worker._commit_trajectory_logprobs = worker_method('_commit_trajectory_logprobs').__get__(worker)
+        worker._decode_state.batch_logprobs = {seqs[0].uuid: TokenLogprobHistory(3)}
+        worker.rank_ctx.owns_host_kv = lambda seq: False
     packet = Mock(side_effect=AssertionError('unrequested logprob staging'))
     monkeypatch.setattr(TokenLogprobHistory, 'stage_packet', packet)
     pending, tokens, counts = launch(worker, control, seqs, 0)

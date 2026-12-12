@@ -401,6 +401,21 @@ def _function(path, function_name, class_name=None):
     )
 
 
+def _phase_name_arg(call):
+    """The phase-name argument of a reporter call, positional or ``name=``.
+
+    Wave 2 routes the worker's phases through
+    ``self._worker_lifecycle_engine._startup_phase(name=...)``, whose
+    signature is keyword-only; the supervisor still passes it positionally.
+    """
+    if call.args:
+        return call.args[0]
+    for keyword in call.keywords:
+        if keyword.arg == "name":
+            return keyword.value
+    return None
+
+
 def _reported_phase_names(path):
     """Every phase name literal handed to a phase reporter in ``path``.
 
@@ -411,7 +426,8 @@ def _reported_phase_names(path):
     for node in ast.walk(ast.parse(path.read_text())):
         if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
             continue
-        if not node.args:
+        first = _phase_name_arg(node)
+        if first is None:
             continue
         receiver = ast.unparse(node.func.value)
         reports = node.func.attr == "_startup_phase" or (
@@ -420,7 +436,6 @@ def _reported_phase_names(path):
         )
         if not reports:
             continue
-        first = node.args[0]
         if isinstance(first, ast.Constant) and isinstance(first.value, str):
             names.add(first.value)
         elif isinstance(first, ast.Name) and first.id.startswith("PHASE_"):
@@ -472,14 +487,20 @@ def test_the_startup_pass_phases_wrap_their_own_steps():
             and item.func.attr == "_startup_phase"
         ):
             continue
-        wrapped[item.args[0].value] = {
+        wrapped[_phase_name_arg(item).value] = {
             inner.func.attr if isinstance(inner.func, ast.Attribute) else inner.func.id
             for inner in ast.walk(node)
             if isinstance(inner, ast.Call) and isinstance(inner.func, (ast.Attribute, ast.Name))
         }
     assert "Init" in wrapped["model-build"]
-    assert "preload_model_extensions" in wrapped["extension-preload"]
-    assert "_ensure_pynccl_communicator" in wrapped["communicator-init"]
+    assert "preload" in wrapped["extension-preload"]
+    assert any(
+        isinstance(node, ast.Assign)
+        and ast.unparse(node.targets[0]) == "preload"
+        and ast.unparse(node.value) == "getattr(self.parallel_manager, 'preload_runtime_extensions', None)"
+        for node in startup.body
+    )
+    assert "ensure_pynccl_communicator" in wrapped["communicator-init"]
     assert "_load_decode_model" in wrapped["decode-shard-build"]
     assert {"_transition_phase", "set_phase", "_install_prefill_weight_copy_pipeline"} <= wrapped["prefill-configure"]
 

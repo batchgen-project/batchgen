@@ -1,4 +1,10 @@
-"""Admission decisions and the status transition plans they produce."""
+"""Admission decisions and the status transition plans they produce.
+
+Responsibility: Re-export sequence transition plans and their application helpers.
+Owns: None (stateless).
+Depends on: Admission plan definitions.
+Out of scope: Choosing which sequences to admit.
+"""
 
 MODULE_CONTRACT = {
     "purpose": "Export admission transitions and their application API.",

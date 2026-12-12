@@ -1,5 +1,10 @@
 """Typed format/manifest contract for server-managed distributed weight stores.
 
+Responsibility: Specify how model adapters describe and validate distributed weight stores.
+Owns: None (stateless).
+Depends on: Standard library paths, data classes and callable types.
+Out of scope: Staging weights or choosing a model's storage format.
+
 Server-layer staging (``batchgen/server/weight_store_staging.py``) owns tmpfs
 mount validation, NUMA interleave, ``use.lock`` concurrency, atomic ``COMPLETE``
 publication, and ``run``/``resident`` lifecycle. Model-layer adapters own the

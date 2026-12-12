@@ -218,7 +218,9 @@ def test_rank_facts_use_resolved_profile_and_repetition_interval_is_independent(
         local_rank=0,
         local_world_size=1,
         rank_ctx=None,
-        _decode_attn_tp_size=lambda: 1,
+        _phase_runtime=SimpleNamespace(
+            server_layout=SimpleNamespace(decode=SimpleNamespace(attention=SimpleNamespace(group_size=1))),
+        ),
         torch_device="cpu",
         max_step_tokens=1,
         crossing_reserve_pages=1,
@@ -231,8 +233,10 @@ def test_rank_facts_use_resolved_profile_and_repetition_interval_is_independent(
         global_batch=None,
         seq_table=None,
         _traj=None,
-        _prefix=None,
-        gpu_paged_kv_cache_manager=None,
+        _prefix=Mock(prefix_cache_debug_stats=False, shared_prefix_admission=False),
+        _kv_state=Mock(gpu_paged_kv_cache_manager=None),
+        core_engine=None,
+        parallel_manager=None,
         decode_lifecycle_observer=None,
     )
     namespace["__init__"](

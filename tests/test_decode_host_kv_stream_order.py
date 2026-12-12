@@ -1,51 +1,22 @@
 """Steady-state decode host-KV stream-order regressions.
 
-These tests extract the shipping worker methods instead of importing the full
-GPU worker. GPU integration remains covered by the paged-KV custom-stream
-tests; this file pins the Python hot-path contract around that implementation.
+These tests run the shipping KV engine directly on CPU. The paged-KV
+custom-stream tests cover GPU integration.
 """
 
 import ast
-import os
-import textwrap
+import inspect
 from pathlib import Path
 from types import SimpleNamespace
 
-import math
-
+from batchgen.worker import decode_engine, kv_capacity_engine
 from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
-from batchgen.worker.kv_plan import effective_chunk_size
-
-
-from tests.worker_method_source import delegated_method_names, worker_shaped_method_node
+from batchgen.worker.kv_capacity_state import KVCapacityState
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKER = ROOT / "batchgen" / "batchgen_worker.py"
 ENGINE = ROOT / "batchgen" / "worker" / "decode_engine.py"
 HOST_VIEW = ROOT / "core" / "KV_Storage" / "host_paged_kv_worker_view.h"
-
-
-def _worker_method(name):
-    # S10c: a delegated method's text is its engine body in the worker's shape.
-    if name in delegated_method_names():
-        return ast.unparse(worker_shaped_method_node(name)) + "\n"
-    source = WORKER.read_text()
-    tree = ast.parse(source)
-    worker = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.ClassDef)
-        and node.name == "BatchGenWorker"
-    )
-    target_name = "_run_decoupled_gpu_decode" if name == "decoding_continuous" else name
-    method = next(
-        node
-        for node in worker.body
-        if isinstance(node, ast.FunctionDef)
-        and node.name == target_name
-    )
-    lines = source.splitlines(keepends=True)
-    return textwrap.dedent("".join(lines[method.lineno - 1 : method.end_lineno]))
 
 
 class _Tensor:
@@ -64,18 +35,13 @@ class _Task:
 
 
 def test_deferred_host_kv_launch_does_not_touch_cuda_from_python(monkeypatch):
-    source = _worker_method("_flush_deferred_kv_to_host")
-
     class _ForbiddenCuda:
         def __getattr__(self, name):
             raise AssertionError(f"Python host-KV flush touched torch.cuda.{name}")
 
-    namespace = {
-        "os": os,
-        "torch": SimpleNamespace(cuda=_ForbiddenCuda(), Tensor=object),
-        "RuntimeError": RuntimeError,
-    }
-    exec(compile(source, str(WORKER), "exec"), namespace)
+    monkeypatch.setattr(
+        kv_capacity_engine, "torch", SimpleNamespace(cuda=_ForbiddenCuda(), Tensor=object)
+    )
 
     trace = []
     task = _Task()
@@ -86,54 +52,41 @@ def test_deferred_host_kv_launch_does_not_touch_cuda_from_python(monkeypatch):
             return task
 
     tensor = _Tensor()
-    worker = SimpleNamespace(
-        _deferred_kv_entries=[(7, tensor, None)],
-        _deferred_kv_entries_aux=[],
-        _deferred_kv_worker_view=_View(),
-        _deferred_kv_worker_view_aux=None,
-        _deferred_kv_batch=([11, 12], [63, 64]),
-        _async_dma=DecodeRoundAsyncChannel(),
+    kv_state = KVCapacityState()
+    kv_state.deferred_kv_entries.append((7, tensor, None))
+    kv_state.deferred_kv_worker_view = _View()
+    kv_state.deferred_kv_worker_view_aux = None
+    kv_state.deferred_kv_batch = ([11, 12], [63, 64])
+    dma = DecodeRoundAsyncChannel()
+    engine = kv_capacity_engine.KVCapacityEngine(kv_state)
+    monkeypatch.delenv("BATCHGEN_KV_OFFLOAD_UVA_KERNEL", raising=False)
+
+    engine._flush_deferred_kv_to_host(
+        dma,
         _ensure_host_kv_append_capacity=lambda ids, lengths: trace.append(
             ("capacity", ids, lengths)
         ),
-        _wait_pending_kv_append_tasks=lambda **kwargs: trace.append(
-            ("throttle", kwargs)
-        ),
     )
-    monkeypatch.delenv("BATCHGEN_KV_OFFLOAD_UVA_KERNEL", raising=False)
-
-    namespace["_flush_deferred_kv_to_host"](worker)
 
     assert trace[0] == ("capacity", [11, 12], [63, 64])
     assert trace[1][0] == "launch"
     assert trace[1][1]["entries"] == [(7, tensor, None)]
-    assert worker._async_dma.pending_kv_append_tasks == (task,)
-    assert worker._async_dma.pending_kv_append_tensors == (tensor,)
-    assert worker._deferred_kv_entries == []
-    assert worker._deferred_kv_batch is None
+    assert dma.pending_kv_append_tasks == (task,)
+    assert dma.pending_kv_append_tensors == (tensor,)
+    assert kv_state.deferred_kv_entries == []
+    assert kv_state.deferred_kv_batch is None
 
 
 def test_effective_host_chunk_covers_the_exact_step_runway():
     """Host growth is planned before forward, never after a sample."""
-    source = _worker_method("_get_effective_chunk_size")
-    class _Entry:
-        PAGE_SIZE = 64
-
-    namespace = {
-        "math": math, "SequenceEntry": _Entry,
-        "effective_chunk_size": effective_chunk_size,
-    }
-    exec(compile(source, str(WORKER), "exec"), namespace)
-    worker = SimpleNamespace(
-        adaptive_chunk_sizer=None,
-        host_kv_chunk_size=64,
-        max_decoding_length=8192,
-        PAGE_SIZE=64,
-        max_step_tokens=1,
+    ctx = SimpleNamespace(
+        chunk_sizer=None,
+        facts=SimpleNamespace(host_kv_chunk_size=64, max_step_tokens=1, page_size=64),
     )
-    assert namespace["_get_effective_chunk_size"](worker) == 64
-    worker.max_step_tokens = 25
-    assert namespace["_get_effective_chunk_size"](worker) == 128
+    engine = kv_capacity_engine.KVCapacityEngine()
+    assert engine._get_effective_chunk_size(ctx) == 64
+    ctx.facts.max_step_tokens = 25
+    assert engine._get_effective_chunk_size(ctx) == 128
 
     full_source = WORKER.read_text()
     assert "_reserve_host_kv_capacity_for_decoded_context" not in full_source
@@ -150,12 +103,12 @@ def test_cpp_append_orders_copy_stream_after_producer_stream():
     # task is launched; the copy stream waits on that event before the
     # kernel; completion is signalled after it.
     record = method.index("auto producer_event = RecordProducerEvent();")
-    launch_task = method.index("return LaunchAsyncTask([this")
+    launch_task = method.index("return LaunchAsyncTask([", record)
     wait = method.index(
-        "this->WaitForProducerEvent(cuda_stream, *producer_event);"
+        "WaitForProducerEvent(cuda_stream, *producer_event);"
     )
     launch = method.index("worker_detail::LaunchUvaPageCopyKernel(")
-    completion = method.index("this->SynchronizeWithEvent(cuda_stream);")
+    completion = method.index("SynchronizeWithEvent(cuda_stream, done_event, drain_guard);")
     assert record < launch_task < wait < launch < completion
 
 
@@ -199,10 +152,10 @@ def test_cpp_packed_prefill_offload_orders_copy_after_producer():
     record = method.index("auto producer_event = RecordProducerEvent();")
     launch_task = method.index("return LaunchAsyncTask([", record)
     wait = method.index(
-        "this->WaitForProducerEvent(cuda_stream, *producer_event);"
+        "WaitForProducerEvent(cuda_stream, *producer_event);"
     )
     copy = method.index("EnqueueCopy(")
-    completion = method.index("this->SynchronizeWithEvent(cuda_stream);")
+    completion = method.index("SynchronizeWithEvent(cuda_stream, done_event, drain_guard);")
     assert record < launch_task < wait < copy < completion
 
 
@@ -220,7 +173,7 @@ def test_decode_waits_only_for_token_event_after_host_kv_launch():
 
     launches = [n for n in calls if ast.unparse(n.func) == "readback_ring.launch"]
     assert len(launches) == 2  # count-free vanilla or count-aware verify, exclusive branches
-    kv_launch, = [n for n in calls if ast.unparse(n.func) == "flush_deferred_kv_to_host"]
+    kv_launch, = [n for n in calls if ast.unparse(n.func) == "deps.kv_engine._flush_deferred_kv_to_host"]
     token_wait, = [n for n in calls
                    if ast.unparse(n.func) == "finish_deferred_decode_step"]
     assert max(n.lineno for n in launches) < token_wait.lineno < kv_launch.lineno
@@ -237,17 +190,17 @@ def test_decode_waits_only_for_token_event_after_host_kv_launch():
     assert copies and all(n.lineno < record.lineno for n in copies)
     assert all(any(k.arg == "non_blocking" and ast.unparse(k.value) == "True"
                    for k in n.keywords) for n in copies)
-    finish = ast.parse(_worker_method("_finish_deferred_decode_step"))
+    finish = ast.parse(inspect.getsource(decode_engine.finish_deferred_decode_step))
     wait, = [n for n in ast.walk(finish) if isinstance(n, ast.Call)
-             and ast.unparse(n.func) == "self._wait_decode_tokens"]
-    assert [ast.unparse(arg) for arg in wait.args] == ["ring.event(step.slot)"]
+             and ast.unparse(n.func) == "wait_decode_tokens"]
+    assert [ast.unparse(arg) for arg in wait.args] == ["deps", "ring.event(step.slot)"]
     read, = [n for n in ast.walk(finish) if isinstance(n, ast.Call)
              and ast.unparse(n.func) == "ring.read_tokens_and_counts"]
     assert wait.lineno < read.lineno
 
     # The helper waits for the event it was handed and for nothing else: no
     # device-wide sync, no stream sync, no other event.
-    helper = _worker_method("_wait_decode_tokens")
+    helper = inspect.getsource(decode_engine.wait_decode_tokens)
     waits = sorted(
         ast.unparse(node.func)
         for node in ast.walk(ast.parse(helper))
@@ -278,7 +231,7 @@ def test_cpp_host_kv_tasks_make_no_device_allocations_or_pageable_copies():
     assert view.count("auto pointer_slots = PinnedPointerSlots(") == 3
     assert view.count("pointer_slots = std::move(pointer_slots)") == 3
     start = view.index("    KVAsyncTask AsyncAppendDecodeKVToHostBatchedKernel(")
-    method = view[start:view.index("return LaunchAsyncTask([this", start) + 1]
+    method = view[start:view.index("auto producer_event = RecordProducerEvent();", start) + 1]
     assert "PinnedPointerSlots(" in method
     state = state_header.read_text()
     assert state.count("pointer_slots = std::move(pointer_slots)") == 1

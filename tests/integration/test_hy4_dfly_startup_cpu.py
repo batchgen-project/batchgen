@@ -149,7 +149,7 @@ def test_published_dfly_startup_draft_and_verify(monkeypatch, released, tp_size,
     install_server_initializer(monkeypatch)
     assert torch.nn.Linear(3, 4).weight.shape == (1,)
     # Real dimensions are never allocated. Numerical tensors use reduced widths.
-    with FakeTensorMode() if released else nullcontext():
+    with FakeTensorMode() if released else nullcontext() as mode:
         if released:
             shapes = SHAPES
         else:
@@ -169,6 +169,10 @@ def test_published_dfly_startup_draft_and_verify(monkeypatch, released, tp_size,
                 output.copy_(local.repeat((tp_size,) + (1,) * (local.ndim - 1)))
             monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", gather)
         if released:
+            # PyTorch memoizes fresh meta outputs with weak references, which
+            # prevent Module.to() from swapping the draft head parameters.
+            # Keep the real swap and conversion, without caching these outputs.
+            monkeypatch.setattr(mode.fake_tensor_converter, "set_tensor_memo", lambda t, v: None)
             # Fake storage has no address; allocation accounting only needs
             # distinct storage identities and metadata, not real CPU pointers.
             monkeypatch.setattr(torch.UntypedStorage, "data_ptr", lambda storage: storage._cdata)

@@ -327,8 +327,8 @@ def test_boundary_only_iteration_is_fully_accounted(monkeypatch):
 
 def test_worker_timing_wraps_control_plan_delivery_and_every_normal_exit():
     root = Path(__file__).resolve().parents[2]
-    tree = ast.parse((root / "batchgen/batchgen_worker.py").read_text())
-    run = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_run_decoupled_gpu_decode")
+    tree = ast.parse((root / "batchgen/worker/decode_engine.py").read_text())
+    run = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "run_decoupled_gpu_decode")
     loop = next(n for n in run.body if isinstance(n, ast.While))
     body = ast.unparse(loop)
     assert body.index("DecodeStepTimer()") < body.index("step_control.vote(")

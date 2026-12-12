@@ -1,5 +1,10 @@
 """Server config: the runtime configuration a worker cohort serves with.
 
+Responsibility: Hold immutable cohort configuration snapshots and process-wide worker diagnostic flags.
+Owns: Immutable ServerConfig snapshots and import-time diagnostic flag values.
+Depends on: Python standard library only.
+Out of scope: Runtime state mutation, scheduling decisions, or log emission.
+
 Monitoring needs the server to say, from its own logs, what it is running:
 the attention / MoE parallelism per phase (declared by the model's
 parallel-strategy manager, see ``batchgen.parallel_declaration``), the
@@ -48,11 +53,14 @@ MODULE_CONTRACT = {
     "allowed_collaborators": (),
 }
 
+import os
 import re
 from dataclasses import dataclass
 from typing import Any, Dict, Optional, Tuple
 
 LOG_TAG = "[SERVER_CONFIG]"
+BATCHGEN_CB_DEBUG = os.environ.get("BATCHGEN_CB_LOG", "").upper() == "DEBUG"
+BATCHGEN_MULTI_BATCH_DIAG = os.environ.get("BATCHGEN_MULTI_BATCH_DIAG", "0") == "1"
 
 # A rendered parallelism slot: a ParallelDeclaration token.
 _SLOT_TOKEN = re.compile(
