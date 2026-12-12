@@ -2511,13 +2511,25 @@ class BatchGenWorker:
                 self._phase_runtime.update_phase_state(phase_prefill_debug=wave_debug)
 
                 pool_wave_start = time.perf_counter() if prefill_uuids and self._prefill_engine._prefill_prefix_pool_enabled() else None
+                reassigned_wave = False
                 if pool_wave_start is not None and self.rank_ctx.num_nodes == 1 and not _prefill_sequence_limits(self.parallel_manager):
                     wave_seqs = [self.global_batch.get_sequence(u) for u in prefill_uuids]
                     queueing = [seq.status == SequenceStatus.QUEUEING for seq in wave_seqs]
                     if any(queueing) if self._prefill_engine._prefix_rank_packing_mode(wave_seqs) else all(queueing):
                         self._assign_admitted_sequences_to_ranks(prefill_uuids, current_wave=True)
+                        reassigned_wave = True
 
                 if prefill_uuids and not self._run_prefill_wave_reserve(prefill_uuids):
+                    if reassigned_wave:
+                        unbound = [u for u in prefill_uuids if u not in self._uuid_to_local_map]
+                        if unbound:
+                            _intake_mod.IntakePolicy.bind_local_query_book_for_admitted(
+                                unbound,
+                                pool=self.global_batch,
+                                rank_ctx=self.rank_ctx,
+                                query_book=self.query_book,
+                                seq_table=self.seq_table,
+                            )
                     prefill_uuids = []
 
                 self._prefill_state.progress_guard.observe(

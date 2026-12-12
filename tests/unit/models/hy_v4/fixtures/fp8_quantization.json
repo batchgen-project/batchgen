@@ -1,0 +1,57 @@
+{
+  "quant_method": "compressed-tensors",
+  "format": "float-quantized",
+  "quantization_status": "compressed",
+  "global_compression_ratio": null,
+  "kv_cache_scheme": null,
+  "config_groups": {
+    "block_fp8_w8a8": {
+      "weights": {
+        "num_bits": 8,
+        "type": "float",
+        "strategy": "block",
+        "block_structure": [
+          128,
+          128
+        ],
+        "symmetric": true,
+        "dynamic": false,
+        "observer": "minmax"
+      },
+      "input_activations": {
+        "num_bits": 8,
+        "type": "float",
+        "strategy": "group",
+        "group_size": 128,
+        "symmetric": true,
+        "dynamic": true,
+        "observer": null
+      },
+      "output_activations": null,
+      "targets": [
+        "re:(?:language_model\\.)?model\\.layers\\.\\d+\\.self_attn\\.(?:o_proj|linear_gate)$",
+        "re:(?:language_model\\.)?model\\.layers\\.\\d+\\.mlp\\.experts\\.\\d+\\.(?:gate_proj|up_proj|down_proj)$",
+        "re:(?:language_model\\.)?model\\.dfly_layers\\.\\d+\\.mlp\\.down_proj$",
+        "re:(?:language_model\\.)?model\\.dfly_layers\\.\\d+\\.mlp\\.gate_proj$",
+        "re:(?:language_model\\.)?model\\.dfly_layers\\.\\d+\\.mlp\\.up_proj$",
+        "re:(?:language_model\\.)?model\\.dfly_layers\\.\\d+\\.self_attn\\.kv_a_proj_with_mqa$",
+        "re:(?:language_model\\.)?model\\.dfly_layers\\.\\d+\\.self_attn\\.kv_b_proj$",
+        "re:(?:language_model\\.)?model\\.dfly_layers\\.\\d+\\.self_attn\\.linear_gate$",
+        "re:(?:language_model\\.)?model\\.dfly_layers\\.\\d+\\.self_attn\\.o_proj$",
+        "re:(?:language_model\\.)?model\\.dfly_layers\\.\\d+\\.self_attn\\.q_a_proj$",
+        "re:(?:language_model\\.)?model\\.dfly_layers\\.\\d+\\.self_attn\\.q_b_proj$",
+        "re:(?:language_model\\.)?model\\.dfly_layers\\.hidden_correction\\.down_proj$",
+        "re:(?:language_model\\.)?model\\.dfly_layers\\.hidden_correction\\.gate_proj$",
+        "re:(?:language_model\\.)?model\\.dfly_layers\\.hidden_correction\\.up_proj$"
+      ]
+    }
+  },
+  "ignore": [
+    "re:.*lm_head$",
+    "re:(?:visual|vit)\\..*",
+    "re:(?:language_model\\.)?model\\.layers\\.0\\.self_attn\\..*",
+    "re:(?:language_model\\.)?model\\.layers\\.\\d+\\.self_attn\\.indexer\\.(?:wk|weights_proj)$",
+    "re:(?:language_model\\.)?model\\.dfly_layers\\.confidence_head\\.proj$",
+    "re:(?:language_model\\.)?model\\.dfly_layers\\.mtp_fusion\\.eh_proj$"
+  ]
+}

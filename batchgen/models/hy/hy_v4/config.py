@@ -15,11 +15,12 @@ import json
 import logging
 from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+from typing import Any, Dict, List, Optional
 
 from batchgen.config.model_config import BaseModelConfig
 from batchgen.config.model_registry import register_config
 
+from .fp8_config import validate_fp8_config
 from .weight_map import refuse_deferred_requests
 
 logger = logging.getLogger(__name__)
@@ -31,6 +32,10 @@ _HANDLED_IDENTITY_KEYS = {"model_type", "architectures"}
 # Absent/null means a truncated or wrong config.json; fail loud instead of
 # backfilling the A49B defaults onto an incompatible checkpoint.
 _REQUIRED_HF_KEYS = (
+    "hidden_size",
+    "vocab_size",
+    "intermediate_size",
+    "moe_intermediate_size",
     "num_hidden_layers",
     "num_attention_heads",
     "num_key_value_heads",
@@ -281,9 +286,12 @@ class HyV4Config(BaseModelConfig):
         consumed.add("quantization_config")
         if hf.get("quantization_config") is not None:
             kwargs["quantization_config"] = hf["quantization_config"]
-            quant_method = hf["quantization_config"].get("quant_method")
-            if quant_method:
-                kwargs["quantization"] = quant_method
+            validate_fp8_config(kwargs["quantization_config"])
+            kwargs["quantization"] = "fp8"
+        declared = hf.get("quantization")
+        if declared is not None and declared != kwargs.get("quantization", "bf16"):
+            raise ValueError(f"HY4 quantization={declared!r} conflicts with checkpoint schema")
+        consumed.add("quantization")
 
         # DFly block: carried verbatim, serving deferred.
         consumed.update(_DFLY_KEYS)
@@ -382,6 +390,8 @@ class HyV4Config(BaseModelConfig):
             raise ValueError(
                 f"{type(self).__name__}.validate: enable_ihc with hc_mult="
                 f"{self.hc_mult} <= 1 is not a hyper-connection.")
+        if self.quantization == "fp8" and (self.swiglu_limit != 10.0 or self.first_k_dense_replace != 1):
+            raise ValueError("HY4 block-FP8 requires one dense layer and a routed SwiGLU limit of 10")
         if self.swiglu_limit is not None and self.swiglu_limit <= 0:
             raise ValueError(
                 f"{type(self).__name__}.validate: swiglu_limit="

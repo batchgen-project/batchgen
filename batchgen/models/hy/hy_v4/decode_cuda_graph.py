@@ -63,6 +63,11 @@ from batchgen.cuda_graph.graph_manager import (
     CUDAGraphManager,
     TensorSpec,
 )
+from batchgen.models.hy.hy_v4.fp8_moe import (
+    allocate,
+    graph_scratch_layout,
+    grouped_moe,
+)
 from batchgen.models.hy.hy_v4.fused_ops import (
     fused_ihc_post_and_pre_rmsnorm,
     fused_ihc_pre_rmsnorm,
@@ -379,6 +384,13 @@ class HyV4DecodeStepGraph:
                 )
         self.bucketing = BatchSizeBucketing(bucket_list)
         self.max_bucket = int(self.bucketing.bucket_sizes[-1])
+
+        self._fp8_scratch = None
+        if getattr(model_config, "quantization", "bf16") == "fp8":
+            # Every graph bucket and layer replays sequentially on the MoE stream.
+            # Both gather schedules route dp_size * bucket rows.
+            layout = graph_scratch_layout(model_config, self.max_bucket, self.world_size, self.tp_size)
+            self._fp8_scratch = allocate(layout, self.device)
 
         def _tp_all_ok(local_ok: bool) -> bool:
             if not dist.is_initialized() or self.tp_group is None:
@@ -904,7 +916,6 @@ class HyV4DecodeStepGraph:
         local_valid_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         from batchgen.models.hy.hy_v4.fused_ops import fused_silu_mul_packed
-        from batchgen_kernels.triton.fused_moe_bf16 import fused_moe_bf16
 
         resident = moe._resident_ep_moe
         guw, dw = self._shared_expert_packed[layer_idx]
@@ -930,6 +941,19 @@ class HyV4DecodeStepGraph:
             w13, w2 = resident.w13, resident.w2
             layer_eplb = None
 
+        if getattr(resident, "stack", None) is not None:
+            def routed_gemm(x, w13, w2, weights, ids, **kwargs):
+                return grouped_moe(
+                    resident.stack, x, weights, ids,
+                    scratch=self._fp8_scratch,
+                    total_experts=self.model_config.n_routed_experts,
+                    **kwargs,
+                )
+        else:
+            from batchgen_kernels.triton.fused_moe_bf16 import (
+                fused_moe_bf16 as routed_gemm,
+            )
+
         route_eplb_kw = {"eplb_tables": layer_eplb} if layer_eplb is not None else {}
 
         # Case 1: single rank (canary / world_size == 1).
@@ -942,7 +966,7 @@ class HyV4DecodeStepGraph:
                 valid_mask=all_valid_mask,
                 **route_eplb_kw,
             )
-            partial = fused_moe_bf16(
+            partial = routed_gemm(
                 h2d,
                 w13,
                 w2,
@@ -963,7 +987,7 @@ class HyV4DecodeStepGraph:
                 valid_mask=all_valid_mask,
                 **route_eplb_kw,
             )
-            partial = fused_moe_bf16(
+            partial = routed_gemm(
                 h2d,
                 w13,
                 w2,
@@ -1031,7 +1055,7 @@ class HyV4DecodeStepGraph:
             # routing and both gathers above overlap the shared-expert stream.
             if main_stream is not None:
                 main_stream.wait_event(self._ev_shared_done)
-            partial = fused_moe_bf16(
+            partial = routed_gemm(
                 all_tokens, w13, w2, masked_weight, local_ids,
                 swiglu_limit=resident.swiglu_limit,
                 out=self._symm_rs_buf[:all_tokens.shape[0]] if self._symm_h2d_ready else None,
@@ -1059,7 +1083,7 @@ class HyV4DecodeStepGraph:
         )
         if main_stream is not None:
             main_stream.wait_event(self._ev_shared_done)
-        partial = fused_moe_bf16(
+        partial = routed_gemm(
             all_tokens, w13, w2, masked_weight, local_ids,
             swiglu_limit=resident.swiglu_limit,
             shared_add=shared_part, shared_add_row_offset=self.dp_rank * bucket,
@@ -1850,6 +1874,7 @@ class HyV4DecodeStepGraph:
             for b in list(self.bucketing.bucket_sizes):
                 self._graph_manager.drop_bucket(int(b))
             self._graph_manager = None
+        self._fp8_scratch = None
         self._statics.clear()
         self._row_maps.clear()
         self._primary_k_caches.clear()

@@ -17,14 +17,19 @@ from .hy_v4_parameter_server import (
     _checkpoint_entries,
     _partition_weights,
     _read_index,
-    _require_bf16,
     _unique_json_members,
+    _validate_weight_format,
 )
-from .weight_map import GROUP_DFLY, GROUP_IHC, GROUP_VIT, refuse_deferred_key
+from .weight_map import (
+    GROUP_DFLY,
+    GROUP_VIT,
+    expected_header_dtype,
+    refuse_deferred_key,
+)
 
 _SHARD_ALIGNMENT = 4096
 _RESERVATION_ALIGNMENT = 2 * 1024 * 1024
-_DTYPES = {"BF16": ("bfloat16", torch.bfloat16), "F32": ("float32", torch.float32)}
+_DTYPES = {"F8_E4M3": ("float8_e4m3fn", torch.float8_e4m3fn), "BF16": ("bfloat16", torch.bfloat16), "F32": ("float32", torch.float32)}
 
 
 def _round_up(value, alignment):
@@ -39,7 +44,7 @@ class TensorRange:
 
     @property
     def itemsize(self):
-        return {"bfloat16": 2, "float32": 4}[self.dtype]
+        return {"bfloat16": 2, "float32": 4, "float8_e4m3fn": 1, "int32": 4}[self.dtype]
 
     @property
     def byte_size(self):
@@ -159,20 +164,6 @@ class PublicationManifest:
                 )
 
 
-def _expected_header_dtype(name, group):
-    if group == GROUP_IHC or name.endswith(".learnable_sink_param") or name.endswith(
-        ".mlp.gate.e_score_correction_bias"
-    ):
-        # Released-FP32 tensors stay FP32 (K7): the iHC carriers, the softmax
-        # sinks, and the router's selection-bias vector (77 sparse layers in
-        # the real checkpoint; the dense layer 0 has no gate).
-        return ("F32",)
-    if ".self_attn.indexer.k_norm." in name:
-        # The indexer binds normalization weights at their checkpoint dtype.
-        return ("BF16", "F32")
-    return ("BF16",)
-
-
 def _view_range(extent, view, name):
     source = extent.tensor
     tensor = TensorRange(
@@ -192,7 +183,7 @@ def _view_range(extent, view, name):
 
 def build_publication_manifest(checkpoint_dir, config):
     """Describe a served-only conversion using headers and the existing lease layout."""
-    _require_bf16(config)
+    _validate_weight_format(config)
     checkpoint_dir = Path(checkpoint_dir)
     by_shard, classified = _read_index(checkpoint_dir, config)
     skeleton = _build_skeleton(config)
@@ -210,7 +201,7 @@ def build_publication_manifest(checkpoint_dir, config):
         shape = tuple(header.get_shape())
         _check_shape(name, shard, tuple(params[target].shape), shape)
         dtype = header.get_dtype()
-        expected = _expected_header_dtype(name, group)
+        expected = expected_header_dtype(name, group, config.quantization)
         if dtype not in expected:
             raise ValueError(
                 f"HY4 dtype mismatch for {name!r} in shard {shard}: "

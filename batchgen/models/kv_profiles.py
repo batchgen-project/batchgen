@@ -17,6 +17,7 @@ from batchgen.contracts.kv_profile import (
     build_kv_catalog,
     install_kv_catalog,
 )
+from batchgen.models.hy import FLASH_MODEL_NAMES
 from batchgen.models.glm.glm5.releases import (
     GLM5_PRIMARY_HOST_KV_PROFILE,
     indexer_host_kv_aliases as _glm5_indexer_host_kv_aliases,
@@ -29,6 +30,7 @@ MODULE_CONTRACT = {
     "allowed_collaborators": [
         "batchgen/contracts/kv_profile.py",
         "batchgen/models/glm/glm5/releases.py",
+        "batchgen/models/hy/__init__.py",
     ],
 }
 
@@ -277,11 +279,20 @@ DEFAULT_KV_CATALOG_ENTRIES: tuple[HostKVCatalogEntry, ...] = (
             "minimax",
         ),
     ),
+    # The compressed IndexPool has independent group pages and is owned by
+    # the model. The generic aux region allocates one row per raw token.
+    HostKVCatalogEntry(
+        primary_name="hy4_flash_mla",
+        primary=HostKVModelProfile(num_layers=42, num_k_heads=1, k_head_dim=576,
+                                   require_exact_model_name=True),
+        aliases=tuple(sorted(FLASH_MODEL_NAMES)),
+    ),
     HostKVCatalogEntry(
         primary_name="hy4_mla",
         primary=HY4_MLA_PROFILE,
         aliases=(
             "tencent/hy4",
+            "tencent/hy4-fp8",
             "hy4-a49b",
         ),
         aux_name="hy4_indexer",

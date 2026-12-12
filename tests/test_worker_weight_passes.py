@@ -28,8 +28,8 @@ WORKER_CLASS = next(
     if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
 )
 DECODE_RUN = next(
-    node for node in WORKER_CLASS.body
-    if isinstance(node, ast.FunctionDef) and node.name == "_run_decoupled_gpu_decode"
+    node for node in ENGINE_TREE.body
+    if isinstance(node, ast.FunctionDef) and node.name == "run_decoupled_gpu_decode"
 )
 PREFILL_ENGINE = (
     Path(__file__).resolve().parents[1] / "batchgen" / "worker" / "prefill_engine.py"
@@ -598,7 +598,7 @@ def test_every_decode_step_runs_inside_a_weight_pass():
 # or ``.forward``), a decoder layer, an indexed ``layers[...]`` entry, or a
 # probing re-run of the model.
 MODEL_FORWARD = re.compile(
-    r"(?:self\.|ctx\.)?model(\.model)?(\.forward)?"
+    r"(?:self\.|ctx\.)?_?model(\.model)?(\.forward)?"
     r"|decoder_layer"
     r"|.*\.layers\[.+\](\.forward)?"
     r"|.*\brun_model_with_probes"
@@ -699,14 +699,13 @@ def test_profiled_prefill_records_the_pass_counts_without_stopping_the_producer(
     prefill = _method("prefill_prepacked")
     # Phase E2-a: the prefill profile log moved onto the active model's
     # parallel manager (KimiLinearParallelStrategyManager.emit_prefill_profile_log),
-    # called unconditionally via the worker's ``_emit_prefill_profile_log`` hook.
-    profile_log = _method("_emit_prefill_profile_log")
+    # passed directly into PrefillEngine via ``emit_prefill_profile_log``.
     assert any(
         isinstance(node, ast.Call)
-        and ast.unparse(node.func) == "_emit_prefill_profile_log"
+        and ast.unparse(node.func) == "emit_prefill_profile_log"
         for node in ast.walk(prefill)
     )
-    assert "_emit_prefill_profile_log" in {
+    assert "emit_prefill_profile_log" in {
         arg.arg for arg in prefill.args.kwonlyargs
     }
     k3_psm_path = (
@@ -723,7 +722,7 @@ def test_profiled_prefill_records_the_pass_counts_without_stopping_the_producer(
         if isinstance(node, ast.FunctionDef)
         and node.name == "emit_prefill_profile_log"
     )
-    for function in (prefill, profile_log, k3_profile_log):
+    for function in (prefill, k3_profile_log):
         assert not any(
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
@@ -943,26 +942,23 @@ def test_end_delay_sleeps_before_closing_a_prefill_pass_only(monkeypatch):
 
 
 def test_weight_pass_end_delay_parses_only_this_rank():
-    method = next(
-        node for node in WORKER_CLASS.body
+    func = next(
+        node for node in TREE.body
         if isinstance(node, ast.FunctionDef) and node.name == "_weight_pass_end_delay"
     )
     namespace = {}
     exec(compile(ast.fix_missing_locations(ast.Module(
-        body=[copy.deepcopy(method)], type_ignores=[])), str(WORKER), "exec"),
+        body=[copy.deepcopy(func)], type_ignores=[])), str(WORKER), "exec"),
         namespace)
     parse = namespace["_weight_pass_end_delay"]
 
-    class _Worker:
-        rank = 5
-
-    assert parse(_Worker(), None) == 0.0
-    assert parse(_Worker(), {"rank": 5, "seconds": 3}) == 3.0
-    assert parse(_Worker(), {"rank": 4, "seconds": 3}) == 0.0
+    assert parse(None, 5) == 0.0
+    assert parse({"rank": 5, "seconds": 3}, 5) == 3.0
+    assert parse({"rank": 4, "seconds": 3}, 5) == 0.0
     for bad in ({"rank": 5}, {"rank": "5", "seconds": 1}, {"rank": 5, "seconds": 0},
                 {"rank": 5, "seconds": 61}, 7):
         with pytest.raises(ValueError):
-            parse(_Worker(), bad)
+            parse(bad, 5)
 
 
 def test_prefill_config_installs_the_end_delay_before_the_forward():
@@ -998,8 +994,8 @@ def test_prefill_config_installs_the_end_delay_before_the_forward():
     # nested under another branch.
     assert any(
         ast.unparse(statement) == (
-            "self._weight_passes.end_delay_s = self._weight_pass_end_delay("
-            "prefill_debug.get('weight_pass_end_delay'))"
+            "self._weight_passes.end_delay_s = _weight_pass_end_delay("
+            "prefill_debug.get('weight_pass_end_delay'), self.rank)"
         )
         for statement in resolve.body[prefill_guard + 1:]
     )

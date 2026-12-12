@@ -21,7 +21,11 @@ from typing import Dict, List, Tuple
 
 import torch
 
-from batchgen.models.hy.hy_v4.weight_map import GROUP_INDEXER, classify
+from batchgen.models.hy.hy_v4.weight_map import (
+    GROUP_INDEXER,
+    classify,
+    expected_header_dtype,
+)
 
 _HC_SUFFIX_RENAMES = {
     "hc_fn": "hc_fn.weight",
@@ -32,7 +36,7 @@ _HC_SUFFIX_RENAMES = {
 
 def _target_name(ckpt_name: str) -> str:
     """Checkpoint tensor name -> module parameter path on HyV4ForCausalLM."""
-    name = ckpt_name
+    name = ckpt_name + "_inv" if ckpt_name.endswith(".weight_scale") else ckpt_name
     if name.startswith("model.hc_head."):
         leaf = name.rsplit(".", 1)[1]
         if leaf == "hc_head_fn":
@@ -86,7 +90,16 @@ def load_eager_state(model: torch.nn.Module,
         if target in written:
             raise ValueError(f"hy_v4 load: {target!r} written twice.")
         with torch.no_grad():
-            param.copy_(tensor.to(param.dtype))
+            if model.config.quantization == "fp8":
+                dtype, = expected_header_dtype(ckpt_name, group, "fp8")
+                expected = {"F8_E4M3": torch.float8_e4m3fn, "F32": torch.float32,
+                            "BF16": torch.bfloat16}[dtype]
+                if tensor.dtype != expected:
+                    raise ValueError(f"HY4 tensor {ckpt_name} expected {expected}, got {tensor.dtype}")
+                if param.dtype != expected:
+                    param.requires_grad_(False)
+                    param.data = torch.empty_like(param, dtype=expected)
+            param.copy_(tensor)
         written.add(target)
         loaded += 1
 

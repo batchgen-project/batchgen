@@ -153,6 +153,29 @@ class IntakePolicy:
     """Stateless intake and prefix-sharing placement policy."""
 
     @staticmethod
+    def bind_local_query_book_for_admitted(
+        uuids: Sequence[str],
+        *,
+        pool: Any,
+        rank_ctx: Any,
+        query_book: Any,
+        seq_table: Any,
+    ) -> None:
+        """Bind local QueryBook slots for every owned sequence in ``uuids``."""
+        from batchgen.query_book import bind_query_book_slot
+
+        for uuid in uuids:
+            seq = pool.get_sequence(uuid)
+            if seq is None or not rank_ctx.owns_sequence(seq):
+                continue
+            bind_query_book_slot(
+                uuid,
+                seq,
+                query_book=query_book,
+                table=seq_table,
+            )
+
+    @staticmethod
     def plan_prompt_bindings(
         lengths: Sequence[int], model_context_length: int
     ) -> PromptBindPlan:
@@ -303,18 +326,13 @@ class IntakePolicy:
         if build_local_query_book is not None:
             build_local_query_book(new_uuids)
         elif query_book is not None and resolved_table is not None and rank_ctx is not None:
-            from batchgen.query_book import bind_query_book_slot
-
-            for uuid in new_uuids:
-                seq = resolved_pool.get_sequence(uuid)
-                if seq is None or not rank_ctx.owns_sequence(seq):
-                    continue
-                bind_query_book_slot(
-                    uuid,
-                    seq,
-                    query_book=query_book,
-                    table=resolved_table,
-                )
+            IntakePolicy.bind_local_query_book_for_admitted(
+                new_uuids,
+                pool=resolved_pool,
+                rank_ctx=rank_ctx,
+                query_book=query_book,
+                seq_table=resolved_table,
+            )
 
         for uuid in new_uuids:
             seq = resolved_pool.get_sequence(uuid)

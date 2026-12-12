@@ -87,6 +87,10 @@ def shard_hy4_attn_tensor(
         "indexer",
     ):
         return tensor
+    if tensor.dtype == torch.float8_e4m3fn:
+        dim = 1 if base == "o_proj" else 0
+        if tensor.shape[dim] % (128 * tp_size):
+            raise ValueError(f"HY4 TP shard for {name} would split a 128-element FP8 block")
     if base in ("q_b_proj", "kv_b_proj", "linear_gate", "learnable_sink_param"):
         return _slice(tensor, name, 0, tp_size, tp_rank)
     if base == "o_proj":

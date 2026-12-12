@@ -1732,7 +1732,12 @@ def execute_decode_step_forward_and_sample(
         finally:
             if decode_step_graph is not None:
                 decode_step_graph.end_decode_step()
-        new_tokens_out = select_tokens(step_logits[:, -1, :], batch_sequences)
+        new_tokens_out = select_tokens(
+            step_logits[:, -1, :],
+            batch_sequences,
+            residency=sampling_residency,
+            batch_rows=batch,
+        )
         weight_passes.end()
     nsys_decode_profile_end_forward(nsys_forward_idx)
     return DecodeStepForwardOutcome(

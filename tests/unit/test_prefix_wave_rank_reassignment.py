@@ -15,6 +15,7 @@ import torch
 
 from batchgen.query_book import bind_query_book_slot, release_query_book_slot
 from batchgen.sequence import SequenceStatus
+from batchgen.worker.admission.intake import IntakePolicy
 from batchgen.worker.prefill_engine import PrefillDeploymentConfig, PrefillEngine
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker.rank_context import RankContext
@@ -24,33 +25,10 @@ from tests.worker.worker_fakes import attach_identity
 WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
 
 
-@functools.lru_cache(maxsize=1)
-def _worker_class():
-    tree = ast.parse(WORKER.read_text())
-    return next(node for node in tree.body if isinstance(node, ast.ClassDef)
-                and node.name == "BatchGenWorker")
-
-
-def _worker_methods(*names):
-    """Exec the named worker methods on a fresh namespace of fakes."""
-    wanted = [node for node in _worker_class().body
-              if isinstance(node, ast.FunctionDef) and node.name in names]
-    assert len(wanted) == len(names), [node.name for node in wanted]
-    module = ast.fix_missing_locations(ast.Module(body=wanted, type_ignores=[]))
-    namespace = {
-        "List": List,
-        "Optional": Optional,
-        "hashlib": hashlib,
-        "logging": logging,
-        "torch": torch,
-        "dist": SimpleNamespace(
-            all_gather=lambda out, value: [item.copy_(value) for item in out]
-        ),
-        "SequenceStatus": SequenceStatus,
-        "release_query_book_slot": release_query_book_slot,
-    }
-    exec(compile(module, str(WORKER), "exec"), namespace)
-    return {name: namespace[name] for name in names}
+def _default_dist():
+    return SimpleNamespace(
+        all_gather=lambda out, value: [item.copy_(value) for item in out]
+    )
 
 
 def _attach_prefill_engine(worker_state, *, rank, world_size, model_name="", cached_profiles=None):
@@ -88,8 +66,45 @@ def _attach_prefill_engine(worker_state, *, rank, world_size, model_name="", cac
 
 
 def _assignment_method():
-    name = "_assign_ranks_for_prefix_sharing"
-    return _worker_methods(name)[name]
+    dist_holder = {"dist": _default_dist()}
+
+    def _assign(worker_state, uuids, *, current_wave=False):
+        engine = worker_state._prefill_engine
+        rt_cfg = worker_state.prefix_cache_runtime_config
+        chunk_tokens = int(
+            getattr(
+                getattr(
+                    getattr(worker_state, "engine_config", None),
+                    "Module_Batching_Config",
+                    None,
+                ),
+                "prefill_micro_batch_token_cap",
+                64,
+            )
+        )
+        return IntakePolicy.assign_ranks_for_prefix_sharing(
+            None,
+            uuids,
+            current_wave=current_wave,
+            query_book=worker_state.query_book,
+            packing_mode_enabled=worker_state._prefix_rank_packing_mode,
+            get_cost_profile=lambda seqs: engine._cached_prefix_rank_cost_profile(
+                worker_state._prefix_rank_cost_profile_disabled(seqs),
+                attn_group_size=1,
+            ),
+            page_tokens=int(rt_cfg.group_specs[0].raw_page_tokens),
+            chunk_tokens=chunk_tokens,
+            rank_ctx=worker_state.rank_ctx,
+            device=getattr(worker_state, "torch_device", torch.device("cpu")),
+            pool=worker_state.global_batch,
+            seq_table=worker_state.seq_table,
+            trajectory_tokens=worker_state._trajectory_tokens,
+            release_slot=release_query_book_slot,
+            dist_module=dist_holder["dist"],
+        )
+
+    _assign._dist_holder = dist_holder
+    return _assign
 
 
 def test_selected_wave_releases_old_owner_slots_before_prefill(monkeypatch):
@@ -222,13 +237,6 @@ def _packing_worker(rank, seqs, slots, *, world_size=2):
         model_name="gpt-oss-120b",
         cached_profiles={False: None},
     )
-    # Placement scores with the server mode's prefill token cap.
-    for name in ('_server_prefill_token_cap', '_server_prefill_moe_mode'):
-        setattr(
-            worker_state,
-            name,
-            types.MethodType(_worker_methods(name)[name], worker_state),
-        )
     # Prompts live in the trajectory book after admission; these stubs keep
     # the tokens on input_ids and serve them through the book contract.
     worker_state._trajectory_tokens = (
@@ -311,9 +319,7 @@ def test_packing_mode_raises_when_ranks_disagree(monkeypatch):
         out[0].copy_(value)
         out[1].fill_(7)  # one peer reports a different digest for this wave
 
-    # Each extraction owns its exec namespace, so this replaces only this call's
-    # collective.
-    assign.__globals__["dist"] = SimpleNamespace(all_gather=diverging_all_gather)
+    assign._dist_holder["dist"] = SimpleNamespace(all_gather=diverging_all_gather)
     with pytest.raises(RuntimeError, match="diverged across ranks.*inputs differ"):
         assign(worker_state, ["e", "q0", "q1"], current_wave=True)
 
@@ -331,7 +337,7 @@ def test_packing_mode_names_packer_non_determinism(monkeypatch):
         out[1].copy_(value)
         out[1][1] += 1  # identical input fingerprint, different digest
 
-    assign.__globals__["dist"] = SimpleNamespace(all_gather=digest_only_all_gather)
+    assign._dist_holder["dist"] = SimpleNamespace(all_gather=digest_only_all_gather)
     with pytest.raises(RuntimeError, match="identical inputs: packer non-determinism"):
         assign(worker_state, ["e", "q0", "q1"], current_wave=True)
 
@@ -382,3 +388,75 @@ def test_opt_out_mode_still_uses_the_legacy_assigner(monkeypatch):
     assert calls[0][1]["initial_loads"] == [0, 0]
     assert recorder == {}  # the packer was never consulted
     assert (seqs["q0"].assigned_rank, seqs["q1"].assigned_rank) == (0, 1)
+
+
+def test_rejected_wave_rebinds_reassigned_slots_for_next_iteration(monkeypatch):
+    """When _run_prefill_wave_reserve rejects a wave after current_wave reassignment,
+    re-binding local query-book slots restores the invariant so a subsequent
+    reassignment does not raise 'missing local slot for reassigned'.
+    """
+    source = WORKER.read_text()
+    idx = source.index("if prefill_uuids and not self._run_prefill_wave_reserve(prefill_uuids):")
+    rejection_block = source[idx:idx + 800]
+    assert "if reassigned_wave:" in rejection_block
+    assert "bind_local_query_book_for_admitted" in rejection_block
+
+    # Exercise two consecutive reassignments separated by the rejection rebind helper,
+    # including a sequence ("c") whose owner does NOT change (must not hit SequenceSlotCollisionError).
+    layouts = iter([(1, 0, 0), (0, 1, 1)])
+    monkeypatch.setitem(
+        sys.modules,
+        "batchgen.prefix_reuse.wave_plan",
+        SimpleNamespace(assign_ranks_for_sharing=lambda *a, **k: next(layouts)),
+    )
+    assign = _assignment_method()
+    for rank in (0, 1):
+        layouts = iter([(1, 0, 0), (0, 1, 1)])
+        seqs = {
+            "a": SimpleNamespace(uuid="a", assigned_rank=0, prompt_length=3,
+                                 status=SequenceStatus.QUEUEING, input_ids=None, text="a",
+                                 decoded_tokens=None, kv_token_budget=4),
+            "b": SimpleNamespace(uuid="b", assigned_rank=1, prompt_length=3,
+                                 status=SequenceStatus.QUEUEING, input_ids=None, text="b",
+                                 decoded_tokens=None, kv_token_budget=4),
+            "c": SimpleNamespace(uuid="c", assigned_rank=0, prompt_length=3,
+                                 status=SequenceStatus.QUEUEING, input_ids=None, text="c",
+                                 decoded_tokens=None, kv_token_budget=4),
+        }
+        prompts = {
+            "a": torch.tensor([1, 2, 3]),
+            "b": torch.tensor([4, 5, 6]),
+            "c": torch.tensor([7, 8, 9]),
+        }
+        batch = SimpleNamespace(
+            get_sequence=seqs.get,
+            assign_rank=lambda uuid, owner, _seqs=seqs: setattr(_seqs[uuid], "assigned_rank", owner),
+        )
+        bound = {"a": 0, "c": 1} if rank == 0 else {"b": 0}
+        worker_state = SimpleNamespace(
+            global_batch=batch,
+            prefix_cache_runtime_config=SimpleNamespace(
+                group_specs=[SimpleNamespace(raw_page_tokens=2)]),
+            query_book={idx: object() for idx in bound.values()},
+        )
+        attach_identity(worker_state, rank=rank, world_size=2,
+                        local_world_size=2, bound=bound)
+        worker_state._trajectory_tokens = lambda seq, length=None, _prompts=prompts, **_: _prompts[seq.uuid][:length]
+        worker_state.args = SimpleNamespace(
+            prefix_rank_assignment_mode="global_idx", prefix_rank_cost_profile="on"
+        )
+        _attach_prefill_engine(worker_state, rank=rank, world_size=2)
+        # Wave 1 reassigns a: 0->1, b: 1->0, c stays on 0; capacity rejection rebinds only unbound slots.
+        assign(worker_state, ["a", "b", "c"], current_wave=True)
+        unbound = [u for u in ["a", "b", "c"] if u not in worker_state._uuid_to_local_map]
+        IntakePolicy.bind_local_query_book_for_admitted(
+            unbound,
+            pool=worker_state.global_batch,
+            rank_ctx=worker_state.rank_ctx,
+            query_book=worker_state.query_book,
+            seq_table=worker_state.seq_table,
+        )
+        # Wave 2 reassigns a: 1->0, b: 0->1, c: 0->1 — must release all rebound slots without error.
+        assign(worker_state, ["a", "b", "c"], current_wave=True)
+        assert (seqs["a"].assigned_rank, seqs["b"].assigned_rank, seqs["c"].assigned_rank) == (0, 1, 1)
+        assert worker_state._uuid_to_local_map == {}

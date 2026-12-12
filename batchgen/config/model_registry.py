@@ -74,7 +74,7 @@ ARCH_PATTERNS: Dict[str, str] = {
 
 # Model name/identifier patterns for detection from HuggingFace model IDs
 # Maps patterns found in model names to model_type
-MODEL_NAME_PATTERNS: Dict[str, str] = {
+_MODEL_SUBSTRINGS: Dict[str, str] = {
     "DeepSeek-V4-Flash": "deepseek_v4",
     "DeepSeek-V4-Pro": "deepseek_v4",
     "MiniMax-M2.5": "minimax_m25",
@@ -108,21 +108,56 @@ MODEL_NAME_PATTERNS: Dict[str, str] = {
     "Kimi-K3.1-Pro": "kimi_k31",
     "Kimi-K3.1": "kimi_k31",
     "Kimi-K3": "kimi_k3",
-    # HY4: the Flash variant is a different architecture with its own config
-    # identity, and "tencent/Hy4" is a substring of "tencent/Hy4-Flash", so
-    # the Flash patterns must come first. "tencent-Hy4" is the staged local
-    # checkpoint directory naming; a local dir with config.json resolves by
-    # its model_type ("hy_v4_vl") instead.
-    "tencent/Hy4-Flash": "hy_v4_flash",
-    "tencent-Hy4-Flash": "hy_v4_flash",
-    "hy4-flash": "hy_v4_flash",
-    "tencent/Hy4": "hy_v4_vl",
-    "tencent-Hy4": "hy_v4_vl",
-    "hy4-a49b": "hy_v4_vl",
 }
 
 for model_id in KIMI_K25_BACKEND_MODEL_IDS:
-    MODEL_NAME_PATTERNS[model_id] = "kimi_k25"
+    _MODEL_SUBSTRINGS[model_id] = "kimi_k25"
+
+
+# HY4 releases have different architectures. Match a complete checkpoint name,
+# including its precision suffix, before considering other families' substrings.
+HY4_MODEL_TYPES = {
+    "tencent/Hy4-flash-FP8": "hy_v4_flash",
+    "tencent/Hy4-Flash-FP8": "hy_v4_flash",
+    "tencent/Hy4-flash": "hy_v4_flash",
+    "tencent/Hy4-Flash": "hy_v4_flash",
+    "tencent-Hy4-flash": "hy_v4_flash",
+    "tencent-Hy4-Flash": "hy_v4_flash",
+    "hy4-flash": "hy_v4_flash",
+    "hy4-a12b": "hy_v4_flash",
+    "hy_v4_flash": "hy_v4_flash",
+    "tencent/Hy4-FP8": "hy_v4_vl",
+    "tencent/Hy4": "hy_v4_vl",
+    "tencent-Hy4": "hy_v4_vl",
+    "hy4-a49b": "hy_v4_vl",
+    "hy_v4_vl": "hy_v4_vl",
+}
+MODEL_NAME_PATTERNS = {**_MODEL_SUBSTRINGS, **HY4_MODEL_TYPES}
+_HY4_CHECKPOINT_NAMES = {
+    Path(alias).name.lower().removeprefix("tencent-"): model_type
+    for alias, model_type in HY4_MODEL_TYPES.items()
+}
+
+
+def resolve_hy4_model_type(model_identifier: str) -> Optional[str]:
+    """Match a repo ID or a staged directory; refuse unlisted HY4 variants."""
+    identifier = model_identifier.strip().rstrip("/")
+    path = Path(identifier)
+    name = path.name.lower()
+    # Hugging Face cache paths end in models--ORG--REPO/snapshots/REVISION.
+    if path.parent.name == "snapshots" and path.parent.parent.name.startswith("models--"):
+        name = path.parent.parent.name.lower()
+    name = name.removeprefix("models--tencent--").removeprefix("tencent-")
+    if not name.startswith(("hy4", "hy_v4")):
+        return None
+    # For an org/repo identifier, only Tencent owns these release aliases.
+    if (identifier.count("/") == 1 and not path.is_absolute()
+            and path.parent.name.lower() not in ("", "..", "tencent")
+            and not path.is_dir()):
+        raise ValueError(f"Unknown HY4 model identifier {model_identifier!r}")
+    if name not in _HY4_CHECKPOINT_NAMES:
+        raise ValueError(f"Unknown HY4 model identifier {model_identifier!r}")
+    return _HY4_CHECKPOINT_NAMES[name]
 
 
 def register_config(model_type: str):
@@ -205,9 +240,11 @@ def detect_model_type_from_identifier(model_identifier: str) -> Optional[str]:
     Returns:
         model_type string if detected, None otherwise
     """
+    hy4_type = resolve_hy4_model_type(model_identifier)
+    if hy4_type is not None:
+        return hy4_type
     # Check each pattern - order matters (more specific patterns first)
-    # MODEL_NAME_PATTERNS is ordered with more specific patterns first
-    for pattern, model_type in MODEL_NAME_PATTERNS.items():
+    for pattern, model_type in _MODEL_SUBSTRINGS.items():
         if pattern in model_identifier:
             logger.debug(f"Detected model_type={model_type} from identifier={model_identifier}")
             # Loud guard: an unlisted GLM-5.x that fell through to the broad

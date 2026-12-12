@@ -73,7 +73,11 @@ def _is_kimi_k3_registered_model(model_name: Optional[str]) -> bool:
 
 
 def _is_hy_v4_registered_model(model_name: Optional[str]) -> bool:
+    from batchgen.models.hy import FLASH_MODEL_NAMES
+
     name = (model_name or "").strip().lower()
+    if name in FLASH_MODEL_NAMES:
+        return False
     if name in _HY_V4_EXACT_ALIASES:
         return True
     from batchgen.config.model_registry import (
@@ -347,6 +351,18 @@ def create_local_parameter_server(
             request.enable_hugetlbfs,
             enable_thp=request.enable_thp,
             debug_num_layers=request.debug_num_layers,
+        )
+
+    from batchgen.models.hy import FLASH_MODEL_NAMES
+
+    if model_lower in FLASH_MODEL_NAMES:
+        from batchgen.models.hy.hy_v4_flash.hy_v4_flash_parameter_server import (
+            HyV4FlashParameterServer,
+        )
+
+        return HyV4FlashParameterServer(
+            model_name, request.cache_dir, request.converted_ckpt_dir,
+            request.enable_hugetlbfs, request.enable_thp, request.debug_num_layers,
         )
 
     if model_lower in _HY_V4_EXACT_ALIASES:

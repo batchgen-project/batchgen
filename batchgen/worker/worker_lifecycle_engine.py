@@ -164,14 +164,24 @@ def unregister_fp8_weights(*, model, loaded_model_config, model_config) -> None:
         if hasattr(attn_module, '_unregister_fp8_weights'):
             attn_module._unregister_fp8_weights()
         if layer_idx >= loaded_model_config.first_k_dense_replace:
-            shared_experts = getattr(model.model.layers[layer_idx].mlp, 'shared_experts', None)
+            mlp = model.model.layers[layer_idx].mlp
+            shared_experts = getattr(mlp, 'shared_experts', None)
             if shared_experts is not None and hasattr(shared_experts, '_unregister_fp8_weights'):
                 shared_experts._unregister_fp8_weights()
-            for routed_expert_idx in range(model_config.num_local_experts):
-                if hasattr(model.model.layers[layer_idx].mlp.experts[routed_expert_idx], '_unregister_fp8_weights'):
-                    model.model.layers[layer_idx].mlp.experts[routed_expert_idx]._unregister_fp8_weights()
-            if hasattr(model.model.layers[layer_idx].mlp, "cleanup"):
-                model.model.layers[layer_idx].mlp.cleanup()
+            experts = getattr(mlp, 'experts', None)
+            if experts is not None:
+                if hasattr(experts, '_unregister_fp8_weights'):
+                    experts._unregister_fp8_weights()
+                elif callable(getattr(experts, 'values', None)):
+                    for expert in experts.values():
+                        if hasattr(expert, '_unregister_fp8_weights'):
+                            expert._unregister_fp8_weights()
+                elif hasattr(experts, '__getitem__'):
+                    for routed_expert_idx in range(model_config.num_local_experts):
+                        if hasattr(experts[routed_expert_idx], '_unregister_fp8_weights'):
+                            experts[routed_expert_idx]._unregister_fp8_weights()
+            if hasattr(mlp, "cleanup"):
+                mlp.cleanup()
 
 
 def clear_attributes(
