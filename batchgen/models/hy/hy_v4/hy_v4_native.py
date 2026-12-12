@@ -60,12 +60,22 @@ def initialize_engine(config, model_config, storage):
 class PublishedWeights:
     """Borrow host tensor views from the attached worker storage."""
 
-    def __init__(self, weights_storage, skeleton_state_dict):
+    def __init__(self, weights_storage, skeleton_state_dict, *, load_dfly: bool = False):
         self._weights_storage = weights_storage
         self.skeleton_state_dict = skeleton_state_dict
+        self.load_dfly = load_dfly
+        self.dfly_state_dict = (
+            {name: tensor for name, tensor in skeleton_state_dict.items()
+             if name.startswith("model.dfly_layers.")}
+            if load_dfly else None
+        )
+        if load_dfly and not self.dfly_state_dict:
+            raise ValueError("HY4 load_dfly requested but resident DFly weights are missing")
 
     def get_weights(self, key):
-        refuse_deferred_key(key)
+        refuse_deferred_key(key, load_dfly=self.load_dfly)
+        if self.load_dfly and key in ("dfly", "dfly_drafter", "model.dfly_layers"):
+            return self.dfly_state_dict.copy()
         try:
             return self._weights_storage.get_tensor(key)
         except RuntimeError as exc:
@@ -75,4 +85,4 @@ class PublishedWeights:
 
     def free_weights_buffer_async(self, key):
         """Host views borrow worker storage and require no per-module release."""
-        refuse_deferred_key(key)
+        refuse_deferred_key(key, load_dfly=self.load_dfly)

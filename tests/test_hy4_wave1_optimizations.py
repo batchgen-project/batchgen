@@ -733,6 +733,7 @@ def test_lm_head_materialization_reuses_shards_across_phases(monkeypatch):
     )
     manager = HyV4ParallelStrategyManager.__new__(HyV4ParallelStrategyManager)
     manager.global_rank = 3
+    manager.parameter_server = SimpleNamespace(load_dfly=False)
     manager._cuda_device = lambda phase: torch.device("cpu")
     group = object()
     manager._bind_active_attn_tp = lambda tp: group if tp > 1 else None

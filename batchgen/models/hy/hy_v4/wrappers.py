@@ -397,6 +397,7 @@ class HyV4AttnWrapper(AttnWrapperBase):
                 AttnWrapperBase.track_prefill_offload_task(task, self.layer_idx)
             if indexer_selection is not None:
                 indexer_selection.indices = topk
+                indexer_selection.causal_starts = causal_starts
                 indexer_selection.causal_lengths = causal_lengths
         else:
             if use_sparse:
@@ -420,7 +421,8 @@ class HyV4AttnWrapper(AttnWrapperBase):
             )
         else:
             out = prefill_dense_varlen_mla(
-                attn, hidden_2d, q_nope, q_rope, new_kv, cu_seqlens, max_seqlen
+                attn, hidden_2d, q_nope, q_rope, new_kv, cu_seqlens, max_seqlen,
+                flashinfer_plan=(ps.flashinfer_plans or {}).get("dense_mla"),
             )
         return out.view_as(hidden_states), None, None
 
@@ -503,7 +505,9 @@ class HyV4AttnWrapper(AttnWrapperBase):
             )
             if indexer_selection is not None:
                 indexer_selection.indices = topk
+                indexer_selection.causal_starts = pool_ctx.causal_starts
                 indexer_selection.causal_lengths = pool_ctx.causal_lengths
+                indexer_selection.pool_ctx = pool_ctx
         else:
             if (
                 indexer_selection is None
@@ -964,6 +968,7 @@ class HyV4AttnWrapper(AttnWrapperBase):
                 block_table,
                 seqlens_i32,
                 schedule=schedule,
+                flashinfer_plan=(ps.flashinfer_plans or {}).get("dense_mla_decode"),
             )
 
         if ps.kv_append_callback is not None:

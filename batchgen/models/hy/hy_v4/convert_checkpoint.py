@@ -46,12 +46,12 @@ def _shard_arguments(shard):
     return served, records
 
 
-def convert_checkpoint(checkpoint_dir, output_dir, *, workers=8):
+def convert_checkpoint(checkpoint_dir, output_dir, *, workers=8, load_dfly: bool = False):
     """Convert every served shard and validate the result against the manifest."""
     checkpoint_dir = Path(checkpoint_dir)
     output_dir = Path(output_dir)
-    config = load_checkpoint_config(checkpoint_dir, publication=True)
-    manifest = build_publication_manifest(checkpoint_dir, config)
+    config = load_checkpoint_config(checkpoint_dir, publication=True, load_dfly=load_dfly)
+    manifest = build_publication_manifest(checkpoint_dir, config, load_dfly=load_dfly)
     output_dir.mkdir(parents=True, exist_ok=True)
     converter = ckpt_converter()
 
@@ -89,9 +89,11 @@ def main():
     parser.add_argument("--checkpoint-dir", required=True)
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--load-dfly", action="store_true")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
-    convert_checkpoint(args.checkpoint_dir, args.output_dir, workers=args.workers)
+    convert_checkpoint(args.checkpoint_dir, args.output_dir, workers=args.workers,
+                       load_dfly=args.load_dfly)
 
 
 if __name__ == "__main__":

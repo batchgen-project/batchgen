@@ -511,3 +511,26 @@ def test_manifest_refuses_invalid_checkpoint_shard_path(tiny_publication):
     with pytest.raises(ValueError) as error:
         build_publication_manifest(directory, config)
     assert str(error.value) == f"HY4 checkpoint tensor {_NORM!r} has invalid shard '../outside.safetensors'"
+
+
+@pytest.mark.parametrize("remove_all", [False, True])
+@pytest.mark.parametrize("indexer_dtype", [torch.bfloat16, torch.float32])
+def test_preconverted_manifest_matches_raw_with_missing_shards(tiny_publication, tmp_path, remove_all, indexer_dtype):
+    directory, config, index = tiny_publication
+    name = "model.layers.0.self_attn.indexer.k_norm.weight"
+    path = directory / index[name]
+    tensors = load_file(path)
+    tensors[name] = tensors[name].to(indexer_dtype)
+    save_file(tensors, path)
+    expected = build_publication_manifest(directory, config)
+    converted = tmp_path / "converted"
+    _emit_fixture(converted, expected)
+    paths = sorted({directory / name for name in index.values()})
+    for path in paths if remove_all else paths[:1]:
+        path.unlink()
+
+    actual = build_publication_manifest(directory, config, converted_ckpt_dir=converted)
+    assert actual == expected
+    assert actual.name_map == expected.name_map
+    assert actual.reservation_bytes == expected.reservation_bytes
+    actual.validate_converted(converted)

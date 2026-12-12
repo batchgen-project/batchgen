@@ -137,16 +137,81 @@ def test_build_hy4_pool_prefill_and_dense_causal_slots():
     assert ctx.causal_lengths.tolist() == [1, 2, 3, 4, 5, 6]
 
     dense = dense_pool_causal_slots(ctx)
-    assert dense.shape == (6, 6)
-    assert dense[0].tolist() == [8, -1, -1, -1, -1, -1]
-    assert dense[3].tolist() == [8, 9, 10, 11, -1, -1]
-    assert dense[4].tolist() == [8, 9, 10, 11, 20, -1]
-    assert dense[5].tolist() == [8, 9, 10, 11, 20, 21]
+    assert dense.shape == (6, 128)
+    assert dense[0, :6].tolist() == [8, -1, -1, -1, -1, -1]
+    assert dense[3, :6].tolist() == [8, 9, 10, 11, -1, -1]
+    assert dense[4, :6].tolist() == [8, 9, 10, 11, 20, -1]
+    assert dense[5, :6].tolist() == [8, 9, 10, 11, 20, 21]
+    assert (dense[:, 6:] == -1).all()
 
     # Verify map_topk_to_pool_slots_ preserves -1 and maps valid offsets.
     topk = torch.tensor([[0, 2, -1], [4, 8, 9]], dtype=torch.int32)
     map_topk_to_pool_slots_(topk, ctx.key_slots)
     assert topk.tolist() == [[8, 10, -1], [8, 20, 21]]
+
+
+@pytest.mark.parametrize("length,width", [(7, 128), (128, 128), (130, 256)])
+def test_short_pooled_topk_reaches_blackwell_and_preserves_host_selections(monkeypatch, length, width):
+    from contextlib import contextmanager
+    from batchgen.attention.mla import sparse_dispatch
+    from batchgen.models.hy.hy_v4 import serving_indexer
+    from batchgen.worker.spec_tap_store import SpecHiddenTapStore
+
+    def forbid_cuda(*args, **kwargs):
+        pytest.fail("pooled prefill regression must run entirely on CPU")
+
+    monkeypatch.setattr(torch.cuda, "_lazy_init", forbid_cuda)
+    # Noncontiguous physical slots exercise the inverse mapping at capture.
+    slots = torch.arange(length - 1, -1, -1, dtype=torch.int64) * 2
+    lengths = torch.arange(1, length + 1, dtype=torch.int32)
+    ctx = serving_indexer.HyV4PoolPrefill(
+        slots=slots, key_slots=slots, causal_starts=torch.zeros_like(lengths),
+        causal_ends=lengths.clone(), causal_lengths=lengths.clone(), max_cache_seqlen=length)
+    hidden = torch.zeros(length, 4)
+    monkeypatch.setattr(serving_indexer, "compute_prefill_index_keys_bf16", lambda *args: hidden)
+    _, topk = serving_indexer.prefill_pooled_index_keys_and_topk(
+        None, hidden, hidden, None, None, indexer_flat=torch.empty(length * 2, 4),
+        pool_ctx=ctx, index_topk=2048)
+    assert topk.shape == (length, width) and topk.dtype == torch.int32
+    expected = torch.full_like(topk, -1)
+    for row in range(length):
+        expected[row, :row + 1] = slots[:row + 1].int()
+    torch.testing.assert_close(topk, expected)
+    torch.testing.assert_close(ctx.causal_lengths, lengths)
+    torch.testing.assert_close(dense_pool_causal_slots(ctx, rows_per_step=2), expected)
+    calls = []
+
+    def kernel(query, keys, indices, scale, *, d_v, topk_length, **kwargs):
+        calls.append(True)
+        torch.testing.assert_close(indices[:, 0], expected)
+        torch.testing.assert_close(topk_length, lengths)
+        return query.new_zeros((length, query.shape[1], d_v)), None, None
+
+    monkeypatch.setitem(sys.modules, "flash_mla", SimpleNamespace(flash_mla_sparse_fwd=kernel))
+    sparse_dispatch._flashmla_sparse_prefill(
+        torch.zeros(length, 1, 2, 64), torch.zeros(length, 1, 2, 512),
+        torch.zeros(length * 2, 576), topk, ctx.causal_lengths, 0.125)
+    assert calls == [True]  # The real dispatch shape/alignment checks passed.
+
+    class Taps(dict):
+        pass
+
+    taps = Taps({77: hidden})
+    taps.selections = {77: (topk, ctx.key_slots, ctx.causal_starts)}
+
+    @contextmanager
+    def capture(*args):
+        yield taps
+
+    store = SpecHiddenTapStore((77,))
+    with store.prefill_capture(SimpleNamespace(config=SimpleNamespace(index_topk=2048)),
+                              capture, [("prompt", 0, length, 0)], torch.arange(length)):
+        pass
+    selected = store.entries["prompt"].selections[77]
+    assert selected.shape == (length, 2048)
+    for row in range(length):
+        assert selected[row, :row + 1].tolist() == list(range(row + 1))
+        assert (selected[row, row + 1:] == -1).all()
 
 
 def test_pooled_prefix_suffix_matches_unpooled_full_prompt_and_offloads_ranges():
