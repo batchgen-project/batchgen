@@ -118,7 +118,16 @@ class KVCapacityPlannerProtocol(Protocol):
     ) -> Any: ...
 
 
-class KVCapacityExecutorProtocol(Protocol):
+class KVReleaseProtocol(Protocol):
+    def _release_gpu_kv_pages(
+        self, ctx, local_sequence_ids: List[int]
+    ) -> None: ...
+    def _release_host_kv_pages_for_batch(
+        self, ctx, uuids: List[str], *, remaining_decode_uuids: List[str]
+    ) -> None: ...
+
+
+class KVCapacityExecutorProtocol(KVReleaseProtocol, Protocol):
     def _allocate_gpu_pages_with_host_identity(
         self,
         ctx,
@@ -158,12 +167,6 @@ class KVCapacityExecutorProtocol(Protocol):
         growth_entries: List[Tuple[str, int, object]],
         worker_view: Optional[object],
     ) -> int: ...
-    def _release_gpu_kv_pages(
-        self, ctx, local_sequence_ids: List[int]
-    ) -> None: ...
-    def _release_host_kv_pages_for_batch(
-        self, ctx, uuids: List[str], *, remaining_decode_uuids: List[str]
-    ) -> None: ...
     def _release_kda_state_slots(
         self, ctx, global_sequence_ids: List[int]
     ) -> None: ...
@@ -217,4 +220,19 @@ class KVPageBoundaryProtocol(
         phase_state: Any,
         attn_wrapper: Any,
         seq_table: Any = None,
+    ) -> None: ...
+
+
+class DecodeRankSyncProtocol(Protocol):
+    def _sync_decode_uuids_tensor(
+        self, context, *, decode_uuids: List[str]
+    ) -> List[str]: ...
+    def _sync_completion_status_tensor(
+        self, context, *, decode_uuids: List[str]
+    ) -> Tuple[set[str], List[str]]: ...
+
+
+class DecodeWaveKVProtocol(KVReleaseProtocol, Protocol):
+    def _put_sequences_on_hold(
+        self, ctx, uuids: List[str], *, _sync_sequence_metadata: Callable[[List[str]], None]
     ) -> None: ...

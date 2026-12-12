@@ -56,6 +56,7 @@ MODULE_CONTRACT = {
         "pool.get_sequence().uuid",
         "pool[].assigned_rank",
         "pool[].uuid",
+        "prefix_reuse.stamp_prefix_prefill_order",
         "prompt_ids[].numel",
         "rank_ctx.owns_sequence",
         "rank_ctx.rank",

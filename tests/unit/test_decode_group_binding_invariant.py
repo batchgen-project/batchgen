@@ -346,7 +346,10 @@ def test_wave_selection_checks_the_map_before_it_derives_anything():
         "prefill_engine.py", "PrefillEngine", "_prepare_prefill_batch"
     )
     stamp = body.index("assign_decode_dp_groups(all_candidates)")
-    check = body.index("check_decode_dp_group_plan_identical(all_candidates)")
+    check = body.index(
+        "check_decode_dp_group_plan_identical(all_candidates, pool=global_batch, "
+        "device=device, collective=dist, rank_ctx=rank_ctx)"
+    )
     request = body.index("make_prefill_selection_request(")
     assert stamp < check < request
 
@@ -355,7 +358,7 @@ def test_prefill_config_checks_bindings_after_it_creates_them():
     body = _engine_method_body(
         "prefill_engine.py", "PrefillEngine", "_config_prefill_for_batch"
     )
-    bind = body.index("bind_local_sequence_to_query_book(uuid)")
+    bind = body.index("bind_query_book_slot(uuid, seq, query_book=self._query_book, table=seq_table)")
     check = body.index("check_binding_matches_group(prefill_uuids")
     check_cb = body.index("check_local_binding_matches_group(prefill_uuids")
     assert bind < check
@@ -367,10 +370,10 @@ def test_decode_entry_checks_bindings_before_resolving_local_rows():
         "decode_engine.py", None, "configure_decode_wave_local_rows_and_graphs"
     )
     check = body.index(
-        "check_local_binding_matches_group(decode_uuids, 'decode entry')"
+        "deps.seq_table.check_binding_matches_group(decode_uuids, 'decode entry',"
     )
     resolve = body.index(
-        "local_decode_indices = get_local_indices_for_uuids(decode_uuids)"
+        "local_decode_indices = IndexManager.get_local_indices_for_uuids(index_req, decode_uuids)"
     )
     assert check < resolve
 

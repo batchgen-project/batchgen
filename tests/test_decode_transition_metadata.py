@@ -20,10 +20,11 @@ def test_prefill_to_decode_metadata_sync_brackets_status_transition():
     block_end = source.index("def finalize_decode_wave_interval(", block_start)
     block = source[block_start:block_end]
 
+    block = ast.unparse(ast.parse(block))
     pre_config_sync = block.index("sync_sequence_metadata(decode_uuids)")
-    config_decode = block.index("config_decoding_for_batch(decode_uuids, local_decode_indices)")
+    config_decode = block.index("deps.kv_engine.config_decoding_for_batch(decode_uuids, local_decode_indices, ctx=deps.phase_ctx")
     mark_in_decode = block.index(
-        "update_batch_status(decode_uuids, SequenceStatus.IN_DECODE, decode_entry_edge)"
+        "update_batch_status(global_batch, rank, decode_uuids, SequenceStatus.IN_DECODE, StatusEdge.DECODE_ENTRY)"
     )
     post_status_sync = block.index(
         "sync_sequence_metadata(decode_uuids)",

@@ -304,15 +304,15 @@ def test_configure_runs_before_the_graph_warmup_decision_and_can_trigger_it():
         if isinstance(node, ast.FunctionDef)
         and node.name == "configure_decode_wave_local_rows_and_graphs"
     )
-    def _name_calls(method, name):
+    def _call_lines(method, name):
         return sorted(
             node.lineno for node in ast.walk(method)
             if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name) and node.func.id == name
+            and ast.unparse(node.func) == name
         )
-    configure = _name_calls(wave_cfg, "configure_criticality_probe")
-    warmup = _name_calls(wave_cfg, "warmup_cuda_graphs")
-    config = _name_calls(wave_cfg, "bind_decode_attention_metadata_for_graph_config")
+    configure = _call_lines(wave_cfg, "deps.graph_runtime.configure_criticality_probe")
+    warmup = _call_lines(wave_cfg, "warmup_cuda_graphs")
+    config = _call_lines(wave_cfg, "bind_decode_attention_metadata_for_graph_config")
     assert len(configure) == 1 and warmup and config
     assert config[0] < configure[0] < warmup[0]
     trigger = next(
@@ -352,7 +352,7 @@ def _graph_runtime_method(name):
 
 
 def _warmup_setup_call():
-    """The worker's one ``self.setup_cuda_graphs(...)`` call."""
+    """The graph runtime's one ``self.setup_cuda_graphs(...)`` call."""
     calls = [
         node for node in ast.walk(_graph_runtime_method("warmup_cuda_graphs"))
         if isinstance(node, ast.Call)
@@ -363,12 +363,8 @@ def _warmup_setup_call():
 
 
 def test_capture_path_admits_only_the_armed_recapture():
-    # Wave 2: the capture loop is GraphRuntime.setup_cuda_graphs, reached by
-    # the worker's _warmup_cuda_graphs with the capture-once guard and the
-    # counter bound to the same GraphRuntime.
+    # The adapter checks changed state and the graph runtime guards recapture.
     setup = _graph_runtime_method("setup_cuda_graphs")
-    # E2-b: changed-state guard lives in Glm5CudaGraphAdapter.check_capture_reuse;
-    # the capture-once guard stays the single K1 gate in GraphRuntime.
     adapter_src = (
         ROOT / "batchgen" / "models" / "glm" / "glm5" / "cuda_graph_adapter.py"
     ).read_text()
@@ -389,16 +385,16 @@ def test_capture_path_admits_only_the_armed_recapture():
     assert "self.criticality_probe_recapture" in ast.unparse(once[0].test)
     # The reuse lifecycle is the manager's decode-instance hold.
     kwargs = _warmup_setup_call()
-    guard = kwargs["assert_decode_graph_capture_allowed"]
-    assert "self.assert_capture_allowed" in guard
-    assert "persistent_phase=holds_instance('decode')" in guard
+    assert kwargs["persistent_phase"] == "holds_instance('decode')"
+    assert "assert_decode_graph_capture_allowed" not in kwargs
     src = ast.unparse(setup)
+    assert "self.assert_capture_allowed(rank=rank, persistent_phase=persistent_phase)" in src
     # prepare_capture installs the probe before warmup_and_capture_buckets runs.
     assert "install_criticality_probe(" in adapter_src
     assert src.index("prepare_capture(") < src.index(
         "manager.warmup_and_capture_buckets"
     )
-    assert src.index("record_decode_graph_capture()") < src.rindex(
+    assert src.index("self.record_capture()") < src.rindex(
         "self.criticality_probe_recapture = False"
     )
 
@@ -407,22 +403,23 @@ def test_every_decode_graph_capture_is_guarded_then_counted():
     # Each capture call is preceded by the single K1 capture-once guard and
     # followed by a count, so a reused instance of any model is captured once.
     src = ast.unparse(_graph_runtime_method("setup_cuda_graphs"))
-    guard = "assert_decode_graph_capture_allowed()"
-    record = "record_decode_graph_capture()"
     captures = [
         index
         for call in ("warmup_and_capture_buckets(", "warmup_and_capture_all(")
         for index in _find_all(src, call)
     ]
-    guards = _find_all(src, guard)
-    records = _find_all(src, record)
-    assert captures and len(guards) == 1
-    for capture in captures:
-        assert any(g < capture for g in guards)
-        assert any(r > capture for r in records)
-    # The worker binds the guard and the counter to its own GraphRuntime.
-    kwargs = _warmup_setup_call()
-    assert kwargs["record_decode_graph_capture"] == "self.record_capture"
+    assert captures
+    # Check both the runtime methods used by warmup and explicit callbacks.
+    for guard, record in (
+        ("self.assert_capture_allowed(", "self.record_capture()"),
+        ("assert_decode_graph_capture_allowed()", "record_decode_graph_capture()"),
+    ):
+        guards = _find_all(src, guard)
+        records = _find_all(src, record)
+        assert len(guards) == len(records) == 1
+        for capture in captures:
+            assert guards[0] < capture < records[0]
+    assert "record_decode_graph_capture" not in _warmup_setup_call()
     counter = ast.unparse(_graph_runtime_method("record_capture"))
     assert "self.decode_graph_captures = " in counter
 
