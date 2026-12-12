@@ -2,7 +2,7 @@ import ast
 import logging
 import random
 from pathlib import Path
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 from typing import Sequence
 
 import pytest

@@ -40,14 +40,11 @@ original first-statement order.
 from __future__ import annotations
 
 import ast
-import logging
 import pathlib
 from types import SimpleNamespace
-from typing import Dict, List, Optional, Tuple
 
 import pytest
 
-from batchgen.query_book import release_query_book_slot
 from batchgen.sequence import SequenceBatch, SequenceEntry, SequenceStatus
 import batchgen.sequence as sequence_module
 from batchgen.worker.admission.context import (

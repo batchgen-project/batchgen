@@ -19,11 +19,6 @@ import torch
 
 from batchgen.prefix_reuse.config import PrefixKVGroupSemantic
 from batchgen.prefix_reuse.prefill import PrefixCacheSequenceState
-from batchgen.prefix_reuse.wave_plan import (
-    MaterializedPrefix,
-    plan_wave_prefix_sharing,
-)
-from batchgen.prefix_reuse.wave_runtime import PoolWave
 from batchgen.worker import prefill_engine as prefill_engine_mod
 from batchgen.worker.kv_capacity_state import KVCapacityState
 from batchgen.worker.phase_runtime import PhaseRuntime

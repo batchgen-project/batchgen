@@ -2,18 +2,13 @@
 
 from __future__ import annotations
 
-import gc
 import inspect
-import logging
-import math
 import sys
-from types import MethodType, ModuleType, SimpleNamespace
-from typing import Sequence
+from types import ModuleType, SimpleNamespace
 
 import pytest
 import torch
 
-from batchgen.sequence import SequenceStatus
 from batchgen.worker.decode_state import DecodeRuntimeState
 from batchgen.worker.graph_runtime import GraphRuntime
 from batchgen.worker.step_observability_engine import StepObservabilityEngine

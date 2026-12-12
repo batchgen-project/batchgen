@@ -3,7 +3,6 @@
 from tests.kv_capacity_source import load_kv_capacity
 
 import ast
-from dataclasses import replace
 import asyncio
 import gc
 import json

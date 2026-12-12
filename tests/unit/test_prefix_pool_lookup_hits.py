@@ -7,7 +7,6 @@ the merged attach-and-suffix path materializes hits natively.
 """
 
 import ast
-import dataclasses
 from pathlib import Path
 from types import SimpleNamespace
 

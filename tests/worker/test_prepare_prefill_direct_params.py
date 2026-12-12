@@ -13,7 +13,6 @@ from batchgen.worker import prefill_engine as prefill_engine_mod
 from batchgen.worker.prefill import (
     PREFILL_CAP_SCHEDULING_POOL_EMPTY,
     PrefillAdmissionStalled,
-    PrefillScheduler,
     PrefillWaveCapRecord,
     record_prefill_binding_cap,
 )

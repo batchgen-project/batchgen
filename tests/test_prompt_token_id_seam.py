@@ -15,7 +15,6 @@ single-writer state owners.
 import asyncio
 import importlib.util
 import json
-import logging
 import pickle
 import queue
 import random
@@ -25,11 +24,9 @@ import time
 import types
 from pathlib import Path
 from types import SimpleNamespace
-from typing import List
 
 import numpy as np
 import pytest
-import torch
 
 from batchgen.query_book import QueryBook
 from batchgen.sequence import SequenceBatch

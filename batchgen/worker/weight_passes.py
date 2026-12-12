@@ -101,8 +101,8 @@ class WeightPasses:
                 self._abort()
             except BaseException:
                 # The forward's failure stays the error raised; the cleanup
-                # failure becomes its context.
-                raise error
+                # failure becomes its implicit __context__ (not __cause__).
+                raise error  # noqa: B904
             raise
         else:
             self.close()

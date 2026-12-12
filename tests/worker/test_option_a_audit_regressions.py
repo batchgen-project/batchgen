@@ -31,7 +31,6 @@ import pytest
 import torch
 
 from batchgen.sequence import SequenceBatch, SequenceEntry
-from batchgen.worker import decode_engine, prefill_engine
 from batchgen.worker.decode_engine import DecodeRoundDeps, handle_decode_cohort_shutdown
 from batchgen.worker.kv_capacity_state import KVCapacityState
 from batchgen.worker.phase_runtime import PhaseRuntime

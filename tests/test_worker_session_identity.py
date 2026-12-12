@@ -23,7 +23,7 @@ import pytest
 import torch
 
 from batchgen.query_book import release_query_book_slot
-from batchgen.sequence import SequenceBatch, SequenceEntry, SequenceStatus
+from batchgen.sequence import SequenceBatch, SequenceStatus
 from batchgen.worker.admission.intake import IntakePolicy
 from batchgen.worker.admission.plan import StatusEdge, Transition, TransitionPlan, apply_or_raise
 from batchgen.worker.completion import CompletionContext, CompletionOutlet

@@ -8,7 +8,6 @@ single-member group, and no code path branches on group size at copy time.
 """
 
 import ast
-import dataclasses
 import logging
 import os
 import socket

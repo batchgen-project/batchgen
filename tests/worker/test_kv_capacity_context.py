@@ -30,7 +30,6 @@ from tests.kv_capacity_source import (
     D6_5_METHODS,
     METHODS,
     SOURCE as ENGINE_SOURCE_PATH,
-    engine_class_node,
     engine_method_names,
     load_kv_capacity,
     method_node,
