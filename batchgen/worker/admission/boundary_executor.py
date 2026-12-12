@@ -112,7 +112,6 @@ MODULE_CONTRACT = {
 import logging
 import time
 from dataclasses import dataclass
-from functools import partial
 from typing import Any, Callable, List, Optional
 
 import torch
@@ -1096,7 +1095,6 @@ def page_boundary_fast(
                 _credit_reclaimable_prefix_pages=lambda stats: kv._credit_reclaimable_prefix_pages(ctx, stats),
             )
 
-    indices = _index_request(ctx)
     kwargs = {}
     if deadline_check is not None:
         kwargs["deadline_check"] = deadline_check
@@ -1121,13 +1119,13 @@ def page_boundary_fast(
         wait_pending_kv_append_tasks=wait_pending_kv_append_tasks,
         finalize_async_load_minimal=finalize_async_load_minimal,
         rebuild_page_table_for_batch=rebuild_page_table_for_batch,
-        local_indices_to_global_seq_ids=partial(IndexManager.local_indices_to_global_seq_ids, indices),
+        indices=_index_request(ctx),
         plan_boundary=plan_boundary,
         apply_boundary_decisions=apply_boundary_decisions,
         sync_decode_moe_rank_counts=sync_decode_moe_rank_counts,
-        get_local_indices_for_uuids=partial(IndexManager.get_local_indices_for_uuids, indices),
         advance_boundary_count=advance_boundary_count,
-        get_effective_chunk_size=partial(kv._get_effective_chunk_size, ctx),
+        kv_engine=kv,
+        ctx=ctx,
         check_host_kv_watermark_trigger=check_host_kv_watermark_trigger,
         timing=timing,
         **kwargs,

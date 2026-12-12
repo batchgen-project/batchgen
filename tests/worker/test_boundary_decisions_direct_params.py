@@ -1,7 +1,6 @@
 """CPU checks for the post-page-boundary decisions and their caller."""
 
 import ast
-import functools
 import hashlib
 import inspect
 import logging
@@ -77,7 +76,7 @@ if watermark_triggered:
             deps.phase_ctx, pending_async_task, pending_load_uuids,
             pending_load_local, pending_load_global,
             decode_uuids, batch, gpu_manager,
-            _finalize_async_load_minimal=functools.partial(finalize_async_load_minimal, deps), **wait_kwargs,
+            _finalize_async_load_minimal=lambda *args, **kwargs: finalize_async_load_minimal(deps, *args, **kwargs), **wait_kwargs,
         )
         pending_async_task = None
         pending_load_uuids = []
@@ -91,7 +90,7 @@ if watermark_triggered:
     # Put all remaining sequences ON_HOLD
     deps.kv_engine._put_sequences_on_hold(
         deps.phase_ctx, decode_uuids,
-        _sync_sequence_metadata=functools.partial(sync_decode_sequence_metadata, deps), **wait_kwargs,
+        _sync_sequence_metadata=lambda uuids, **kwargs: sync_decode_sequence_metadata(deps, uuids, **kwargs), **wait_kwargs,
     )
     # Exit decode loop - will return to generate() which will trigger prefill
     break
@@ -178,7 +177,7 @@ if not decode_uuids:
             deps.phase_ctx, pending_async_task, pending_load_uuids,
             pending_load_local, pending_load_global,
             decode_uuids, batch, gpu_manager,
-            _finalize_async_load_minimal=functools.partial(finalize_async_load_minimal, deps), **wait_kwargs,
+            _finalize_async_load_minimal=lambda *args, **kwargs: finalize_async_load_minimal(deps, *args, **kwargs), **wait_kwargs,
         )
         deps.kv_engine.rebuild_page_table_for_batch(
             batch, gpu_manager, rank=deps.rank_ctx.rank, global_batch=deps.global_batch,
@@ -855,7 +854,7 @@ def _admission_trace(case, rank, *, poll=None, helper=decode_engine.decide_after
 
     source = _tree(_WORKER_SOURCE)
     namespace = dict(
-        functools=functools, queue_mod=queue_mod,
+        queue_mod=queue_mod,
         torch=torch, np=np, hashlib=hashlib, logging=logging,
         SequenceStatus=SequenceStatus, SequenceEntry=SequenceEntry,
         get_debug_key_registry=lambda: DEBUG_KEY_REGISTRY,
@@ -957,9 +956,9 @@ return updated_uuids, updated_batch
 
     for engine_method, keyword, value, count in (
         ("_integrate_pending_async_load", "_finalize_async_load_minimal",
-         "functools.partial(finalize_async_load_minimal, deps)", 2),
+         "lambda *args, **kwargs: finalize_async_load_minimal(deps, *args, **kwargs)", 2),
         ("_put_sequences_on_hold", "_sync_sequence_metadata",
-         "functools.partial(sync_decode_sequence_metadata, deps)", 1),
+         "lambda uuids, **kwargs: sync_decode_sequence_metadata(deps, uuids, **kwargs)", 1),
         ("_host_capacity_due_all_ranks", "_is_sequence_completed",
          "lambda seq: CompletionHandler.is_sequence_completed(deps.completion_ctx, seq)", 2),
     ):
@@ -1216,7 +1215,7 @@ def test_boundary_decision_worker_publications_and_collectives():
 
 _HOLD_CALL = (
     "deps.kv_engine._put_sequences_on_hold(deps.phase_ctx, decode_uuids, "
-    "_sync_sequence_metadata=functools.partial(sync_decode_sequence_metadata, deps), **wait_kwargs)"
+    "_sync_sequence_metadata=lambda uuids, **kwargs: sync_decode_sequence_metadata(deps, uuids, **kwargs), **wait_kwargs)"
 )
 
 
