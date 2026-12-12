@@ -1,5 +1,6 @@
 import logging
-from inspect import Parameter, signature
+from dataclasses import replace
+from inspect import signature
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -8,6 +9,7 @@ import pytest
 from batchgen.worker import decode_engine
 from batchgen.worker.decode_engine import finish_decode_round
 from batchgen.worker.deferred_readback import DeferredTokenReadbackError
+from tests.worker.test_decode_round_deps import make_deps
 
 
 @pytest.fixture
@@ -18,6 +20,8 @@ def actions(monkeypatch):
         decode_engine, "time", SimpleNamespace(perf_counter=actions.perf_counter)
     )
     monkeypatch.setattr(decode_engine.torch.cuda, "synchronize", actions.synchronize)
+    monkeypatch.setattr(decode_engine, "wait_pending_kv_append_tasks", actions.wait_pending_kv_append_tasks)
+    monkeypatch.setattr(decode_engine, "teardown_decode_model_state", actions.teardown_decode_model_state)
     return actions
 
 
@@ -26,57 +30,31 @@ def finish_inputs(actions):
     actions.fwd_ring.harvest.return_value = []
     actions.fwd_ring.take_summary.return_value = ""
     return dict(
-        rank=1,
+        deps=make_deps(
+            async_dma=SimpleNamespace(clear_async_load_tensors=actions.on_async_load_complete),
+            lifecycle=SimpleNamespace(disable_decode_watchdog=actions.disable_decode_watchdog),
+            decode_state=SimpleNamespace(
+                cumulative_decode_boundaries=2,
+                cumulative_decode_iterations=8,
+                cumulative_forward_ms=40.0,
+                cumulative_boundary_ms=12.0,
+            ),
+            cb_debug=True,
+            decision_interval=4,
+        ),
         pending_step=None,
-        wait_pending_kv_append_tasks=actions.wait_pending_kv_append_tasks,
         pending_async_task=actions.pending_async_task,
-        on_async_load_complete=actions.on_async_load_complete,
-        torch_device=object(),
         step_counters=actions.step_counters,
         step_counters_interval_s=17.0,
         step_split=[0],
         fwd_ring=actions.fwd_ring,
         profile_capture=actions.profile_capture,
         probe=None,
-        teardown_decode_model_state=actions.teardown_decode_model_state,
-        cumulative_decode_boundaries=2,
-        cumulative_decode_iterations=8,
-        cumulative_forward_ms=40.0,
-        cumulative_boundary_ms=12.0,
-        cb_debug=True,
-        decision_interval=4,
-        disable_decode_watchdog=actions.disable_decode_watchdog,
     )
 
 
 def test_decode_round_finish_direct_params_contract(finish_inputs):
-    parameters = signature(finish_decode_round).parameters
-    assert tuple(parameters) == (
-        "rank",
-        "pending_step",
-        "wait_pending_kv_append_tasks",
-        "pending_async_task",
-        "on_async_load_complete",
-        "torch_device",
-        "step_counters",
-        "step_counters_interval_s",
-        "step_split",
-        "fwd_ring",
-        "profile_capture",
-        "probe",
-        "teardown_decode_model_state",
-        "cumulative_decode_boundaries",
-        "cumulative_decode_iterations",
-        "cumulative_forward_ms",
-        "cumulative_boundary_ms",
-        "cb_debug",
-        "decision_interval",
-        "disable_decode_watchdog",
-    )
-    assert all(
-        parameter.kind is Parameter.KEYWORD_ONLY and parameter.default is Parameter.empty
-        for parameter in parameters.values()
-    )
+    assert tuple(signature(finish_decode_round).parameters) == tuple(finish_inputs)
     assert finish_decode_round(**finish_inputs) is None
 
 
@@ -97,14 +75,14 @@ def test_normal_round_finish_call_order_on_nonzero_rank(finish_inputs, actions, 
         finish_decode_round(**finish_inputs)
 
     assert actions.mock_calls == [
-        call.wait_pending_kv_append_tasks(sync_distributed_errors=True),
+        call.wait_pending_kv_append_tasks(finish_inputs["deps"], sync_distributed_errors=True),
         call.pending_async_task.wait(),
-        call.synchronize(finish_inputs["torch_device"]),
+        call.synchronize(finish_inputs["deps"].torch_device),
         call.on_async_load_complete(),
         call.perf_counter(),
         call.step_counters.end_round(100.0),
         call.step_counters.maybe_emit(100.0, 17.0),
-        call.teardown_decode_model_state(),
+        call.teardown_decode_model_state(finish_inputs["deps"]),
         call.disable_decode_watchdog(),
     ]
     assert caplog.messages == []
@@ -114,14 +92,15 @@ def test_round_finish_harvests_and_logs_probe_on_rank_zero(finish_inputs, action
     actions.fwd_ring.harvest.return_value = [("first", 1.25), ("last", 2.5)]
     actions.probe.report.return_value = "decode probe report"
     finish_inputs.update(
-        rank=0, pending_async_task=None, probe=actions.probe, cb_debug=False,
+        deps=replace(finish_inputs["deps"], rank_ctx=SimpleNamespace(rank=0), cb_debug=False),
+        pending_async_task=None, probe=actions.probe,
     )
 
     with caplog.at_level(logging.INFO):
         finish_decode_round(**finish_inputs)
 
     assert actions.mock_calls == [
-        call.wait_pending_kv_append_tasks(sync_distributed_errors=True),
+        call.wait_pending_kv_append_tasks(finish_inputs["deps"], sync_distributed_errors=True),
         call.on_async_load_complete(),
         call.perf_counter(),
         call.step_counters.end_round(100.0),
@@ -130,7 +109,7 @@ def test_round_finish_harvests_and_logs_probe_on_rank_zero(finish_inputs, action
         call.probe.record("first", 1.25),
         call.probe.record("last", 2.5),
         call.probe.report(),
-        call.teardown_decode_model_state(),
+        call.teardown_decode_model_state(finish_inputs["deps"]),
         call.disable_decode_watchdog(),
     ]
     assert caplog.messages == ["decode probe report"]
@@ -143,7 +122,7 @@ def test_round_finish_clears_pointer_only_load(finish_inputs, actions):
     channel.register_async_load(None, object())
     finish_inputs.update(
         pending_async_task=channel.pending_async_load_task,
-        on_async_load_complete=channel.clear_async_load,
+        deps=replace(finish_inputs["deps"], async_dma=channel),
     )
     finish_decode_round(**finish_inputs)
     assert not channel.has_pending_async_load()
@@ -155,7 +134,7 @@ def test_round_finish_retains_load_when_wait_fails(finish_inputs, actions):
 
     channel = DecodeRoundAsyncChannel()
     channel.register_async_load(actions.pending_async_task, "pointers")
-    finish_inputs["on_async_load_complete"] = channel.clear_async_load
+    finish_inputs["deps"] = replace(finish_inputs["deps"], async_dma=channel)
     actions.pending_async_task.wait.side_effect = RuntimeError("load failed")
     with pytest.raises(RuntimeError, match="load failed"):
         finish_decode_round(**finish_inputs)

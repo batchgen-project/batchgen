@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from batchgen.worker import decode_engine
 from batchgen.worker.decode_engine import (
     DecodeStepForwardMetadataOutcome,
     DecodeStepKvAndProfilingOutcome,
@@ -15,6 +16,7 @@ from batchgen.worker.decode_engine import (
     prepare_decode_step_kv_and_profiling,
     prepare_decode_step_replay_metadata,
 )
+from tests.worker.test_decode_round_deps import make_deps
 
 _WORKER_PATH = (
     Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
@@ -62,12 +64,13 @@ def test_slot10_helpers_take_keyword_only_params_and_no_worker():
         sig = inspect.signature(fn)
         assert "worker" not in sig.parameters
         assert "self" not in sig.parameters
-        for param in sig.parameters.values():
+        assert next(iter(sig.parameters)) == "deps"
+        for param in list(sig.parameters.values())[1:]:
             assert param.kind is inspect.Parameter.KEYWORD_ONLY
             assert param.default is inspect.Parameter.empty
 
 
-def test_prepare_decode_step_forward_metadata_resolves_sequences_and_asserts():
+def test_prepare_decode_step_forward_metadata_resolves_sequences_and_asserts(monkeypatch):
     seq_a = _FakeSeq("aaaa1111bbbb", 1, 10, 2, 12)
     seq_b = _FakeSeq("cccc2222dddd", 2, 8, 1, 9)
     global_batch = SimpleNamespace(
@@ -75,22 +78,24 @@ def test_prepare_decode_step_forward_metadata_resolves_sequences_and_asserts():
     )
     calls = []
 
-    def _read_meta(global_seqs, batch, adapter, req, mismatch_logged):
+    def _read_meta(deps, global_seqs, batch, adapter, req, mismatch_logged):
         calls.append((global_seqs, batch, adapter, req, mismatch_logged))
         return True
 
+    monkeypatch.setattr(decode_engine, "read_decode_step_model_metadata", _read_meta)
+    deps = make_deps(
+        rank_ctx=SimpleNamespace(rank=0),
+        global_batch=global_batch,
+        seq_table=SimpleNamespace(local_to_uuid={3: "aaaa1111bbbb", 7: "cccc2222dddd"}),
+        decode_assert_enabled=True,
+    )
     outcome = prepare_decode_step_forward_metadata(
-        rank=0,
+        deps,
         batch=[3, 7],
         decode_uuids=["aaaa1111bbbb", "cccc2222dddd"],
-        global_batch=global_batch,
-        local_to_uuid_map={3: "aaaa1111bbbb", 7: "cccc2222dddd"},
-        debug_sequences_for_decode_uuids=lambda uuids: [seq_a, seq_b],
-        read_decode_step_model_metadata=_read_meta,
         probe_adapter="adapter",
         probe_round_request="req",
         probe_mismatch_logged=False,
-        decode_assert_enabled=True,
     )
     assert isinstance(outcome, DecodeStepForwardMetadataOutcome)
     assert outcome.batch_sequences == [seq_a, seq_b]
@@ -99,44 +104,49 @@ def test_prepare_decode_step_forward_metadata_resolves_sequences_and_asserts():
     assert len(calls) == 1
 
 
-def test_prepare_decode_step_forward_metadata_raises_on_invalid_decode_assert():
+def test_prepare_decode_step_forward_metadata_raises_on_invalid_decode_assert(monkeypatch):
     bad_seq = _FakeSeq("aaaa1111bbbb", 1, 10, 2, 999999, gpu_pages_allocated=1)
     global_batch = SimpleNamespace(get_sequence=lambda _uid: bad_seq)
+    monkeypatch.setattr(decode_engine, "read_decode_step_model_metadata", lambda *_args: False)
+    deps = make_deps(
+        rank_ctx=SimpleNamespace(rank=1),
+        global_batch=global_batch,
+        seq_table=SimpleNamespace(local_to_uuid={0: "aaaa1111bbbb"}),
+        decode_assert_enabled=True,
+    )
     with pytest.raises(RuntimeError, match="cache_seqlens overrun"):
         prepare_decode_step_forward_metadata(
-            rank=1,
+            deps,
             batch=[0],
             decode_uuids=["aaaa1111bbbb"],
-            global_batch=global_batch,
-            local_to_uuid_map={0: "aaaa1111bbbb"},
-            debug_sequences_for_decode_uuids=lambda _uuids: [bad_seq],
-            read_decode_step_model_metadata=lambda *_args: False,
             probe_adapter=None,
             probe_round_request=None,
             probe_mismatch_logged=False,
-            decode_assert_enabled=True,
         )
 
 
-def test_prepare_decode_step_replay_metadata_repairs_ctx_and_rebinds():
+def test_prepare_decode_step_replay_metadata_repairs_ctx_and_rebinds(monkeypatch):
     seq_bad = _FakeSeq("aaaa1111bbbb", 1, 10, 3, 99)
     calls = []
 
-    def _rebind(batch_seqs, cache_seqlens, max_ctx, batch, new_tokens, verified, gpu_mgr):
+    def _rebind(deps, batch_seqs, cache_seqlens, max_ctx, batch, new_tokens, verified, gpu_mgr):
         calls.append((batch_seqs, list(cache_seqlens), max_ctx, list(batch), verified))
         return "rebound_tokens", True
 
+    monkeypatch.setattr(decode_engine, "rebind_decode_replay_model_metadata", _rebind)
+    deps = make_deps(
+        rank_ctx=SimpleNamespace(rank=0),
+        decode_state=SimpleNamespace(decode_group_idx=2),
+        multi_batch_diag=True,
+    )
     outcome = prepare_decode_step_replay_metadata(
-        rank=0,
-        decode_group_idx=2,
+        deps,
         local_iteration=1,
         batch=[4],
         batch_sequences=[seq_bad],
         new_tokens="orig_tokens",
         page_table_verified_this_batch=False,
         gpu_manager="gpu_mgr",
-        multi_batch_diag=True,
-        rebind_decode_replay_model_metadata=_rebind,
     )
     assert isinstance(outcome, DecodeStepReplayMetadataOutcome)
     assert seq_bad.repaired is True
@@ -145,24 +155,27 @@ def test_prepare_decode_step_replay_metadata_repairs_ctx_and_rebinds():
     assert outcome.page_table_verified_this_batch is True
 
 
-def test_prepare_decode_step_replay_metadata_handles_empty_rank():
+def test_prepare_decode_step_replay_metadata_handles_empty_rank(monkeypatch):
     calls = []
 
-    def _rebind(batch_seqs, cache_seqlens, max_ctx, batch, new_tokens, verified, gpu_mgr):
+    def _rebind(deps, batch_seqs, cache_seqlens, max_ctx, batch, new_tokens, verified, gpu_mgr):
         calls.append((batch_seqs, list(cache_seqlens), max_ctx, list(batch)))
         return new_tokens, verified
 
+    monkeypatch.setattr(decode_engine, "rebind_decode_replay_model_metadata", _rebind)
+    deps = make_deps(
+        rank_ctx=SimpleNamespace(rank=3),
+        decode_state=SimpleNamespace(decode_group_idx=0),
+        multi_batch_diag=False,
+    )
     outcome = prepare_decode_step_replay_metadata(
-        rank=3,
-        decode_group_idx=0,
+        deps,
         local_iteration=5,
         batch=[],
         batch_sequences=[],
         new_tokens="empty_tokens",
         page_table_verified_this_batch=True,
         gpu_manager="gpu_mgr",
-        multi_batch_diag=False,
-        rebind_decode_replay_model_metadata=_rebind,
     )
     assert calls == [([], [], 0, [])]
     assert outcome.new_tokens == "empty_tokens"
@@ -179,23 +192,32 @@ def test_prepare_decode_step_kv_and_profiling_order_and_adapter_pre_forward():
         cuda_graph_manager="mgr",
     )
 
+    deps = make_deps(
+        rank_ctx=SimpleNamespace(rank=0),
+        decode_state=SimpleNamespace(cumulative_decode_iterations=12),
+        graph_runtime=graph_state,
+        kv_state=SimpleNamespace(host_paged_kv_worker_view_aux=None),
+        kv_engine=SimpleNamespace(
+            _aux_layers_with_slots=None,
+            install_decode_kv_append_callbacks=lambda b, seqs, **kw: events.append(
+                ("install_kv", list(b), list(seqs))
+            ),
+        ),
+        obs=SimpleNamespace(
+            _nsys_decode_profile_begin_forward=lambda **kw: (
+                events.append(("nsys_begin", kw)) or 99
+            ),
+        ),
+    )
     outcome = prepare_decode_step_kv_and_profiling(
-        rank=0,
+        deps,
         local_iteration=4,
-        cumulative_decode_iterations=12,
         batch=[0, 1],
         batch_sequences=["s0", "s1"],
         gpu_manager="gpu_mgr",
-        graph_state=graph_state,
         live_max_rank_bsz=4,
         live_rank_counts=[2, 4],
         whole_model_graph_requested=True,
-        install_decode_kv_append_callbacks=lambda b, seqs: events.append(
-            ("install_kv", list(b), list(seqs))
-        ),
-        nsys_decode_profile_begin_forward=lambda **kw: (
-            events.append(("nsys_begin", kw)) or 99
-        ),
     )
 
     assert isinstance(outcome, DecodeStepKvAndProfilingOutcome)

@@ -191,7 +191,7 @@ def test_decode_waits_only_for_token_event_after_host_kv_launch():
         for node in calls
         if ast.unparse(node.func) == "wait_decode_tokens"
     )
-    assert [ast.unparse(arg) for arg in token_wait.args] == ["new_tokens_ready"]
+    assert [ast.unparse(arg) for arg in token_wait.args] == ["deps", "new_tokens_ready"]
 
     assert token_copy.lineno < token_record.lineno < kv_launch.lineno < token_wait.lineno
     hot_path = "\n".join(source.splitlines()[token_copy.lineno - 1 : token_wait.end_lineno])

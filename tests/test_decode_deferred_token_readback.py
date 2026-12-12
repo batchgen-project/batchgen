@@ -1,15 +1,13 @@
 """Deferred sampled-token readback (depth-1 decode pipeline).
 
-``batchgen_worker`` imports the whole engine, so the shipping worker methods
-are lifted out of the source and executed against fakes (the pattern of the
-neighbouring decode-loop tests). The device is a lazy fake stream: queued work
+The real decode engine runs against a lazy fake stream: queued work
 runs only when an event is waited on, so a host read that runs ahead of its
 copy, a reused pinned buffer, or a stale metadata value shows up as a wrong
 token instead of passing by luck of timing.
 
 The two step shapes are driven by ``_drive``, a model of the
 ``decoding_continuous`` skeleton (boundary every K steps, setup, forward,
-step tail). The deferred tail calls the real worker methods in the order the
+step tail). The deferred tail calls the real engine functions in the order the
 real loop calls them -- the static tests at the bottom pin that order in the
 shipping loop -- and the undeferred tail reproduces the inline step the
 existing decode-loop tests pin.
@@ -18,13 +16,9 @@ existing decode-loop tests pin.
 from __future__ import annotations
 
 import ast
-import logging
-import textwrap
-import time
 import types
 from pathlib import Path
 from types import SimpleNamespace
-from typing import List, Optional, Sequence
 
 import pytest
 import torch
@@ -33,7 +27,6 @@ from batchgen.sequence import SequenceEntry
 from batchgen.worker.completion import CompletionContext, CompletionHandler
 from batchgen.worker.deferred_readback import (
     DeferredTokenReadbackError,
-    PendingDecodeStep,
     TokenReadbackRing,
     deferred_decode_step_marks,
 )
@@ -42,112 +35,28 @@ from batchgen.worker.step_timing import (
     accumulate_decode_step_split,
     new_decode_step_split,
 )
-from tests.worker.worker_fakes import attach_trajectory_state
-from tests.test_rank_sync_engine_source import load_rank_sync
+from batchgen.worker import decode_engine as engine
+from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
+from batchgen.worker.decode_state import DecodeRuntimeState
+from batchgen.worker.deferred_readback import DECODE_STEP_SHUTDOWN
+from batchgen.worker.trajectory_store import TrajectoryStore
+from tests.worker.test_decode_round_deps import make_deps
 
 ROOT = Path(__file__).resolve().parents[1]
-WORKER = ROOT / "batchgen" / "batchgen_worker.py"
 ENGINE = ROOT / "batchgen" / "worker" / "decode_engine.py"
-SOURCE = WORKER.read_text()
-TREE = ast.parse(SOURCE)
-ENGINE_SOURCE = ENGINE.read_text()
-ENGINE_TREE = ast.parse(ENGINE_SOURCE)
-WORKER_CLASS = next(
-    n for n in TREE.body if isinstance(n, ast.ClassDef) and n.name == "BatchGenWorker"
-)
+ENGINE_TREE = ast.parse(ENGINE.read_text())
 
 
-def _method_node(name):
+def _engine_function(name):
     return next(
-        n for n in WORKER_CLASS.body if isinstance(n, ast.FunctionDef) and n.name == name
+        n for n in ENGINE_TREE.body if isinstance(n, ast.FunctionDef) and n.name == name
     )
 
 
-def _source_of(node):
-    lines = SOURCE.splitlines(keepends=True)
-    return textwrap.dedent("".join(lines[node.lineno - 1 : node.end_lineno]))
-
-
-def _module_function(name):
-    return next(n for n in TREE.body if isinstance(n, ast.FunctionDef) and n.name == name)
-
-
-# Constants whose single owner is decode_engine (the worker imports them).
-_ENGINE_OWNED_CONSTANTS = frozenset({
-    "DECODE_DEFERRED_TOKEN_READBACK",
-    "_DECODE_WAIT_COMPLETED",
-    "_DECODE_WAIT_ABANDONED",
-})
-
-
-def _module_constant(name):
-    source_tree = ENGINE_TREE if name in _ENGINE_OWNED_CONSTANTS else TREE
-    node = next(
-        n for n in source_tree.body
-        if isinstance(n, ast.Assign) and [ast.unparse(t) for t in n.targets] == [name]
-    )
-    return ast.literal_eval(node.value)
-
-
-_METHODS = (
-    "_apply_decode_row_token",
-    "_require_decode_tokens_read",
-    "_begin_deferred_decode_step",
-    "_consume_deferred_decode_tokens",
-    "_finish_deferred_decode_step",
-    "_warn_sampling_bad_rows",
-    "_wait_decode_tokens",
-    "_cohort_shutdown_requested",
-    "_make_completion_context",
-    "_should_stop_at_eos",
-    "_is_sequence_completed",
-    "_trajectory_slot",
-    "_trajectory_decoded_tokens",
-    "_append_trajectory_tokens",
-    "_rebuild_input_tokens",
-)
-
-
-def _namespace(**overrides):
-    ns = {
-        "time": time,
-        "logging": logging,
-        "torch": torch,
-        "List": List,
-        "Optional": Optional,
-        "Sequence": Sequence,
-        "SequenceEntry": object,
-        "BATCHGEN_MULTI_BATCH_DIAG": False,
-        "REP_DETECTION": True,
-        "SeqEvent": SimpleNamespace(REPETITION="REPETITION"),
-        "lifespan": SimpleNamespace(dump_lifespan=lambda *a, **k: None),
-        "CompletionHandler": CompletionHandler,
-        "CompletionContext": CompletionContext,
-        "PendingDecodeStep": PendingDecodeStep,
-        "TokenReadbackRing": TokenReadbackRing,
-        "DeferredTokenReadbackError": DeferredTokenReadbackError,
-    }
-    for name in (
-        "_DECODE_WAIT_COMPLETED", "_DECODE_WAIT_ABANDONED", "_DECODE_STEP_SHUTDOWN",
-        "_DECODE_EVENT_SPIN_BUDGET_S", "_DECODE_EVENT_POLL_INTERVAL_S",
-    ):
-        ns[name] = _module_constant(name)
-    for fn in ("_check_repeating_pattern", "_repetition_check_enabled"):
-        exec(compile(_source_of(_module_function(fn)), str(WORKER), "exec"), ns)
-    ns.update(overrides)
-    for name in _METHODS:
-        exec(compile(_source_of(_method_node(name)), str(WORKER), "exec"), ns)
-    load_rank_sync(ns)
-    ns["SimpleNamespace"] = SimpleNamespace
-    probe_class = ast.ClassDef(
-        name="_ProbeWorker", bases=[ast.Name(id="SimpleNamespace", ctx=ast.Load())],
-        keywords=[], decorator_list=[],
-        body=[node for node in WORKER_CLASS.body
-              if isinstance(node, ast.FunctionDef) and node.name == "_cohort_shutdown_probe"],
-    )
-    exec(compile(ast.fix_missing_locations(ast.Module(body=[probe_class], type_ignores=[])),
-                 str(WORKER), "exec"), ns)
-    return ns
+@pytest.fixture(autouse=True)
+def _enable_repetition(monkeypatch):
+    monkeypatch.setattr(engine, "REP_DETECTION", True)
+    monkeypatch.setattr(engine.lifespan, "dump_lifespan", lambda *a, **kw: None)
 
 
 # --------------------------------------------------------------- lazy device
@@ -301,44 +210,34 @@ EOS = 2
 VOCAB = 50
 
 
-def _make_worker(ns, seqs, stream, log):
-    book = Book(seqs, first_token=lambda s: 3 + s.global_idx)
+def _make_deps(seqs, log, probe=None):
+    store = TrajectoryStore()
+    store.trajectory_book = Book(seqs, first_token=lambda s: 3 + s.global_idx)
     by_uuid = {s.uuid: s for s in seqs}
     kv_waits = []
-    from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
-    async_dma = DecodeRoundAsyncChannel()
-    worker = ns["_ProbeWorker"](
-        rank=0,
-        eos_token_ids=[EOS],
-        model_context_length=10_000,
-        torch_device="cpu",
-        _local_to_uuid_map={i: s.uuid for i, s in enumerate(seqs)},
-        global_batch=SimpleNamespace(get_sequence=by_uuid.get),
-        _decode_tokens_unread=False,
-        _async_dma=async_dma,
-        kv_waits=kv_waits,
-    )
-    worker._ensure_async_dma = lambda: worker._async_dma
-    worker._cohort_shutdown_probe = None
-    attach_trajectory_state(worker, trajectory_book=book)
 
-    def wait_kv(**kwargs):
+    def wait_kv(ctx, *, async_dma, sync_distributed_errors, **kwargs):
+        assert not sync_distributed_errors
         kv_waits.append(kwargs)
-        log.append(("kv_drain", len(worker._ensure_async_dma().pending_kv_append_tasks)))
-        worker._ensure_async_dma().clear_pending_kv_appends()
-        return 0
+        log.append(("kv_drain", len(async_dma.pending_kv_append_tasks)))
+        async_dma.clear_pending_kv_appends()
+        return SimpleNamespace(num_tasks=0, aborted_for_shutdown=False)
 
-    worker._wait_pending_kv_append_tasks = wait_kv
-    for name in _METHODS:
-        setattr(worker, name, types.MethodType(ns[name], worker))
-    real_consume = worker._consume_deferred_decode_tokens
-
-    def consume(step, token_ids):
-        log.append(("consume", step.local_iteration, stream.has_queued("forward")))
-        real_consume(step, token_ids)
-
-    worker._consume_deferred_decode_tokens = consume
-    return worker
+    return make_deps(
+        rank_ctx=SimpleNamespace(rank=0),
+        rank_sync=SimpleNamespace(
+            _cohort_shutdown_probe_value=probe,
+            _cohort_shutdown_requested=probe or (lambda: False),
+        ),
+        completion_ctx=CompletionContext(frozenset([EOS]), 10_000, 0),
+        torch_device="cpu",
+        seq_table=SimpleNamespace(local_to_uuid={i: s.uuid for i, s in enumerate(seqs)}),
+        global_batch=SimpleNamespace(get_sequence=by_uuid.get),
+        decode_state=DecodeRuntimeState(),
+        async_dma=DecodeRoundAsyncChannel(),
+        kv_engine=SimpleNamespace(_wait_pending_kv_append_tasks=wait_kv, kv_waits=kv_waits),
+        traj_store=store,
+    )
 
 
 def _model_token(seq, ctx, inp, stop_at):
@@ -351,9 +250,13 @@ def _model_token(seq, ctx, inp, stop_at):
     return 11 if tok == EOS else tok
 
 
-def _drive(mode, *, interval=4, ns=None):
+def _drive(mode, *, interval=4):
+    with pytest.MonkeyPatch.context() as patch:
+        return _run_steps(mode, interval, patch)
+
+
+def _run_steps(mode, interval, patch):
     """Run one decode round to completion; return everything observable."""
-    ns = ns or _namespace()
     stream = FakeStream()
     log = []
     seqs = [
@@ -369,12 +272,19 @@ def _drive(mode, *, interval=4, ns=None):
     # the model emits EOS as the token of the step whose input context is
     # prompt + stop_at, i.e. the row ends at decoded_length == stop_at + 1
     stop_at = {1: 2, 2: 7, 3: 9, 4: 6, 7: 6}
-    worker = _make_worker(ns, seqs, stream, log)
+    deps = _make_deps(seqs, log)
+    real_consume = engine.consume_deferred_decode_tokens
+
+    def consume(bundle, step, token_ids):
+        log.append(("consume", step.local_iteration, stream.has_queued("forward")))
+        real_consume(bundle, step, token_ids)
+
+    patch.setattr(engine, "consume_deferred_decode_tokens", consume)
     forward_inputs = []
     completed_at = {}
 
     batch = list(range(len(seqs)))
-    rebuilt = worker._rebuild_input_tokens(batch)
+    rebuilt = engine.rebuild_input_tokens(deps, batch)
     new_tokens = DevTensor(len(batch), rebuilt.reshape(-1).tolist())
     ring = None
     if mode == "deferred":
@@ -391,24 +301,24 @@ def _drive(mode, *, interval=4, ns=None):
         assert local_iteration <= 200, "decode round did not terminate"
         if local_iteration - last_boundary >= interval:
             if pending is not None:
-                status = worker._finish_deferred_decode_step(pending, ring, overlapped=False)
+                status = engine.finish_deferred_decode_step(deps, pending, ring, overlapped=False)
                 pending = None
-                assert status == ns["_DECODE_WAIT_COMPLETED"]
+                assert status == engine._DECODE_WAIT_COMPLETED
             last_boundary = local_iteration
             # what _page_boundary_fast does first, then the completion pass
-            worker._require_decode_tokens_read("_page_boundary_fast")
+            engine.require_decode_tokens_read(deps, "_page_boundary_fast")
             log.append(("boundary", local_iteration))
             keep = []
             for row in batch:
                 seq = seqs[row]
-                if worker._is_sequence_completed(seq):
+                if CompletionHandler.is_sequence_completed(deps.completion_ctx, seq):
                     completed_at[seq.uuid] = local_iteration
                 else:
                     keep.append(row)
             batch = keep
             if not batch:
                 break
-            rebuilt = worker._rebuild_input_tokens(batch)
+            rebuilt = engine.rebuild_input_tokens(deps, batch)
             new_tokens = DevTensor(len(batch), rebuilt.reshape(-1).tolist())
 
         batch_sequences = [seqs[row] for row in batch]
@@ -435,11 +345,12 @@ def _drive(mode, *, interval=4, ns=None):
         if mode == "deferred":
             slot = ring.launch(new_tokens, bs, stream)
             if pending is not None:
-                status = worker._finish_deferred_decode_step(pending, ring, overlapped=True)
+                status = engine.finish_deferred_decode_step(deps, pending, ring, overlapped=True)
                 pending = None
-                assert status == ns["_DECODE_WAIT_COMPLETED"]
-            worker._ensure_async_dma().record_kv_append(("kv", local_iteration))
-            pending = worker._begin_deferred_decode_step(
+                assert status == engine._DECODE_WAIT_COMPLETED
+            deps.async_dma.record_kv_append(("kv", local_iteration))
+            pending = engine.begin_deferred_decode_step(
+                deps,
                 batch, batch_sequences, slot, bs, local_iteration
             )
             continue
@@ -447,14 +358,15 @@ def _drive(mode, *, interval=4, ns=None):
         # undeferred step, as the inline loop tail does it
         pinned[:bs].copy_(new_tokens[:bs], non_blocking=True)
         ready.record(stream)
-        worker._ensure_async_dma().record_kv_append(("kv", local_iteration))
-        assert worker._wait_decode_tokens(ready) == ns["_DECODE_WAIT_COMPLETED"]
-        if worker._ensure_async_dma().pending_kv_append_tasks:
-            worker._wait_pending_kv_append_tasks(defer_errors=True)
+        deps.async_dma.record_kv_append(("kv", local_iteration))
+        assert engine.wait_decode_tokens(deps, ready) == engine._DECODE_WAIT_COMPLETED
+        if deps.async_dma.pending_kv_append_tasks:
+            engine.wait_pending_kv_append_tasks(deps, defer_errors=True)
         new_token_ids = pinned[:bs].reshape(-1).tolist()
         log.append(("consume", local_iteration, stream.has_queued("forward")))
-        _row_active = [not worker._is_sequence_completed(seq) for seq in batch_sequences]
-        worker._append_trajectory_tokens(
+        _row_active = [not CompletionHandler.is_sequence_completed(deps.completion_ctx, seq) for seq in batch_sequences]
+        engine.append_decode_trajectory_tokens(
+            deps,
             [seq for seq, live in zip(batch_sequences, _row_active) if live],
             [tok for tok, live in zip(new_token_ids, _row_active) if live],
         )
@@ -462,17 +374,17 @@ def _drive(mode, *, interval=4, ns=None):
             if not _row_active[i]:
                 continue
             seq.advance_one_token()
-            worker._apply_decode_row_token(seq, new_token_ids[i], i, local_iteration)
+            engine.apply_decode_row_token(deps, seq, new_token_ids[i], i, local_iteration)
 
     assert pending is None, "loop left with a deferred step unread"
     return SimpleNamespace(
         seqs=seqs,
-        tokens=worker._traj.trajectory_book.tokens,
+        tokens=deps.traj_store.trajectory_book.tokens,
         states={s.uuid: s.state() for s in seqs},
         completed_at=completed_at,
         forward_inputs=forward_inputs,
         log=log,
-        worker=worker,
+        deps=deps,
         ring=ring,
         steps=local_iteration,
     )
@@ -559,7 +471,7 @@ def test_undeferred_step_never_overlaps():
 
 def test_overlapped_kv_drain_skips_only_the_device_wide_sync():
     on = _drive("deferred", interval=4)
-    flags = [kw for kw in on.worker.kv_waits]
+    flags = [kw for kw in on.deps.kv_engine.kv_waits]
     assert flags and all(kw["defer_errors"] is True for kw in flags)
     overlapped = [kw for kw in flags if kw["device_sync"] is False]
     drained = [kw for kw in flags if kw["device_sync"] is True]
@@ -573,78 +485,70 @@ def test_overlapped_kv_drain_skips_only_the_device_wide_sync():
 def test_round_end_leaves_nothing_in_flight():
     on = _drive("deferred", interval=4)
     assert on.ring.in_flight() == 0
-    assert on.worker._decode_tokens_unread is False
+    assert on.deps.decode_state.decode_tokens_unread == 0
     assert on.completed_at  # every row retired at a boundary
     assert set(on.completed_at) == {s.uuid for s in on.seqs}
 
 
 def test_host_token_consumers_fail_loud_while_a_step_is_deferred():
-    ns = _namespace()
-    stream = FakeStream()
-    worker = _make_worker(ns, [Seq(0, 4, 8)], stream, [])
-    worker._decode_tokens_unread = True
+    deps = _make_deps([Seq(0, 4, 8)], [])
+    deps.decode_state.update_batch_sizing(tokens_unread=1)
     with pytest.raises(DeferredTokenReadbackError, match="_page_boundary_fast"):
-        worker._require_decode_tokens_read("_page_boundary_fast")
-    with pytest.raises(DeferredTokenReadbackError, match="_rebuild_input_tokens"):
-        worker._rebuild_input_tokens([0])
+        engine.require_decode_tokens_read(deps, "_page_boundary_fast")
+    with pytest.raises(DeferredTokenReadbackError, match="rebuild_input_tokens"):
+        engine.rebuild_input_tokens(deps, [0])
 
 
-def _one_pending(ns, stream, probe=None):
+def _one_pending(stream, probe=None):
     seq = Seq(0, 4, 8)
-    worker = _make_worker(ns, [seq], stream, [])
-    worker._cohort_shutdown_probe = probe
+    deps = _make_deps([seq], [], probe)
     ring = TokenReadbackRing(1, lambda n: HostBuf(stream, n), lambda: FakeEvent(stream))
     out = DevTensor(1)
     stream.enqueue("forward1", lambda: setattr(out, "vals", [7]))
     slot = ring.launch(out, 1, stream)
-    step = worker._begin_deferred_decode_step([0], [seq], slot, 1, 1)
-    return worker, ring, step, seq
+    step = engine.begin_deferred_decode_step(deps, [0], [seq], slot, 1, 1)
+    return deps, ring, step, seq
 
 
 def test_shutdown_after_the_drain_reads_no_token():
-    ns = _namespace()
     stream = FakeStream()
-    worker, ring, step, seq = _one_pending(ns, stream)
-    worker._ensure_async_dma().record_kv_append("kv")
-    worker._cohort_shutdown_requested = lambda: bool(worker.kv_waits)
-    status = worker._finish_deferred_decode_step(step, ring, overlapped=True)
-    assert status == ns["_DECODE_STEP_SHUTDOWN"]
-    assert worker.kv_waits == [{
+    deps, ring, step, seq = _one_pending(stream)
+    deps.async_dma.record_kv_append("kv")
+    deps.rank_sync._cohort_shutdown_requested = lambda: bool(deps.kv_engine.kv_waits)
+    status = engine.finish_deferred_decode_step(deps, step, ring, overlapped=True)
+    assert status == DECODE_STEP_SHUTDOWN
+    assert deps.kv_engine.kv_waits == [{
         "defer_errors": True, "device_sync": False,
-        "cohort_shutdown_probe": worker._cohort_shutdown_requested,
+        "cohort_shutdown_probe": deps.rank_sync._cohort_shutdown_requested,
     }]
-    # migrated: worker._trajectory_book -> worker._traj.trajectory_book, same owner object.
-    assert worker._traj.trajectory_book.tokens["u0"] == [3]  # nothing appended
+    assert deps.traj_store.trajectory_book.tokens["u0"] == [3]  # nothing appended
     assert ring.in_flight() == 0
-    assert worker._decode_tokens_unread is True
+    assert deps.decode_state.decode_tokens_unread == 1
 
 
 def test_ready_event_with_shutdown_leaves_deferred_appends_for_quiesce():
-    ns = _namespace()
     stream = FakeStream()
-    worker, ring, step, _ = _one_pending(ns, stream, probe=lambda: True)
+    deps, ring, step, _ = _one_pending(stream, probe=lambda: True)
     ring.event(step.slot).synchronize()
     assert ring.event(step.slot).query()
-    channel = worker._ensure_async_dma()
+    channel = deps.async_dma
     channel.record_kv_append("kv")
 
-    assert worker._finish_deferred_decode_step(step, ring, overlapped=True) == ns["_DECODE_STEP_SHUTDOWN"]
-    assert worker.kv_waits == []
+    assert engine.finish_deferred_decode_step(deps, step, ring, overlapped=True) == DECODE_STEP_SHUTDOWN
+    assert deps.kv_engine.kv_waits == []
     assert channel.pending_kv_append_tasks == ("kv",)
     assert ring.in_flight() == 0
-    assert worker._decode_tokens_unread
+    assert deps.decode_state.decode_tokens_unread
 
 
 def test_abandoned_wait_neither_drains_nor_reads():
-    ns = _namespace()
     stream = FakeStream()
-    worker, ring, step, seq = _one_pending(ns, stream, probe=lambda: True)
-    worker._ensure_async_dma().record_kv_append("kv")
-    status = worker._finish_deferred_decode_step(step, ring, overlapped=True)
-    assert status == ns["_DECODE_WAIT_ABANDONED"]
-    assert worker.kv_waits == []
-    # migrated: worker._trajectory_book -> worker._traj.trajectory_book, same owner object.
-    assert worker._traj.trajectory_book.tokens["u0"] == [3]
+    deps, ring, step, seq = _one_pending(stream, probe=lambda: True)
+    deps.async_dma.record_kv_append("kv")
+    status = engine.finish_deferred_decode_step(deps, step, ring, overlapped=True)
+    assert status == engine._DECODE_WAIT_ABANDONED
+    assert deps.kv_engine.kv_waits == []
+    assert deps.traj_store.trajectory_book.tokens["u0"] == [3]
     assert ring.in_flight() == 0
 
 
@@ -652,52 +556,49 @@ def test_abandoned_wait_neither_drains_nor_reads():
 def test_shutdown_during_deferred_append_poll_abandons_ring_without_reading(overlapped):
     from tests.worker.test_wave2_dma_quiesce import _engine_wait
 
-    ns = _namespace()
     stream = FakeStream()
     sleeps = []
-    worker, ring, step, _ = _one_pending(ns, stream, probe=lambda: bool(sleeps))
+    deps, ring, step, _ = _one_pending(stream, probe=lambda: bool(sleeps))
     ring.event(step.slot).synchronize()
-    channel = worker._ensure_async_dma()
+    channel = deps.async_dma
     task = SimpleNamespace(done=lambda: False, wait=lambda: pytest.fail("unfinished wait"))
     channel.record_kv_append(task, "source")
-    worker._wait_pending_kv_append_tasks = _engine_wait(
+    wait = _engine_wait(
         channel, lambda _: pytest.fail("device sync"), sleep=sleeps.append,
     )
+    deps.kv_engine._wait_pending_kv_append_tasks = lambda ctx, async_dma, **kw: wait(**kw)
 
-    assert worker._finish_deferred_decode_step(step, ring, overlapped=overlapped) == ns["_DECODE_STEP_SHUTDOWN"]
+    assert engine.finish_deferred_decode_step(deps, step, ring, overlapped=overlapped) == DECODE_STEP_SHUTDOWN
     assert channel.pending_kv_append_tasks == (task,)
     assert channel.pending_kv_append_tensors == ("source",)
-    assert worker._traj.trajectory_book.tokens["u0"] == [3]
+    assert deps.traj_store.trajectory_book.tokens["u0"] == [3]
     assert ring.in_flight() == 0
-    assert worker._decode_tokens_unread
+    assert deps.decode_state.decode_tokens_unread
 
 
 def test_deferred_readback_honors_drain_abort_without_reprobing():
     from batchgen.worker.admission.context import WaitOutcome
 
-    ns = _namespace()
     stream = FakeStream()
-    worker, ring, step, _ = _one_pending(ns, stream)
-    worker._ensure_async_dma().record_kv_append("task", "source")
-    worker._wait_pending_kv_append_tasks = lambda **kw: WaitOutcome(0, aborted_for_shutdown=True)
+    deps, ring, step, _ = _one_pending(stream)
+    deps.async_dma.record_kv_append("task", "source")
+    deps.kv_engine._wait_pending_kv_append_tasks = lambda ctx, **kw: WaitOutcome(0, aborted_for_shutdown=True)
 
-    assert worker._finish_deferred_decode_step(step, ring, overlapped=True) == ns["_DECODE_STEP_SHUTDOWN"]
-    assert worker._traj.trajectory_book.tokens["u0"] == [3]
+    assert engine.finish_deferred_decode_step(deps, step, ring, overlapped=True) == DECODE_STEP_SHUTDOWN
+    assert deps.traj_store.trajectory_book.tokens["u0"] == [3]
     assert ring.in_flight() == 0
-    assert worker._decode_tokens_unread
+    assert deps.decode_state.decode_tokens_unread
 
 
 def test_finish_reports_marks_and_completes():
-    ns = _namespace()
     stream = FakeStream()
-    worker, ring, step, seq = _one_pending(ns, stream)
+    deps, ring, step, seq = _one_pending(stream)
     marks = []
-    status = worker._finish_deferred_decode_step(step, ring, overlapped=False, marks=marks)
-    assert status == ns["_DECODE_WAIT_COMPLETED"]
+    status = engine.finish_deferred_decode_step(deps, step, ring, overlapped=False, marks=marks)
+    assert status == engine._DECODE_WAIT_COMPLETED
     assert len(marks) == 3 and marks == sorted(marks)
-    # migrated: worker._trajectory_book -> worker._traj.trajectory_book, same owner object.
-    assert worker._traj.trajectory_book.tokens["u0"] == [3, 7]
-    assert worker._decode_tokens_unread is False
+    assert deps.traj_store.trajectory_book.tokens["u0"] == [3, 7]
+    assert deps.decode_state.decode_tokens_unread == 0
 
 
 # ---------------------------------------------------------------- the ring
@@ -772,44 +673,33 @@ def _bind_metadata(deferred):
 
     fake_cuda = SimpleNamespace(Event=Ev, current_stream=lambda d: "stream")
     fake_torch = SimpleNamespace(cuda=fake_cuda, int64=torch.int64)
-    ns = {"torch": fake_torch,
-          # The worker reads the flag as a module attribute (single
-          # definition on decode_engine, flippable at runtime).
-          "_decode_engine": SimpleNamespace(
-              DECODE_DEFERRED_TOKEN_READBACK=deferred),
-          "List": List, "Tuple": tuple, "SequenceEntry": object}
-    exec(compile(_source_of(_method_node("_bind_decode_attention_metadata")),
-                 str(WORKER), "exec"), ns)
-    worker = SimpleNamespace(
-        torch_device="cpu",
-        _decode_cache_seqlens_i32=torch.zeros(4, dtype=torch.int32),
-        _decode_position_ids_i64=torch.zeros(4, 1, dtype=torch.int64),
-        _decode_cache_seqlens_cpu_staging=torch.zeros(4, dtype=torch.int32),
-        _decode_metadata_batch_key=None,
-        _decode_metadata_cpu_seqlens=None,
-        _decode_metadata_staging_event=None,
-        _ensure_decode_metadata_capacity=lambda n: None,
-    )
-    bind = types.MethodType(ns["_bind_decode_attention_metadata"], worker)
+    state = DecodeRuntimeState()
+    state.decode_cache_seqlens_i32 = torch.zeros(4, dtype=torch.int32)
+    state.decode_position_ids_i64 = torch.zeros(4, 1, dtype=torch.int64)
+    state.decode_cache_seqlens_cpu_staging = torch.zeros(4, dtype=torch.int32)
+    deps = make_deps(decode_state=state, torch_device="cpu")
     rows = [SimpleNamespace(global_idx=g) for g in (1, 2)]
-    bind(rows, [5, 6])        # seed: staging copy
-    bind(rows, [6, 7])        # +1 everywhere: on-device advance, no staging
-    bind(rows, [6, 8])        # a frozen (finished) row: staging rewrite
-    return worker, events
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(engine, "torch", fake_torch)
+        patch.setattr(engine, "DECODE_DEFERRED_TOKEN_READBACK", deferred)
+        engine.bind_decode_attention_metadata_for_round(deps, rows, [5, 6])
+        engine.bind_decode_attention_metadata_for_round(deps, rows, [6, 7])
+        engine.bind_decode_attention_metadata_for_round(deps, rows, [6, 8])
+    return state, events
 
 
 def test_deferred_mode_waits_the_previous_staging_copy_before_rewriting():
-    worker, events = _bind_metadata(True)
+    state, events = _bind_metadata(True)
     assert len(events) == 1
     assert events[0].calls == ["record", "sync", "record"]
-    assert worker._decode_cache_seqlens_i32[:2].tolist() == [6, 8]
+    assert state.decode_cache_seqlens_i32[:2].tolist() == [6, 8]
 
 
 def test_undeferred_mode_never_touches_a_staging_event():
-    worker, events = _bind_metadata(False)
+    state, events = _bind_metadata(False)
     assert events == []
-    assert worker._decode_metadata_staging_event is None
-    assert worker._decode_cache_seqlens_i32[:2].tolist() == [6, 8]
+    assert state.decode_metadata_staging_event is None
+    assert state.decode_cache_seqlens_i32[:2].tolist() == [6, 8]
 
 
 # ------------------------------------------- (d) shipping-loop structure
@@ -850,7 +740,7 @@ def _call_index(body, func_src):
 
 
 def test_switch_is_a_module_constant_read_once_per_round():
-    assert _module_constant("DECODE_DEFERRED_TOKEN_READBACK") is True
+    assert engine.DECODE_DEFERRED_TOKEN_READBACK is True
     fn = next(
         node for node in ENGINE_TREE.body
         if isinstance(node, ast.FunctionDef) and node.name == "initialize_decode_round_observability"
@@ -864,7 +754,7 @@ def test_switch_is_a_module_constant_read_once_per_round():
     for name in ("_begin_deferred_decode_step", "_finish_deferred_decode_step",
                  "_consume_deferred_decode_tokens", "_require_decode_tokens_read",
                  "_apply_decode_row_token"):
-        body = ast.unparse(_method_node(name))
+        body = ast.unparse(_engine_function(name.removeprefix("_")))
         assert "os.environ" not in body and "getenv" not in body, name
 
 
@@ -900,7 +790,7 @@ def test_boundary_drains_the_deferred_step_before_the_planner():
     call = next(c for c in ast.walk(first) if isinstance(c, ast.Call)
                 and ast.unparse(c.func) == "finish_deferred_decode_step")
     assert [(k.arg, ast.unparse(k.value)) for k in call.keywords] == [("overlapped", "False")]
-    planner = _call_index(boundary.body, "page_boundary_fast_for_round")
+    planner = _call_index(boundary.body, "deps.boundary_executor.page_boundary_fast")
     assert planner > 0
 
 
@@ -956,18 +846,18 @@ def test_planner_and_input_rebuild_guard_on_unread_tokens():
         n for n in ENGINE_TREE.body
         if isinstance(n, ast.FunctionDef) and n.name == "dispatch_page_boundary"
     ]
-    assert ast.unparse(dispatch.body[0]) == "require_decode_tokens_read('_page_boundary_fast')"
+    assert ast.unparse(dispatch.body[1 if ast.get_docstring(dispatch) else 0]) == "require_decode_tokens_read('_page_boundary_fast')"
     (dispatch_call,) = [
-        n for n in ast.walk(_method_node("_page_boundary_fast"))
-        if isinstance(n, ast.Call) and ast.unparse(n.func) == "page_boundary_fast"
+        n for n in ast.walk(_engine_function("run_decoupled_gpu_decode"))
+        if isinstance(n, ast.Call) and ast.unparse(n.func) == "deps.boundary_executor.page_boundary_fast"
     ]
     assert [ast.unparse(kw.value) for kw in dispatch_call.keywords
-            if kw.arg == "require_decode_tokens_read"] == ["self._require_decode_tokens_read"]
+            if kw.arg == "require_decode_tokens_read"] == ["lambda where: require_decode_tokens_read(deps, where)"]
 
-    fn = _method_node("_rebuild_input_tokens")
+    fn = _engine_function("rebuild_input_tokens")
     stmts = [s for s in fn.body if not (isinstance(s, ast.Expr)
                                         and isinstance(s.value, ast.Constant))]
-    assert ast.unparse(stmts[0]) == "self._require_decode_tokens_read('_rebuild_input_tokens')"
+    assert ast.unparse(stmts[0]) == "require_decode_tokens_read(deps, 'rebuild_input_tokens')"
 
 
 def test_both_step_shapes_share_one_stop_implementation():
@@ -975,21 +865,21 @@ def test_both_step_shapes_share_one_stop_implementation():
     rb = _readback_helper()
     off_loop = next(n for n in rb.body if isinstance(n, ast.For)
                     and ast.unparse(n.iter) == "enumerate(zip(batch, batch_sequences))")
-    assert "apply_decode_row_token(seq, token_id, i, local_iteration)" in ast.unparse(off_loop)
-    consume = ast.unparse(_method_node("_consume_deferred_decode_tokens"))
-    assert "self._apply_decode_row_token(" in consume
+    assert "apply_decode_row_token(deps, seq, token_id, i, local_iteration)" in ast.unparse(off_loop)
+    consume = ast.unparse(_engine_function("consume_deferred_decode_tokens"))
+    assert "apply_decode_row_token(deps," in consume
     # the stop checks live only in the shared helper now
     for scope in (fn, rb):
         assert not [c for c in ast.walk(scope) if isinstance(c, ast.Call)
-                    and ast.unparse(c.func) == "self._should_stop_at_eos"]
+                    and ast.unparse(c.func) == "CompletionHandler.should_stop_at_eos"]
 
 
 def test_overlapped_drain_is_the_only_caller_without_device_sync():
     deferred_path = Path(__file__).resolve().parents[1] / "batchgen" / "worker" / "deferred_readback.py"
     deferred_tree = ast.parse(deferred_path.read_text())
     calls = [
-        c for c in ast.walk(TREE) if isinstance(c, ast.Call)
-        and ast.unparse(c.func) == "self._wait_pending_kv_append_tasks"
+        c for c in ast.walk(ENGINE_TREE) if isinstance(c, ast.Call)
+        and ast.unparse(c.func) == "wait_pending_kv_append_tasks"
         and any(k.arg == "device_sync" for k in c.keywords)
     ] + [
         c for c in ast.walk(deferred_tree) if isinstance(c, ast.Call)
@@ -999,7 +889,7 @@ def test_overlapped_drain_is_the_only_caller_without_device_sync():
     assert len(calls) == 1
     (kw,) = [k for k in calls[0].keywords if k.arg == "device_sync"]
     assert ast.unparse(kw.value) == "not overlapped"
-    sig = _method_node("_wait_pending_kv_append_tasks").args
+    sig = _engine_function("wait_pending_kv_append_tasks").args
     defaults = dict(zip([a.arg for a in sig.kwonlyargs],
                         [ast.unparse(d) for d in sig.kw_defaults]))
     assert defaults["device_sync"] == "True"

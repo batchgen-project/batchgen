@@ -347,12 +347,12 @@ def test_page_boundary_guards_token_readback_before_any_other_statement():
 
     # The decode round hands the guard over as the dispatch keyword and never
     # calls it itself: the dispatched body owns the ordering.
-    wrapper = _module_function_node("worker/decode_engine.py", "page_boundary_fast_for_round")
-    assert not [
+    wrapper = _module_function_node("worker/decode_engine.py", "run_decoupled_gpu_decode")
+    guard_calls = [
         node for node in ast.walk(wrapper)
         if isinstance(node, ast.Call)
         and ast.unparse(node.func) == "require_decode_tokens_read"
-    ], "page_boundary_fast_for_round must not call the guard directly"
+    ]
     (dispatch_call,) = [
         node for node in ast.walk(wrapper)
         if isinstance(node, ast.Call)
@@ -362,9 +362,10 @@ def test_page_boundary_guards_token_readback_before_any_other_statement():
         kw.value for kw in dispatch_call.keywords
         if kw.arg == "require_decode_tokens_read"
     ]
-    assert [ast.unparse(value) for value in bound_values] == [
-        "functools.partial(require_decode_tokens_read, deps)"
-    ]
+    (guard,) = bound_values
+    assert isinstance(guard, ast.Lambda)
+    assert guard_calls == [guard.body]
+    assert ast.unparse(guard) == "lambda where: require_decode_tokens_read(deps, where)"
 
 
 def test_boundary_new_load_respects_existing_decode_row_cap():

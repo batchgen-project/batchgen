@@ -534,8 +534,8 @@ def test_decode_loop_has_no_over_bucket_eager_exemption():
     assert "_glm5_whole_graph_over_bucket" not in WORKER_SOURCE.read_text()
     source = (WORKER_SOURCE.parent / "worker" / "decode_engine.py").read_text()
     assert "_glm5_whole_graph_over_bucket" not in source
-    assert "assert_decode_step_within_graph_buckets(max_bs)" in source
+    assert "assert_decode_step_within_graph_buckets(deps, max_bs)" in source
     # The check precedes the graph/eager dispatch decision.
     assert source.index(
-        "assert_decode_step_within_graph_buckets(max_bs)"
+        "assert_decode_step_within_graph_buckets(deps, max_bs)"
     ) < source.index("decision = adapter.eligibility(")

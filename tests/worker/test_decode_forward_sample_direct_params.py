@@ -13,24 +13,48 @@ from batchgen.worker.decode_engine import (
     DecodeStepForwardOutcome,
     execute_decode_step_forward_and_sample,
 )
+from tests.worker.test_decode_round_deps import make_deps
 
 _WORKER_PATH = (
     Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
 )
 
 
-def _base_kwargs(**overrides):
-    graph_state = SimpleNamespace(
+def _base_kwargs(
+    *, graph_state=None, weight_passes=None, decode_model_forward=None,
+    nsys_decode_profile_end_forward=None, max_seqlen=128, warn=None,
+    segment_name="whole_model", **overrides,
+):
+    graph_state = graph_state or SimpleNamespace(
         whole_model_graph=False,
         cuda_graph_manager=None,
         cuda_graph_adapter=None,
-        make_batch_state=lambda **kw: SimpleNamespace(**kw),
-        compare_decode_outputs=lambda **kw: SimpleNamespace(
-            passed=True, max_abs=0.0, max_rel=0.0, mismatched_keys=[], probe_results={}
-        ),
+    )
+    graph_state.whole_model_bucketing = None
+    graph_state.whole_model_segment_name_or_default = lambda: segment_name
+    state = SimpleNamespace(
+        max_seqlen=max_seqlen,
+        cache_seqlens=torch.tensor([128, 128]),
+        position_ids=torch.tensor([[127], [127]]),
+        cur_batch=[0, 1],
+    )
+    obs = SimpleNamespace(
+        _warn_decode_graph_span_exceeded=warn,
+        _nsys_decode_profile_end_forward=nsys_decode_profile_end_forward or (lambda idx, **kw: None),
+    )
+    deps = make_deps(
+        rank_ctx=SimpleNamespace(rank=0),
+        torch_device=torch.device("cpu"),
+        graph_runtime=graph_state,
+        whole_model_graphs_requested=overrides.get("whole_model_graph_requested", False),
+        attn_wrapper_base=SimpleNamespace(current_phase_state=lambda: state),
+        obs=obs,
+        weight_passes=weight_passes or SimpleNamespace(begin=lambda **kw: None, end=lambda: None),
+        select_decode_tokens=lambda logits, seqs, **kw: torch.argmax(logits, dim=-1, keepdim=True),
+        decode_model_forward=decode_model_forward or (lambda inp: SimpleNamespace(logits=torch.zeros(2, 1, 8))),
     )
     defaults = dict(
-        rank=0,
+        deps=deps,
         batch=[0, 1],
         batch_sequences=["s0", "s1"],
         new_tokens=torch.tensor([[1], [2]], dtype=torch.long),
@@ -38,24 +62,11 @@ def _base_kwargs(**overrides):
         all_rank_counts=[2],
         local_iteration=3,
         nsys_forward_idx=7,
-        torch_device=torch.device("cpu"),
         gpu_manager=SimpleNamespace(),
-        graph_state=graph_state,
-        weight_passes=SimpleNamespace(begin=lambda **kw: None, end=lambda: None),
         decode_step_graph=None,
         sampling_residency=None,
         probe=None,
         whole_model_graph_requested=False,
-        assert_decode_step_within_graph_buckets=lambda _n: None,
-        read_decode_max_seqlen=lambda: 128,
-        read_decode_cache_seqlens=lambda: torch.tensor([128, 128]),
-        read_decode_position_ids=lambda: torch.tensor([[127], [127]]),
-        read_decode_cur_batch=lambda: [0, 1],
-        warn_decode_graph_span_exceeded=lambda _cur, _cap: None,
-        decode_whole_model_segment_name=lambda: "whole_model",
-        select_tokens=lambda logits, seqs, **kw: torch.argmax(logits, dim=-1, keepdim=True),
-        decode_model_forward=lambda inp: SimpleNamespace(logits=torch.zeros(2, 1, 8)),
-        nsys_decode_profile_end_forward=lambda _idx: None,
     )
     defaults.update(overrides)
     return defaults
@@ -65,7 +76,8 @@ def test_execute_decode_step_forward_and_sample_signature_takes_no_worker():
     sig = inspect.signature(execute_decode_step_forward_and_sample)
     assert "worker" not in sig.parameters
     assert "self" not in sig.parameters
-    for param in sig.parameters.values():
+    assert next(iter(sig.parameters)) == "deps"
+    for param in list(sig.parameters.values())[1:]:
         assert param.kind is inspect.Parameter.KEYWORD_ONLY
         assert param.default is inspect.Parameter.empty
 
@@ -111,7 +123,7 @@ def test_eager_path_returns_selected_tokens_and_ends_nsys():
             decode_model_forward=lambda _inp: (
                 events.append("eager_fwd") or SimpleNamespace(logits=logits)
             ),
-            nsys_decode_profile_end_forward=lambda idx: events.append(("nsys_end", idx)),
+            nsys_decode_profile_end_forward=lambda idx, **kw: events.append(("nsys_end", idx)),
         )
     )
     assert isinstance(out, DecodeStepForwardOutcome)
@@ -164,8 +176,8 @@ def test_required_graph_warns_and_runs_eager_when_span_exceeded():
         **_base_kwargs(
             graph_state=graph_state,
             whole_model_graph_requested=True,
-            read_decode_max_seqlen=lambda: 8192,
-            warn_decode_graph_span_exceeded=lambda cur, cap: warns.append((cur, cap)),
+            max_seqlen=8192,
+            warn=lambda ctx, cur, cap, **kw: warns.append((cur, cap)),
         )
     )
     assert warns == [(8192, 4096)]
@@ -202,7 +214,7 @@ def test_adapter_graph_replay_stages_kv_and_returns_probe_tag():
         **_base_kwargs(
             graph_state=graph_state,
             probe=probe,
-            decode_whole_model_segment_name=lambda: "glm5_whole_model",
+            segment_name="glm5_whole_model",
         )
     )
     assert out.probe_tag == "lvl_3"

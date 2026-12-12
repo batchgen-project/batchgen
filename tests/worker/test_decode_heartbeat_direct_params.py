@@ -9,6 +9,7 @@ from batchgen.sequence import SequenceStatus
 from batchgen.worker import decode_engine
 from batchgen.worker.decode_engine import record_decode_step_heartbeat
 from batchgen.worker.step_timing import new_decode_step_split
+from tests.worker.test_decode_round_deps import make_deps
 
 
 def _profile_log_suffix():
@@ -18,12 +19,15 @@ def _profile_log_suffix():
 @pytest.fixture
 def heartbeat_inputs():
     return dict(
-        rank=0,
-        cumulative_decode_iterations=42,
-        decode_uuids=["active-1", "active-2"],
-        global_batch=SimpleNamespace(
-            get_sequences_by_status=Mock(return_value=["finished-1"]),
+        deps=make_deps(
+            rank_ctx=SimpleNamespace(rank=0),
+            decode_state=SimpleNamespace(cumulative_decode_iterations=42),
+            global_batch=SimpleNamespace(
+                get_sequences_by_status=Mock(return_value=["finished-1"]),
+            ),
+            obs=SimpleNamespace(_warn_sampling_bad_rows=Mock()),
         ),
+        decode_uuids=["active-1", "active-2"],
         step_counters=Mock(),
         heartbeat_last_time=100.0,
         heartbeat_tokens=23,
@@ -34,7 +38,6 @@ def heartbeat_inputs():
         sampling_residency=object(),
         profile_log_suffix=_profile_log_suffix,
         device_memory_query=None,
-        warn_sampling_bad_rows=Mock(),
     )
 
 
@@ -45,7 +48,8 @@ def test_step_without_a_heartbeat(
 ):
     clock = Mock(return_value=now)
     monkeypatch.setattr(decode_engine, "time", SimpleNamespace(perf_counter=clock))
-    heartbeat_inputs.update(rank=rank, bad_rows_drain_due=drain_due)
+    heartbeat_inputs["deps"].rank_ctx.rank = rank
+    heartbeat_inputs["bad_rows_drain_due"] = drain_due
 
     with caplog.at_level(logging.INFO):
         outcome = record_decode_step_heartbeat(**heartbeat_inputs)
@@ -55,7 +59,7 @@ def test_step_without_a_heartbeat(
     assert outcome.heartbeat_tokens == 25
     assert outcome.step_split is heartbeat_inputs["step_split"]
     assert outcome.bad_rows_drain_due is drain_due
-    heartbeat_inputs["warn_sampling_bad_rows"].assert_not_called()
+    heartbeat_inputs["deps"].obs._warn_sampling_bad_rows.assert_not_called()
     heartbeat_inputs["forward_event_ring"].take_summary.assert_not_called()
     clock.assert_called_once_with()
     assert heartbeat_inputs["step_counters"].mock_calls == [
@@ -112,7 +116,7 @@ def test_elapsed_heartbeat(
         assert outcome.step_split is not split
     else:
         assert outcome.step_split is split
-    heartbeat_inputs["global_batch"].get_sequences_by_status.assert_called_once_with(
+    heartbeat_inputs["deps"].global_batch.get_sequences_by_status.assert_called_once_with(
         SequenceStatus.COMPLETED
     )
     heartbeat_inputs["forward_event_ring"].take_summary.assert_called_once_with()
@@ -123,7 +127,7 @@ def test_elapsed_heartbeat(
     if device_query is not None:
         device_query.assert_called_once_with()
 
-    warn = heartbeat_inputs["warn_sampling_bad_rows"]
+    warn = heartbeat_inputs["deps"].obs._warn_sampling_bad_rows
     if pending_step is None:
         warn.assert_called_once_with(heartbeat_inputs["sampling_residency"])
         assert outcome.bad_rows_drain_due is drain_due

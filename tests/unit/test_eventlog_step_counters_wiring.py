@@ -87,13 +87,14 @@ def test_one_instance_per_worker_started_once_per_round_before_the_loop():
         if isinstance(node, ast.Call) and ast.unparse(node.func) == "StepCounters"
     ]
     assert len(ctor) == 1
-    # Kept on the worker so a window spans decode rounds (published via on_round_obs_ready).
+    # The decode state carries the counter window across rounds.
     publishes = [
         node for root in before for node in ast.walk(root)
         if isinstance(node, ast.Call)
-        and ast.unparse(node.func) == "cbs.on_round_obs_ready"
+        and ast.unparse(node.func) == "publish_decode_round_obs"
     ]
     assert len(publishes) == 1
+    assert ast.unparse(publishes[0]) == "publish_decode_round_obs(deps, _obs_out.step_counters)"
     assert _counter_calls([*before, INITIALIZE]) == ["_step_counters.begin_round(_hb_last_time)"]
     # Nowhere else in the worker constructs one.
     all_ctor = [

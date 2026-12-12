@@ -357,7 +357,7 @@ def test_every_completion_site_releases_before_reporting():
     wiring = next(
         node for node in decode_engine_tree.body
         if isinstance(node, ast.FunctionDef)
-        and node.name == "page_boundary_fast_for_round"
+        and node.name == "run_decoupled_gpu_decode"
     )
     wiring_text = ast.unparse(wiring)
     assert "outlet = deps.completion_outlet_factory()" in wiring_text

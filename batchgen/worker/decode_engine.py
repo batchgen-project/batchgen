@@ -59,8 +59,6 @@ MODULE_CONTRACT = {
         "decode_step_graph.replay_whole_model_step",
         "deps.admission_queue",
         "deps.async_dma",
-        "deps.async_dma.clear_async_load_tensors",
-        "deps.async_dma.has_pending_kv_appends",
         "deps.async_dma.reset_round",
         "deps.attn_wrapper",
         "deps.attn_wrapper_base",
@@ -77,17 +75,35 @@ MODULE_CONTRACT = {
         "deps.decode_graph_bucket_sizes",
         "deps.decode_model_forward",
         "deps.decode_state",
+        "deps.decode_state.current_decode_local_batch_size",
+        "deps.decode_state.current_decode_max_rank_batch_size",
+        "deps.decode_state.current_decode_rank_token_counts",
         "deps.decode_state.decode_cache_seqlens_i32.shape",
         "deps.enable_decode_preemption",
         "deps.global_batch",
         "deps.global_batch.get_sequence().uuid",
+        "deps.global_batch.get_sequences_by_status",
+        "deps.global_batch.has_queueing",
         "deps.graph_runtime",
+        "deps.graph_runtime.compare_decode_outputs",
+        "deps.graph_runtime.criticality_probe.begin_round",
+        "deps.graph_runtime.cuda_graph_adapter",
+        "deps.graph_runtime.cuda_graph_adapter.debug_options",
         "deps.graph_runtime.cuda_graph_adapter.decode_eager_forward",
+        "deps.graph_runtime.cuda_graph_adapter.eligibility",
+        "deps.graph_runtime.cuda_graph_adapter.on_decode_step_pre_forward",
+        "deps.graph_runtime.cuda_graph_adapter.prepare_replay_inputs",
+        "deps.graph_runtime.cuda_graph_adapter.stage_post_graph_kv",
+        "deps.graph_runtime.cuda_graph_manager",
+        "deps.graph_runtime.cuda_graph_manager.replay",
+        "deps.graph_runtime.make_batch_state",
         "deps.graph_runtime.whole_model_bucketing.bucket_sizes",
+        "deps.graph_runtime.whole_model_graph",
         "deps.host_kv_owner_reports",
         "deps.host_kv_watermark",
         "deps.kv_engine",
         "deps.kv_state",
+        "deps.kv_state.sequences_with_gpu_kv.mark_resident",
         "deps.lifecycle",
         "deps.model",
         "deps.model_config",
@@ -118,6 +134,8 @@ MODULE_CONTRACT = {
         "deps.traj_store",
         "deps.traj_store.trajectory_book.last_generated_token",
         "deps.weight_passes",
+        "deps.weight_passes.begin",
+        "deps.weight_passes.end",
         "deps.whole_model_graphs_requested",
         "event.query",
         "event.synchronize",
@@ -152,17 +170,6 @@ MODULE_CONTRACT = {
         "gpu_manager.page_table_slot_order",
         "gpu_manager.primary",
         "gpu_manager.rebuild_page_table",
-        "graph_state.compare_decode_outputs",
-        "graph_state.cuda_graph_adapter",
-        "graph_state.cuda_graph_adapter.debug_options",
-        "graph_state.cuda_graph_adapter.eligibility",
-        "graph_state.cuda_graph_adapter.on_decode_step_pre_forward",
-        "graph_state.cuda_graph_adapter.prepare_replay_inputs",
-        "graph_state.cuda_graph_adapter.stage_post_graph_kv",
-        "graph_state.cuda_graph_manager",
-        "graph_state.cuda_graph_manager.replay",
-        "graph_state.make_batch_state",
-        "graph_state.whole_model_graph",
         "local_to_uuid_map.get",
         "new_tokens.shape",
         "new_tokens_pinned.shape",
@@ -173,7 +180,6 @@ MODULE_CONTRACT = {
         "pending_step.local_iteration",
         "phase_state.bind_step",
         "probe.before_replay",
-        "probe.begin_round",
         "probe.record",
         "probe.report",
         "probe_adapter.criticality_probe_request",
@@ -190,14 +196,12 @@ MODULE_CONTRACT = {
         "seq.max_decode_length",
         "seq.uuid",
         "sequences_with_gpu_kv.drop",
-        "sequences_with_gpu_kv.mark_resident",
         "staging_event.record",
         "staging_event.synchronize",
         "step.batch_sequences",
         "step.local_iteration",
         "step.row_active",
         "step_counters.add_step",
-        "step_counters.begin_round",
         "step_counters.end_round",
         "step_counters.maybe_emit",
         "timing.barrier_ms",
@@ -223,8 +227,6 @@ MODULE_CONTRACT = {
         "timing.wait_kv_append_ms",
         "torch_mod.cuda",
         "torch_mod.int64",
-        "weight_passes.begin",
-        "weight_passes.end",
     ),
     "writes": (
         "cache_seqlens_cpu_staging[]",
@@ -405,11 +407,9 @@ class DecodeStepHeartbeatOutcome:
 
 
 def record_decode_step_heartbeat(
+    deps: DecodeRoundDeps,
     *,
-    rank,
-    cumulative_decode_iterations,
     decode_uuids,
-    global_batch,
     step_counters,
     heartbeat_last_time,
     heartbeat_tokens,
@@ -420,8 +420,11 @@ def record_decode_step_heartbeat(
     sampling_residency,
     profile_log_suffix,
     device_memory_query,
-    warn_sampling_bad_rows,
 ) -> DecodeStepHeartbeatOutcome:
+    rank = deps.rank_ctx.rank
+    cumulative_decode_iterations = deps.decode_state.cumulative_decode_iterations
+    global_batch = deps.global_batch
+
     _step_now_s = time.perf_counter()
     _step_rows = len(decode_uuids)
     step_counters.add_step(_step_now_s, _step_rows)
@@ -455,7 +458,7 @@ def record_decode_step_heartbeat(
         if pending_step is not None:
             bad_rows_drain_due = True
         else:
-            warn_sampling_bad_rows(sampling_residency)
+            deps.obs._warn_sampling_bad_rows(sampling_residency)
         heartbeat_last_time = time.perf_counter()
         heartbeat_tokens = 0
 
@@ -473,43 +476,33 @@ class HostKVHealthLogOutcome:
 
 
 def record_host_kv_health(
+    deps: DecodeRoundDeps,
     *,
-    local_rank,
     hkv_last_time,
-    log_host_kv_health,
 ) -> HostKVHealthLogOutcome:
+    local_rank = deps.rank_ctx.local_rank
+
     # Host KV is shared per node, so local rank 0 of every node reports
     # its own regions; the audit walks the region under its locks, which
     # is why it rides this ~30 s cadence and never runs per step.
     if local_rank == 0 and time.perf_counter() - hkv_last_time >= 30.0:
-        log_host_kv_health()
+        deps.kv_engine._log_host_kv_health(node_id=deps.rank_ctx.node_id)
         hkv_last_time = time.perf_counter()
 
     return HostKVHealthLogOutcome(hkv_last_time=hkv_last_time)
 
 
 def finish_decode_round(
+    deps: DecodeRoundDeps,
     *,
-    rank,
     pending_step,
-    wait_pending_kv_append_tasks,
     pending_async_task,
-    on_async_load_complete,
-    torch_device,
     step_counters,
     step_counters_interval_s,
     step_split,
     fwd_ring,
     profile_capture,
     probe,
-    teardown_decode_model_state,
-    cumulative_decode_boundaries,
-    cumulative_decode_iterations,
-    cumulative_forward_ms,
-    cumulative_boundary_ms,
-    cb_debug,
-    decision_interval,
-    disable_decode_watchdog,
 ) -> None:
     # Cleanup
     if pending_step is not None:
@@ -517,10 +510,20 @@ def finish_decode_round(
         # the deferred step; a step still pending here means an exit path
         # skipped that drain and its tokens would be lost.
         raise DeferredTokenReadbackError(
-            f"Rank {rank}: decode loop exited with the sampled tokens of "
+            f"Rank {deps.rank_ctx.rank}: decode loop exited with the sampled tokens of "
             f"local step {pending_step.local_iteration} still unread"
         )
-    wait_pending_kv_append_tasks(sync_distributed_errors=True)
+    rank = deps.rank_ctx.rank
+    on_async_load_complete = deps.async_dma.clear_async_load_tensors
+    torch_device = deps.torch_device
+    cumulative_decode_boundaries = deps.decode_state.cumulative_decode_boundaries
+    cumulative_decode_iterations = deps.decode_state.cumulative_decode_iterations
+    cumulative_forward_ms = deps.decode_state.cumulative_forward_ms
+    cumulative_boundary_ms = deps.decode_state.cumulative_boundary_ms
+    cb_debug = deps.cb_debug
+    decision_interval = deps.decision_interval
+
+    wait_pending_kv_append_tasks(deps, sync_distributed_errors=True)
     if pending_async_task is not None:
         pending_async_task.wait()
         torch.cuda.synchronize(torch_device)
@@ -544,7 +547,7 @@ def finish_decode_round(
         if rank == 0:
             logging.info(probe.report())
 
-    teardown_decode_model_state()
+    teardown_decode_model_state(deps)
     # Summary (uses cumulative counters for accurate cross-round totals)
     # Only show when BATCHGEN_CB_LOG=DEBUG
     if rank == 0 and cumulative_decode_boundaries > 0 and cb_debug:
@@ -561,7 +564,7 @@ def finish_decode_round(
             f"{'='*50}"
         )
 
-    disable_decode_watchdog()
+    deps.lifecycle.disable_decode_watchdog()
 
 
 @dataclass(frozen=True)
@@ -593,11 +596,13 @@ class DecodeRoundPrepOutcome:
 
 
 def prepare_decode_round(
+    deps: DecodeRoundDeps,
     *,
     batch: list[int],
-    local_to_uuid_map: Mapping[int, str],
-    sequences_with_gpu_kv: GpuResidencySet,
 ) -> DecodeRoundPrepOutcome:
+    local_to_uuid_map = deps.seq_table.local_to_uuid
+    sequences_with_gpu_kv = deps.kv_state.sequences_with_gpu_kv
+
     pending_async_task = None
     pending_load_uuids = []
     pending_load_local = []
@@ -651,25 +656,23 @@ class DecodeRoundObservabilityOutcome:
 
 
 def initialize_decode_round_observability(
+    deps: DecodeRoundDeps,
     *,
-    rank,
     batch,
-    global_batch,
-    cumulative_decode_iterations,
-    cumulative_decode_boundaries,
-    cumulative_boundary_ms,
-    cumulative_forward_ms,
-    host_capacity_due_all_ranks,
-    sync_decode_moe_rank_counts,
-    model_parameters,
-    torch_device,
     device_memory_query,
-    step_counters,
-    probe,
-    probe_adapter,
-    probe_round_request,
-    read_decode_step_graph,
 ) -> DecodeRoundObservabilityOutcome:
+    rank = deps.rank_ctx.rank
+    global_batch = deps.global_batch
+    cumulative_decode_iterations = deps.decode_state.cumulative_decode_iterations
+    cumulative_decode_boundaries = deps.decode_state.cumulative_decode_boundaries
+    cumulative_boundary_ms = deps.decode_state.cumulative_boundary_ms
+    cumulative_forward_ms = deps.decode_state.cumulative_forward_ms
+    torch_device = deps.torch_device
+    step_counters = deps.decode_state.step_counters or None
+    probe = deps.graph_runtime.criticality_probe
+    probe_adapter = deps.graph_runtime.cuda_graph_adapter
+    probe_round_request = deps.graph_runtime.criticality_probe_request
+
     # Local iteration counter (for boundary interval tracking within this decode round)
     local_iteration = 0
     last_boundary = 0
@@ -677,7 +680,10 @@ def initialize_decode_round_observability(
     # Re-entry can be admitted with exactly enough host capacity for the
     # current context.  Force one planner pass before the first forward so
     # the next token never relies on an emergency append allocation.
-    force_host_boundary = host_capacity_due_all_ranks(batch)
+    force_host_boundary = deps.kv_engine._host_capacity_due_all_ranks(
+        deps.phase_ctx, batch,
+        _is_sequence_completed=lambda seq: CompletionHandler.is_sequence_completed(deps.completion_ctx, seq),
+    )
 
     # ========== INITIAL MOE BUFFER SYNC ==========
     # Sync buffer size BEFORE first forward pass to prevent overflow.
@@ -685,7 +691,9 @@ def initialize_decode_round_observability(
     # iterations, but the first forward pass runs immediately. Without this sync,
     # if one rank has more tokens than the initial estimate (ceil(total/world_size)),
     # we get buffer overflow.
-    max_batch_size = sync_decode_moe_rank_counts(batch, reason="decode_entry")
+    max_batch_size = deps.rank_sync.sync_decode_moe_rank_counts(
+        deps.phase_ctx, batch, reason="decode_entry", decode_state=deps.decode_state
+    )
 
     # OPTIMIZATION: Track if page table was verified since last batch change
     # Avoids redundant page table checks between boundaries
@@ -720,7 +728,7 @@ def initialize_decode_round_observability(
     # above: a hot reload rebinds methods on the live worker, so a device
     # buffer kept on `worker` could outlive a slot-layout change. A new round
     # starts a new residency.
-    _model_device = next(model_parameters()).device
+    _model_device = next(deps.model.parameters()).device
     if _model_device != torch_device:
         raise RuntimeError(
             f"Rank {rank}: decode device mismatch — model parameters are "
@@ -780,7 +788,7 @@ def initialize_decode_round_observability(
     # whole-model graph when the policy says so, otherwise run the same
     # eager forward (the policy's per-layer hooks may then replay layer
     # spans while the step stays armed).
-    _decode_step_graph = read_decode_step_graph()
+    _decode_step_graph = read_decode_step_graph(deps)
 
     return DecodeRoundObservabilityOutcome(
         local_iteration=local_iteration,
@@ -1067,16 +1075,16 @@ class BoundaryFollowUpOutcome:
 
 
 def verify_boundary_page_table(
+    deps: DecodeRoundDeps,
     *,
     batch: list[int],
     gpu_manager: Any,
-    local_indices_to_global_seq_ids: Callable[[list[int]], list[int]],
 ) -> BoundaryFollowUpOutcome:
     # Post-boundary: verify page table matches batch and fix if needed
     if batch and gpu_manager and gpu_manager.is_initialized:
         post_boundary_slot_order = gpu_manager.page_table_slot_order
         if post_boundary_slot_order is not None:
-            post_boundary_batch_global_ids = local_indices_to_global_seq_ids(batch)
+            post_boundary_batch_global_ids = local_indices_to_global_seq_ids_for_round(deps, batch)
 
             if post_boundary_slot_order != post_boundary_batch_global_ids:
                 # Fix: Rebuild page table to match batch
@@ -1106,6 +1114,7 @@ class BoundaryDecisionOutcome:
 
 
 def decide_after_page_boundary(
+    deps: DecodeRoundDeps,
     *,
     watermark_triggered: bool,
     timing: Any,
@@ -1118,29 +1127,22 @@ def decide_after_page_boundary(
     gpu_manager: Any,
     force_host_boundary: bool,
     new_tokens: torch.Tensor,
-    rank: int,
     global_batch_size: int,
-    admission_queue: Any,
-    global_batch: Any,
-    host_kv_page_stats: Mapping[str, Any] | None,
-    cumulative_decode_iterations: int,
-    cumulative_decode_boundaries: int,
-    wait_pending_kv_append_tasks: Callable[..., int],
-    integrate_pending_async_load: Callable[..., tuple[list[str], list[int]]],
-    put_sequences_on_hold: Callable[[list[str]], None],
-    poll_admissions: Callable[[], bool],
-    rebuild_page_table_for_batch: Callable[[list[int], Any], None],
-    sync_decode_moe_rank_counts: Callable[..., int],
-    rebuild_input_tokens: Callable[[list[int]], torch.Tensor],
-    host_capacity_due_all_ranks: Callable[[list[int]], bool],
 ) -> BoundaryDecisionOutcome:
     """Apply post-boundary decisions and return the updated loop state."""
+    rank = deps.rank_ctx.rank
+    admission_queue = deps.admission_queue
+    global_batch = deps.global_batch
+    host_kv_page_stats = deps.kv_state.host_kv_page_stats
+    cumulative_decode_iterations = deps.decode_state.cumulative_decode_iterations
+    cumulative_decode_boundaries = deps.decode_state.cumulative_decode_boundaries
+
     # Check if watermark triggered - interrupt decode for prefill
     if watermark_triggered:
         # CRITICAL FIX: Wait for pending KV append tasks BEFORE going ON_HOLD!
         # Without this, KV data may not be fully written to host when sequences
         # are later resumed, causing KV corruption and gibberish output.
-        num_waited = wait_pending_kv_append_tasks(sync_distributed_errors=True)
+        num_waited = wait_pending_kv_append_tasks(deps, sync_distributed_errors=True)
         if num_waited > 0:
             logging.info(
                 f"[WATERMARK-KV-SYNC] Rank {rank}: Waited for {num_waited} pending KV append tasks "
@@ -1154,10 +1156,10 @@ def decide_after_page_boundary(
         # next load trips the writable-page sharing guard
         # (cohort-fatal SCHED_INVARIANT).
         if pending_load_uuids:
-            decode_uuids, batch = integrate_pending_async_load(
-                pending_async_task, pending_load_uuids,
-                pending_load_local, pending_load_global,
-                decode_uuids, batch, gpu_manager,
+            decode_uuids, batch = deps.kv_engine._integrate_pending_async_load(
+                deps.phase_ctx, pending_async_task, pending_load_uuids,
+                pending_load_local, pending_load_global, decode_uuids, batch, gpu_manager,
+                _finalize_async_load_minimal=functools.partial(finalize_async_load_minimal, deps),
             )
             pending_async_task = None
             pending_load_uuids = []
@@ -1169,7 +1171,10 @@ def decide_after_page_boundary(
             f"sequences ON_HOLD, will trigger prefill"
         )
         # Put all remaining sequences ON_HOLD
-        put_sequences_on_hold(decode_uuids)
+        deps.kv_engine._put_sequences_on_hold(
+            deps.phase_ctx, decode_uuids,
+            _sync_sequence_metadata=lambda uuids: sync_decode_sequence_metadata(deps, uuids),
+        )
         # Exit decode loop - will return to generate() which will trigger prefill
         return BoundaryDecisionOutcome(
             control=_BOUNDARY_BREAK,
@@ -1187,7 +1192,7 @@ def decide_after_page_boundary(
     # New batches may have been submitted during decode — drain them
     # and break for prefill if QUEUEING sequences arrive.
     if admission_queue is not None:
-        admitted = poll_admissions()
+        admitted = deps.poll_admissions()
         if admitted and rank == 0:
             logging.info(
                 f"[DECODE] Mid-decode admission at iter {cumulative_decode_iterations}, "
@@ -1271,19 +1276,26 @@ def decide_after_page_boundary(
     if not decode_uuids:
         # Check for pending loads
         if pending_load_uuids:
-            decode_uuids, batch = integrate_pending_async_load(
-                pending_async_task, pending_load_uuids,
-                pending_load_local, pending_load_global,
-                decode_uuids, batch, gpu_manager,
+            decode_uuids, batch = deps.kv_engine._integrate_pending_async_load(
+                deps.phase_ctx, pending_async_task, pending_load_uuids,
+                pending_load_local, pending_load_global, decode_uuids, batch, gpu_manager,
+                _finalize_async_load_minimal=functools.partial(finalize_async_load_minimal, deps),
             )
-            rebuild_page_table_for_batch(batch, gpu_manager)
-            sync_decode_moe_rank_counts(
+            deps.kv_engine.rebuild_page_table_for_batch(
                 batch,
-                reason="post_pending_load_finalize",
+                gpu_manager,
+                rank=deps.rank_ctx.rank,
+                global_batch=deps.global_batch,
+                phase_state=deps.phase_state_mod,
+                attn_wrapper=deps.attn_wrapper,
+                seq_table=deps.seq_table,
+            )
+            deps.rank_sync.sync_decode_moe_rank_counts(
+                deps.phase_ctx, batch, reason="post_pending_load_finalize", decode_state=deps.decode_state,
             )
 
             if batch:
-                new_tokens = rebuild_input_tokens(batch)
+                new_tokens = rebuild_input_tokens(deps, batch)
 
             pending_async_task = None
             pending_load_uuids = []
@@ -1291,7 +1303,10 @@ def decide_after_page_boundary(
             pending_load_global = []
 
             if decode_uuids:
-                force_host_boundary = host_capacity_due_all_ranks(batch)
+                force_host_boundary = deps.kv_engine._host_capacity_due_all_ranks(
+                    deps.phase_ctx, batch,
+                    _is_sequence_completed=lambda seq: CompletionHandler.is_sequence_completed(deps.completion_ctx, seq),
+                )
                 return BoundaryDecisionOutcome(
                     control=_BOUNDARY_CONTINUE,
                     decode_uuids=decode_uuids,
@@ -1319,7 +1334,10 @@ def decide_after_page_boundary(
     # ends exactly at their current context.  Run the planner once more
     # before forward; the check is collective but boundary-rate, not
     # token-rate.
-    force_host_boundary = host_capacity_due_all_ranks(batch)
+    force_host_boundary = deps.kv_engine._host_capacity_due_all_ranks(
+        deps.phase_ctx, batch,
+        _is_sequence_completed=lambda seq: CompletionHandler.is_sequence_completed(deps.completion_ctx, seq),
+    )
     if force_host_boundary:
         return BoundaryDecisionOutcome(
             control=_BOUNDARY_CONTINUE,
@@ -1333,7 +1351,7 @@ def decide_after_page_boundary(
             new_tokens=new_tokens,
         )
 
-    new_tokens = rebuild_input_tokens(batch)
+    new_tokens = rebuild_input_tokens(deps, batch)
     # DEBUG: Log tokens rebuild after boundary
     if new_tokens.shape[0] != len(batch):
         logging.error(
@@ -1362,27 +1380,28 @@ class DecodeStepForwardMetadataOutcome:
 
 
 def prepare_decode_step_forward_metadata(
+    deps: DecodeRoundDeps,
     *,
-    rank: int,
     batch: List[int],
     decode_uuids: List[str],
-    global_batch: Any,
-    local_to_uuid_map: Any,
-    debug_sequences_for_decode_uuids: Callable[[List[str]], list],
-    read_decode_step_model_metadata: Callable[..., bool],
     probe_adapter: Any,
     probe_round_request: Any,
     probe_mismatch_logged: bool,
-    decode_assert_enabled: bool,
 ) -> DecodeStepForwardMetadataOutcome:
     """Resolve per-step row lists, refresh step metadata, and check KV page bounds."""
+    rank = deps.rank_ctx.rank
+    global_batch = deps.global_batch if batch else None
+    local_to_uuid_map = deps.seq_table.local_to_uuid if batch else None
+    decode_assert_enabled = deps.decode_assert_enabled
+
     batch_sequences = (
         [global_batch.get_sequence(local_to_uuid_map[idx]) for idx in batch]
         if batch
         else []
     )
-    global_decode_sequences = debug_sequences_for_decode_uuids(decode_uuids)
+    global_decode_sequences = debug_sequences_for_decode_uuids(deps, decode_uuids)
     probe_mismatch_logged = read_decode_step_model_metadata(
+        deps,
         global_decode_sequences,
         batch,
         probe_adapter,
@@ -1420,19 +1439,20 @@ class DecodeStepReplayMetadataOutcome:
 
 
 def prepare_decode_step_replay_metadata(
+    deps: DecodeRoundDeps,
     *,
-    rank: int,
-    decode_group_idx: Any,
     local_iteration: int,
     batch: List[int],
     batch_sequences: list,
     new_tokens: Any,
     page_table_verified_this_batch: bool,
     gpu_manager: Any,
-    multi_batch_diag: bool,
-    rebind_decode_replay_model_metadata: Callable[..., Any],
 ) -> DecodeStepReplayMetadataOutcome:
     """Validate context lengths, log multi-batch diagnostics, and rebind replay metadata."""
+    rank = deps.rank_ctx.rank
+    decode_group_idx = deps.decode_state.decode_group_idx
+    multi_batch_diag = deps.multi_batch_diag
+
     cache_seqlens = []
     max_ctx = 0
     if batch:
@@ -1480,6 +1500,7 @@ def prepare_decode_step_replay_metadata(
                 )
 
     new_tokens, page_table_verified_this_batch = rebind_decode_replay_model_metadata(
+        deps,
         batch_sequences,
         cache_seqlens,
         max_ctx,
@@ -1500,22 +1521,35 @@ class DecodeStepKvAndProfilingOutcome:
 
 
 def prepare_decode_step_kv_and_profiling(
+    deps: DecodeRoundDeps,
     *,
-    rank: int,
     local_iteration: int,
-    cumulative_decode_iterations: int,
     batch: List[int],
     batch_sequences: list,
     gpu_manager: Any,
-    graph_state: Any,
     live_max_rank_bsz: int,
     live_rank_counts: Any,
     whole_model_graph_requested: bool,
-    install_decode_kv_append_callbacks: Callable[[List[int], list], None],
-    nsys_decode_profile_begin_forward: Callable[..., Any],
 ) -> DecodeStepKvAndProfilingOutcome:
     """Install KV append callbacks, run adapter pre-forward diagnostics, and start forward profiling."""
-    install_decode_kv_append_callbacks(batch, batch_sequences)
+    rank = deps.rank_ctx.rank
+    cumulative_decode_iterations = deps.decode_state.cumulative_decode_iterations
+    graph_state = deps.graph_runtime
+
+    deps.kv_engine.install_decode_kv_append_callbacks(
+        batch,
+        batch_sequences,
+        kv_worker_view=getattr(deps.core_engine, "host_paged_kv_worker_view", None),
+        aux_view=deps.kv_state.host_paged_kv_worker_view_aux,
+        torch_device=deps.torch_device,
+        sync_kv=BATCHGEN_SYNC_KV,
+        phase_state=deps.phase_state_mod,
+        attn_wrapper=deps.attn_wrapper,
+        attn_wrapper_base=deps.attn_wrapper_base,
+        aux_layers_with_slots=deps.kv_engine._aux_layers_with_slots,
+        decode_phase_context_fn=lambda: deps.phase_ctx,
+        ensure_async_dma=lambda: deps.async_dma,
+    )
     adapter = graph_state.cuda_graph_adapter
     if adapter is not None:
         adapter.on_decode_step_pre_forward(
@@ -1529,7 +1563,8 @@ def prepare_decode_step_kv_and_profiling(
             graph_required=bool(whole_model_graph_requested),
         )
 
-    nsys_forward_idx = nsys_decode_profile_begin_forward(
+    nsys_forward_idx = deps.obs._nsys_decode_profile_begin_forward(
+        rank=rank, device=deps.torch_device,
         local_iteration=local_iteration,
         local_bsz=len(batch),
         max_rank_bsz=live_max_rank_bsz,
@@ -1546,8 +1581,8 @@ class DecodeStepForwardOutcome:
 
 
 def execute_decode_step_forward_and_sample(
+    deps: DecodeRoundDeps,
     *,
-    rank: int,
     batch: List[int],
     batch_sequences: list,
     new_tokens: Any,
@@ -1555,28 +1590,22 @@ def execute_decode_step_forward_and_sample(
     all_rank_counts: Any,
     local_iteration: int,
     nsys_forward_idx: Any,
-    torch_device: Any,
     gpu_manager: Any,
-    graph_state: Any,
-    weight_passes: Any,
     decode_step_graph: Any,
     sampling_residency: Any,
     probe: Any,
     whole_model_graph_requested: bool,
-    assert_decode_step_within_graph_buckets: Callable[[int], None],
-    read_decode_max_seqlen: Callable[[], int],
-    read_decode_cache_seqlens: Callable[[], Any],
-    read_decode_position_ids: Callable[[], Any],
-    read_decode_cur_batch: Callable[[], Any],
-    warn_decode_graph_span_exceeded: Callable[[int, int], None],
-    decode_whole_model_segment_name: Callable[[], str],
-    select_tokens: Callable[..., Any],
-    decode_model_forward: Callable[[Any], Any],
-    nsys_decode_profile_end_forward: Callable[[Any], None],
 ) -> DecodeStepForwardOutcome:
     """Execute one decode forward (adapter CUDA graph replay or eager), sampling, and KV staging."""
+    rank = deps.rank_ctx.rank
+    torch_device = deps.torch_device
+    graph_state = deps.graph_runtime
+    weight_passes = deps.weight_passes
+    select_tokens = deps.select_decode_tokens
+    decode_model_forward = deps.decode_model_forward
+
     probe_tag = None
-    assert_decode_step_within_graph_buckets(max_bs)
+    assert_decode_step_within_graph_buckets(deps, max_bs)
     adapter = graph_state.cuda_graph_adapter
     manager = graph_state.cuda_graph_manager
     batch_size = len(batch)
@@ -1587,14 +1616,15 @@ def execute_decode_step_forward_and_sample(
         (graph_state.whole_model_graph and manager is not None)
         or whole_model_graph_requested
     ):
+        phase = deps.attn_wrapper_base.current_phase_state()
         adapter_batch_state = graph_state.make_batch_state(
             local_bsz=batch_size,
             max_rank_bsz=max_bs,
             rank_token_counts=all_rank_counts,
-            cache_seqlens=read_decode_cache_seqlens(),
-            position_ids=read_decode_position_ids(),
-            max_seqlen=read_decode_max_seqlen(),
-            cur_batch_sequence_ids=read_decode_cur_batch(),
+            cache_seqlens=phase.cache_seqlens,
+            position_ids=phase.position_ids,
+            max_seqlen=int(phase.max_seqlen or 0),
+            cur_batch_sequence_ids=tuple(phase.cur_batch or ()),
             gpu_kv_manager=gpu_manager,
             decode_iter=local_iteration,
             input_ids=new_tokens,
@@ -1609,7 +1639,9 @@ def execute_decode_step_forward_and_sample(
         ):
             use_graph = True
         elif adapter_decision.span_exceeded is not None:
-            warn_decode_graph_span_exceeded(*adapter_decision.span_exceeded)
+            deps.obs._warn_decode_graph_span_exceeded(
+                deps.phase_ctx, *adapter_decision.span_exceeded, graph_state=graph_state
+            )
         elif adapter_decision.fail_on_eager:
             raise RuntimeError(
                 "Whole-model CUDA graph was required but no replayable "
@@ -1618,7 +1650,7 @@ def execute_decode_step_forward_and_sample(
             )
 
     if use_graph:
-        wm_seg_name = decode_whole_model_segment_name()
+        wm_seg_name = deps.graph_runtime.whole_model_segment_name_or_default()
         dbg = adapter.debug_options(adapter_batch_state)
         replay_inputs = adapter.prepare_replay_inputs(
             decision=adapter_decision,
@@ -1739,7 +1771,9 @@ def execute_decode_step_forward_and_sample(
             batch_rows=batch,
         )
         weight_passes.end()
-    nsys_decode_profile_end_forward(nsys_forward_idx)
+    deps.obs._nsys_decode_profile_end_forward(
+        nsys_forward_idx, rank=rank, device=torch_device
+    )
     return DecodeStepForwardOutcome(
         new_tokens=new_tokens_out,
         probe_tag=probe_tag,
@@ -1759,6 +1793,7 @@ class DecodeStepReadbackOutcome:
 
 
 def complete_decode_step_readback(
+    deps: DecodeRoundDeps,
     *,
     deferred_readback: bool,
     new_tokens: Any,
@@ -1768,26 +1803,20 @@ def complete_decode_step_readback(
     forward_start: float,
     split_t0: float,
     split_t1: float,
-    torch_device: Any,
     readback_ring: Any,
     pending_step: Any,
     new_tokens_pinned: Any,
     new_tokens_ready: Any,
-    has_pending_kv_appends: Callable[[], bool],
     step_split: Any,
     fwd_ring: Any,
     probe: Any,
-    finish_deferred_decode_step: Callable[..., Any],
-    begin_deferred_decode_step: Callable[..., Any],
-    flush_deferred_kv_to_host: Callable[[], None],
-    wait_decode_tokens: Callable[[Any], Any],
-    wait_pending_kv_append_tasks: Callable[..., Any],
-    cohort_shutdown_requested: Callable[[], bool],
-    is_sequence_completed: Callable[[Any], bool],
-    append_trajectory_tokens: Callable[[list, list], None],
-    apply_decode_row_token: Callable[[Any, int, int, int], None],
 ) -> DecodeStepReadbackOutcome:
     """Complete deferred or immediate token readback, host KV drain, writeback, and timing."""
+    torch_device = deps.torch_device
+    has_pending_kv_appends = deps.async_dma.has_pending_kv_appends
+    cohort_shutdown_requested = deps.rank_sync._cohort_shutdown_requested
+    flush_deferred_kv_to_host = deps.kv_engine._flush_deferred_kv_to_host
+
     if deferred_readback:
         bs = new_tokens.shape[0]
         rb_slot = readback_ring.launch(
@@ -1797,6 +1826,7 @@ def complete_decode_step_readback(
         rb_marks = []
         if pending_step is not None:
             finish = finish_deferred_decode_step(
+                deps,
                 pending_step, readback_ring, overlapped=True, marks=rb_marks
             )
             pending_step = None
@@ -1809,9 +1839,15 @@ def complete_decode_step_readback(
                 )
         else:
             rb_marks = [split_t2, split_t2, split_t2]
-        flush_deferred_kv_to_host()
+        flush_deferred_kv_to_host(
+            deps.async_dma,
+            _ensure_host_kv_append_capacity=lambda ids, lengths: deps.kv_engine._ensure_host_kv_append_capacity(
+                deps.phase_ctx, ids, lengths
+            ),
+        )
         split_kv = time.perf_counter()
         pending_step = begin_deferred_decode_step(
+            deps,
             batch, batch_sequences, rb_slot, bs, local_iteration
         )
         split_end = time.perf_counter()
@@ -1846,9 +1882,14 @@ def complete_decode_step_readback(
     new_tokens_pinned[:bs].copy_(new_tokens[:bs], non_blocking=True)
     new_tokens_ready.record(torch.cuda.current_stream(torch_device))
 
-    flush_deferred_kv_to_host()
+    flush_deferred_kv_to_host(
+        deps.async_dma,
+        _ensure_host_kv_append_capacity=lambda ids, lengths: deps.kv_engine._ensure_host_kv_append_capacity(
+            deps.phase_ctx, ids, lengths
+        ),
+    )
     split_t2 = time.perf_counter()
-    decode_wait = wait_decode_tokens(new_tokens_ready)
+    decode_wait = wait_decode_tokens(deps, new_tokens_ready)
     split_t3 = time.perf_counter()
 
     if decode_wait == _DECODE_WAIT_ABANDONED:
@@ -1869,6 +1910,7 @@ def complete_decode_step_readback(
 
     if has_pending_kv_appends():
         outcome = wait_pending_kv_append_tasks(
+            deps,
             defer_errors=True, cohort_shutdown_probe=cohort_shutdown_requested,
         )
         if getattr(outcome, "aborted_for_shutdown", False):
@@ -1896,9 +1938,10 @@ def complete_decode_step_readback(
         )
 
     row_active = [
-        not is_sequence_completed(seq) for seq in batch_sequences
+        not CompletionHandler.is_sequence_completed(deps.completion_ctx, seq) for seq in batch_sequences
     ]
-    append_trajectory_tokens(
+    append_decode_trajectory_tokens(
+        deps,
         [seq for seq, live in zip(batch_sequences, row_active) if live],
         [tok for tok, live in zip(new_token_ids, row_active) if live],
     )
@@ -1908,7 +1951,7 @@ def complete_decode_step_readback(
             continue
         seq.advance_one_token()
         token_id = new_token_ids[i]
-        apply_decode_row_token(seq, token_id, i, local_iteration)
+        apply_decode_row_token(deps, seq, token_id, i, local_iteration)
 
     split_t5 = time.perf_counter()
     forward_ms_delta = (split_t5 - forward_start) * 1000
@@ -2220,32 +2263,23 @@ def _advance_legacy_decode_sequences(
 
 
 def resolve_decode_step_rank_batch_size(
-    *,
-    batch: List[int],
-    whole_model_graph: bool,
-    whole_model_graph_requested: bool,
-    current_decode_rank_token_counts: Any,
-    current_decode_local_batch_size: int,
-    current_decode_max_rank_batch_size: int,
-    sync_decode_moe_rank_counts: Callable[..., int],
-) -> tuple[int, Any, bool]:
-    """Resolve the step's global max rank batch size and whether counts refreshed."""
-    synced = False
-    if whole_model_graph or whole_model_graph_requested:
-        all_rank_counts = current_decode_rank_token_counts
-        cached_local_bsz = int(current_decode_local_batch_size)
-        max_bs = int(current_decode_max_rank_batch_size or 0)
-        if all_rank_counts is None or max_bs <= 0 or cached_local_bsz != len(batch):
-            max_bs = sync_decode_moe_rank_counts(
-                batch,
-                reason="decode_step_batch_change",
-            )
-            synced = True
-        max_bs = max(int(max_bs), 1)
-    else:
-        max_bs = max(len(batch), 1)
-        all_rank_counts = None
-    return max_bs, all_rank_counts, synced
+    deps: DecodeRoundDeps, *, batch: List[int]
+) -> tuple[int, Any]:
+    """Refresh stale graph batch counts collectively before replay."""
+    if not (deps.graph_runtime.whole_model_graph or deps.whole_model_graphs_requested):
+        return max(len(batch), 1), None
+
+    state = deps.decode_state
+    max_bs = int(state.current_decode_max_rank_batch_size or 0)
+    if (
+        state.current_decode_rank_token_counts is None
+        or max_bs <= 0
+        or int(state.current_decode_local_batch_size) != len(batch)
+    ):
+        max_bs = deps.rank_sync.sync_decode_moe_rank_counts(
+            deps.phase_ctx, batch, reason="decode_step_batch_change", decode_state=state,
+        )
+    return max(int(max_bs), 1), state.current_decode_rank_token_counts
 
 
 @dataclass(frozen=True, slots=True)
@@ -2409,9 +2443,6 @@ def bind_decode_entry_model_state(
     phase_state = deps.phase_state_mod
     attn_wrapper = deps.attn_wrapper
     attn_wrapper_base = deps.attn_wrapper_base
-    local_indices_to_global_seq_ids = functools.partial(
-        local_indices_to_global_seq_ids_for_round, deps
-    )
     phase_state.bind_decode_entry(
         attn_wrapper,
         gpu_paged_kv_manager=gpu_manager,
@@ -2421,7 +2452,7 @@ def bind_decode_entry_model_state(
     )
     phase_state.bind_step(
         attn_wrapper,
-        cur_batch=local_indices_to_global_seq_ids(batch) if batch else [],
+        cur_batch=local_indices_to_global_seq_ids_for_round(deps, batch) if batch else [],
     )
 
     if is_dual_kv:
@@ -2491,13 +2522,6 @@ def rebind_decode_replay_model_metadata(
     phase_state = deps.phase_state_mod
     attn_wrapper = deps.attn_wrapper
     attn_wrapper_base = deps.attn_wrapper_base
-    bind_decode_attention_metadata_fn = functools.partial(
-        bind_decode_attention_metadata_for_round, deps
-    )
-    rebuild_input_tokens_fn = functools.partial(rebuild_input_tokens, deps)
-    local_indices_to_global_seq_ids = functools.partial(
-        local_indices_to_global_seq_ids_for_round, deps
-    )
     if batch:
         phase_state.bind_step(
             attn_wrapper,
@@ -2506,7 +2530,7 @@ def rebind_decode_replay_model_metadata(
         (
             decode_cache_seqlens_view,
             decode_position_ids_view,
-        ) = bind_decode_attention_metadata_fn(batch_sequences, cache_seqlens)
+        ) = bind_decode_attention_metadata_for_round(deps, batch_sequences, cache_seqlens)
         phase_state.bind_step(
             attn_wrapper,
             cache_seqlens=decode_cache_seqlens_view,
@@ -2529,7 +2553,7 @@ def rebind_decode_replay_model_metadata(
         )
 
         if new_tokens.shape[0] != len(batch):
-            new_tokens = rebuild_input_tokens_fn(batch)
+            new_tokens = rebuild_input_tokens(deps, batch)
     else:
         phase_state.bind_step(
             attn_wrapper,
@@ -2552,13 +2576,12 @@ def rebind_decode_replay_model_metadata(
         parallel_manager.on_decode_step_empty()
         # Empty step: the device-side +1 advance cache no longer matches any
         # row set, so the next non-empty bind must restage from the CPU.
-        deps.decode_state.decode_metadata_batch_key = None
-        deps.decode_state.decode_metadata_cpu_seqlens = None
+        deps.decode_state.invalidate_metadata_cache()
 
     if batch:
         phase_state.bind_step(
             attn_wrapper,
-            cur_batch=local_indices_to_global_seq_ids(batch),
+            cur_batch=local_indices_to_global_seq_ids_for_round(deps, batch),
         )
         phase_state.bind_step(
             attn_wrapper_base,
@@ -2587,7 +2610,7 @@ class DecodeRoundDeps:
     """Direct single-writer state owners and engines for decoupled decode.
 
     One frozen bundle per decode phase, built by the orchestrator at
-    decode-phase entry. Every function in this module takes ``deps`` and
+    decode-phase entry. Each internal decode stage takes ``deps`` and
     reaches state through its single-writer owners (``decode_state``,
     ``kv_state``, ``graph_runtime``, ``phase_runtime``, ``seq_table``,
     ``traj_store``, ``prefix_reuse``, ``async_dma``) and collaborating
@@ -2668,21 +2691,16 @@ class DecodeRoundDeps:
 # --------------------------------------------------------------------------
 
 
-def _index_lookup_request(deps: DecodeRoundDeps) -> IndexLookupRequest:
-    return IndexLookupRequest(
+def local_indices_to_global_seq_ids_for_round(
+    deps: DecodeRoundDeps, local_indices: List[int]
+) -> List[int]:
+    request = IndexLookupRequest(
         rank=deps.rank_ctx.rank,
         local_to_uuid=deps.seq_table.local_to_uuid,
         uuid_to_local=deps.seq_table.uuid_to_local,
         global_batch=deps.global_batch,
     )
-
-
-def local_indices_to_global_seq_ids_for_round(
-    deps: DecodeRoundDeps, local_indices: List[int]
-) -> List[int]:
-    return IndexManager.local_indices_to_global_seq_ids(
-        _index_lookup_request(deps), local_indices
-    )
+    return IndexManager.local_indices_to_global_seq_ids(request, local_indices)
 
 
 def debug_sequences_for_decode_uuids(deps: DecodeRoundDeps, decode_uuids) -> list:
@@ -2694,18 +2712,6 @@ def debug_sequences_for_decode_uuids(deps: DecodeRoundDeps, decode_uuids) -> lis
         if seq is not None:
             sequences.append(seq)
     return sequences
-
-
-def is_sequence_completed_for_round(deps: DecodeRoundDeps, seq) -> bool:
-    return CompletionHandler.is_sequence_completed(deps.completion_ctx, seq)
-
-
-def should_stop_at_eos_for_round(deps: DecodeRoundDeps, token_id: int, seq) -> bool:
-    # A per-request ignore_eos keeps the EOS token from marking the sequence
-    # done at the source, so every reader of eos_reached agrees.
-    return CompletionHandler.should_stop_at_eos(
-        deps.completion_ctx, token_id, getattr(seq, "ignore_eos", False)
-    )
 
 
 def append_decode_trajectory_tokens(
@@ -2737,7 +2743,9 @@ def apply_decode_row_token(
             f"[MULTI_DIAG] iter={local_iteration} seq={seq.uuid[:8]} "
             f"decoded_len={seq.decoded_length} token={token_id}"
         )
-    if should_stop_at_eos_for_round(deps, token_id, seq):
+    if CompletionHandler.should_stop_at_eos(
+        deps.completion_ctx, token_id, getattr(seq, "ignore_eos", False)
+    ):
         seq.eos_reached = True
 
     if seq.decoded_length >= seq.max_decode_length:
@@ -2846,7 +2854,7 @@ def begin_deferred_decode_step(
     any of this.
     """
     row_active = [
-        not is_sequence_completed_for_round(deps, seq) for seq in batch_sequences
+        not CompletionHandler.is_sequence_completed(deps.completion_ctx, seq) for seq in batch_sequences
     ]
     for seq, live in zip(batch_sequences, row_active):
         if not live:
@@ -2896,14 +2904,14 @@ def finish_deferred_decode_step(
     status = _finish_deferred_step_impl(
         step, ring, overlapped=overlapped, marks=marks,
         perf_counter=time.perf_counter,
-        wait_decode_tokens=functools.partial(wait_decode_tokens, deps),
-        cohort_shutdown_requested=functools.partial(cohort_shutdown_requested, deps),
+        wait_decode_tokens=lambda event: wait_decode_tokens(deps, event),
+        cohort_shutdown_requested=deps.rank_sync._cohort_shutdown_requested,
         async_dma=deps.async_dma,
         wait_pending_kv_append_tasks=functools.partial(
             wait_pending_kv_append_tasks, deps
         ),
-        consume_deferred_decode_tokens=functools.partial(
-            consume_deferred_decode_tokens, deps
+        consume_deferred_decode_tokens=lambda pending, tokens: consume_deferred_decode_tokens(
+            deps, pending, tokens
         ),
     )
     if status == _DECODE_WAIT_COMPLETED:
@@ -2957,26 +2965,6 @@ def rebuild_input_tokens(deps: DecodeRoundDeps, batch: List[int]) -> torch.Tenso
 # --------------------------------------------------------------------------
 
 
-def feed_watchdog(deps: DecodeRoundDeps) -> None:
-    deps.lifecycle.feed_watchdog()
-
-
-def feed_decode_watchdog(deps: DecodeRoundDeps) -> None:
-    deps.lifecycle.feed_decode_watchdog()
-
-
-def enable_decode_watchdog(deps: DecodeRoundDeps) -> None:
-    deps.lifecycle.enable_decode_watchdog()
-
-
-def disable_decode_watchdog(deps: DecodeRoundDeps) -> None:
-    deps.lifecycle.disable_decode_watchdog()
-
-
-def cohort_shutdown_requested(deps: DecodeRoundDeps) -> bool:
-    return deps.rank_sync._cohort_shutdown_requested()
-
-
 def handle_decode_cohort_shutdown(
     deps: DecodeRoundDeps, pending_async_task
 ) -> None:
@@ -2996,7 +2984,7 @@ def handle_decode_cohort_shutdown(
         wait_pending_kv_append_tasks=functools.partial(
             wait_pending_kv_append_tasks, deps
         ),
-        disable_decode_watchdog=functools.partial(disable_decode_watchdog, deps),
+        disable_decode_watchdog=deps.lifecycle.disable_decode_watchdog,
         take_deferred_wait_errors=deps.async_dma.take_deferred_wait_errors,
         on_async_load_drained=deps.async_dma.clear_async_load_tensors,
     )
@@ -3010,47 +2998,7 @@ def handle_decode_cohort_shutdown(
 
 def publish_decode_round_obs(deps: DecodeRoundDeps, step_counters) -> None:
     deps.decode_state.update_batch_sizing(tokens_unread=0)
-    deps.decode_state.step_counters = step_counters
-
-
-def warn_sampling_bad_rows_for_round(deps: DecodeRoundDeps, residency) -> None:
-    deps.obs._warn_sampling_bad_rows(residency)
-
-
-def warn_decode_graph_span_exceeded_for_round(
-    deps: DecodeRoundDeps, step_max_seqlen: int, span: int
-) -> None:
-    deps.obs._warn_decode_graph_span_exceeded(
-        deps.phase_ctx, step_max_seqlen, span, graph_state=deps.graph_runtime
-    )
-
-
-def nsys_decode_profile_begin_forward_for_round(
-    deps: DecodeRoundDeps, *, local_iteration: int, local_bsz: int, max_rank_bsz: int
-) -> Optional[int]:
-    return deps.obs._nsys_decode_profile_begin_forward(
-        rank=deps.rank_ctx.rank,
-        device=deps.torch_device,
-        local_iteration=local_iteration,
-        local_bsz=local_bsz,
-        max_rank_bsz=max_rank_bsz,
-    )
-
-
-def nsys_decode_profile_end_forward_for_round(
-    deps: DecodeRoundDeps, forward_idx: Optional[int]
-) -> None:
-    deps.obs._nsys_decode_profile_end_forward(
-        forward_idx, rank=deps.rank_ctx.rank, device=deps.torch_device
-    )
-
-
-def sync_decode_moe_rank_counts_for_round(
-    deps: DecodeRoundDeps, batch: List[int], *, reason: str
-) -> int:
-    return deps.rank_sync.sync_decode_moe_rank_counts(
-        deps.phase_ctx, batch, reason=reason, decode_state=deps.decode_state
-    )
+    deps.decode_state.publish_step_counters(step_counters)
 
 
 def sync_decode_sequence_metadata(
@@ -3098,43 +3046,6 @@ def wait_pending_kv_append_tasks(
     return outcome.num_tasks
 
 
-def ensure_host_kv_append_capacity(
-    deps: DecodeRoundDeps, sequence_ids: List[int], sequence_lengths: List[int]
-) -> None:
-    deps.kv_engine._ensure_host_kv_append_capacity(
-        deps.phase_ctx, sequence_ids, sequence_lengths
-    )
-
-
-def flush_deferred_kv_to_host(deps: DecodeRoundDeps) -> None:
-    deps.kv_engine._flush_deferred_kv_to_host(
-        deps.async_dma,
-        _ensure_host_kv_append_capacity=functools.partial(
-            ensure_host_kv_append_capacity, deps
-        ),
-    )
-
-
-def host_capacity_due_all_ranks(deps: DecodeRoundDeps, batch: List[int]) -> bool:
-    return deps.kv_engine._host_capacity_due_all_ranks(
-        deps.phase_ctx,
-        batch,
-        _is_sequence_completed=functools.partial(is_sequence_completed_for_round, deps),
-    )
-
-
-def log_host_kv_health(deps: DecodeRoundDeps) -> None:
-    deps.kv_engine._log_host_kv_health(node_id=deps.rank_ctx.node_id)
-
-
-def put_sequences_on_hold(deps: DecodeRoundDeps, uuids: List[str]) -> None:
-    deps.kv_engine._put_sequences_on_hold(
-        deps.phase_ctx,
-        uuids,
-        _sync_sequence_metadata=functools.partial(sync_decode_sequence_metadata, deps),
-    )
-
-
 def finalize_async_load_minimal(
     deps: DecodeRoundDeps,
     async_task,
@@ -3164,118 +3075,6 @@ def finalize_async_load_minimal(
     return updated_uuids, updated_batch
 
 
-def integrate_pending_async_load(
-    deps: DecodeRoundDeps,
-    pending_async_task,
-    pending_load_uuids: List[str],
-    pending_load_local_indices: List[int],
-    pending_load_global_ids: List[int],
-    decode_uuids: List[str],
-    batch: List[int],
-    gpu_manager,
-):
-    return deps.kv_engine._integrate_pending_async_load(
-        deps.phase_ctx,
-        pending_async_task,
-        pending_load_uuids,
-        pending_load_local_indices,
-        pending_load_global_ids,
-        decode_uuids,
-        batch,
-        gpu_manager,
-        _finalize_async_load_minimal=functools.partial(
-            finalize_async_load_minimal, deps
-        ),
-    )
-
-
-def rebuild_page_table_for_batch_for_round(
-    deps: DecodeRoundDeps, batch: List[int], gpu_manager
-) -> None:
-    deps.kv_engine.rebuild_page_table_for_batch(
-        batch,
-        gpu_manager,
-        rank=deps.rank_ctx.rank,
-        global_batch=deps.global_batch,
-        phase_state=deps.phase_state_mod,
-        attn_wrapper=deps.attn_wrapper,
-        seq_table=deps.seq_table,
-    )
-
-
-def install_decode_kv_append_callbacks_for_round(
-    deps: DecodeRoundDeps, batch: List[int], batch_sequences: list
-) -> None:
-    deps.kv_engine.install_decode_kv_append_callbacks(
-        batch,
-        batch_sequences,
-        kv_worker_view=getattr(deps.core_engine, "host_paged_kv_worker_view", None),
-        aux_view=deps.kv_state.host_paged_kv_worker_view_aux,
-        torch_device=deps.torch_device,
-        sync_kv=BATCHGEN_SYNC_KV,
-        phase_state=deps.phase_state_mod,
-        attn_wrapper=deps.attn_wrapper,
-        attn_wrapper_base=deps.attn_wrapper_base,
-        aux_layers_with_slots=deps.kv_engine._aux_layers_with_slots,
-        decode_phase_context_fn=lambda: deps.phase_ctx,
-        ensure_async_dma=lambda: deps.async_dma,
-    )
-
-
-def page_boundary_fast_for_round(
-    deps: DecodeRoundDeps,
-    decode_uuids: List[str],
-    batch: List[int],
-    gpu_manager,
-    pending_async_load_task,
-    pending_load_uuids: List[str],
-    pending_load_local_indices: List[int],
-    pending_load_global_ids: List[int],
-):
-    """Dispatch one page boundary through the admission boundary executor."""
-    outlet = deps.completion_outlet_factory()
-    return deps.boundary_executor.page_boundary_fast(
-        deps.phase_ctx,
-        decode_uuids,
-        batch,
-        gpu_manager,
-        pending_async_load_task,
-        pending_load_uuids,
-        pending_load_local_indices,
-        pending_load_global_ids,
-        timing=deps.boundary_timing_factory(),
-        kv_engine=deps.kv_engine,
-        decode_state=deps.decode_state,
-        kv_state=deps.kv_state,
-        async_dma=deps.async_dma,
-        rank_sync=deps.rank_sync,
-        phase_runtime=deps.phase_runtime,
-        boundary_planner=deps.boundary_planner.BoundaryPlanner(),
-        boundary_executor=deps.boundary_executor.BoundaryExecutor(),
-        completion=deps.boundary_executor.CompletionIO(
-            gather_completed_tokens=outlet.gather_completed_tokens,
-            report_completion=outlet.report_completion,
-        ),
-        is_sequence_completed=functools.partial(is_sequence_completed_for_round, deps),
-        query_book=deps.query_book,
-        phase_state=deps.phase_state_mod,
-        attn_wrapper=deps.attn_wrapper,
-        enable_decode_preemption=deps.enable_decode_preemption,
-        host_kv_watermark=deps.host_kv_watermark,
-        require_decode_tokens_read=functools.partial(require_decode_tokens_read, deps),
-        wait_pending_kv_append_tasks=functools.partial(
-            wait_pending_kv_append_tasks, deps
-        ),
-        finalize_async_load_minimal=functools.partial(finalize_async_load_minimal, deps),
-        rebuild_page_table_for_batch=functools.partial(
-            rebuild_page_table_for_batch_for_round, deps
-        ),
-        sync_decode_moe_rank_counts=functools.partial(
-            sync_decode_moe_rank_counts_for_round, deps
-        ),
-    )
-
-
 # --------------------------------------------------------------------------
 # Graph / model-state binders and readers
 # --------------------------------------------------------------------------
@@ -3292,10 +3091,6 @@ def read_decode_step_graph(deps: DecodeRoundDeps):
     """
     accessor = getattr(deps.parallel_manager, "decode_step_graph", None)
     return accessor() if accessor is not None else None
-
-
-def decode_whole_model_segment_name(deps: DecodeRoundDeps) -> str:
-    return deps.graph_runtime.whole_model_segment_name_or_default()
 
 
 def assert_decode_step_within_graph_buckets(
@@ -3332,30 +3127,6 @@ def assert_decode_step_within_graph_buckets(
     )
 
 
-def read_decode_max_seqlen(deps: DecodeRoundDeps) -> int:
-    return int(deps.attn_wrapper_base.current_phase_state().max_seqlen or 0)
-
-
-def read_decode_cache_seqlens(deps: DecodeRoundDeps):
-    return deps.attn_wrapper_base.current_phase_state().cache_seqlens
-
-
-def read_decode_position_ids(deps: DecodeRoundDeps):
-    return deps.attn_wrapper_base.current_phase_state().position_ids
-
-
-def read_decode_cur_batch(deps: DecodeRoundDeps):
-    return tuple(deps.attn_wrapper_base.current_phase_state().cur_batch or ())
-
-
-def read_decode_rank_counts(deps: DecodeRoundDeps):
-    return (
-        int(deps.decode_state.current_decode_local_batch_size),
-        int(deps.decode_state.current_decode_max_rank_batch_size or 0),
-        deps.decode_state.current_decode_rank_token_counts,
-    )
-
-
 def decode_profile_capture_state(deps: DecodeRoundDeps) -> DecodeProfileCapture:
     """One capture per worker generation; see batchgen.worker.decode_profile."""
     capture = deps.decode_state.decode_profile_capture
@@ -3363,7 +3134,7 @@ def decode_profile_capture_state(deps: DecodeRoundDeps) -> DecodeProfileCapture:
         capture = DecodeProfileCapture(
             deps.rank_ctx.rank,
             open_torch_decode_profiler,
-            functools.partial(torch.cuda.synchronize, deps.torch_device),
+            lambda device=deps.torch_device: torch.cuda.synchronize(device),
         )
         deps.decode_state.update_metadata_staging(profile_capture=capture)
     return capture
@@ -3503,8 +3274,7 @@ def _ensure_decode_metadata_capacity(deps: DecodeRoundDeps, batch_size: int) -> 
         seqlens_i32=seqlens_i32,
         position_ids_i64=position_ids_i64,
     )
-    deps.decode_state.decode_metadata_batch_key = None
-    deps.decode_state.decode_metadata_cpu_seqlens = None
+    deps.decode_state.invalidate_metadata_cache()
 
 
 def bind_decode_attention_metadata_for_round(
@@ -3570,9 +3340,8 @@ def run_decoupled_gpu_decode(
     async_dma = deps.async_dma
     async_dma.reset_round()
     _prep_out = prepare_decode_round(
+        deps,
         batch=batch,
-        local_to_uuid_map=deps.seq_table.local_to_uuid,
-        sequences_with_gpu_kv=deps.kv_state.sequences_with_gpu_kv,
     )
     pending_async_task = _prep_out.pending_async_task
     pending_load_uuids = _prep_out.pending_load_uuids
@@ -3580,31 +3349,15 @@ def run_decoupled_gpu_decode(
     pending_load_global = _prep_out.pending_load_global
 
     _dev_mem_query = (
-        functools.partial(torch.cuda.mem_get_info, deps.torch_device)
+        (lambda: torch.cuda.mem_get_info(deps.torch_device))
         if torch.cuda.is_available()
         else None
     )
 
     _obs_out = initialize_decode_round_observability(
-        rank=deps.rank_ctx.rank,
+        deps,
         batch=batch,
-        global_batch=deps.global_batch,
-        cumulative_decode_iterations=deps.decode_state.cumulative_decode_iterations,
-        cumulative_decode_boundaries=deps.decode_state.cumulative_decode_boundaries,
-        cumulative_boundary_ms=deps.decode_state.cumulative_boundary_ms,
-        cumulative_forward_ms=deps.decode_state.cumulative_forward_ms,
-        host_capacity_due_all_ranks=functools.partial(host_capacity_due_all_ranks, deps),
-        sync_decode_moe_rank_counts=functools.partial(
-            sync_decode_moe_rank_counts_for_round, deps
-        ),
-        model_parameters=deps.model.parameters,
-        torch_device=deps.torch_device,
         device_memory_query=_dev_mem_query,
-        step_counters=deps.decode_state.step_counters or None,
-        probe=deps.graph_runtime.criticality_probe,
-        probe_adapter=deps.graph_runtime.cuda_graph_adapter,
-        probe_round_request=deps.graph_runtime.criticality_probe_request,
-        read_decode_step_graph=functools.partial(read_decode_step_graph, deps),
     )
     publish_decode_round_obs(deps, _obs_out.step_counters)
     local_iteration = _obs_out.local_iteration
@@ -3632,10 +3385,10 @@ def run_decoupled_gpu_decode(
     _probe_mismatch_logged = _obs_out.probe_mismatch_logged
     _decode_step_graph = _obs_out.decode_step_graph
 
-    enable_decode_watchdog(deps)
+    deps.lifecycle.enable_decode_watchdog()
     while decode_uuids:
         # --- Decode-step teardown boundary (top of step) ---
-        if cohort_shutdown_requested(deps):
+        if deps.rank_sync._cohort_shutdown_requested():
             handle_decode_cohort_shutdown(deps, pending_async_task)
             return decode_uuids, batch
 
@@ -3644,18 +3397,16 @@ def run_decoupled_gpu_decode(
             cumulative_decode_iterations=deps.decode_state.cumulative_decode_iterations,
         )
         local_iteration = _sc_out.local_iteration
-        deps.decode_state.cumulative_decode_iterations = (
+        deps.decode_state.set_cumulative_iterations(
             _sc_out.cumulative_decode_iterations
         )
 
-        feed_watchdog(deps)
-        feed_decode_watchdog(deps)
+        deps.lifecycle.feed_watchdog()
+        deps.lifecycle.feed_decode_watchdog()
 
         _hb_out = record_decode_step_heartbeat(
-            rank=deps.rank_ctx.rank,
-            cumulative_decode_iterations=deps.decode_state.cumulative_decode_iterations,
+            deps,
             decode_uuids=decode_uuids,
-            global_batch=deps.global_batch,
             step_counters=_step_counters,
             heartbeat_last_time=_hb_last_time,
             heartbeat_tokens=_hb_tokens,
@@ -3666,9 +3417,6 @@ def run_decoupled_gpu_decode(
             sampling_residency=_sampling_residency,
             profile_log_suffix=profile_capture.log_suffix,
             device_memory_query=_dev_mem_query,
-            warn_sampling_bad_rows=functools.partial(
-                warn_sampling_bad_rows_for_round, deps
-            ),
         )
         _hb_last_time = _hb_out.heartbeat_last_time
         _hb_tokens = _hb_out.heartbeat_tokens
@@ -3676,9 +3424,8 @@ def run_decoupled_gpu_decode(
         _bad_rows_drain_due = _hb_out.bad_rows_drain_due
 
         _hkv_out = record_host_kv_health(
-            local_rank=deps.rank_ctx.local_rank,
+            deps,
             hkv_last_time=_hkv_last_time,
-            log_host_kv_health=functools.partial(log_host_kv_health, deps),
         )
         _hkv_last_time = _hkv_out.hkv_last_time
 
@@ -3695,10 +3442,11 @@ def run_decoupled_gpu_decode(
                     return decode_uuids, batch
                 if _bad_rows_drain_due:
                     _bad_rows_drain_due = False
-                    warn_sampling_bad_rows_for_round(deps, _sampling_residency)
+                    deps.obs._warn_sampling_bad_rows(_sampling_residency)
             last_boundary = local_iteration
             force_host_boundary = False
 
+            outlet = deps.completion_outlet_factory()
             (
                 decode_uuids,
                 batch,
@@ -3708,8 +3456,8 @@ def run_decoupled_gpu_decode(
                 pending_load_global,
                 timing,
                 watermark_triggered,
-            ) = page_boundary_fast_for_round(
-                deps,
+            ) = deps.boundary_executor.page_boundary_fast(
+                deps.phase_ctx,
                 decode_uuids,
                 batch,
                 gpu_manager,
@@ -3717,24 +3465,46 @@ def run_decoupled_gpu_decode(
                 pending_load_uuids,
                 pending_load_local,
                 pending_load_global,
+                timing=deps.boundary_timing_factory(),
+                kv_engine=deps.kv_engine,
+                decode_state=deps.decode_state,
+                kv_state=deps.kv_state,
+                async_dma=deps.async_dma,
+                rank_sync=deps.rank_sync,
+                phase_runtime=deps.phase_runtime,
+                boundary_planner=deps.boundary_planner.BoundaryPlanner(),
+                boundary_executor=deps.boundary_executor.BoundaryExecutor(),
+                completion=deps.boundary_executor.CompletionIO(
+                    gather_completed_tokens=outlet.gather_completed_tokens,
+                    report_completion=outlet.report_completion,
+                ),
+                is_sequence_completed=lambda seq: CompletionHandler.is_sequence_completed(deps.completion_ctx, seq),
+                query_book=deps.query_book,
+                phase_state=deps.phase_state_mod,
+                attn_wrapper=deps.attn_wrapper,
+                enable_decode_preemption=deps.enable_decode_preemption,
+                host_kv_watermark=deps.host_kv_watermark,
+                require_decode_tokens_read=lambda where: require_decode_tokens_read(deps, where),
+                wait_pending_kv_append_tasks=lambda **kwargs: deps.kv_engine._wait_pending_kv_append_tasks(
+                    deps.phase_ctx, async_dma=deps.async_dma, **kwargs
+                ).num_tasks,
+                finalize_async_load_minimal=functools.partial(finalize_async_load_minimal, deps),
             )
             deps.seq_table.bump_row_epoch()
 
-            deps.decode_state.cumulative_boundary_ms += timing.total_ms
-            deps.decode_state.cumulative_decode_boundaries += 1
+            deps.decode_state.record_boundary_timing(timing.total_ms)
 
             _page_table_verified_this_batch = False
 
             _follow_up_out = verify_boundary_page_table(
+                deps,
                 batch=batch,
                 gpu_manager=gpu_manager,
-                local_indices_to_global_seq_ids=functools.partial(
-                    local_indices_to_global_seq_ids_for_round, deps
-                ),
             )
             _page_table_verified_this_batch = _follow_up_out.page_table_verified_this_batch
 
             _decision = decide_after_page_boundary(
+                deps,
                 watermark_triggered=watermark_triggered,
                 timing=timing,
                 decode_uuids=decode_uuids,
@@ -3746,31 +3516,7 @@ def run_decoupled_gpu_decode(
                 gpu_manager=gpu_manager,
                 force_host_boundary=force_host_boundary,
                 new_tokens=new_tokens,
-                rank=deps.rank_ctx.rank,
                 global_batch_size=global_batch_size,
-                admission_queue=deps.admission_queue,
-                global_batch=deps.global_batch,
-                host_kv_page_stats=deps.kv_state.host_kv_page_stats,
-                cumulative_decode_iterations=deps.decode_state.cumulative_decode_iterations,
-                cumulative_decode_boundaries=deps.decode_state.cumulative_decode_boundaries,
-                wait_pending_kv_append_tasks=functools.partial(
-                    wait_pending_kv_append_tasks, deps
-                ),
-                integrate_pending_async_load=functools.partial(
-                    integrate_pending_async_load, deps
-                ),
-                put_sequences_on_hold=functools.partial(put_sequences_on_hold, deps),
-                poll_admissions=deps.poll_admissions,
-                rebuild_page_table_for_batch=functools.partial(
-                    rebuild_page_table_for_batch_for_round, deps
-                ),
-                sync_decode_moe_rank_counts=functools.partial(
-                    sync_decode_moe_rank_counts_for_round, deps
-                ),
-                rebuild_input_tokens=functools.partial(rebuild_input_tokens, deps),
-                host_capacity_due_all_ranks=functools.partial(
-                    host_capacity_due_all_ranks, deps
-                ),
             )
             decode_uuids = _decision.decode_uuids
             batch = _decision.batch
@@ -3791,21 +3537,12 @@ def run_decoupled_gpu_decode(
         forward_start = time.perf_counter()
 
         _step_prep = prepare_decode_step_forward_metadata(
-            rank=deps.rank_ctx.rank,
+            deps,
             batch=batch,
             decode_uuids=decode_uuids,
-            global_batch=deps.global_batch if batch else None,
-            local_to_uuid_map=deps.seq_table.local_to_uuid if batch else None,
-            debug_sequences_for_decode_uuids=functools.partial(
-                debug_sequences_for_decode_uuids, deps
-            ),
-            read_decode_step_model_metadata=functools.partial(
-                read_decode_step_model_metadata, deps
-            ),
             probe_adapter=_probe_adapter,
             probe_round_request=_probe_round_request,
             probe_mismatch_logged=_probe_mismatch_logged,
-            decode_assert_enabled=deps.decode_assert_enabled,
         )
         batch_sequences = _step_prep.batch_sequences
         _probe_mismatch_logged = _step_prep.probe_mismatch_logged
@@ -3816,67 +3553,36 @@ def run_decoupled_gpu_decode(
         _probe_tag = None
         with torch.inference_mode():
             _replay_prep = prepare_decode_step_replay_metadata(
-                rank=deps.rank_ctx.rank,
-                decode_group_idx=deps.decode_state.decode_group_idx,
+                deps,
                 local_iteration=local_iteration,
                 batch=batch,
                 batch_sequences=batch_sequences,
                 new_tokens=new_tokens,
                 page_table_verified_this_batch=_page_table_verified_this_batch,
                 gpu_manager=gpu_manager,
-                multi_batch_diag=deps.multi_batch_diag,
-                rebind_decode_replay_model_metadata=functools.partial(
-                    rebind_decode_replay_model_metadata, deps
-                ),
             )
             new_tokens = _replay_prep.new_tokens
             _page_table_verified_this_batch = _replay_prep.page_table_verified_this_batch
             del _replay_prep
 
             _whole_model_graph_requested = deps.whole_model_graphs_requested
-            (
-                _cur_local_bsz,
-                _cur_max_bsz,
-                _cur_rank_counts,
-            ) = read_decode_rank_counts(deps)
-            _max_bs, _all_rank_counts, _rank_counts_synced = resolve_decode_step_rank_batch_size(
-                batch=batch,
-                whole_model_graph=deps.graph_runtime.whole_model_graph,
-                whole_model_graph_requested=_whole_model_graph_requested,
-                current_decode_rank_token_counts=_cur_rank_counts,
-                current_decode_local_batch_size=_cur_local_bsz,
-                current_decode_max_rank_batch_size=_cur_max_bsz,
-                sync_decode_moe_rank_counts=functools.partial(
-                    sync_decode_moe_rank_counts_for_round, deps
-                ),
-            )
-            _, _cur_max_bsz, _live_rank_counts = read_decode_rank_counts(deps)
-            if _rank_counts_synced:
-                _all_rank_counts = _live_rank_counts
+            _max_bs, _all_rank_counts = resolve_decode_step_rank_batch_size(deps, batch=batch)
 
             _post_prep = prepare_decode_step_kv_and_profiling(
-                rank=deps.rank_ctx.rank,
+                deps,
                 local_iteration=local_iteration,
-                cumulative_decode_iterations=deps.decode_state.cumulative_decode_iterations,
                 batch=batch,
                 batch_sequences=batch_sequences,
                 gpu_manager=gpu_manager,
-                graph_state=deps.graph_runtime,
-                live_max_rank_bsz=_cur_max_bsz,
-                live_rank_counts=_live_rank_counts,
+                live_max_rank_bsz=int(deps.decode_state.current_decode_max_rank_batch_size or 0),
+                live_rank_counts=deps.decode_state.current_decode_rank_token_counts,
                 whole_model_graph_requested=_whole_model_graph_requested,
-                install_decode_kv_append_callbacks=functools.partial(
-                    install_decode_kv_append_callbacks_for_round, deps
-                ),
-                nsys_decode_profile_begin_forward=functools.partial(
-                    nsys_decode_profile_begin_forward_for_round, deps
-                ),
             )
             _nsys_forward_idx = _post_prep.nsys_forward_idx
             del _post_prep
 
             _fwd_out = execute_decode_step_forward_and_sample(
-                rank=deps.rank_ctx.rank,
+                deps,
                 batch=batch,
                 batch_sequences=batch_sequences,
                 new_tokens=new_tokens,
@@ -3884,36 +3590,11 @@ def run_decoupled_gpu_decode(
                 all_rank_counts=_all_rank_counts,
                 local_iteration=local_iteration,
                 nsys_forward_idx=_nsys_forward_idx,
-                torch_device=deps.torch_device,
                 gpu_manager=gpu_manager,
-                graph_state=deps.graph_runtime,
-                weight_passes=deps.weight_passes,
                 decode_step_graph=_decode_step_graph,
                 sampling_residency=_sampling_residency,
                 probe=_probe,
                 whole_model_graph_requested=_whole_model_graph_requested,
-                assert_decode_step_within_graph_buckets=functools.partial(
-                    assert_decode_step_within_graph_buckets, deps
-                ),
-                read_decode_max_seqlen=functools.partial(read_decode_max_seqlen, deps),
-                read_decode_cache_seqlens=functools.partial(
-                    read_decode_cache_seqlens, deps
-                ),
-                read_decode_position_ids=functools.partial(
-                    read_decode_position_ids, deps
-                ),
-                read_decode_cur_batch=functools.partial(read_decode_cur_batch, deps),
-                warn_decode_graph_span_exceeded=functools.partial(
-                    warn_decode_graph_span_exceeded_for_round, deps
-                ),
-                decode_whole_model_segment_name=functools.partial(
-                    decode_whole_model_segment_name, deps
-                ),
-                select_tokens=deps.select_decode_tokens,
-                decode_model_forward=deps.decode_model_forward,
-                nsys_decode_profile_end_forward=functools.partial(
-                    nsys_decode_profile_end_forward_for_round, deps
-                ),
             )
             new_tokens_out = _fwd_out.new_tokens
             _probe_tag = _fwd_out.probe_tag
@@ -3924,6 +3605,7 @@ def run_decoupled_gpu_decode(
         _fwd_ring.end(_fwd_slot, torch.cuda.current_stream(deps.torch_device), tag=_probe_tag)
 
         _rb_out = complete_decode_step_readback(
+            deps,
             deferred_readback=_deferred_readback,
             new_tokens=new_tokens,
             batch=batch,
@@ -3932,34 +3614,13 @@ def run_decoupled_gpu_decode(
             forward_start=forward_start,
             split_t0=_split_t0,
             split_t1=_split_t1,
-            torch_device=deps.torch_device,
             readback_ring=_readback_ring,
             pending_step=_pending_step,
             new_tokens_pinned=_new_tokens_pinned,
             new_tokens_ready=_new_tokens_ready,
-            has_pending_kv_appends=async_dma.has_pending_kv_appends,
             step_split=_step_split,
             fwd_ring=_fwd_ring,
             probe=_probe,
-            finish_deferred_decode_step=functools.partial(
-                finish_deferred_decode_step, deps
-            ),
-            begin_deferred_decode_step=functools.partial(
-                begin_deferred_decode_step, deps
-            ),
-            flush_deferred_kv_to_host=functools.partial(flush_deferred_kv_to_host, deps),
-            wait_decode_tokens=functools.partial(wait_decode_tokens, deps),
-            wait_pending_kv_append_tasks=functools.partial(
-                wait_pending_kv_append_tasks, deps
-            ),
-            cohort_shutdown_requested=functools.partial(cohort_shutdown_requested, deps),
-            is_sequence_completed=functools.partial(
-                is_sequence_completed_for_round, deps
-            ),
-            append_trajectory_tokens=functools.partial(
-                append_decode_trajectory_tokens, deps
-            ),
-            apply_decode_row_token=functools.partial(apply_decode_row_token, deps),
         )
         _pending_step = _rb_out.pending_step
         _new_tokens_pinned = _rb_out.new_tokens_pinned
@@ -3969,30 +3630,17 @@ def run_decoupled_gpu_decode(
         if _rb_control == _READBACK_SHUTDOWN:
             handle_decode_cohort_shutdown(deps, pending_async_task)
             return decode_uuids, batch
-        deps.decode_state.cumulative_forward_ms += _rb_ms_delta
+        deps.decode_state.add_forward_time(_rb_ms_delta)
 
     finish_decode_round(
-        rank=deps.rank_ctx.rank,
+        deps,
         pending_step=_pending_step,
-        wait_pending_kv_append_tasks=functools.partial(
-            wait_pending_kv_append_tasks, deps
-        ),
         pending_async_task=pending_async_task,
-        on_async_load_complete=async_dma.clear_async_load_tensors,
-        torch_device=deps.torch_device,
         step_counters=_step_counters,
         step_counters_interval_s=STEP_COUNTERS_INTERVAL_S,
         step_split=_step_split,
         fwd_ring=_fwd_ring,
         profile_capture=profile_capture,
         probe=_probe,
-        teardown_decode_model_state=functools.partial(teardown_decode_model_state, deps),
-        cumulative_decode_boundaries=deps.decode_state.cumulative_decode_boundaries,
-        cumulative_decode_iterations=deps.decode_state.cumulative_decode_iterations,
-        cumulative_forward_ms=deps.decode_state.cumulative_forward_ms,
-        cumulative_boundary_ms=deps.decode_state.cumulative_boundary_ms,
-        cb_debug=deps.cb_debug,
-        decision_interval=deps.decision_interval,
-        disable_decode_watchdog=functools.partial(disable_decode_watchdog, deps),
     )
     return decode_uuids, batch

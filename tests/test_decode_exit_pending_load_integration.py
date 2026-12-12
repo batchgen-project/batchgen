@@ -103,8 +103,8 @@ def test_watermark_exit_integrates_pending_load_before_hold():
                 for call in ast.walk(statement) if isinstance(call, ast.Call)
                 and ast.unparse(call.func) == name]
 
-    (integrate_index, integrate), = sites("integrate_pending_async_load")
-    (hold_index, hold), = sites("put_sequences_on_hold")
+    (integrate_index, integrate), = sites("deps.kv_engine._integrate_pending_async_load")
+    (hold_index, hold), = sites("deps.kv_engine._put_sequences_on_hold")
     assert watermark.body[integrate_index] is pending
     assert pending.body[0].value is integrate
     assert watermark.body[hold_index].value is hold
@@ -131,8 +131,9 @@ def test_watermark_exit_integrates_pending_load_before_hold():
                and ast.unparse(node.targets[0]) == "_decision" for node in boundary.body)
     bound = {kw.arg: ast.unparse(kw.value) for kw in caller.keywords}
     assert bound["watermark_triggered"] == "watermark_triggered"
-    assert bound["integrate_pending_async_load"] == "functools.partial(integrate_pending_async_load, deps)"
-    assert bound["put_sequences_on_hold"] == "functools.partial(put_sequences_on_hold, deps)"
+    assert ast.unparse(caller.args[0]) == "deps"
+    assert ast.unparse(integrate.args[0]) == "deps.phase_ctx"
+    assert ast.unparse(hold.args[0]) == "deps.phase_ctx"
     control = [ast.unparse(node) for node in boundary.body]
     assert control.index("_control = _decision.control") < control.index(
         "if _control == _BOUNDARY_BREAK:\n    break"
