@@ -119,6 +119,58 @@ _SHUTDOWN_PRE_EXIT_DIAG_TIMEOUT_S = 2.0
 _run_lock_file = None
 
 
+def _drop_worker_model_and_kv(clear_attributes_fn, worker) -> None:
+	clear_attributes_fn(
+		worker,
+		(
+			"model",
+			"parallel_manager",
+			"gpu_paged_kv_cache_manager",
+			"host_paged_kv_worker_view",
+			"host_paged_kv_worker_view_aux",
+		),
+		only_existing=True,
+	)
+	kv_state = getattr(worker, "_kv_state", None)
+	if kv_state is not None and hasattr(kv_state, "drop_refs_for_shutdown"):
+		kv_state.drop_refs_for_shutdown()
+	phase_runtime = getattr(worker, "_phase_runtime", None)
+	if phase_runtime is not None and hasattr(phase_runtime, "exit_decode_phase"):
+		phase_runtime.exit_decode_phase()
+
+
+def _drop_worker_buffers_and_state(clear_attributes_fn, worker) -> None:
+	clear_attributes_fn(
+		worker,
+		(
+			"_buffer_pool",
+			"_retired_buffer_pools",
+			"skeleton_state_dict",
+			"global_batch",
+		),
+		only_existing=True,
+	)
+	traj = getattr(worker, "_traj", None)
+	if traj is not None and hasattr(traj, "drop_refs_for_shutdown"):
+		traj.drop_refs_for_shutdown()
+
+
+def _drop_worker_engine_refs(clear_attributes_fn, worker) -> None:
+	prefill_engine = getattr(worker, "_prefill_engine", None)
+	if prefill_engine is not None and hasattr(prefill_engine, "bind_runtime"):
+		prefill_engine.bind_runtime(
+			model=None,
+			parallel_manager=None,
+			core_engine=None,
+			global_batch=None,
+			query_book=None,
+			weight_passes=None,
+			model_binder=None,
+		)
+	clear_attributes_fn(worker, ("initializer", "core_engine"))
+	clear_attributes_fn(worker, ("_prefill_engine", "_weight_passes"), only_existing=True)
+
+
 def _shutdown_worker_runtime(worker) -> None:
 	"""Release the engine before the worker-owned weight mapping.
 
@@ -144,34 +196,9 @@ def _shutdown_worker_runtime(worker) -> None:
 			rank=getattr(worker, "rank", "unknown"),
 			core_engine=getattr(worker, "core_engine", None),
 			graph=getattr(worker, "_graph", None),
-			drop_model_and_kv=partial(
-				clear_attributes,
-				worker,
-				(
-					"model",
-					"parallel_manager",
-					"gpu_paged_kv_cache_manager",
-					"host_paged_kv_worker_view",
-					"host_paged_kv_worker_view_aux",
-				),
-				only_existing=True,
-			),
-			drop_buffers_and_state=partial(
-				clear_attributes,
-				worker,
-				(
-					"_buffer_pool",
-					"_retired_buffer_pools",
-					"skeleton_state_dict",
-					"global_batch",
-				),
-				only_existing=True,
-			),
-			drop_engine_refs=partial(
-				clear_attributes,
-				worker,
-				("initializer", "core_engine"),
-			),
+			drop_model_and_kv=partial(_drop_worker_model_and_kv, clear_attributes, worker),
+			drop_buffers_and_state=partial(_drop_worker_buffers_and_state, clear_attributes, worker),
+			drop_engine_refs=partial(_drop_worker_engine_refs, clear_attributes, worker),
 			drop_weights_storage=partial(
 				clear_attributes,
 				worker,
@@ -1137,7 +1164,7 @@ def _server_worker_main_impl(
 			"max_model_len": worker.model_context_length,
 			"startup_transient": worker.startup_transient,
 			"code_identity": code_identity.as_dict(),
-			"server_config": worker.server_config,
+			"server_config": worker._worker_lifecycle_engine.server_config,
 			"cohort": args.log_cohort,
 		})
 

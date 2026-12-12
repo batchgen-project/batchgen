@@ -31,8 +31,8 @@ def _literal_contract(path: Path) -> dict:
 def test_prefill_engine_declares_k15_contract():
     contract = _literal_contract(PREFILL_ENGINE)
     assert isinstance(contract["purpose"], str) and contract["purpose"].strip()
-    assert contract["state_lifetime"] == "stateless"
-    assert contract["owned_mutable_state"] == ()
+    assert contract["state_lifetime"] == "process"
+    assert contract["owned_mutable_state"] == ("PrefillEngine._prefill_state",)
     assert "batchgen.worker.prefill" in contract["allowed_collaborators"]
 
 

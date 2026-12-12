@@ -24,6 +24,7 @@ CPU-only: the policy object is driven through isolated instances; no CUDA.
 from __future__ import annotations
 
 import ast
+import dataclasses
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -31,13 +32,17 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from batchgen.worker.decode_engine import (  # noqa: E402
+    DecodeRoundDeps,
+    read_decode_step_graph,
+)
+
 ROOT = Path(__file__).resolve().parents[2]
 ENGINE = ROOT / "batchgen" / "worker" / "decode_engine.py"
 SEGMENTS = (
     ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear"
     / "cuda_graph_segments.py"
 )
-WORKER = ROOT / "batchgen" / "batchgen_worker.py"
 PSM = (
     ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear"
     / "Parallel_Strategy_Manager.py"
@@ -265,10 +270,11 @@ def test_end_decode_step_is_the_retired_finally():
 
 
 def _decode_run():
-    return _class_method(
-        (ROOT / "batchgen" / "batchgen_worker.py").read_text(),
-        "BatchGenWorker",
-        "_run_decoupled_gpu_decode",
+    tree = ast.parse(ENGINE_SOURCE)
+    return next(
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "run_decoupled_gpu_decode"
     )
 
 
@@ -314,7 +320,9 @@ def test_the_driver_owns_exactly_one_step_dispatch():
         if isinstance(node, ast.Call) and ast.unparse(node.func) == initialize.name
         for kw in node.keywords if kw.arg == "read_decode_step_graph"
     ]
-    assert [ast.unparse(arg) for arg in args] == ["self._read_decode_step_graph"]
+    assert [ast.unparse(arg) for arg in args] == [
+        "functools.partial(read_decode_step_graph, deps)"
+    ]
 
 
 def test_the_dispatch_order_matches_the_retired_hook():
@@ -362,25 +370,29 @@ def test_the_dispatch_order_matches_the_retired_hook():
     assert any(c.lineno > select.lineno for c in pass_ends)
 
 
-def test_the_worker_resolves_the_policy_through_the_declared_accessor():
-    """``_read_decode_step_graph`` goes through the strategy manager's
-    ``decode_step_graph()`` accessor and answers None without one."""
-    import sys
-    sys.path.insert(0, str(ROOT))
-    try:
-        from tests.worker_method_source import load_worker_methods
-    finally:
-        sys.path.pop(0)
-    read = load_worker_methods(["_read_decode_step_graph"], {})[
-        "_read_decode_step_graph"
-    ]
+def _deps(**overrides) -> DecodeRoundDeps:
+    """A real frozen ``DecodeRoundDeps`` with inert stand-ins everywhere the
+    test under it does not look (the resolver reads ``parallel_manager`` only)."""
+    values = {
+        field.name: SimpleNamespace()
+        for field in dataclasses.fields(DecodeRoundDeps)
+        if field.default is dataclasses.MISSING
+    }
+    values.update(overrides)
+    return DecodeRoundDeps(**values)
+
+
+def test_the_driver_resolves_the_policy_through_the_declared_accessor():
+    """``decode_engine.read_decode_step_graph`` (the retired worker shell's
+    engine home) goes through the strategy manager's ``decode_step_graph()``
+    accessor and answers None without one."""
     handle = object()
-    with_policy = SimpleNamespace(
+    with_policy = _deps(
         parallel_manager=SimpleNamespace(decode_step_graph=lambda: handle)
     )
-    without = SimpleNamespace(parallel_manager=SimpleNamespace())
-    assert read(with_policy) is handle
-    assert read(without) is None
+    without = _deps(parallel_manager=SimpleNamespace())
+    assert read_decode_step_graph(with_policy) is handle
+    assert read_decode_step_graph(without) is None
 
 
 def test_the_strategy_manager_accessor_returns_its_decode_graph():

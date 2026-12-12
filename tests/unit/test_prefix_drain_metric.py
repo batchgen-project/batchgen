@@ -1,18 +1,17 @@
 """The prefix_drain metric row records active_attachments once per drain.
 
-Every completion path reports through _report_completion after the sequence
+Every completion path reports through the completion outlet after the sequence
 reached COMPLETED and its Host pages and prefix attachments were released, so
-that is where the worker observes the live set draining to empty. The row is
-edge-triggered: one per drain, re-armed by admission.
+that is where the step-observability engine observes the live set draining to
+empty. The row is edge-triggered: one per drain, re-armed by admission.
 
-batchgen_worker imports the whole engine, so the completion, drain and
-admission methods are compiled in isolation against a fake worker.
+Exercised against the real Wave 3/4 owners: ``StepObservabilityEngine``
+emits the row over a real ``DecodePhaseContext``, ``IntakePolicy`` re-arms
+the real ``PrefixReuseState`` on admission, and ``CompletionOutlet`` is the
+single completion funnel.
 """
 
 import ast
-import copy
-import logging
-import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -20,73 +19,106 @@ import numpy as np
 import torch
 
 from batchgen.query_book import release_query_book_slot
-from batchgen.sequence import SequenceBatch, SequenceEntry, SequenceStatus
-from batchgen.worker.admission.plan import StatusEdge, Transition, TransitionPlan, apply_or_raise
+from batchgen.sequence import SequenceBatch, SequenceStatus
+from batchgen.worker.admission.context import (
+    DecodePhaseContext,
+    RankFacts,
+    SchedulingState,
+)
+from batchgen.worker.admission.intake import IntakePolicy
+from batchgen.worker.admission.plan import (
+    StatusEdge,
+    Transition,
+    TransitionPlan,
+    apply_or_raise,
+)
 from batchgen.worker.completion import CompletionContext, CompletionOutlet
-from tests.worker.worker_fakes import attach_identity, attach_prefix_state, attach_trajectory_state
-from tests.worker_method_source import load_worker_shaped_methods
+from batchgen.worker.step_observability_engine import StepObservabilityEngine
+from tests.worker.worker_fakes import (
+    attach_identity,
+    attach_prefix_state,
+    attach_trajectory_state,
+)
 
-WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
-TREE = ast.parse(WORKER.read_text())
-
-
-def _method(name):
-    return next(
-        node for node in ast.walk(TREE)
-        if isinstance(node, ast.FunctionDef) and node.name == name
-    )
+WORKER_DIR = Path(__file__).resolve().parents[2] / "batchgen" / "worker"
 
 
-_NAMESPACE = {
-    "SequenceEntry": SequenceEntry,
-    "logging": logging,
-    "release_query_book_slot": release_query_book_slot,
-    "_release_tokenizer_arenas": lambda **_: None,
-    "np": np,
-    "torch": torch,
-    "time": time,
-}
-exec(compile(ast.fix_missing_locations(ast.Module(
-    body=[
-        copy.deepcopy(_method(name)) for name in (
-            "_admit_sequences_from_message",
-            "_admitted_prompt_ids",
-        )
-    ],
-    type_ignores=[],
-)), str(WORKER), "exec"), _NAMESPACE)
-_NAMESPACE.update(load_worker_shaped_methods(
-    ["_maybe_emit_prefix_drain_metric"],
-    _NAMESPACE,
-))
+class _RecordingObs(StepObservabilityEngine):
+    """The real engine with its two collaborator seams pinned for the test:
+    metric emission is recorded, and the Host resource snapshot is scripted."""
+
+    def __init__(self, harness):
+        super().__init__()
+        self._harness = harness
+
+    def _emit_prefix_cache_metric(self, ctx, phase, **fields):
+        self._harness.emitted.append((phase, fields))
+
+    def _prefix_host_resource_fields(self, ctx):
+        return {
+            "active_attachments": self._harness.active_attachments,
+            "resident_nodes": 3,
+        }
 
 
-class _Worker:
+class _Harness:
     rank = 1
     world_size = 1
-    max_input_length = 1 << 20
-    max_decoding_length = 64
     _response_queue = None
 
-    _maybe_emit_prefix_drain_metric = _NAMESPACE["_maybe_emit_prefix_drain_metric"]
-    _admit_sequences_from_message = _NAMESPACE["_admit_sequences_from_message"]
+    def __init__(self, *, enable_prefix_cache=True, debug_stats=True):
+        self.enable_prefix_cache = enable_prefix_cache
+        self.prefix_cache_debug_stats = debug_stats
+        attach_trajectory_state(self)
+        attach_prefix_state(self)
+        self.global_batch = SequenceBatch()
+        attach_identity(self, rank=self.rank, world_size=self.world_size,
+                        local_world_size=self.world_size)
+        self.query_book = {}
+        self.active_attachments = 0
+        # M3 Slice 2: a run that never turned the trajectory flag on has no
+        # restorer, so the drain row carries no trajectory fields. Slice 3a
+        # adds the session -> owning-group map, which is None on that same run.
+        self._traj.trajectory_restorer = None
+        self._traj.trajectory_session_groups = None
+        self.emitted = []
+        self.obs = _RecordingObs(self)
 
-    def _report_completion(self, uuid, gathered_text=None):
-        decode_ctx = SimpleNamespace(
-            facts=SimpleNamespace(
+    def _decode_ctx(self) -> DecodePhaseContext:
+        return DecodePhaseContext(
+            facts=RankFacts(
                 rank=self.rank,
                 world_size=self.world_size,
+                local_rank=self.rank_ctx.local_rank,
+                local_world_size=self.world_size,
                 rank_ctx=self.rank_ctx,
+                attn_tp_size=1,
+                device=torch.device("cpu"),
+                page_size=1,
+                decision_interval=1,
+                enable_prefix_cache=self.enable_prefix_cache,
+                enable_host_kv_eviction=False,
+                host_kv_chunk_size=1,
+                prefix_cache_debug_stats=self.prefix_cache_debug_stats,
             ),
-            sched=SimpleNamespace(
+            sched=SchedulingState(
                 pool=self.global_batch,
                 seq_table=self.seq_table,
                 trajectories=self._traj,
                 prefix=self._prefix,
             ),
+            gpu_kv=None,
+            host_view=None,
+            core_engine=None,
+            gpu_resident=None,
+            prefix_coordinator=None,
+            prefix_runtime=None,
+            chunk_sizer=None,
         )
+
+    def _report_completion(self, uuid, gathered_text=None):
         outlet = CompletionOutlet(
-            decode_ctx=decode_ctx,
+            decode_ctx=self._decode_ctx(),
             completion_ctx=CompletionContext(
                 eos_token_ids=frozenset(),
                 model_context_length=4096,
@@ -108,55 +140,32 @@ class _Worker:
                     release_query_book_slot(uuid, query_book=query_book, table=ctx.sched.seq_table),
                 ),
             ),
-            step_observability_engine=SimpleNamespace(
-                _maybe_emit_prefix_drain_metric=lambda _ctx: self._maybe_emit_prefix_drain_metric()
-            ),
+            step_observability_engine=self.obs,
         )
         outlet.report_completion(uuid, gathered_text=gathered_text)
 
-    def __init__(self, *, enable_prefix_cache=True, debug_stats=True):
-        self.enable_prefix_cache = enable_prefix_cache
-        self.prefix_cache_debug_stats = debug_stats
-        attach_trajectory_state(self)
-        attach_prefix_state(self)
-        self._prefix.prefix_drain_metric_emitted = False
-        self.global_batch = SequenceBatch()
-        self._group_uuids = set()
-        attach_identity(self, rank=self.rank, world_size=self.world_size,
-                        local_world_size=self.world_size)
-        self.query_book = {}
-        self.active_attachments = 0
-        # M3 Slice 2: a run that never turned the trajectory flag on has no
-        # restorer, so the drain row carries no trajectory fields. Slice 3a
-        # adds the session -> owning-group map, which is None on that same run.
-        self._traj.trajectory_restorer = None
-        self._traj.trajectory_session_groups = None
-        self.emitted = []
+    def _admit_sequences_from_message(self, msg):
+        def _bind_prompts(uuids, prompt_ids):
+            # Prompt binding and query-book binding are out of scope; the
+            # drain edge only needs the sequences to enter global_batch.
+            for uuid in uuids:
+                self.global_batch.get_sequence(uuid).prompt_length = 4
 
-    def _publish_trajectory_pool_capacity(self):
-        pass
-
-    def _emit_prefix_cache_metric(self, phase, **fields):
-        self.emitted.append((phase, fields))
-
-    def _prefix_host_resource_fields(self):
-        return {"active_attachments": self.active_attachments, "resident_nodes": 3}
-
-    # Admission collaborators: prompt binding and query-book binding are out of
-    # scope; the drain edge only needs the sequences to enter global_batch.
-    def _bind_admitted_prompts(self, uuids, prompt_ids):
-        for uuid in uuids:
-            self.global_batch.get_sequence(uuid).prompt_length = 4
-
-    def _update_config_after_tokenization(self):
-        pass
-
-    def _build_local_query_book_for_admitted(self, uuids):
-        pass
+        IntakePolicy.admit_sequences_from_message(
+            None,
+            msg,
+            rank_ctx=self.rank_ctx,
+            pool=self.global_batch,
+            prefix_reuse=self._prefix,
+            bind_prompts=_bind_prompts,
+            update_group_uuids=lambda uuids: None,
+            update_max_input_length=lambda length: None,
+            build_local_query_book=lambda uuids: None,
+        )
 
 
-def _admit(worker, *request_ids):
-    worker._admit_sequences_from_message({"entries": [
+def _admit(harness, *request_ids):
+    harness._admit_sequences_from_message({"entries": [
         {"request_id": rid, "input_ids": np.zeros(4, dtype=np.int32), "batch_id": "b",
          "max_tokens": 64}
         for rid in request_ids
@@ -178,52 +187,52 @@ def _move(batch, uuid, status):
     apply_or_raise(batch, TransitionPlan(_EDGE_FOR[status], (Transition(uuid, status),)))
 
 
-def _to_status(worker, uuid, *path):
+def _to_status(harness, uuid, *path):
     for status in path:
-        _move(worker.global_batch, uuid, status)
+        _move(harness.global_batch, uuid, status)
 
 
-def _complete(worker, uuid):
-    """Mirror every completion site: status first, then _report_completion."""
+def _complete(harness, uuid):
+    """Mirror every completion site: status first, then the report funnel."""
     _to_status(
-        worker, uuid,
+        harness, uuid,
         SequenceStatus.IN_PREFILL,
         SequenceStatus.PREFILLED,
         SequenceStatus.COMPLETED,
     )
-    worker._report_completion(uuid)
+    harness._report_completion(uuid)
 
 
-def _drain_rows(worker):
-    return [fields for phase, fields in worker.emitted if phase == "prefix_drain"]
+def _drain_rows(harness):
+    return [fields for phase, fields in harness.emitted if phase == "prefix_drain"]
 
 
 def test_drain_emits_once_per_edge_and_rearms_on_admission():
-    worker = _Worker()
-    _admit(worker, "a", "b")
+    harness = _Harness()
+    _admit(harness, "a", "b")
 
     # (a) a live sequence remains -> no row.
-    _complete(worker, "a")
-    assert _drain_rows(worker) == []
+    _complete(harness, "a")
+    assert _drain_rows(harness) == []
 
     # (b) the last live sequence completes -> exactly one row, carrying the
     # Host resource snapshot (active_attachments included) and nothing more.
-    _complete(worker, "b")
-    assert worker.emitted == [
+    _complete(harness, "b")
+    assert harness.emitted == [
         ("prefix_drain", {"active_attachments": 0, "resident_nodes": 3})
     ]
 
     # (c) further completion reports while still drained -> no second row.
-    worker._report_completion("a")
-    worker._report_completion("b")
-    assert len(_drain_rows(worker)) == 1
+    harness._report_completion("a")
+    harness._report_completion("b")
+    assert len(_drain_rows(harness)) == 1
 
     # (d) admission re-arms; the next drain emits a second row.
-    _admit(worker, "c")
-    assert len(_drain_rows(worker)) == 1
-    worker.active_attachments = 2
-    _complete(worker, "c")
-    assert _drain_rows(worker) == [
+    _admit(harness, "c")
+    assert len(_drain_rows(harness)) == 1
+    harness.active_attachments = 2
+    _complete(harness, "c")
+    assert _drain_rows(harness) == [
         {"active_attachments": 0, "resident_nodes": 3},
         {"active_attachments": 2, "resident_nodes": 3},
     ]
@@ -244,20 +253,20 @@ def test_every_non_completed_status_counts_as_live():
             SequenceStatus.IN_DECODE, SequenceStatus.EVICTED,
         ),
     ):
-        worker = _Worker()
-        _admit(worker, "done", "live")
-        _to_status(worker, "live", *path)
-        _complete(worker, "done")
-        assert _drain_rows(worker) == [], path
+        harness = _Harness()
+        _admit(harness, "done", "live")
+        _to_status(harness, "live", *path)
+        _complete(harness, "done")
+        assert _drain_rows(harness) == [], path
 
 
 def test_empty_admission_does_not_rearm():
-    worker = _Worker()
-    _admit(worker, "a")
-    _complete(worker, "a")
-    worker._admit_sequences_from_message({"entries": []})
-    worker._report_completion("a")
-    assert len(_drain_rows(worker)) == 1
+    harness = _Harness()
+    _admit(harness, "a")
+    _complete(harness, "a")
+    harness._admit_sequences_from_message({"entries": []})
+    harness._report_completion("a")
+    assert len(_drain_rows(harness)) == 1
 
 
 def test_no_row_without_prefix_cache_or_debug_stats():
@@ -265,12 +274,12 @@ def test_no_row_without_prefix_cache_or_debug_stats():
         {"enable_prefix_cache": False},
         {"debug_stats": False},
     ):
-        worker = _Worker(**kwargs)
-        _admit(worker, "a")
-        _complete(worker, "a")
-        assert worker.emitted == [], kwargs
-        # migrated: worker._prefix_drain_metric_emitted -> worker._prefix.prefix_drain_metric_emitted, same owner object.
-        assert worker._prefix.prefix_drain_metric_emitted is False
+        harness = _Harness(**kwargs)
+        _admit(harness, "a")
+        _complete(harness, "a")
+        assert harness.emitted == [], kwargs
+        # The emitted latch lives on the single owner, PrefixReuseState.
+        assert harness._prefix.prefix_drain_metric_emitted is False
 
 
 def _calls(node, attr):
@@ -283,11 +292,11 @@ def _calls(node, attr):
 
 
 def test_every_completion_site_releases_before_reporting():
-    """_report_completion is the single completion funnel: each caller has
+    """The completion outlet is the single completion funnel: each caller has
     released the completed sequences' Host pages (which drops their prefix
     attachments) before its report loop, so the drain row sees the released
     state."""
-    completion = ast.parse((WORKER.parent / "worker" / "completion.py").read_text())
+    completion = ast.parse((WORKER_DIR / "completion.py").read_text())
     finish = next(node for node in completion.body if isinstance(node, ast.FunctionDef)
                   and node.name == "finish_prefill_completed_sequences")
     (release,) = _calls(finish, "_release_host_kv_pages_for_batch")
@@ -296,7 +305,7 @@ def test_every_completion_site_releases_before_reporting():
 
     # The decode-wave site was extracted into decode_engine.
     decode_engine_tree = ast.parse(
-        (WORKER.parent / "worker" / "decode_engine.py").read_text()
+        (WORKER_DIR / "decode_engine.py").read_text()
     )
     for fn_name in (
         "select_and_sync_decode_wave_batch",
@@ -320,10 +329,10 @@ def test_every_completion_site_releases_before_reporting():
         assert any(line < fn_reports[0] for line in fn_releases), fn_name
 
     # The fourth site is the page boundary. Its carry-out is
-    # BoundaryExecutor.apply, which reports through the completion outlet the
-    # worker hands it (completion.report_completion is _report_completion).
+    # BoundaryExecutor.apply, which reports through the completion outlet
+    # handed to it (completion.report_completion is the outlet's own).
     executor = ast.parse(
-        (WORKER.parent / "worker" / "admission" / "boundary_executor.py").read_text()
+        (WORKER_DIR / "admission" / "boundary_executor.py").read_text()
     )
     apply = next(
         node for node in ast.walk(executor)
@@ -342,12 +351,17 @@ def test_every_completion_site_releases_before_reporting():
     for report in reports:
         assert any(previous_report < line < report for line in releases), report
         previous_report = report
+    # The wiring moved to the decode engine (Wave 4): the boundary dispatch
+    # builds the completion outlet and hands its report_completion to the
+    # executor's CompletionIO.
     wiring = next(
-        node for node in ast.walk(TREE)
-        if isinstance(node, ast.FunctionDef) and node.name == "_apply_boundary_decisions"
+        node for node in decode_engine_tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "page_boundary_fast_for_round"
     )
-    assert "outlet = self._completion_outlet(decode_ctx)" in ast.unparse(wiring)
-    assert "report_completion=outlet.report_completion" in ast.unparse(wiring)
+    wiring_text = ast.unparse(wiring)
+    assert "outlet = deps.completion_outlet_factory()" in wiring_text
+    assert "report_completion=outlet.report_completion" in wiring_text
 
 
 def test_the_drain_row_carries_the_trajectory_attachment_counter():
@@ -367,12 +381,12 @@ def test_the_drain_row_carries_the_trajectory_attachment_counter():
                 "trajectory_declines": 1,
             }
 
-    worker = _Worker()
-    worker._traj.trajectory_restorer = _Restorer()
-    _admit(worker, "a")
-    _complete(worker, "a")
+    harness = _Harness()
+    harness._traj.trajectory_restorer = _Restorer()
+    _admit(harness, "a")
+    _complete(harness, "a")
 
-    rows = _drain_rows(worker)
+    rows = _drain_rows(harness)
     assert len(rows) == 1
     assert rows[0]["active_attachments"] == 0
     assert rows[0]["trajectory_live_attachments"] == 0
@@ -393,12 +407,12 @@ def test_the_drain_row_splits_session_residency_placement_counts():
         honored_on_owner = 3
         placed_offgroup = 2
 
-    worker = _Worker()
-    worker._traj.trajectory_session_groups = _Index()
-    _admit(worker, "a")
-    _complete(worker, "a")
+    harness = _Harness()
+    harness._traj.trajectory_session_groups = _Index()
+    _admit(harness, "a")
+    _complete(harness, "a")
 
-    rows = _drain_rows(worker)
+    rows = _drain_rows(harness)
     assert len(rows) == 1
     assert rows[0]["trajectory_group_honored_on_owner"] == 3
     assert rows[0]["trajectory_group_placed_offgroup"] == 2

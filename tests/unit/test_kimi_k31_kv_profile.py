@@ -13,17 +13,16 @@ Three things, all CPU, no CUDA and no compiled engine:
 2. the ``MODEL_NAME_PATTERNS`` fix — ``"Kimi-K3"`` is a substring of
    ``"Kimi-K3.1-Pro"``, so without an explicit earlier pattern a K3.1
    identifier bound to the dense ``kimi_k3`` identity;
-3. ``batchgen_worker._prefill_pool_layout``, whose two glm5-shaped assumptions
+3. ``PrefillEngine._prefill_pool_layout``, whose two glm5-shaped assumptions
    had to be generalized before a ``kimi_linear`` model could take the
-   dual-coordinator path.  The method is compiled straight out of the worker's
-   AST onto a namespace of fakes (the ``tests/unit/test_k3_prefix_pool_group.py``
-   pattern), so nothing here imports the worker.
+   dual-coordinator path.  The method runs on a real ``PrefillEngine`` bound
+   to real state owners (``PrefillRuntimeState``, ``KVCapacityState``), so
+   nothing here imports the worker.
 """
 
 from __future__ import annotations
 
 import ast
-import copy
 import importlib.util
 import sys
 import types
@@ -34,11 +33,13 @@ import pytest
 import torch
 
 from batchgen.models import kv_profiles
-from tests.worker_method_source import delegated_method_names, worker_shaped_method_node
+from batchgen.worker.kv_capacity_state import KVCapacityState
+from batchgen.worker.prefill_engine import PrefillEngine
+from batchgen.worker.prefill_state import PrefillRuntimeState
 
 ROOT = Path(__file__).resolve().parents[2]
-WORKER = ROOT / "batchgen" / "batchgen_worker.py"
 HOST_KV_CONFIG = ROOT / "batchgen" / "kv_cache" / "host_kv_mananger_config.py"
+KV_CAPACITY_ENGINE = ROOT / "batchgen" / "worker" / "kv_capacity_engine.py"
 
 #: 0-BASED checkpoint/engine layer ids of Kimi-K3's 24 full-attention layers —
 #: the layers that hold MLA latent KV and, on K3.1, the indexer keys.
@@ -247,15 +248,21 @@ def test_a_dense_model_gets_no_dual_configs(monkeypatch):
             dense, 64 * (1 << 30)) is None
 
 
-def test_worker_dual_branch_passes_the_primary_layer_map():
-    """The worker's dual (DSA) GPU-KV branch must hand BOTH pools the
-    engine-layer map. GLM never exposed the omission (every engine layer is a
-    DSA layer, so engine id == physical slot); on Kimi-K3.1 the primary pool
+def test_kv_engine_dual_branch_passes_the_primary_layer_map():
+    """The KV capacity engine's dual (DSA) GPU-KV branch must hand BOTH pools
+    the engine-layer map. GLM never exposed the omission (every engine layer is
+    a DSA layer, so engine id == physical slot); on Kimi-K3.1 the primary pool
     without its map bounds-checks engine layer 27 against 24 slots and the
     first decode-graph capture dies with resolve_physical_layer out of range
     (measured 2026-11-06, 4x8 H20)."""
+    tree = ast.parse(KV_CAPACITY_ENGINE.read_text(), filename=str(KV_CAPACITY_ENGINE))
+    init = next(
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "_initialize_gpu_kv_manager_fixed_size"
+    )
     calls = {}
-    for node in ast.walk(_worker_method_node("_initialize_gpu_kv_manager_fixed_size")):
+    for node in ast.walk(init):
         if (isinstance(node, ast.Assign)
                 and isinstance(node.value, ast.Call)
                 and getattr(node.value.func, "id", None) == "GPUPagedKVConfig"
@@ -330,44 +337,23 @@ def test_the_k31_patterns_precede_the_broad_kimi_k3_pattern():
 
 
 # --------------------------------------------------------------------------- #
-#  3. Worker: _prefill_pool_layout                                            #
+#  3. PrefillEngine: _prefill_pool_layout                                     #
 # --------------------------------------------------------------------------- #
 
-WORKER_TREE = ast.parse(WORKER.read_text(), filename=str(WORKER))
-ENGINE = WORKER.parents[0] / "worker" / "prefill_engine.py"
-ENGINE_TREE = ast.parse(ENGINE.read_text(), filename=str(ENGINE))
+
+class _DualHostView:
+    """Stands in for the real dual coordinator: the engine's duality predicate
+    is 'the host view exposes per-group views', i.e. a callable
+    ``views_by_group``."""
+
+    def views_by_group(self):
+        return {0: self}
 
 
-def _worker_method_node(name):
-    # S10a: the GPU-KV manager init runs in KVCapacityEngine (worker delegates).
-    if name in delegated_method_names():
-        return worker_shaped_method_node(name)
-    tree = ENGINE_TREE if name in {
-        "_prefill_pool_layout", "_prefill_pool_psm_layout"
-    } else WORKER_TREE
-    for node in ast.walk(tree):
-        if isinstance(node, ast.FunctionDef) and node.name == name:
-            return node
-    raise AssertionError(f"{name} not found")
-
-
-class _FakeDualHostKVCoordinator:
-    """Stands in for the real coordinator: the method only isinstance-checks it."""
-
-
-def _layout_worker(*, dual, engine_layers, indexer_layers, indexer_dim,
+def _layout_engine(*, dual, engine_layers, indexer_layers, indexer_dim,
                    kv_num_layers, kv_layer_map, psm_layout, model_present=True,
                    cached=None):
-    """A fake worker holding only what ``_prefill_pool_layout`` reads."""
-    names = ["_prefill_pool_layout", "_prefill_pool_psm_layout"]
-    # Worker-shaped predicate (S5a carve-out #5): lifted engine bodies call it
-    # on the rebound self, so bind it worker-shaped rather than engine-shaped.
-    predicate = copy.deepcopy(_worker_method_node("_prefill_host_view_is_dual"))
-    wanted = [copy.deepcopy(_worker_method_node(name)) for name in names] + [predicate]
-    module = ast.fix_missing_locations(ast.Module(body=wanted, type_ignores=[]))
-    namespace = {"DualHostKVCoordinator": _FakeDualHostKVCoordinator}
-    exec(compile(module, str(ENGINE), "exec"), namespace)
-
+    """A real ``PrefillEngine`` holding only what ``_prefill_pool_layout`` reads."""
     layers = []
     for layer_idx in range(engine_layers):
         indexer = (SimpleNamespace(index_head_dim=indexer_dim)
@@ -376,31 +362,22 @@ def _layout_worker(*, dual, engine_layers, indexer_layers, indexer_dim,
             indexer=indexer))))
     model = SimpleNamespace(model=SimpleNamespace(layers=layers))
 
-    worker = SimpleNamespace(
-        host_paged_kv_worker_view=(
-            _FakeDualHostKVCoordinator() if dual else object()),
+    kv_state = KVCapacityState()
+    kv_state.host_paged_kv_worker_view = _DualHostView() if dual else object()
+    prefill_state = PrefillRuntimeState()
+    if cached is not None:
+        prefill_state.update_pool_state(pool_layout_cache=cached)
+    engine = PrefillEngine(
+        prefill_state=prefill_state,
+        kv_state=kv_state,
         model=model if model_present else None,
         parallel_manager=SimpleNamespace(
             prefill_pool_layout=(None if psm_layout is None
                                  else (lambda: dict(psm_layout)))),
     )
-    if cached is not None:
-        worker._prefill_pool_layout_cache = cached
-    # ``_worker_method_node`` returns every one of these in the WORKER's own
-    # shape -- a delegated engine body is lifted by
-    # ``worker_shaped_method_node``, the rest come off the worker class -- so
-    # each binds directly, exactly as the predicate below does. The engine
-    # shim this used to wrap them in (``_fn(None, self, ...)``) stopped being
-    # right once these two took a frozen context, which is what made these ten
-    # tests fail with "takes 2 positional arguments but 3 were given".
-    for name in names:
-        setattr(worker, name, types.MethodType(namespace[name], worker))
-    worker._prefill_host_view_is_dual = types.MethodType(
-        namespace["_prefill_host_view_is_dual"], worker
-    )
     geometry = SimpleNamespace(
         num_layers=kv_num_layers, logical_to_physical_layer=kv_layer_map)
-    return worker, geometry
+    return engine, geometry
 
 
 #: Kimi-K3.1: 93 engine layers, 24 of them DSA; the primary cache stores those
@@ -427,13 +404,13 @@ def test_pool_layout_for_a_kimi_shaped_dsa_model():
     every dual-coordinator model, which would have dropped the V rows of a pool
     whose widths ``_prefill_pool_page_dims`` still took from the PSM.
     """
-    worker, geometry = _layout_worker(
+    engine, geometry = _layout_engine(
         dual=True, engine_layers=K3_ENGINE_LAYERS,
         indexer_layers=set(K31_DSA_LAYERS), indexer_dim=INDEX_HEAD_DIM,
         kv_num_layers=24, kv_layer_map=_K31_KV_MAP,
         psm_layout=_K31_PSM_LAYOUT,
     )
-    with_v, indexer_layers, indexer_dim = worker._prefill_pool_layout(geometry)
+    with_v, indexer_layers, indexer_dim = engine._prefill_pool_layout(geometry)
     assert with_v is True
     assert indexer_layers == K31_DSA_LAYERS
     assert indexer_dim == INDEX_HEAD_DIM
@@ -443,11 +420,11 @@ def test_pool_layout_for_a_glm_shaped_dsa_model_is_unchanged():
     """GLM-5 pools one latent per layer and has no PSM layout: no V rows, and
     the depth check still reads ``num_layers`` because the profile declares no
     logical map."""
-    worker, geometry = _layout_worker(
+    engine, geometry = _layout_engine(
         dual=True, engine_layers=78, indexer_layers=set(range(78)),
         indexer_dim=128, kv_num_layers=78, kv_layer_map=None, psm_layout=None,
     )
-    with_v, indexer_layers, indexer_dim = worker._prefill_pool_layout(geometry)
+    with_v, indexer_layers, indexer_dim = engine._prefill_pool_layout(geometry)
     assert with_v is False
     assert indexer_layers == tuple(range(78))
     assert indexer_dim == 128
@@ -456,86 +433,86 @@ def test_pool_layout_for_a_glm_shaped_dsa_model_is_unchanged():
 def test_pool_layout_for_a_glm_52_shaped_subset_of_indexer_layers():
     """Only the top-k computing layers carry an indexer; the rest reuse."""
     indexer_layers = (0, 1, 2) + tuple(range(6, 78, 4))
-    worker, geometry = _layout_worker(
+    engine, geometry = _layout_engine(
         dual=True, engine_layers=78, indexer_layers=set(indexer_layers),
         indexer_dim=128, kv_num_layers=78, kv_layer_map=None, psm_layout=None,
     )
-    _, got, _ = worker._prefill_pool_layout(geometry)
+    _, got, _ = engine._prefill_pool_layout(geometry)
     assert got == indexer_layers
     assert len(got) == 21
 
 
 def test_pool_layout_for_a_non_dsa_model_pools_kv_and_no_index_keys():
-    worker, geometry = _layout_worker(
+    engine, geometry = _layout_engine(
         dual=False, engine_layers=27, indexer_layers=set(), indexer_dim=0,
         kv_num_layers=27, kv_layer_map=None, psm_layout=_K31_PSM_LAYOUT,
     )
-    assert worker._prefill_pool_layout(geometry) == (True, (), 0)
+    assert engine._prefill_pool_layout(geometry) == (True, (), 0)
 
 
 def test_pool_layout_rejects_a_depth_mismatch():
     """The check still fires — it just reads the right number now."""
-    worker, geometry = _layout_worker(
+    engine, geometry = _layout_engine(
         dual=True, engine_layers=K3_ENGINE_LAYERS,
         indexer_layers=set(K31_DSA_LAYERS), indexer_dim=INDEX_HEAD_DIM,
         kv_num_layers=24, kv_layer_map=tuple(range(50)),
         psm_layout=_K31_PSM_LAYOUT,
     )
     with pytest.raises(RuntimeError, match="do not match the KV geometry"):
-        worker._prefill_pool_layout(geometry)
+        engine._prefill_pool_layout(geometry)
 
 
 def test_pool_layout_rejects_a_dsa_model_with_no_indexer_layers():
-    worker, geometry = _layout_worker(
+    engine, geometry = _layout_engine(
         dual=True, engine_layers=K3_ENGINE_LAYERS, indexer_layers=set(),
         indexer_dim=INDEX_HEAD_DIM, kv_num_layers=24,
         kv_layer_map=_K31_KV_MAP, psm_layout=_K31_PSM_LAYOUT,
     )
     with pytest.raises(RuntimeError, match="do not match the KV geometry"):
-        worker._prefill_pool_layout(geometry)
+        engine._prefill_pool_layout(geometry)
 
 
 def test_pool_layout_rejects_mixed_indexer_head_dims():
-    worker, geometry = _layout_worker(
+    engine, geometry = _layout_engine(
         dual=True, engine_layers=K3_ENGINE_LAYERS,
         indexer_layers=set(K31_DSA_LAYERS), indexer_dim=INDEX_HEAD_DIM,
         kv_num_layers=24, kv_layer_map=_K31_KV_MAP,
         psm_layout=_K31_PSM_LAYOUT,
     )
-    worker.model.model.layers[7].self_attn.module.indexer.index_head_dim = 64
+    engine._model.model.layers[7].self_attn.module.indexer.index_head_dim = 64
     with pytest.raises(RuntimeError, match="mixed indexer head dims"):
-        worker._prefill_pool_layout(geometry)
+        engine._prefill_pool_layout(geometry)
 
 
 def test_pool_layout_uses_its_cache_when_the_model_is_deep_freed():
     """Wave planning runs in the decode phase, where the model may be gone."""
     cached = (True, K31_DSA_LAYERS, INDEX_HEAD_DIM)
-    worker, geometry = _layout_worker(
+    engine, geometry = _layout_engine(
         dual=True, engine_layers=K3_ENGINE_LAYERS,
         indexer_layers=set(K31_DSA_LAYERS), indexer_dim=INDEX_HEAD_DIM,
         kv_num_layers=24, kv_layer_map=_K31_KV_MAP,
         psm_layout=_K31_PSM_LAYOUT, model_present=False, cached=cached,
     )
-    assert worker._prefill_pool_layout(geometry) == cached
+    assert engine._prefill_pool_layout(geometry) == cached
 
 
 def test_pool_layout_refuses_an_unmeasured_cache():
-    worker, geometry = _layout_worker(
+    engine, geometry = _layout_engine(
         dual=True, engine_layers=K3_ENGINE_LAYERS,
         indexer_layers=set(K31_DSA_LAYERS), indexer_dim=INDEX_HEAD_DIM,
         kv_num_layers=24, kv_layer_map=_K31_KV_MAP,
         psm_layout=_K31_PSM_LAYOUT, model_present=False,
     )
     with pytest.raises(RuntimeError, match="before the first prefill measured"):
-        worker._prefill_pool_layout(geometry)
+        engine._prefill_pool_layout(geometry)
 
 
 def test_pool_layout_caches_the_measured_layout():
-    worker, geometry = _layout_worker(
+    engine, geometry = _layout_engine(
         dual=True, engine_layers=K3_ENGINE_LAYERS,
         indexer_layers=set(K31_DSA_LAYERS), indexer_dim=INDEX_HEAD_DIM,
         kv_num_layers=24, kv_layer_map=_K31_KV_MAP,
         psm_layout=_K31_PSM_LAYOUT,
     )
-    layout = worker._prefill_pool_layout(geometry)
-    assert worker._prefill_pool_layout_cache == layout
+    layout = engine._prefill_pool_layout(geometry)
+    assert engine.prefill_state.pool_layout_cache == layout

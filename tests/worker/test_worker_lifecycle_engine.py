@@ -1,12 +1,13 @@
 """D5 ("engine builds, worker binds") battery for the worker lifecycle seam.
 
 Bucket A: the engine owns the watchdog handles and the startup-phase
-reporter; the worker bridges the three historical attribute spellings
-through properties. The bridge tests compile the property definitions from
-the worker's own source (the worker module cannot be imported on a CPU-only
-machine) and drive them against the real engine, in the three states the
-design names: no engine yet, direct assignment, and installation through
-the engine's own setter.
+reporter. Since the Wave 2 convergence the worker binds ONE engine in
+``__init__`` and keeps only thin same-name forwarders (the property bridges
+and the lazy engine build are deleted). The seam tests compile those
+forwarders from the worker's own source (the worker module cannot be
+imported on a CPU-only machine) and drive them against the real engine, in
+the states the design names: engine defaults, direct assignment on the
+engine, and installation through the engine's own setter.
 
 Bucket B/C: the plain functions are driven from their declared inputs, with
 no stand-in worker.
@@ -22,26 +23,47 @@ import pytest
 import torch
 
 from batchgen.worker.graph_runtime import GraphRuntime
+from batchgen.worker.kv_capacity_state import KVCapacityState
 from batchgen.worker.rank_context import RankContext
 from batchgen.worker.startup_phases import (
     NULL_STARTUP_PHASE_REPORTER,
     STARTUP_PHASES,
 )
+from batchgen.worker import worker_lifecycle_engine
 from batchgen.worker.worker_lifecycle_engine import (
-    DecodeGraphReleaseOutcome,
     WorkerLifecycleEngine,
     build_rank_context,
     release_decode_graph_state,
     unregister_fp8_weights,
     verify_manager_phase_contract,
 )
-from tests.worker_method_source import load_worker_methods
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 WORKER_SRC = ROOT / "batchgen" / "batchgen_worker.py"
 ENGINE_SRC = ROOT / "batchgen" / "worker" / "worker_lifecycle_engine.py"
 
-BRIDGED = ("_watchdog", "_decode_watchdog", "_startup_phase_reporter")
+
+def _load_worker_methods(names, namespace):
+    """Compile kept core/pinned methods from ``BatchGenWorker`` without GPU imports."""
+    tree = ast.parse(WORKER_SRC.read_text())
+    cls = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
+    )
+    wanted = set(names)
+    selected = [
+        node
+        for node in cls.body
+        if isinstance(node, ast.FunctionDef) and node.name in wanted
+    ]
+    assert len(selected) == len(wanted), wanted - {n.name for n in selected}
+    scope = {"__name__": __name__, **namespace}
+    exec(
+        compile(ast.Module(body=selected, type_ignores=[]), str(WORKER_SRC), "exec"),
+        scope,
+    )
+    return {name: scope[name] for name in names}
 
 
 @pytest.fixture
@@ -98,7 +120,7 @@ def resident_weight_handoff():
             observe("initializer inputs", kwargs["skeleton_state_dict"])
             return SimpleNamespace(**kwargs)
 
-        methods = load_worker_methods(
+        methods = _load_worker_methods(
             ("_initialize_core_components", "_rebind_resident_weights"),
             {
                 "logging": logging,
@@ -115,7 +137,9 @@ def resident_weight_handoff():
                 "_WeightPasses": no_op,
                 "DualHostKVCoordinator": type("DualHostKVCoordinator", (), {}),
                 "require_cuda_graph_flag_supported": no_op,
+                "any_cuda_graph_requested": lambda *a, **k: False,
                 "get_parallel_strategy_manager": lambda _: phase_manager,
+                "verify_manager_phase_contract": no_op,
                 "verify_manager_model_hooks": no_op,
             },
         )
@@ -124,15 +148,18 @@ def resident_weight_handoff():
                 device=0, host_kv_cache_size=0, global_host_kv_cache_size_gb=0,
                 enable_ep_with_offloading=False, ep_offloading_ratio=0,
                 pre_dequantize_weights=False, distributed_weight_config=None,
+                decode_eplb_mode="off", decode_eplb_map=None,
                 prefill_attention_tp=None, prefill_moe_ep=None, decode_attention_tp=None,
-                decode_moe_ep=None, disable_cuda_graphs=True,
+                decode_moe_ep=None, enable_prefix_cache=False, disable_cuda_graphs=True,
             ),
-            rank=0, local_rank=0, global_rank=0, world_size=1,
+            rank=0, local_rank=0, global_rank=0, world_size=1, device=0,
+            model_name="example/model",
             huggingface_ckpt_name="example/model", hf_cache_dir=None, cache_dir=None,
             converted_ckpt_dir=None, max_input_length=8, max_decoding_length=8,
             skeleton_state_dict=skeleton, weights_storage=storage, shm_name="weights",
             tensor_meta_shm_name="metadata", kv_dtype="bfloat16", dist_init_addr=None,
-            gpu_arch=None, host_paged_kv_worker_view=None, enable_prepack=False,
+            gpu_arch=None, enable_prepack=False,
+            _kv_state=KVCapacityState(),
             _graph=SimpleNamespace(adopt_adapter=no_op),
             _traj=SimpleNamespace(bind_parallel_manager=no_op),
             _check_planned_server_layout=no_op, _resolve_server_layout=no_op,
@@ -227,47 +254,27 @@ def test_engine_file_never_names_self_or_worker():
                 ), f"self rebinding at line {node.lineno}"
 
 
-def _host_class(extra=()):
-    """The worker's three property bridges, compiled from its real source.
+def _host(engine, *names):
+    """A stand-in worker carrying the bound engine and real worker forwarders.
 
-    ``extra`` names further worker methods to carry over verbatim (the
-    decode-watchdog ops, which act on the handle through the bridge).
+    The Wave 2 convergence deleted the property bridges and the lazy engine
+    build: the worker binds ``self._worker_lifecycle_engine`` once in
+    ``__init__`` and keeps thin same-name forwarders. Each named forwarder is
+    compiled from the worker's real source and bound to the stand-in, so the
+    test fails the moment a forwarder stops reaching the owning engine.
     """
-    tree = ast.parse(WORKER_SRC.read_text())
-    cls = next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
-    )
-    wanted = set(BRIDGED) | set(extra) | {"_ensure_lifecycle_engine"}
-    defs = [
-        node
-        for node in cls.body
-        if isinstance(node, ast.FunctionDef)
-        and node.name in wanted
-    ]
-    # One getter and one setter per bridged attribute, plus _ensure_lifecycle_engine and extras.
-    assert len(defs) == 2 * len(BRIDGED) + 1 + len(extra), [d.name for d in defs]
-    module = ast.Module(
-        body=[
-            ast.ClassDef(
-                name="Host", bases=[], keywords=[], body=defs, decorator_list=[]
-            )
-        ],
-        type_ignores=[],
-    )
-    namespace = {
-        "NULL_STARTUP_PHASE_REPORTER": NULL_STARTUP_PHASE_REPORTER,
-        "WorkerLifecycleEngine": WorkerLifecycleEngine,
-    }
-    exec(compile(ast.fix_missing_locations(module), str(WORKER_SRC), "exec"), namespace)
-    return namespace["Host"]
+    methods = _load_worker_methods(names, {})
+    host = SimpleNamespace(_worker_lifecycle_engine=engine)
+    for name in names:
+        setattr(host, name, methods[name].__get__(host))
+    return host
 
 
 class _Watchdog:
     def __init__(self):
         self.is_active = None
         self.fed = 0
+        self.disabled_depth = 0
 
     def set_active(self, active):
         self.is_active = active
@@ -277,69 +284,85 @@ class _Watchdog:
     def feed(self):
         self.fed += 1
 
+    def disable(self):
+        from contextlib import contextmanager
+
+        @contextmanager
+        def _cm():
+            self.disabled_depth += 1
+            try:
+                yield
+            finally:
+                self.disabled_depth -= 1
+
+        return _cm()
+
 
 # --------------------------------------------------------------------------- #
-# Bucket A: the property bridge, in its three states
+# Bucket A: the engine-owned handles, in their three states
 # --------------------------------------------------------------------------- #
 
 
 def test_without_an_engine_the_bridge_reads_the_historical_defaults():
-    host = _host_class()()
-    assert host._watchdog is None
-    assert host._decode_watchdog is None
-    # The reporter's historical default was a class-level null reporter, not
-    # None: a worker no server is watching still reports (and validates).
-    assert host._startup_phase_reporter is NULL_STARTUP_PHASE_REPORTER
+    # The engine is the single owner now; its defaults ARE the historical
+    # worker defaults the deleted bridge used to synthesize.
+    engine = WorkerLifecycleEngine()
+    assert engine._watchdog is None
+    assert engine._decode_watchdog is None
+    # The reporter's default on the engine is the null reporter, not None:
+    # a worker no server is watching still reports (and validates).
+    assert engine._startup_phase_reporter is NULL_STARTUP_PHASE_REPORTER
 
 
 def test_direct_assignment_lazily_builds_the_engine_and_reads_back():
-    host = _host_class()()
+    # The lazy build is deleted with the bridge: the worker binds one engine
+    # in __init__. A fixture's direct store now targets the engine, and keeps
+    # the raw read-write semantics the bridge used to preserve.
+    engine = WorkerLifecycleEngine()
     sentinel = _Watchdog()
-    host._watchdog = sentinel
-    engine = host._worker_lifecycle_engine
-    assert isinstance(engine, WorkerLifecycleEngine)
+    engine._watchdog = sentinel
     assert engine._watchdog is sentinel
-    assert host._watchdog is sentinel
 
     decode = _Watchdog()
     decode.is_active = True
-    host._decode_watchdog = decode
+    engine._decode_watchdog = decode
     # Direct assignment is a plain store: unlike set_decode_watchdog it does
     # NOT change activation (test fixtures rely on the raw semantics).
     assert decode.is_active is True
-    assert host._decode_watchdog is decode
-    assert host._worker_lifecycle_engine is engine  # one engine, reused
+    assert engine._decode_watchdog is decode
 
     reporter = object()
-    host._startup_phase_reporter = reporter
-    assert host._startup_phase_reporter is reporter
+    engine.set_startup_phase_reporter(reporter=reporter)
     assert engine._startup_phase_reporter is reporter
 
 
 def test_the_engine_setter_and_the_bridge_see_one_state():
-    host = _host_class()()
-    host._worker_lifecycle_engine = engine = WorkerLifecycleEngine()
+    # The worker's pinned set_watchdog/set_decode_watchdog forwarders (real
+    # source) and the engine see one state: the engine-owned handles.
+    engine = WorkerLifecycleEngine()
+    host = _host(engine, "set_watchdog", "set_decode_watchdog")
     run = _Watchdog()
-    engine.set_watchdog(watchdog=run)
-    assert host._watchdog is run
+    host.set_watchdog(run)
+    assert engine._watchdog is run
 
     decode = _Watchdog()
     decode.is_active = True
-    engine.set_decode_watchdog(watchdog=decode)
+    host.set_decode_watchdog(decode)
     # Installed disabled: only decode loops enable it.
     assert decode.is_active is False
-    assert host._decode_watchdog is decode
+    assert engine._decode_watchdog is decode
 
 
 def test_the_decode_watchdog_counts_only_between_enable_and_disable():
-    # The worker's own enable/disable/feed act on the engine-owned handle
-    # through the property bridge; the ops are compiled from the real source.
-    host = _host_class(extra=(
+    # The worker's own enable/disable/feed forwarders act on the engine-owned
+    # handle; the ops are compiled from the real source.
+    engine = WorkerLifecycleEngine()
+    host = _host(
+        engine,
         "feed_decode_watchdog",
         "enable_decode_watchdog",
         "disable_decode_watchdog",
-    ))()
-    host._worker_lifecycle_engine = engine = WorkerLifecycleEngine()
+    )
     # No handle installed: every operation is a no-op.
     engine.feed_watchdog()
     host.feed_decode_watchdog()
@@ -500,6 +523,34 @@ def test_unregister_fp8_weights_walks_attention_experts_and_cleanup():
         assert layer.mlp.cleaned == 1
 
 
+def test_worker_lifecycle_engine_watchdog_convenience_methods():
+    engine = WorkerLifecycleEngine()
+    # Safe no-ops when no watchdogs are installed.
+    engine.feed_watchdog()
+    engine.feed_decode_watchdog()
+    engine.enable_decode_watchdog()
+    engine.disable_decode_watchdog()
+    with engine.disable_watchdog():
+        pass
+
+    decode = _Watchdog()
+    engine.set_decode_watchdog(watchdog=decode)
+    assert decode.is_active is False
+    engine.enable_decode_watchdog()
+    assert decode.is_active is True
+    assert decode.fed == 1
+    engine.feed_decode_watchdog()
+    assert decode.fed == 2
+    engine.disable_decode_watchdog()
+    assert decode.is_active is False
+
+    run = _Watchdog()
+    engine.set_watchdog(watchdog=run)
+    with engine.disable_watchdog():
+        assert run.disabled_depth == 1
+    assert run.disabled_depth == 0
+
+
 def test_unregister_fp8_weights_handles_fused_and_absent_experts():
     cleaned = []
     fused_layer = SimpleNamespace(
@@ -561,7 +612,8 @@ def test_unregister_fp8_weights_handles_module_dict_experts():
     assert (e0.unregistered, e1.unregistered) == (1, 1)
 
 
-def test_release_decode_graph_state_resets_the_handed_object_and_returns_the_probe():
+def test_release_decode_graph_state_resets_the_handed_object_including_probe():
+    assert not hasattr(worker_lifecycle_engine, "DecodeGraphReleaseOutcome")
     graph = GraphRuntime()
     released = []
     graph.decode_graph_captures = 2
@@ -569,22 +621,24 @@ def test_release_decode_graph_state_resets_the_handed_object_and_returns_the_pro
     graph.whole_model_segment = object()
     graph.whole_model_graph = True
     graph.whole_model_segment_name = "k25_whole_model"
+    graph.criticality_probe = object()
     graph.cuda_graph_adapter = SimpleNamespace(
         release_context=lambda: released.append(True)
     )
-    outcome = release_decode_graph_state(graph=graph)
-    assert outcome == DecodeGraphReleaseOutcome(criticality_probe=None)
+    assert release_decode_graph_state(graph=graph) is None
     assert released == [True]
     assert graph.decode_graph_captures == 0
     assert graph.cuda_graph_manager is None
     assert graph.whole_model_segment is None
     assert graph.whole_model_graph is False
     assert graph.whole_model_segment_name is None
+    assert graph.criticality_probe is None
 
 
 def test_release_decode_graph_state_tolerates_a_missing_adapter():
     graph = GraphRuntime()
+    graph.criticality_probe = object()
     assert graph.cuda_graph_adapter is None
-    outcome = release_decode_graph_state(graph=graph)
-    assert outcome.criticality_probe is None
+    assert release_decode_graph_state(graph=graph) is None
+    assert graph.criticality_probe is None
     assert graph.decode_graph_captures == 0

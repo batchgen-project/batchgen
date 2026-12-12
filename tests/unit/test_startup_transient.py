@@ -19,7 +19,6 @@ import pytest
 
 from batchgen.worker import startup_transient as st
 from tests.test_batch_in_progress_failure import bs
-from tests.worker_method_source import load_worker_methods
 
 ROOT = Path(__file__).resolve().parents[2]
 MiB = 1024 * 1024
@@ -183,9 +182,23 @@ def _worker_probe(*, cuda_available, cuda=None, dist=None):
     torch = SimpleNamespace(cuda=cuda if cuda is not None else SimpleNamespace())
     torch.cuda.is_available = lambda: cuda_available
     dist = dist or SimpleNamespace(is_initialized=lambda: False)
-    return load_worker_methods(["_probe_startup_transient"], {
-        "torch": torch, "dist": dist, "_startup_transient": st,
-    })["_probe_startup_transient"]
+
+    def _run(worker, *, seam, capture):
+        worker._startup_probe.measure(
+            worker._phase,
+            worker._decode_padding_bsz,
+            worker.parallel_manager,
+            worker.rank,
+            worker.local_rank,
+            worker.world_size,
+            seam=seam,
+            capture=capture,
+            snapshot_server_config=worker._snapshot_server_config,
+            torch=torch,
+            dist=dist,
+        )
+
+    return _run
 
 
 def _worker(**kwargs):

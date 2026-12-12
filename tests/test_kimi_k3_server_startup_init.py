@@ -11,10 +11,15 @@ first real prefill inherits it instead of rebuilding it.
 
 import ast
 import copy
+import functools
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from batchgen.phase_lifecycle import PhaseKey
+from batchgen.worker.phase_runtime import PhaseRuntime
+from batchgen.worker.prefill_engine import install_prefill_weight_copy_pipeline
+from batchgen.worker.prefill_state import PrefillRuntimeState
+from batchgen.worker.worker_lifecycle_engine import WorkerLifecycleEngine
 
 import pytest
 
@@ -23,6 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 WORKER = ROOT / "batchgen" / "batchgen_worker.py"
 # S8: the communicator helpers run in RankSyncEngine (the worker delegates).
 RANK_SYNC = ROOT / "batchgen" / "worker" / "rank_sync_engine.py"
+PREFILL_ENGINE = ROOT / "batchgen" / "worker" / "prefill_engine.py"
 MAIN_LOOP = ROOT / "batchgen" / "server_worker_main_loop.py"
 KIMI_LINEAR_SERVING = (
     ROOT
@@ -297,9 +303,9 @@ def test_the_startup_pass_resolves_the_models_own_runtime_extensions():
     the parallel manager's preload_runtime_extensions hook before readiness."""
     startup = _function(WORKER, "prepare_pre_readiness_startup", "BatchGenWorker")
     calls = _calls(startup)
-    model = calls["preload_model_extensions"]
+    model = calls["preload"]
     assert len(model) == 1
-    assert model[0] < min(calls["_ensure_pynccl_communicator"])
+    assert model[0] < min(calls["ensure_pynccl_communicator"])
     assert "getattr(self.parallel_manager, 'preload_runtime_extensions', None)" in (
         _body_source(startup)
     )
@@ -319,19 +325,29 @@ def _startup_worker(trace, *, default_mode="streamed_sp8"):
         prepare_resident_ep_prefill_output=lambda n: trace.append(("prefill_output", n)),
     )
 
+    lifecycle = WorkerLifecycleEngine()
+    lifecycle._startup_phase = lambda name: contextlib.nullcontext()
+    rank_sync = SimpleNamespace(
+        comm="pynccl",
+        ensure_pynccl_communicator=lambda **kwargs: trace.append(("ensure_pynccl",)),
+    )
     worker = SimpleNamespace(
         rank=0,
-        comm="pynccl",
+        world_size=1,
+        local_rank=0,
+        torch_device="cuda:0",
         model=None,
         weight_copy_task=None,
         parallel_manager=manager,
-        _pre_readiness_startup_completed=False,
+        enable_prefix_cache=False,
+        _worker_lifecycle_engine=lifecycle,
+        _rank_sync_engine=rank_sync,
+        _phase_runtime=PhaseRuntime(),
     )
     worker.Init = lambda *args, **kwargs: trace.append(("Init", args, kwargs))
     manager.preload_runtime_extensions = lambda: trace.append(
         ("preload_runtime_extensions",)
     )
-    worker._ensure_pynccl_communicator = lambda: trace.append(("ensure_pynccl",))
     worker._load_decode_model = lambda comm=None: trace.append(
         ("load_decode_model", comm)
     )
@@ -345,11 +361,8 @@ def _startup_worker(trace, *, default_mode="streamed_sp8"):
     worker._install_prefill_weight_copy_pipeline = lambda k3_prefill_profile: trace.append(
         ("install_h2d", k3_prefill_profile)
     )
-    # The startup pass sizes the decode buffers from the runtime cap and wraps
-    # each step in a named startup phase (watched by the server's startup
-    # watchdog); neither is part of the order these tests pin.
+    # The startup pass sizes the decode buffers from the runtime cap.
     worker._max_decode_rank_bsz = lambda: 128
-    worker._startup_phase = lambda name: contextlib.nullcontext()
     # The worker's once-per-process read of the manager's server mode.
     worker._server_prefill_moe_mode = manager.default_prefill_moe_mode
     return worker
@@ -362,8 +375,8 @@ def _bind_startup(worker):
         "prepare_pre_readiness_startup",
         {
             "logging": SimpleNamespace(info=lambda *a, **k: None),
-            "_K3_STARTUP_MAX_DECODING_LENGTH": _module_constant(
-                WORKER, "_K3_STARTUP_MAX_DECODING_LENGTH"
+            "_STARTUP_MAX_DECODING_LENGTH": _module_constant(
+                WORKER, "_STARTUP_MAX_DECODING_LENGTH"
             ),
             "_MAX_DECODE_RANK_BSZ": 128,
             "PhaseKey": PhaseKey,
@@ -399,7 +412,7 @@ def test_kimi_k3_startup_builds_decode_shards_then_the_prefill_phase():
     ]
     assert worker.model == "prefill-model"
     assert worker.weight_copy_task == {"routed_expert": ["e0"]}
-    assert worker._pre_readiness_startup_completed
+    assert worker._worker_lifecycle_engine.pre_readiness_startup_completed
 
 
 class _FlashMLAStub(ModuleType):
@@ -697,7 +710,7 @@ def test_kimi_k3_startup_uses_the_runtime_decode_batch_cap():
     startup = _body_source(
         _function(WORKER, "prepare_pre_readiness_startup", "BatchGenWorker")
     )
-    assert "self._load_decode_model(comm=self.comm)" in startup
+    assert "self._load_decode_model(comm=self._rank_sync_engine.comm)" in startup
     load = _function(WORKER, "_load_decode_model", "BatchGenWorker")
     assert [a.arg for a in load.args.args] == ["self", "comm"]
     assert "_max_decode_rank_bsz" in _calls(load)
@@ -774,7 +787,7 @@ def test_kimi_decode_graph_is_prewarmed_before_continuous_decode():
     seam = _function(WORKER, "_prewarm_decode_jit", "BatchGenWorker")
     source = _body_source(seam)
     assert "prewarm_decode_graphs" in source
-    assert "self._get_cuda_graph_gpu_manager()" in source
+    assert "self._kv_capacity_engine._get_cuda_graph_gpu_manager(core_engine=self.core_engine)" in source
 
 
 # --------------------------------------------------------------------------- #
@@ -793,6 +806,14 @@ class _RecordingCoreEngine:
         return call
 
 
+def _isolated_function(path, function_name, globals_=None):
+    fn = copy.deepcopy(_function(path, function_name))
+    module = ast.Module(body=[fn], type_ignores=[])
+    namespace = dict(globals_ or {})
+    exec(compile(ast.fix_missing_locations(module), str(path), "exec"), namespace)
+    return namespace[function_name]
+
+
 def _bind_install(worker, trace, monkeypatch):
     expert_module = ModuleType(
         "batchgen.models.moonshotai.kimi_linear.k3.mxfp4_expert"
@@ -806,11 +827,16 @@ def _bind_install(worker, trace, monkeypatch):
     )
     monkeypatch.setitem(sys.modules, expert_module.__name__, expert_module)
     monkeypatch.setitem(sys.modules, sp8_module.__name__, sp8_module)
-    worker._weight_copy_task_fingerprint = _isolated_method(
-        WORKER, "BatchGenWorker", "_weight_copy_task_fingerprint"
-    )
+    fingerprint_fn = _isolated_function(WORKER, "_weight_copy_task_fingerprint")
     return _isolated_method(
-        WORKER, "BatchGenWorker", "_install_prefill_weight_copy_pipeline"
+        WORKER,
+        "BatchGenWorker",
+        "_install_prefill_weight_copy_pipeline",
+        {
+            "functools": functools,
+            "install_prefill_weight_copy_pipeline": install_prefill_weight_copy_pipeline,
+            "_weight_copy_task_fingerprint": fingerprint_fn,
+        },
     ).__get__(worker)
 
 
@@ -820,8 +846,21 @@ def _install_worker(trace, *, streamed_sp8=True, task=None):
             trace.append(("expert_profile", enabled))
             trace.append(("sp8_profile", enabled))
 
+    weight_copy_task = task if task is not None else {"routed_expert": ["a", "b"]}
     return SimpleNamespace(
         rank=0,
+        world_size=1,
+        local_rank=0,
+        local_world_size=1,
+        torch_device="cuda:0",
+        args=SimpleNamespace(distributed_weight_config=None),
+        engine_config=SimpleNamespace(
+            GPU_Buffer_Config=SimpleNamespace(num_prefill_module_buffer={})
+        ),
+        _traj=SimpleNamespace(query_book_shm_prefix="qb_"),
+        _kv_capacity_engine=SimpleNamespace(
+            _exchange_node_memfd_identity=lambda *a, **k: None
+        ),
         core_engine=_RecordingCoreEngine(trace),
         parallel_manager=SimpleNamespace(
             prefill_uses_streamed_sp8=lambda: streamed_sp8,
@@ -831,23 +870,19 @@ def _install_worker(trace, *, streamed_sp8=True, task=None):
             close=lambda: trace.append(("close_weight_passes",))
         ),
         # Every install parks the cross-node transports before rebuilding.
-        world_size=1, local_rank=0, local_world_size=1,
         _cross_transport=SimpleNamespace(
+            weight_copy_task=weight_copy_task,
             stop=lambda: trace.append(("stop_cross_comm",)),
             install_plan=lambda *args: trace.append(("install_cross_node_broadcast_plan",)),
+            uninstall_replica_transport=lambda **kwargs: trace.append(
+                ("uninstall_replica_transport",)
+            ),
+            install_replica_transport=lambda **kwargs: trace.append(
+                ("install_replica_transport",)
+            ),
             plan=None,
         ),
-        _uninstall_replica_transport=lambda: trace.append(
-            ("uninstall_replica_transport",)
-        ),
-        # The streamed path declares the cross-node plan; without a seam-aware
-        # parallel manager the plan stays None and no transport installs.
-        _install_replica_transport=lambda: trace.append(
-            ("install_replica_transport",)
-        ),
-        weight_copy_task=task if task is not None else {"routed_expert": ["a", "b"]},
-        _streamed_sp8_h2d_installed=False,
-        _streamed_sp8_weight_copy_fingerprint=None,
+        _prefill_state=PrefillRuntimeState(),
     )
 
 
@@ -873,8 +908,8 @@ def test_streamed_sp8_ring_is_allocated_once_and_the_queue_reinstalled(monkeypat
         ("install_cross_node_broadcast_plan",),
         ("start_h2d_worker",),
     ]
-    assert worker._streamed_sp8_h2d_installed
-    fingerprint = worker._streamed_sp8_weight_copy_fingerprint
+    assert worker._prefill_state.streamed_sp8_h2d_installed
+    fingerprint = worker._prefill_state.streamed_sp8_weight_copy_fingerprint
     assert fingerprint == (("routed_expert", ("a", "b")),)
 
     # Re-entry (the first real prefill after startup, and every prefill after a
@@ -895,7 +930,7 @@ def test_streamed_sp8_ring_is_allocated_once_and_the_queue_reinstalled(monkeypat
         ("install_cross_node_broadcast_plan",),
         ("start_h2d_worker",),
     ]
-    assert worker._streamed_sp8_weight_copy_fingerprint == fingerprint
+    assert worker._prefill_state.streamed_sp8_weight_copy_fingerprint == fingerprint
 
 
 def test_streamed_sp8_rank_without_host_copies_installs_but_never_starts(
@@ -923,7 +958,7 @@ def test_streamed_sp8_reentry_rejects_a_changed_weight_schedule(monkeypatch):
 
     # Same experts, different order: the copy engine drains each list front to
     # front, so the distributed schedule would serve the wrong expert.
-    worker.weight_copy_task = {"routed_expert": ["b", "a"]}
+    worker._cross_transport.weight_copy_task = {"routed_expert": ["b", "a"]}
     with pytest.raises(RuntimeError, match="weight-copy schedule changed"):
         install(prefill_profile_enabled=False)
 
@@ -950,16 +985,14 @@ def test_non_streamed_prefill_reallocates_the_ring_on_every_install(monkeypatch)
         "install_replica_transport",
         "start_h2d_worker",
     ] * 2
-    assert worker._streamed_sp8_h2d_installed is False
-    assert worker._streamed_sp8_weight_copy_fingerprint is None
+    assert worker._prefill_state.streamed_sp8_h2d_installed is False
+    assert worker._prefill_state.streamed_sp8_weight_copy_fingerprint is None
 
 
 def test_startup_and_per_batch_prefill_share_one_installer():
     startup = _function(WORKER, "prepare_pre_readiness_startup", "BatchGenWorker")
     # R2: _config_prefill_for_batch's body lives on PrefillEngine.
-    from tests.worker_method_source import prefill_engine_method_node
-
-    config = prefill_engine_method_node("_config_prefill_for_batch")
+    config = _function(PREFILL_ENGINE, "_config_prefill_for_batch", "PrefillEngine")
 
     for function, installer in (
         (startup, "_install_prefill_weight_copy_pipeline"),
@@ -982,7 +1015,7 @@ def test_generate_reuses_the_pynccl_communicator_helper():
     generate = _function(WORKER, "generate", "BatchGenWorker")
     calls = _calls(generate)
 
-    assert len(calls["_ensure_pynccl_communicator"]) == 1
+    assert len(calls["ensure_pynccl_communicator"]) == 1
     # The creation block moved wholesale: generate() no longer builds either
     # half of the communicator itself.
     source = _body_source(generate)
@@ -991,13 +1024,13 @@ def test_generate_reuses_the_pynccl_communicator_helper():
     assert "COMM_MASTER_ADDR" not in source
 
     # ...and the periodic health check still runs first, unchanged.
-    assert calls["_check_and_reinit_pynccl"][0] < calls[
-        "_ensure_pynccl_communicator"
+    assert calls["check_and_reinit_pynccl"][0] < calls[
+        "ensure_pynccl_communicator"
     ][0]
 
 
 def test_pynccl_helper_keeps_the_collective_creation_contract():
-    helper = _function(RANK_SYNC, "_ensure_pynccl_communicator", "RankSyncEngine")
+    helper = _function(RANK_SYNC, "ensure_pynccl_communicator", "RankSyncEngine")
     source = _body_source(helper)
     calls = _calls(helper)
 
@@ -1010,9 +1043,9 @@ def test_pynccl_helper_keeps_the_collective_creation_contract():
     assert "PyNcclCommunicator(" in source
     # Single GPU and the all-to-all build both opt out, as before.
     assert "BATCHGEN_ENABLE_ALL_TO_ALL" in source
-    assert "context.world_size == 1" in source
+    assert "world_size == 1" in source
 
 
 def test_startup_uses_the_same_helper_as_generate():
     startup = _function(WORKER, "prepare_pre_readiness_startup", "BatchGenWorker")
-    assert "_ensure_pynccl_communicator" in _calls(startup)
+    assert "ensure_pynccl_communicator" in _calls(startup)

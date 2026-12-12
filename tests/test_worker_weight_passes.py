@@ -28,8 +28,8 @@ WORKER_CLASS = next(
     if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
 )
 DECODE_RUN = next(
-    node for node in WORKER_CLASS.body
-    if isinstance(node, ast.FunctionDef) and node.name == "_run_decoupled_gpu_decode"
+    node for node in ENGINE_TREE.body
+    if isinstance(node, ast.FunctionDef) and node.name == "run_decoupled_gpu_decode"
 )
 PREFILL_ENGINE = (
     Path(__file__).resolve().parents[1] / "batchgen" / "worker" / "prefill_engine.py"
@@ -47,10 +47,15 @@ PREFILL_ENGINE_FORWARDS = (
 )
 
 
+WEIGHT_PASSES = (
+    Path(__file__).resolve().parents[1] / "batchgen" / "worker" / "weight_passes.py"
+)
+
+
 def _load_weight_passes():
     klass = next(
-        node for node in TREE.body
-        if isinstance(node, ast.ClassDef) and node.name == "_WeightPasses"
+        node for node in ast.parse(WEIGHT_PASSES.read_text()).body
+        if isinstance(node, ast.ClassDef) and node.name == "WeightPasses"
     )
     namespace = {
         "contextmanager": contextlib.contextmanager,
@@ -58,9 +63,9 @@ def _load_weight_passes():
         "time": time,
     }
     exec(compile(ast.fix_missing_locations(ast.Module(
-        body=[copy.deepcopy(klass)], type_ignores=[])), str(WORKER), "exec"),
+        body=[copy.deepcopy(klass)], type_ignores=[])), str(WEIGHT_PASSES), "exec"),
         namespace)
-    return namespace["_WeightPasses"]
+    return namespace["WeightPasses"]
 
 
 WeightPasses = _load_weight_passes()
@@ -466,7 +471,8 @@ def _is_pass_call(node, name):
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
         and node.func.attr == name
-        and ast.unparse(node.func.value) in ("self._weight_passes", "weight_passes")
+        and ast.unparse(node.func.value)
+        in ("self._weight_passes", "ctx._weight_passes", "weight_passes")
     )
 
 
@@ -513,7 +519,7 @@ def _assert_in_a_pass(function, call, phase=None):
 
 def _assert_called_in_scope(caller, callee, phase):
     parents = _parents(_method(caller))
-    calls = _forward_calls(_method(caller), lambda name: name == f"self.{callee}")
+    calls = _forward_calls(_method(caller), lambda name: name in (f"self.{callee}", callee))
     assert calls, (caller, callee)
     for call in calls:
         phases = [
@@ -540,12 +546,16 @@ def test_every_prefill_forward_runs_inside_a_weight_pass():
     assert not [n for n in ast.walk(model_pass) if _is_pass_call(n, "end")]
 
     prepacked = _method("prefill_prepacked")
-    calls = _forward_calls(prepacked, lambda func: func == "self._prefill_model_pass")
+    calls = _forward_calls(
+        prepacked, lambda func: func in ("self._prefill_model_pass", "_prefill_model_pass")
+    )
     assert len(calls) == 1
     _assert_in_a_pass(prepacked, calls[0], phase="prefill")
 
     pool = _method("_prefill_prepacked_pool")
-    calls = _forward_calls(pool, lambda func: func == "self._prefill_model_pass")
+    calls = _forward_calls(
+        pool, lambda func: func in ("self._prefill_model_pass", "_prefill_model_pass")
+    )
     assert len(calls) == 1
     # The pooled wave's scope is opened by its only caller.
     assert _assert_in_a_pass(pool, calls[0]) == []
@@ -588,7 +598,7 @@ def test_every_decode_step_runs_inside_a_weight_pass():
 # or ``.forward``), a decoder layer, an indexed ``layers[...]`` entry, or a
 # probing re-run of the model.
 MODEL_FORWARD = re.compile(
-    r"(?:self\.)?model(\.model)?(\.forward)?"
+    r"(?:self\.|ctx\.)?_?model(\.model)?(\.forward)?"
     r"|decoder_layer"
     r"|.*\.layers\[.+\](\.forward)?"
     r"|.*\brun_model_with_probes"
@@ -689,14 +699,13 @@ def test_profiled_prefill_records_the_pass_counts_without_stopping_the_producer(
     prefill = _method("prefill_prepacked")
     # Phase E2-a: the prefill profile log moved onto the active model's
     # parallel manager (KimiLinearParallelStrategyManager.emit_prefill_profile_log),
-    # called unconditionally via the worker's ``_emit_prefill_profile_log`` hook.
-    profile_log = _method("_emit_prefill_profile_log")
+    # passed directly into PrefillEngine via ``emit_prefill_profile_log``.
     assert any(
         isinstance(node, ast.Call)
-        and ast.unparse(node.func) == "_emit_prefill_profile_log"
+        and ast.unparse(node.func) == "emit_prefill_profile_log"
         for node in ast.walk(prefill)
     )
-    assert "_emit_prefill_profile_log" in {
+    assert "emit_prefill_profile_log" in {
         arg.arg for arg in prefill.args.kwonlyargs
     }
     k3_psm_path = (
@@ -713,7 +722,7 @@ def test_profiled_prefill_records_the_pass_counts_without_stopping_the_producer(
         if isinstance(node, ast.FunctionDef)
         and node.name == "emit_prefill_profile_log"
     )
-    for function in (prefill, profile_log, k3_profile_log):
+    for function in (prefill, k3_profile_log):
         assert not any(
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
@@ -792,7 +801,8 @@ def test_every_install_path_closes_the_weight_passes_before_stopping():
         if _calls_attr(function, "stop_h2d_worker")
     }
     assert stopping == {"_prepare_phase_exit"}
-    # Nor does any extracted engine outside install_prefill_weight_copy_pipeline.
+    # Nor does any extracted engine outside install_prefill_weight_copy_pipeline
+    # (and replica_transport_engine's staggered queue update inside install_replica_transport).
     for module in WORKER_ENGINE_MODULES:
         tree = ast.parse(module.read_text())
         for attr in ("stop_h2d_worker", "set_weight_copy_queue"):
@@ -800,6 +810,11 @@ def test_every_install_path_closes_the_weight_passes_before_stopping():
             if module.name == "prefill_engine.py":
                 in_installer = _calls_attr(installer_fn, attr)
                 assert len(calls) == len(in_installer), (module.name, attr)
+            elif module.name == "replica_transport_engine.py" and attr == "set_weight_copy_queue":
+                assert len(calls) == 1, (module.name, attr)
+            elif module.name == "weight_passes.py" and attr == "stop_h2d_worker":
+                # WeightPasses._abort stops the producer only after a forward raised.
+                assert len(calls) == 1, (module.name, attr)
             else:
                 assert not calls, (module.name, attr)
 
@@ -807,7 +822,7 @@ def test_every_install_path_closes_the_weight_passes_before_stopping():
     # next phase is entered.
     transition = _method("_transition_phase")
     exits = _calls_named(transition, "self._prepare_phase_exit")
-    enters = _calls_named(transition, "self.parallel_manager.phase_enter")
+    enters = _calls_attr(transition, "phase_enter")
     assert len(exits) == 1 and len(enters) == 1
     assert exits[0].lineno < enters[0].lineno
     parents = _parents(transition)
@@ -834,12 +849,7 @@ def test_every_phase_installs_its_schedule_through_one_installer():
         for function in _worker_methods()
         if _calls_attr(function, "set_weight_copy_queue")
     }
-    assert installing == {
-        "_install_decode_weight_copy_queue",
-        # Re-orders the prefill schedule for this replica member; part of the
-        # prefill install, checked below.
-        "_install_replica_transport",
-    }
+    assert installing == {"_install_decode_weight_copy_queue"}
     # The replica transport only re-installs the prefill installer's own
     # schedule, after the installer set it and before the producer starts.
     replica_callers = {
@@ -847,9 +857,7 @@ def test_every_phase_installs_its_schedule_through_one_installer():
         for function in _worker_methods()
         if any(
             isinstance(n, ast.Attribute)
-            and isinstance(n.value, ast.Name)
-            and n.value.id == "self"
-            and n.attr == "_install_replica_transport"
+            and n.attr == "install_replica_transport"
             for n in ast.walk(function)
         )
     }
@@ -860,7 +868,17 @@ def test_every_phase_installs_its_schedule_through_one_installer():
     assert len(queue_sets) == 1 and len(starts) == 1
     for call in _calls_named(installer, "install_replica_transport"):
         assert queue_sets[0] < call.lineno < starts[0]
-    replica = _method("_install_replica_transport")
+    replica_tree = ast.parse(
+        (Path(__file__).resolve().parents[1] / "batchgen" / "worker" / "replica_transport_engine.py").read_text()
+    )
+    transport_cls = next(
+        n for n in replica_tree.body
+        if isinstance(n, ast.ClassDef) and n.name == "CrossNodeTransport"
+    )
+    replica = next(
+        n for n in transport_cls.body
+        if isinstance(n, ast.FunctionDef) and n.name == "install_replica_transport"
+    )
     assert not _calls_attr(replica, "start_h2d_worker")
     assert [ast.unparse(n.args[0]) for n in _calls_attr(
         replica, "set_weight_copy_queue")] == ["staggered"]
@@ -924,26 +942,23 @@ def test_end_delay_sleeps_before_closing_a_prefill_pass_only(monkeypatch):
 
 
 def test_weight_pass_end_delay_parses_only_this_rank():
-    method = next(
-        node for node in WORKER_CLASS.body
+    func = next(
+        node for node in TREE.body
         if isinstance(node, ast.FunctionDef) and node.name == "_weight_pass_end_delay"
     )
     namespace = {}
     exec(compile(ast.fix_missing_locations(ast.Module(
-        body=[copy.deepcopy(method)], type_ignores=[])), str(WORKER), "exec"),
+        body=[copy.deepcopy(func)], type_ignores=[])), str(WORKER), "exec"),
         namespace)
     parse = namespace["_weight_pass_end_delay"]
 
-    class _Worker:
-        rank = 5
-
-    assert parse(_Worker(), None) == 0.0
-    assert parse(_Worker(), {"rank": 5, "seconds": 3}) == 3.0
-    assert parse(_Worker(), {"rank": 4, "seconds": 3}) == 0.0
+    assert parse(None, 5) == 0.0
+    assert parse({"rank": 5, "seconds": 3}, 5) == 3.0
+    assert parse({"rank": 4, "seconds": 3}, 5) == 0.0
     for bad in ({"rank": 5}, {"rank": "5", "seconds": 1}, {"rank": 5, "seconds": 0},
                 {"rank": 5, "seconds": 61}, 7):
         with pytest.raises(ValueError):
-            parse(_Worker(), bad)
+            parse(bad, 5)
 
 
 def test_prefill_config_installs_the_end_delay_before_the_forward():
@@ -979,8 +994,8 @@ def test_prefill_config_installs_the_end_delay_before_the_forward():
     # nested under another branch.
     assert any(
         ast.unparse(statement) == (
-            "self._weight_passes.end_delay_s = self._weight_pass_end_delay("
-            "prefill_debug.get('weight_pass_end_delay'))"
+            "self._weight_passes.end_delay_s = _weight_pass_end_delay("
+            "prefill_debug.get('weight_pass_end_delay'), self.rank)"
         )
         for statement in resolve.body[prefill_guard + 1:]
     )

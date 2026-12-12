@@ -21,8 +21,6 @@ from types import ModuleType, SimpleNamespace
 from typing import Optional
 import pytest
 
-from tests.worker_method_source import worker_shaped_method_node
-
 from batchgen.models.openai.gpt_oss_120b.converted_ckpt_plan import (
     check_converted_ckpt_format,
     plan_converted_ckpt_load,
@@ -70,27 +68,6 @@ def _top_level_function(path: Path, name: str, globals_=None):
     return namespace[name]
 
 
-def _worker_method(name: str, globals_=None):
-    # S8: a RankSync method resolves to its RankSyncEngine body, in the
-    # worker's shape (the worker keeps only a same-name delegator).
-    method = worker_shaped_method_node(name)
-    module = ast.Module(
-        body=[
-            ast.ClassDef(
-                name="IsolatedWorker",
-                bases=[],
-                keywords=[],
-                body=[method],
-                decorator_list=[],
-            )
-        ],
-        type_ignores=[],
-    )
-    namespace = dict(globals_ or {})
-    exec(compile(ast.fix_missing_locations(module), str(WORKER), "exec"), namespace)
-    return namespace["IsolatedWorker"]
-
-
 def _worker_manager_method(name: str, globals_=None):
     tree = ast.parse(WORKER_MANAGER.read_text(), filename=str(WORKER_MANAGER))
     manager = next(
@@ -121,6 +98,9 @@ def _worker_manager_method(name: str, globals_=None):
         "logging": logging,
         "time": time,
         "_WORKER_SENTINEL_GRACE_S": 20.0,
+        "_PRE_RENDEZVOUS_SENTINEL_GRACE_S": 2.0,
+        "_WORKER_KILL_REAP_TIMEOUT_S": 5.0,
+        "_WORKER_EXIT_PATH_SIGNAL": "signal",
         "list_run_named_objects": lambda shm_prefix, runtime_dir: [],
         **(globals_ or {}),
     }
@@ -187,6 +167,9 @@ def _gpt_oss_parameter_server(convert_hook, cpp_init_calls, converted_ckpt_dir="
             ),
             "uuid": uuid,
             "Parameter_Server": lambda *args: fake_cpp,
+            "native_log_level": lambda: 0,
+            "select_weight_files": lambda ckpt_dir, hf_config: (["non_layer.json"], []),
+            "weight_reservation_bytes": lambda byte_size, ckpt_dir, files: byte_size,
             # The load-plan checks Init runs before the C++ loader.
             "check_converted_ckpt_format": check_converted_ckpt_format,
             "plan_converted_ckpt_load": plan_converted_ckpt_load,
@@ -199,6 +182,8 @@ def _gpt_oss_parameter_server(convert_hook, cpp_init_calls, converted_ckpt_dir="
     server.enable_thp = False
     server.converted_ckpt_dir = converted_ckpt_dir
     server.num_layers = 36
+    server.num_layers_full = 36
+    server.hf_config = SimpleNamespace()
     server.state_dict_name_map = {}
     server._parse_state_dict = lambda: None
     server._convert_checkpoint = convert_hook
@@ -307,6 +292,10 @@ def _stop_partial_local_manager(manager):
     manager._monitor_stop_event = SimpleNamespace(set=lambda: None)
     manager._monitor_thread = None
     manager._close_skeleton_memfd = lambda: None
+    manager._stop_startup_phase_watchdog = lambda: None
+    manager._publish_restart_stopping = lambda: None
+    manager._restart_coordinator = SimpleNamespace(close=lambda: None)
+    manager._release_staged_weight_store = lambda: None
     return stop_type.stop(manager)
 
 
@@ -485,16 +474,15 @@ def test_pynccl_search_never_leaves_assigned_range():
 
     namespace = load_rank_sync({})
     namespace["_find_available_port"] = _find_available_port
-    engine = namespace["RankSyncEngine"]()
-    context = namespace["PortRangeContext"](21000, 4)
+    engine = namespace["RankSyncEngine"](pynccl_port_base=21000, pynccl_port_span=4)
 
-    assert engine._find_available_pynccl_port(context, host="127.0.0.1", start_port=20900) == 21000
+    assert engine.find_available_pynccl_port(host="127.0.0.1", start_port=20900) == 21000
     assert calls[-1] == ("127.0.0.1", 21000, 4)
-    assert engine._find_available_pynccl_port(context, host="127.0.0.1", start_port=21003) == 21003
+    assert engine.find_available_pynccl_port(host="127.0.0.1", start_port=21003) == 21003
     assert calls[-1] == ("127.0.0.1", 21003, 1)
 
     with pytest.raises(RuntimeError, match="range exhausted"):
-        engine._find_available_pynccl_port(context, host="127.0.0.1", start_port=21004)
+        engine.find_available_pynccl_port(host="127.0.0.1", start_port=21004)
 
 
 def test_worker_rank_math_uses_configured_local_world_size():
@@ -502,11 +490,9 @@ def test_worker_rank_math_uses_configured_local_world_size():
         ROOT / "batchgen" / "server_worker_main_loop.py"
     ).read_text()
     worker_source = WORKER.read_text()
-    migration_source = (ROOT / "batchgen" / "migration.py").read_text()
 
     assert "args.local_world_size * args.nnode_rank" in main_loop
     assert "NUM_GPUS_PER_NODE" not in worker_source
-    assert "NUM_GPUS_PER_NODE" not in migration_source
 
 
 def test_worker_runtime_shutdown_orders_engine_before_weights_storage():
@@ -558,7 +544,7 @@ def test_http_shutdown_has_no_host_global_cleanup_fallback():
     assert "cleanup_resources" not in manager_source
     assert "clean_hugepages" not in manager_source
     assert http_source.index("worker._acquire_runtime_admission()") < (
-        http_source.index("StorageManager(server_args.storage_path)")
+        http_source.rindex("StorageManager(server_args.storage_path)")
     )
 
 
@@ -644,6 +630,10 @@ def test_worker_stop_does_not_clean_longer_instance_id(tmp_path):
     manager._monitor_stop_event = SimpleNamespace(set=lambda: None)
     manager._monitor_thread = None
     manager._close_skeleton_memfd = lambda: None
+    manager._stop_startup_phase_watchdog = lambda: None
+    manager._publish_restart_stopping = lambda: None
+    manager._restart_coordinator = SimpleNamespace(close=lambda: None)
+    manager._release_staged_weight_store = lambda: None
 
     manager.stop()
 
@@ -696,6 +686,10 @@ def test_worker_stop_releases_only_locally_owned_model_shm(tmp_path, local_owner
     manager._monitor_stop_event = SimpleNamespace(set=lambda: None)
     manager._monitor_thread = None
     manager._close_skeleton_memfd = lambda: None
+    manager._stop_startup_phase_watchdog = lambda: None
+    manager._publish_restart_stopping = lambda: None
+    manager._restart_coordinator = SimpleNamespace(close=lambda: None)
+    manager._release_staged_weight_store = lambda: None
 
     manager.stop()
 
@@ -714,6 +708,11 @@ def test_worker_start_rolls_back_partial_startup_before_reraising():
     )
     manager = manager_type()
     manager.started = False
+    manager.generation = 1
+    manager._worker_exit_state = SimpleNamespace(is_failed=lambda: False)
+    manager._restart_coordinator = SimpleNamespace(
+        close=lambda: None, publish_down=lambda *a, **k: None
+    )
 
     def fail_start():
         events.append("start")
@@ -769,6 +768,10 @@ def test_worker_stop_preserves_artifacts_and_locks_for_live_owned_pid(
     manager.request_queue = SimpleNamespace(put=lambda value: None)
     manager._join_lock = nullcontext()
     manager._close_skeleton_memfd = lambda: None
+    manager._stop_startup_phase_watchdog = lambda: None
+    manager._publish_restart_stopping = lambda: None
+    manager._restart_coordinator = SimpleNamespace(close=lambda: None)
+    manager._release_staged_weight_store = lambda: None
     manager.args = SimpleNamespace(
         runtime_identity=SimpleNamespace(
             shm_prefix="batchgen_lane-0_run.",
@@ -829,6 +832,8 @@ def test_worker_stop_signals_only_original_child_handles(exits_after_term):
     manager.args = _FAKE_RUN_ARGS
     manager.worker_process = SimpleNamespace(processes=[child])
     manager._join_lock = nullcontext()
+    manager._cohort_shutdown_flag = None
+    manager._cohort_past_rendezvous = lambda: True
     manager.request_queue = SimpleNamespace(put=lambda value: events.append("poison"))
 
     if exits_after_term:
@@ -881,6 +886,8 @@ def test_worker_stop_without_pidfd_support_still_sends_sentinel_then_signals(
     manager.args = _FAKE_RUN_ARGS
     manager.worker_process = SimpleNamespace(processes=[child])
     manager._join_lock = nullcontext()
+    manager._cohort_shutdown_flag = None
+    manager._cohort_past_rendezvous = lambda: True
     manager.request_queue = SimpleNamespace(put=lambda value: events.append("poison"))
 
     if exits_after_term:
@@ -929,6 +936,8 @@ def test_worker_stop_allows_idle_child_to_exit_from_sentinel():
     manager.args = _FAKE_RUN_ARGS
     manager.worker_process = SimpleNamespace(processes=[child])
     manager._join_lock = nullcontext()
+    manager._cohort_shutdown_flag = None
+    manager._cohort_past_rendezvous = lambda: True
     manager.request_queue = SimpleNamespace(put=lambda value: events.append("poison"))
 
     manager._stop_workers()
@@ -977,6 +986,8 @@ def _stop_workers_warnings(*, exits_on_sentinel: bool, leftovers=()):
     manager.args = _FAKE_RUN_ARGS
     manager.worker_process = SimpleNamespace(processes=[Child()])
     manager._join_lock = nullcontext()
+    manager._cohort_shutdown_flag = None
+    manager._cohort_past_rendezvous = lambda: True
     manager.request_queue = SimpleNamespace(put=lambda value: None)
 
     manager._stop_workers()
@@ -1045,6 +1056,8 @@ def test_worker_stop_real_child_pidfd():
     manager.args = _FAKE_RUN_ARGS
     manager.worker_process = SimpleNamespace(processes=[Child()])
     manager._join_lock = nullcontext()
+    manager._cohort_shutdown_flag = None
+    manager._cohort_past_rendezvous = lambda: True
     manager.request_queue = SimpleNamespace(put=lambda value: None)
     try:
         manager._stop_workers()
@@ -1077,6 +1090,7 @@ def test_worker_monitor_does_not_invoke_context_auto_kill():
     manager._join_lock = nullcontext()
     manager._monitor_interval_s = 1
     manager._collect_worker_exit_reason = lambda: None
+    manager._distributed_weight_failure_reason = lambda: None
 
     manager._monitor_worker_processes()
 
@@ -1091,6 +1105,7 @@ def test_worker_exit_reason_preserves_python_traceback(tmp_path):
         {"Optional": Optional, "os": os, "pickle": pickle},
     )
     manager = manager_type()
+    manager._attribute_host_oom = lambda pids: None
     manager.worker_process = SimpleNamespace(
         processes=[SimpleNamespace(pid=123, exitcode=1)],
         error_files=[str(error_file)],

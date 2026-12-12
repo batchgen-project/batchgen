@@ -15,10 +15,9 @@ from batchgen.worker.async_dma_channel import (
     DecodeRoundAsyncChannel,
     quiesce_decode_for_cohort_shutdown,
 )
-from batchgen.worker.rank_sync_engine import QuiesceContext
+
 from tests.kv_capacity_source import method_node
 from tests.test_dual_host_kv_coordinator import _load_coordinator_type
-from tests.worker_method_source import load_worker_methods
 
 
 def _launch_runtime(*, aux_failure, registered):
@@ -112,14 +111,13 @@ def _boundary_call(runtime, monkeypatch, *, upgrade):
             kv_capacity_engine=engine,
         )
 
-    worker = SimpleNamespace(
-        _ensure_async_dma=lambda: runtime.channel,
-        _decode_phase_context=lambda: ctx,
-        _completion_outlet=lambda ctx: SimpleNamespace(gather_completed_tokens=None, report_completion=None),
-        _kv_capacity_engine=engine,
+    return BoundaryExecutor().apply(
+        ctx,
+        SimpleNamespace(gather_completed_tokens=None, report_completion=None),
+        *args,
+        async_dma=runtime.channel,
+        kv_engine=engine,
     )
-    method = load_worker_methods(["_apply_boundary_decisions"], {})["_apply_boundary_decisions"]
-    return method(worker, *args)
 
 
 @pytest.mark.parametrize("upgrade", [False, True])
@@ -155,14 +153,14 @@ def test_partial_primary_load_uses_bounded_quiesce_after_aux_failure(monkeypatch
         _boundary_call(runtime, monkeypatch, upgrade=True)
     channel = runtime.channel
     probes = SimpleNamespace(
-        record_quiesce_device_event=lambda ctx: SimpleNamespace(query=lambda: True),
+        record_quiesce_device_event=lambda **kw: SimpleNamespace(query=lambda: True),
         pending_kv_appends_done=lambda **kw: True,
         poll_until=lambda **kw: kw["ready"](),
     )
 
     def quiesce():
         return quiesce_decode_for_cohort_shutdown(
-            probes, QuiesceContext(rank=0, torch_device="cpu", pending_kv_append_tasks=()),
+            probes, rank=0, torch_device="cpu", pending_kv_append_tasks=(),
             pending_async_task=channel.pending_async_load_task,
             on_async_load_drained=channel.clear_async_load,
             wait_pending_kv_append_tasks=lambda **kw: pytest.fail("no append task"),

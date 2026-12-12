@@ -41,7 +41,6 @@ PINS = {
                 "decoding_continuous",
                 "deep_free_model_memory",
                 "disable_decode_watchdog",
-                "disable_watchdog",
                 "enable_decode_watchdog",
                 "feed_decode_watchdog",
                 "feed_watchdog",
@@ -65,7 +64,6 @@ PINS = {
                 "set_watchdog",
                 # Read-only view of the startup probe's deployment measurement.
                 "startup_transient",
-                "update_new_token",
             ],
             "methods": {
                 "Init": {
@@ -118,10 +116,6 @@ PINS = {
                     "params": ["self"],
                     "returns": "None",
                 },
-                "disable_watchdog": {
-                    "params": ["self"],
-                    "returns": None,
-                },
                 "generate_persistent": {
                     "params": ["self"],
                     "returns": None,
@@ -157,10 +151,6 @@ PINS = {
                 "set_phase": {
                     "params": ["self", "phase"],
                     "returns": None,
-                },
-                "update_new_token": {
-                    "params": ["self", "new_tokens", "query_idx", "new_token_idx"],
-                    "returns": "List[int]",
                 },
                 "init_nvshmem": {
                     "params": ["self"],

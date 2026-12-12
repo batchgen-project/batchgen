@@ -7,13 +7,13 @@ the merged attach-and-suffix path materializes hits natively.
 """
 
 import ast
-import dataclasses
 from pathlib import Path
 from types import SimpleNamespace
 
 from batchgen.prefix_reuse.prefill import PrefixCacheSequenceState
-from tests.worker.worker_fakes import attach_prefix_state
-from tests.worker_method_source import load_prefill_engine_methods
+from batchgen.worker.prefill_engine import PrefillEngine
+from batchgen.worker.prefix_reuse_state import PrefixReuseState
+from batchgen.worker.rank_context import RankContext
 
 WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
 ENGINE = Path(__file__).resolve().parents[2] / "batchgen" / "worker" / "prefill_engine.py"
@@ -50,14 +50,17 @@ def _calls(node, name):
 
 
 def test_hits_are_released_and_prompts_start_at_their_chain_end():
-    replace_hits = load_prefill_engine_methods(
-        ["_replace_prefix_lookup_hits"], {"replace": dataclasses.replace}
-    )["_replace_prefix_lookup_hits"]
     released = []
-    worker = SimpleNamespace(
-        prefix_cache_coordinator=SimpleNamespace(release_attachment=released.append),
+    prefix_reuse = PrefixReuseState()
+    prefix_reuse.update_prefix_cache_state(
+        coordinator=SimpleNamespace(release_attachment=released.append)
     )
-    attach_prefix_state(worker)
+    engine = PrefillEngine(
+        prefix_reuse=prefix_reuse,
+        rank_ctx=RankContext(
+            rank=0, world_size=1, local_rank=0, local_world_size=1, decode_group_size=1
+        ),
+    )
     seqs = [SimpleNamespace(global_idx=3), SimpleNamespace(global_idx=5)]
     states = {
         3: PrefixCacheSequenceState(
@@ -69,13 +72,12 @@ def test_hits_are_released_and_prompts_start_at_their_chain_end():
             lookup_result=None, attached_tokens=0, compute_cached_tokens=0
         ),
     }
-    replace_hits(worker, seqs, states, [0, 64])
+    engine._replace_prefix_lookup_hits(seqs, states, [0, 64])
     assert released == [7]
     assert states[3].lookup_result is None
     assert states[3].compute_cached_tokens == 0 and states[3].shared_page_ids == ()
     assert states[5].attached_tokens == 64 and states[5].compute_cached_tokens == 64
-    # migrated: worker._prefix_sequence_states -> worker._prefix.prefix_sequence_states, same owner object.
-    assert worker._prefix.prefix_sequence_states == states
+    assert prefix_reuse.prefix_sequence_states == states
 
 
 def test_declined_waves_keep_their_hits_and_pooled_waves_release_them():

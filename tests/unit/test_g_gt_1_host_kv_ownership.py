@@ -11,54 +11,49 @@ here needs CUDA, NCCL or the compiled core engine.
 """
 
 import ast
-import copy
 import dataclasses
-import logging
-import math
 import sys
-
-import batchgen.decode_dp_group as _dp_group
-import types
 from pathlib import Path
 from types import SimpleNamespace
-from typing import List, Sequence
 
 import pytest
+import torch
 
-from tests.worker.worker_fakes import (
-    attach_identity,
-    attach_prefix_state,
-    attach_trajectory_state,
+import batchgen.decode_dp_group as _dp_group
+import batchgen.worker.kv_capacity_engine as kce
+from batchgen.sequence import SequenceEntry
+from batchgen.worker.admission.context import (
+    DecodePhaseContext,
+    RankFacts,
+    SchedulingState,
 )
-from tests.worker_method_source import delegated_method_names, worker_shaped_method_node, attention_group_layout
+from batchgen.worker.admission.prefill_selection import _make_prefill_selection_request
+from batchgen.worker.kv_capacity_engine import KVCapacityEngine
+from batchgen.worker.prefill_mirror import mirror_group_host_kv
+from batchgen.worker.prefill_state import PrefillRuntimeState
+from batchgen.worker.prefix_reuse_state import PrefixReuseState
+from batchgen.worker.rank_context import RankContext
+from batchgen.worker.sequence_table import SequenceTable
+from batchgen.worker.trajectory_store import TrajectoryStore
 
 
-WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
+ROOT = Path(__file__).resolve().parents[2]
+KV_ENGINE_PATH = ROOT / "batchgen" / "worker" / "kv_capacity_engine.py"
+PREFILL_ENGINE_PATH = ROOT / "batchgen" / "worker" / "prefill_engine.py"
 
 PAGE_TOKENS = 64
 
 
-def _worker_class():
-    tree = ast.parse(WORKER.read_text())
-    return next(node for node in tree.body
-                if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker")
-
-
-def _worker_method_node(name):
-    # S10c: a delegated method resolves to its engine body (worker shape).
-    if name in delegated_method_names():
-        return worker_shaped_method_node(name)
-    return next(node for node in _worker_class().body
-                if isinstance(node, ast.FunctionDef) and node.name == name)
-
-
-def _worker_methods(names, globals_=None):
-    """Compile the named worker methods onto one shared namespace of fakes."""
-    wanted = [copy.deepcopy(_worker_method_node(name)) for name in names]
-    module = ast.fix_missing_locations(ast.Module(body=wanted, type_ignores=[]))
-    namespace = {"List": List, **(globals_ or {})}
-    exec(compile(module, str(WORKER), "exec"), namespace)
-    return {name: namespace[name] for name in names}
+def _class_method_node(path, class_name, name):
+    tree = ast.parse(path.read_text(), filename=str(path))
+    cls = next(
+        node for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == class_name
+    )
+    return next(
+        node for node in cls.body
+        if isinstance(node, ast.FunctionDef) and node.name == name
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -200,31 +195,89 @@ def _stub_prefix_modules(monkeypatch):
 
 def _rank(rank, *, attn_tp_size, world_size, seqs, views, fake_dist,
           local_world_size=8):
-    """A fake worker holding only what the mirror path reads."""
-    methods = _worker_methods(
-        ["_mirror_group_host_kv", "_mirror_group_host_page_tables",
-         "_owns_host_kv", "_decode_attn_tp_size"],
-        {"dist": fake_dist},
-    )
-    worker = SimpleNamespace(
-        parallel_manager=SimpleNamespace(attn_tp_size=attn_tp_size),
-        _server_layout=attention_group_layout(attn_tp_size),
-        global_batch=SimpleNamespace(get_sequence=seqs.get),
-        _host_views_by_group=lambda: views,
-        # 方案甲: the mirror now carries the per-sequence KDA record arenas;
-        # these fakes model a deployment without recurrent state.
-        _recurrent_record_mirror_payload=lambda uuids: {},
-        _adopt_recurrent_record_mirror=lambda payload: None,
-    )
-    attach_identity(
-        worker,
-        rank=rank, world_size=world_size, local_world_size=local_world_size,
+    """A rank harness backed directly by Wave 1-4 state owners and engines."""
+    rank_ctx = RankContext(
+        rank=rank,
+        world_size=world_size,
+        local_rank=rank % local_world_size,
+        local_world_size=local_world_size,
         decode_group_size=attn_tp_size,
     )
-    attach_prefix_state(worker, prefix_sequence_states={})
-    for name, function in methods.items():
-        setattr(worker, name, types.MethodType(function, worker))
-    return worker
+    prefix_reuse = PrefixReuseState(rank=rank, world_size=world_size)
+    prefill_state = PrefillRuntimeState()
+    traj_store = TrajectoryStore()
+    seq_table = SequenceTable()
+    global_batch = SimpleNamespace(get_sequence=seqs.get)
+    kv_engine = KVCapacityEngine()
+    host_view = SimpleNamespace(views_by_group=lambda: views)
+
+    def _ctx():
+        return DecodePhaseContext(
+            facts=RankFacts(
+                rank=rank,
+                world_size=world_size,
+                local_rank=rank % local_world_size,
+                local_world_size=local_world_size,
+                rank_ctx=rank_ctx,
+                attn_tp_size=attn_tp_size,
+                device=torch.device("cpu"),
+                page_size=PAGE_TOKENS,
+                decision_interval=1,
+                enable_prefix_cache=True,
+                enable_host_kv_eviction=False,
+                host_kv_chunk_size=PAGE_TOKENS,
+            ),
+            sched=SchedulingState(
+                pool=global_batch,
+                seq_table=seq_table,
+                trajectories=traj_store,
+                prefix=prefix_reuse,
+            ),
+            gpu_kv=None,
+            host_view=host_view,
+            core_engine=SimpleNamespace(host_paged_kv_worker_view=views.get(0)),
+            gpu_resident=None,
+            prefix_coordinator=None,
+            prefix_runtime=None,
+            chunk_sizer=None,
+        )
+
+    kv_engine._host_views_by_group = lambda ctx: views
+
+    def _mirror_kv(uuids, states, *, trajectory=False):
+        mirror_group_host_kv(
+            uuids=uuids,
+            trajectory=trajectory,
+            rank_ctx=rank_ctx,
+            global_batch=global_batch,
+            host_views=views,
+            prefill_state=prefill_state,
+            prefix_reuse=prefix_reuse,
+            traj_store=traj_store,
+            prefix_states=states,
+            group_size=attn_tp_size,
+            dist_module=fake_dist,
+        )
+
+    def _mirror_tables(uuids):
+        orig = kce.dist
+        kce.dist = fake_dist
+        try:
+            kv_engine._mirror_group_host_page_tables(_ctx(), uuids)
+        finally:
+            kce.dist = orig
+
+    return SimpleNamespace(
+        rank_ctx=rank_ctx,
+        global_batch=global_batch,
+        _prefix=prefix_reuse,
+        _prefill_state=prefill_state,
+        _traj=traj_store,
+        _host_views_by_group=lambda: views,
+        _owns_host_kv=rank_ctx.owns_host_kv,
+        _mirror_group_host_kv=_mirror_kv,
+        _mirror_group_host_page_tables=_mirror_tables,
+    )
 
 
 def _two_group_views(backends, rank):
@@ -418,12 +471,15 @@ def _called_names(node):
 def test_shared_host_region_calls_are_gated_on_owns_host_kv():
     # Host-region prefill calls live in the admission reservation now: the
     # reservation plan selects owners with _owns_host_kv, and the shared
-    # register/allocate calls in _reserve_prefill_host_kv run only for
+    # register/allocate calls in reserve_host_kv run only for
     # owner-derived requests. The coordinator lookup is leader-gated inside
     # the attach helper.
-    plan = _worker_method_node("_prefill_host_reservation_plan")
+    plan = _class_method_node(
+        KV_ENGINE_PATH, "KVCapacityEngine", "_prefill_host_reservation_plan"
+    )
     assert any(
-        isinstance(node, ast.Attribute) and node.attr == "_owns_host_kv"
+        (isinstance(node, ast.Name) and node.id == "_owns_host_kv")
+        or (isinstance(node, ast.Attribute) and node.attr in ("_owns_host_kv", "owns_host_kv"))
         for node in ast.walk(plan)
     ), "_prefill_host_reservation_plan must select owners with _owns_host_kv"
 
@@ -490,9 +546,9 @@ def test_shared_host_region_calls_are_gated_on_owns_host_kv():
 
 def test_mirror_is_reached_outside_the_leader_gate():
     """The collective must not sit in a branch only the leader enters."""
-    from tests.worker_method_source import prefill_engine_method_node
-
-    method = prefill_engine_method_node("_config_prefill_for_batch")
+    method = _class_method_node(
+        PREFILL_ENGINE_PATH, "PrefillEngine", "_config_prefill_for_batch"
+    )
     names = _gate_names(method)
     parents = {}
     for node in ast.walk(method):
@@ -503,15 +559,16 @@ def test_mirror_is_reached_outside_the_leader_gate():
         node for node in ast.walk(method)
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
-        and node.func.id == "mirror_group_host_kv"
+        and node.func.id in ("mirror_group_host_kv", "_mirror_group_host_kv")
     ]
-    assert len(calls) == 1
-    node = calls[0]
-    while node in parents:
-        node = parents[node]
-        assert not (isinstance(node, ast.If) and _reads_gate(node.test, names)), (
-            "_mirror_group_host_kv is called inside the _owns_host_kv gate"
-        )
+    assert len(calls) >= 1
+    for call_node in calls:
+        node = call_node
+        while node in parents:
+            node = parents[node]
+            assert not (isinstance(node, ast.If) and _reads_gate(node.test, names)), (
+                "_mirror_group_host_kv is called inside the _owns_host_kv gate"
+            )
 
     # The mirror itself keeps the gather outside its own leader branch.
     from pathlib import Path
@@ -561,43 +618,33 @@ def _selection_request(attn_tp_size, monkeypatch):
         sys.modules, "batchgen.decode_dp_group",
         SimpleNamespace(host_kv_owner_rank=lambda group, size: int(group) * size),
     )
-    methods = _worker_methods(
-        ["_make_prefill_selection_request", "_decode_attn_tp_size"],
-        {
-            "PrefillCandidate": lambda **kw: SimpleNamespace(**kw),
-            "PrefillSelectionRequest": lambda **kw: SimpleNamespace(**kw),
-            "SequenceStatus": SimpleNamespace(EVICTED="EVICTED"),
-            "_sequence_module": SimpleNamespace(INITIAL_GPU_PAGE_BUFFER=2),
-        },
-    )
     seq = SimpleNamespace(
         uuid="a", assigned_rank=0, global_idx=100, status="QUEUEING",
         decode_dp_group=0, prompt_length=1024, kv_token_budget=2048,
         PAGE_SIZE=PAGE_TOKENS, total_decoded_before_eviction=0,
         prefill_order=None,
     )
-    worker = SimpleNamespace(
-        parallel_manager=SimpleNamespace(attn_tp_size=attn_tp_size),
-        _server_layout=attention_group_layout(attn_tp_size),
-        global_batch=SimpleNamespace(get_sequence=lambda uuid: seq),
-        # This test is about the replication factor, not shared-prefix credit:
-        # report no shared segment so the candidate keeps its standalone
-        # reservation and the factor is the only thing under test.
-        _admission_shared_prefix_segments=lambda uuids: {},
-        # 方案甲: the delegator also resolves the per-sequence KDA record
-        # page constant; this fake models a stateless deployment.
-        _recurrent_record_pages_per_sequence=lambda: 0,
-    )
-    attach_identity(
-        worker,
-        rank=0, world_size=8, local_world_size=8,
+    rank_ctx = RankContext(
+        rank=0,
+        world_size=8,
+        local_rank=0,
+        local_world_size=8,
         decode_group_size=attn_tp_size,
     )
-    attach_prefix_state(worker, shared_prefix_credit_applied=False)
-    for name, function in methods.items():
-        setattr(worker, name, types.MethodType(function, worker))
-    return worker._make_prefill_selection_request(
-        ["a"], [1024], num_nodes=1, chunk_size=PAGE_TOKENS,
+    prefix_reuse = PrefixReuseState(rank=0, world_size=8)
+    prefix_reuse.shared_prefix_credit_applied = False
+    pool = SimpleNamespace(get_sequence=lambda uuid: seq)
+    return _make_prefill_selection_request(
+        None,
+        ["a"],
+        {},
+        [1024],
+        num_nodes=1,
+        chunk_size=PAGE_TOKENS,
+        kda_record_pages=0,
+        rank_ctx=rank_ctx,
+        pool=pool,
+        prefix_reuse=prefix_reuse,
     )
 
 
@@ -736,71 +783,62 @@ def _forbidden_status_read(status):
 
 def _release_worker(rank, *, attn_tp_size, views, states, coordinator,
                     seqs=None, bound=None, gpu_manager=None):
-    """A fake worker holding only what the real release path reads."""
-    methods = _worker_methods(
-        [
-            "_release_host_kv_pages_for_batch",
-            "_release_prefix_cache_attachments",
-            "_release_pool_segment_refs",
-            "_owns_host_kv",
-            "_decode_attn_tp_size",
-        ],
-        {
-            "logging": logging,
-            "Sequence": Sequence,
-            # No SequenceStatus in the namespace: the release no longer reads
-            # any status, so a reintroduced read fails here with a NameError.
-            # The aux release is guarded on the dual coordinator type; these
-            # single-coordinator fakes are never instances of it.
-            "DualHostKVCoordinator": type("DualHostKVCoordinator", (), {}),
-        },
-    )
+    """A release harness backed directly by KVCapacityEngine and state owners."""
     seqs = seqs if seqs is not None else _seqs(group=0)
-    worker = SimpleNamespace(
-        parallel_manager=SimpleNamespace(attn_tp_size=attn_tp_size),
-        _server_layout=attention_group_layout(attn_tp_size),
-        global_batch=SimpleNamespace(
-            get_sequence=seqs.get,
-            get_sequences_by_status=_forbidden_status_read,
-        ),
-        core_engine=SimpleNamespace(host_paged_kv_worker_view=views[0]),
-        host_paged_kv_worker_view_aux=views[1],
-        _prefix_integrity=False,
-        enable_prefix_cache=True,
-        # M3 Slice 2: no trajectory flag on this path, so nothing is attached
-        # and the release seam has nothing of its own to drop.
-        # No committer was ever built on this path, so there is no snapshot
-        # arena to give back -- which is exactly what the release seam must
-        # tolerate on a run that never turned the trajectory flag on.
-        prefix_cache_coordinator=coordinator,
-        gpu_paged_kv_cache_manager=gpu_manager,
-        # K3 semantics: ONE prefix group (primary); the indexer-key aux region
-        # lives outside the groups and is handled by the explicit aux path.
-        _host_views_by_group=lambda: {0: views[0]},
-    )
-    attach_identity(
-        worker,
-        rank=rank, world_size=8, local_world_size=8,
+    rank_ctx = RankContext(
+        rank=rank,
+        world_size=8,
+        local_rank=rank % 8,
+        local_world_size=8,
         decode_group_size=attn_tp_size,
-        bound=bound if bound is not None else {"a": 0, "b": 1},
     )
-    attach_prefix_state(
-        worker,
-        prefix_sequence_states=states,
-        pool_member_sids={},
-        pool_sid_members={},
+    seq_table = SequenceTable()
+    for uuid, local_idx in (bound if bound is not None else {"a": 0, "b": 1}).items():
+        seq_table.bind(uuid, local_idx)
+    prefix_reuse = PrefixReuseState(rank=rank, world_size=8)
+    prefix_reuse.prefix_sequence_states = states
+    traj_store = TrajectoryStore()
+    kv_engine = KVCapacityEngine()
+    ctx = DecodePhaseContext(
+        facts=RankFacts(
+            rank=rank,
+            world_size=8,
+            local_rank=rank % 8,
+            local_world_size=8,
+            rank_ctx=rank_ctx,
+            attn_tp_size=attn_tp_size,
+            device=torch.device("cpu"),
+            page_size=PAGE_TOKENS,
+            decision_interval=1,
+            enable_prefix_cache=True,
+            enable_host_kv_eviction=False,
+            host_kv_chunk_size=PAGE_TOKENS,
+        ),
+        sched=SchedulingState(
+            pool=SimpleNamespace(
+                get_sequence=seqs.get,
+                get_sequences_by_status=_forbidden_status_read,
+            ),
+            seq_table=seq_table,
+            trajectories=traj_store,
+            prefix=prefix_reuse,
+        ),
+        gpu_kv=gpu_manager,
+        host_view=views[0],
+        core_engine=SimpleNamespace(host_paged_kv_worker_view=views[0]),
+        gpu_resident=None,
+        prefix_coordinator=coordinator,
+        prefix_runtime=None,
+        chunk_sizer=None,
+        host_view_aux=views[1],
     )
-    attach_trajectory_state(
-        worker,
-        trajectory_attachments={},
-        trajectory_frontier_committer=None,
-        trajectory_arena_payload={},
-        trajectory_mirrored_restores={},
-        trajectory_restorer=None,
+    return SimpleNamespace(
+        _release_host_kv_pages_for_batch=lambda uuids, *, remaining_decode_uuids: (
+            kv_engine._release_host_kv_pages_for_batch(
+                ctx, uuids, remaining_decode_uuids=remaining_decode_uuids
+            )
+        ),
     )
-    for name, function in methods.items():
-        setattr(worker, name, types.MethodType(function, worker))
-    return worker
 
 
 def test_g2_follower_release_drops_its_mirror_without_freeing_shared_pages(
@@ -916,8 +954,10 @@ def test_release_reads_no_sequence_status():
     """The remaining-in-decode rows are the caller's statement, not a status
     read. Source pin: the method makes no ``get_sequences_by_status`` call and
     reads no ``status`` attribute. (At runtime the fakes in this file raise on
-    a status read, and the compile namespace has no ``SequenceStatus``.)"""
-    node = _worker_method_node("_release_host_kv_pages_for_batch")
+    a status read.)"""
+    node = _class_method_node(
+        KV_ENGINE_PATH, "KVCapacityEngine", "_release_host_kv_pages_for_batch"
+    )
     reads = [
         n for n in ast.walk(node)
         if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
@@ -932,27 +972,7 @@ def test_release_reads_no_sequence_status():
 # --------------------------------------------------------------------------- #
 
 
-SEQUENCE = Path(__file__).resolve().parents[2] / "batchgen" / "sequence.py"
-
-
-def _sequence_entry_method(name):
-    """Compile one ``SequenceEntry`` method from its source (no batchgen import)."""
-    tree = ast.parse(SEQUENCE.read_text())
-    entry = next(node for node in tree.body
-                 if isinstance(node, ast.ClassDef) and node.name == "SequenceEntry")
-    fn = copy.deepcopy(next(node for node in entry.body
-                            if isinstance(node, ast.FunctionDef) and node.name == name))
-    module = ast.fix_missing_locations(ast.Module(body=[fn], type_ignores=[]))
-    namespace = {"math": math}
-    exec(compile(module, str(SEQUENCE), "exec"), namespace)
-    return namespace[name]
-
-
 def _append_worker(attn_tp_size, view):
-    methods = _worker_methods(
-        ["_ensure_host_kv_append_capacity", "_decode_attn_tp_size"],
-        {"logging": logging, "math": math},
-    )
     seq = SimpleNamespace(
         global_idx=100, PAGE_SIZE=PAGE_TOKENS,
         host_pages_allocated=2, host_owned_pages=2,
@@ -962,23 +982,51 @@ def _append_worker(attn_tp_size, view):
         status=SimpleNamespace(name="IN_DECODE"),
     )
     # The append path derives growth pages through the SequenceEntry owner.
-    seq.get_host_growth_pages = types.MethodType(
-        _sequence_entry_method("get_host_growth_pages"), seq
-    )
-    worker = SimpleNamespace(
+    seq.get_host_growth_pages = SequenceEntry.get_host_growth_pages.__get__(seq)
+    rank_ctx = RankContext(
         rank=1,
-        parallel_manager=SimpleNamespace(attn_tp_size=attn_tp_size),
-        _server_layout=attention_group_layout(attn_tp_size),
-        # The append path resolves the row through SequenceBatch's maintained
-        # global_idx index, as the other fakes here expose get_sequence.
-        global_batch=SimpleNamespace(
-            get_sequence_by_global_idx={seq.global_idx: seq}.get,
-        ),
-        host_paged_kv_worker_view=view,
-        _wait_pending_kv_append_tasks=lambda defer_errors: 0,
+        world_size=max(2, attn_tp_size),
+        local_rank=1,
+        local_world_size=max(2, attn_tp_size),
+        decode_group_size=attn_tp_size,
     )
-    for name, function in methods.items():
-        setattr(worker, name, types.MethodType(function, worker))
+    ctx = DecodePhaseContext(
+        facts=RankFacts(
+            rank=1,
+            world_size=max(2, attn_tp_size),
+            local_rank=1,
+            local_world_size=max(2, attn_tp_size),
+            rank_ctx=rank_ctx,
+            attn_tp_size=attn_tp_size,
+            device=torch.device("cpu"),
+            page_size=PAGE_TOKENS,
+            decision_interval=1,
+            enable_prefix_cache=False,
+            enable_host_kv_eviction=False,
+            host_kv_chunk_size=PAGE_TOKENS,
+        ),
+        sched=SchedulingState(
+            pool=SimpleNamespace(
+                get_sequence_by_global_idx={seq.global_idx: seq}.get,
+            ),
+            seq_table=SequenceTable(),
+            trajectories=TrajectoryStore(),
+            prefix=PrefixReuseState(rank=1, world_size=max(2, attn_tp_size)),
+        ),
+        gpu_kv=None,
+        host_view=view,
+        core_engine=SimpleNamespace(host_paged_kv_worker_view=view),
+        gpu_resident=None,
+        prefix_coordinator=None,
+        prefix_runtime=None,
+        chunk_sizer=None,
+    )
+    kv_engine = KVCapacityEngine()
+    worker = SimpleNamespace(
+        _ensure_host_kv_append_capacity=lambda seq_ids, seq_lens: (
+            kv_engine._ensure_host_kv_append_capacity(ctx, seq_ids, seq_lens)
+        ),
+    )
     return worker, seq
 
 

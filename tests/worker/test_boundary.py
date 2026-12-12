@@ -25,7 +25,33 @@ from batchgen.worker.boundary import (
     BoundarySeqMeta,
 )
 from batchgen.worker.decode import reduce_decode_capacity_snapshot
-from tests.worker_method_source import WORKER_CLASS, WORKER_SOURCE, worker_shaped_method_node
+
+_PACKAGE = Path(__file__).parents[2] / "batchgen"
+
+
+def _module_function_node(relative_path: str, name: str) -> ast.FunctionDef:
+    """The named module-level function, parsed from the real source file."""
+    tree = ast.parse((_PACKAGE / relative_path).read_text())
+    (node,) = [
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == name
+    ]
+    return node
+
+
+def _kv_engine_method_node(name: str) -> ast.FunctionDef:
+    """The named ``KVCapacityEngine`` method, parsed from the real source."""
+    tree = ast.parse((_PACKAGE / "worker" / "kv_capacity_engine.py").read_text())
+    (owner,) = [
+        node for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "KVCapacityEngine"
+    ]
+    (node,) = [
+        node for node in owner.body
+        if isinstance(node, ast.FunctionDef) and node.name == name
+    ]
+    return node
+
 
 _GPN = 8
 
@@ -307,38 +333,38 @@ def test_boundary_capacity_validation_precedes_rank0_broadcast():
     assert snapshot_check < rank0_planner
 
 
-def test_page_boundary_fast_dispatches_before_any_other_statement():
-    tree = ast.parse(WORKER_SOURCE.read_text(), filename=str(WORKER_SOURCE))
-    (wrapper,) = [
-        method
-        for node in ast.walk(tree)
-        if isinstance(node, ast.ClassDef) and node.name == WORKER_CLASS
-        for method in node.body
-        if isinstance(method, ast.FunctionDef) and method.name == "_page_boundary_fast"
-    ]
-    body = wrapper.body[1:] if ast.get_docstring(wrapper) is not None else wrapper.body
-    body = [statement for statement in body if not isinstance(statement, ast.ImportFrom)]
+def test_page_boundary_guards_token_readback_before_any_other_statement():
+    """The boundary reads every row's stop state, so a deferred decode step's
+    sampled tokens must be drained before anything else runs."""
+    dispatch = _module_function_node("worker/decode_engine.py", "dispatch_page_boundary")
+    body = dispatch.body[1:] if ast.get_docstring(dispatch) is not None else dispatch.body
     assert (
         body
-        and isinstance(body[0], (ast.Assign, ast.AnnAssign, ast.Return))
+        and isinstance(body[0], ast.Expr)
         and isinstance(body[0].value, ast.Call)
-        and ast.unparse(body[0].value.func) == "page_boundary_fast"
-    ), "_page_boundary_fast must assign or return the dispatch call in its first executable statement"
+        and ast.unparse(body[0].value.func) == "require_decode_tokens_read"
+    ), "dispatch_page_boundary must call the readback guard in its first executable statement"
 
-    guard = "self._require_decode_tokens_read"
+    # The decode round hands the guard over as the dispatch keyword and never
+    # calls it itself: the dispatched body owns the ordering.
+    wrapper = _module_function_node("worker/decode_engine.py", "page_boundary_fast_for_round")
     assert not [
         node for node in ast.walk(wrapper)
-        if isinstance(node, ast.Call) and ast.unparse(node.func) == guard
-    ], f"_page_boundary_fast must not call {guard} directly"
-
-    dispatch = body[0].value
-    bound_values = [kw.value for kw in dispatch.keywords if kw.arg == "require_decode_tokens_read"]
-    assert [ast.unparse(value) for value in bound_values] == [guard]
-    references = [
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func) == "require_decode_tokens_read"
+    ], "page_boundary_fast_for_round must not call the guard directly"
+    (dispatch_call,) = [
         node for node in ast.walk(wrapper)
-        if isinstance(node, ast.Attribute) and ast.unparse(node) == guard
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func) == "deps.boundary_executor.page_boundary_fast"
     ]
-    assert references == bound_values, f"_page_boundary_fast must bind {guard} only in the dispatch keyword"
+    bound_values = [
+        kw.value for kw in dispatch_call.keywords
+        if kw.arg == "require_decode_tokens_read"
+    ]
+    assert [ast.unparse(value) for value in bound_values] == [
+        "functools.partial(require_decode_tokens_read, deps)"
+    ]
 
 
 def test_boundary_new_load_respects_existing_decode_row_cap():
@@ -532,11 +558,18 @@ def test_tp_loading_cap_counts_decode_groups():
     assert plan.new_load_uuids == ["z"]
 
 
-def test_worker_passes_decode_padding_cap_to_boundary_request():
-    """Wiring guard: the worker is not unit-instantiable, so check the source."""
-    # S10c: the request builder runs in KVCapacityEngine (worker shape).
-    fn = worker_shaped_method_node("_make_boundary_decision_request")
-    assert 'max_rank_bsz=getattr(self, "_decode_padding_bsz", 0) or 0' in ast.unparse(fn).replace("'", '"')
+def test_decode_padding_cap_reaches_the_boundary_request():
+    """Wiring guard: the boundary is not unit-instantiable, so check the source.
+
+    The cap travels phase_runtime.decode_padding_bsz -> page_boundary_fast's
+    plan_boundary -> BoundaryPlanner.plan -> the frozen request.
+    """
+    dispatch = ast.unparse(_module_function_node(
+        "worker/admission/boundary_executor.py", "page_boundary_fast"
+    ))
+    assert "getattr(phase_runtime, 'decode_padding_bsz', 0) or 0" in dispatch
+    builder = ast.unparse(_kv_engine_method_node("_make_boundary_decision_request"))
+    assert "max_rank_bsz=max_rank_bsz" in builder
 
 
 def test_tp_extension_uses_tightest_rank_in_group():
@@ -787,7 +820,7 @@ def test_growth_phase_reclaims_before_the_fresh_preflight():
     allocate = growth.index("worker_view.grow_pages_for_sequences(")
     assert reclaim < preflight < allocate
     # The planner's stats come from the gather that reports reclaimable pages.
-    # S10a: the gather runs in KVCapacityEngine; located by AST, not by text.
-    gather = ast.unparse(worker_shaped_method_node("_gather_host_kv_stats_by_node"))
+    # The gather is a KVCapacityEngine method; located by AST, not by text.
+    gather = ast.unparse(_kv_engine_method_node("_gather_host_kv_stats_by_node"))
     assert "count_releasable_pages(0)" in gather
     assert "'num_reclaimable_pages'" in gather

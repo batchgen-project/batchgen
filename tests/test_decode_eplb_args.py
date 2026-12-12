@@ -16,7 +16,6 @@ import torch
 from batchgen.config.config import BasicConfig, EngineConfig
 from batchgen.config.max_model_len import resolve_max_model_len
 from tests.test_server_args import server_args_module
-from tests.worker_method_source import load_worker_methods
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKER = ROOT / "batchgen/batchgen_worker.py"
@@ -135,21 +134,27 @@ def _startup(args, worker_types, capability):
     )
     for name, value in vars(args).items():
         setattr(worker, name, value)
-    initialize = load_worker_methods(["_initialize_core_components"], {
-        "logging": logging, "math": math, "torch": torch,
-        "config_torch_module_initializer": Mock(),
-        "load_config": lambda name: model_config,
-        "resolve_max_model_len": resolve_max_model_len,
-        "load_tokenizer": lambda name: SimpleNamespace(eos_token_id=2),
-        "reset_query_book": Mock(), "get_initializer": lambda name: Initializer,
-        "InputArguments": worker_types["InputArguments"],
-        "require_layer_truncation_applied": Mock(), "_WeightPasses": Mock(),
-        "DualHostKVCoordinator": type("DualHostKVCoordinator", (), {}),
-        "require_cuda_graph_flag_supported": Mock(),
-        "any_cuda_graph_requested": Mock(return_value=False),
-        "get_parallel_strategy_manager": lambda name: Manager,
-        "verify_manager_model_hooks": Mock(),
-    })["_initialize_core_components"]
+    initialize = _load_definitions(
+        WORKER,
+        {"_initialize_core_components"},
+        {
+            "logging": logging, "math": math, "torch": torch,
+            "config_torch_module_initializer": Mock(),
+            "load_config": lambda name: model_config,
+            "resolve_max_model_len": resolve_max_model_len,
+            "load_tokenizer": lambda name: SimpleNamespace(eos_token_id=2),
+            "reset_query_book": Mock(), "get_initializer": lambda name: Initializer,
+            "InputArguments": worker_types["InputArguments"],
+            "require_layer_truncation_applied": Mock(), "_WeightPasses": Mock(),
+            "DualHostKVCoordinator": type("DualHostKVCoordinator", (), {}),
+            "require_cuda_graph_flag_supported": Mock(),
+            "any_cuda_graph_requested": Mock(return_value=False),
+            "get_parallel_strategy_manager": lambda name: Manager,
+            "verify_manager_phase_contract": Mock(),
+            "verify_manager_model_hooks": Mock(),
+        },
+        class_name="BatchGenWorker",
+    )["_initialize_core_components"]
     return worker, lambda: initialize(worker, 1), received_inputs, received_configs, Manager
 
 

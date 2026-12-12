@@ -11,15 +11,17 @@ Invariants pinned here:
   ``DecodeWidthExceedsGraphBucketError`` instead of running eager.
 * Deployments that do not request graphs are untouched.
 
-The worker module cannot be imported on a CPU-only machine, so its methods
-are compiled from the real source (``tests.worker_method_source``).
+The worker module cannot be imported on a CPU-only machine, so its kept
+orchestration methods are compiled from ``batchgen/batchgen_worker.py`` directly.
 """
 
 from __future__ import annotations
 
 import ast
+import functools
 import logging
 import os
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
 
@@ -40,32 +42,53 @@ from batchgen.cuda_graph.graph_manager import BatchSizeBucketing
 from batchgen.models.glm.glm5.cuda_graph_policy import (
     glm5_whole_model_cuda_graph_requested_for_model,
 )
+from batchgen.worker.decode_engine import assert_decode_step_within_graph_buckets
 from batchgen.worker.kv_manager import KVCacheManager, PageTableCapacityRequest
+from batchgen.worker.phase_runtime import PhaseRuntime
+from tests.kv_capacity_source import load_kv_capacity
 from tests.worker.worker_fakes import attach_graph_state
-from tests.worker_method_source import (
-    WORKER_SOURCE,
-    load_worker_methods,
-    load_worker_shaped_methods,
-    worker_shaped_method_node,
-)
 
+WORKER_SOURCE = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
 GLM5 = "zai-org/GLM-5-FP8"
 GPT_OSS = "openai/gpt-oss-120b"
 
-_METHODS = load_worker_methods(
+
+def _worker_method_node(name: str) -> ast.FunctionDef:
+    tree = ast.parse(WORKER_SOURCE.read_text())
+    cls = next(
+        node for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
+    )
+    return next(
+        node for node in cls.body
+        if isinstance(node, ast.FunctionDef) and node.name == name
+    )
+
+
+def _load_worker_methods(names, namespace):
+    nodes = [_worker_method_node(name) for name in names]
+    scope = {"__name__": __name__, **namespace}
+    exec(
+        compile(ast.Module(body=nodes, type_ignores=[]), str(WORKER_SOURCE), "exec"),
+        scope,
+    )
+    return {name: scope[name] for name in names}
+
+
+_METHODS = _load_worker_methods(
     [
         "_whole_model_decode_graphs_requested",
         "_decode_graph_bucket_sizes",
-        "_decode_graph_top_bucket",
-        "_check_decode_width_within_graph_buckets",
-        "_assert_decode_step_within_graph_buckets",
+        "_with_cuda_graph_page_table_capacity",
         "_load_decode_model",
     ],
     {
         "os": os,
+        "functools": functools,
         "logging": logging,
         "Optional": Optional,
         "_MAX_DECODE_RANK_BSZ": 128,
+        "_return_value": lambda v: v,
         "cli_enables_whole_model_graph": cli_enables_whole_model_graph,
         "glm5_whole_model_cuda_graph_requested_for_model": (
             glm5_whole_model_cuda_graph_requested_for_model
@@ -77,17 +100,57 @@ _METHODS = load_worker_methods(
         "whole_model_cuda_graph_requested": whole_model_cuda_graph_requested,
     },
 )
-# S10a: _max_decode_rank_bsz runs in KVCapacityEngine; lift the shaped body
-# so the worker delegator's engine import never runs.
-_METHODS.update(load_worker_shaped_methods(
-    ["_max_decode_rank_bsz"],
-    {
-        "os": os,
-        "logging": logging,
-        "_MAX_DECODE_RANK_BSZ": 128,
-        "decode_graph_bucket_sizes": decode_graph_bucket_sizes,
-    },
-))
+# _max_decode_rank_bsz runs directly on KVCapacityEngine with explicit args.
+_KV_ENGINE = load_kv_capacity({"os": os, "logging": logging, "_MAX_DECODE_RANK_BSZ": 128})[
+    "KVCapacityEngine"
+]()
+
+
+def _max_decode_rank_bsz(self):
+    return _KV_ENGINE._max_decode_rank_bsz(
+        engine_config=self.engine_config,
+        args=self.args,
+        _decode_attn_tp_size=self._decode_attn_tp_size,
+        _whole_model_decode_graphs_requested=self._whole_model_decode_graphs_requested,
+    )
+
+
+def _decode_graph_top_bucket(self):
+    captured = {}
+
+    def _make_request(*, _decode_graph_top_bucket, **kwargs):
+        captured["top"] = _decode_graph_top_bucket()
+        return captured
+
+    self._kv_capacity_engine = SimpleNamespace(
+        _make_page_table_capacity_request=_make_request,
+        _with_cuda_graph_page_table_capacity=lambda req, cfg: req,
+    )
+    self.model_config = SimpleNamespace()
+    self._deployment_context_bound_tokens = lambda: 4096
+    self._with_cuda_graph_page_table_capacity(None)
+    return captured["top"]
+
+
+def _assert_decode_step_within_graph_buckets(self, max_rank_bsz):
+    whole_req = self._whole_model_decode_graphs_requested()
+    deps = SimpleNamespace(
+        rank_ctx=SimpleNamespace(rank=self.rank),
+        graph_runtime=self._graph,
+        phase_runtime=self._phase_runtime,
+        whole_model_graphs_requested=whole_req,
+        decode_graph_bucket_sizes=(
+            tuple(self._decode_graph_bucket_sizes()) if whole_req else ()
+        ),
+    )
+    assert_decode_step_within_graph_buckets(deps, max_rank_bsz)
+
+
+_METHODS["_max_decode_rank_bsz"] = _max_decode_rank_bsz
+_METHODS["_decode_graph_top_bucket"] = _decode_graph_top_bucket
+_METHODS["_assert_decode_step_within_graph_buckets"] = (
+    _assert_decode_step_within_graph_buckets
+)
 _Worker = type("_Worker", (), dict(_METHODS))
 
 
@@ -104,6 +167,8 @@ def _worker(
 ):
     worker = _Worker()
     attach_graph_state(worker)
+    # The decode admission cap is PhaseRuntime's (Wave 2: no worker mirror).
+    worker._phase_runtime = PhaseRuntime()
     worker.rank = 1
     worker.model_name = model_name
     worker.args = SimpleNamespace(
@@ -130,11 +195,19 @@ def _worker(
         return True, False
 
     worker._transition_phase = transition
-    worker._log_phase_memory_ledger = lambda label: None
+    worker._step_observability_engine = SimpleNamespace(
+        _log_phase_memory_ledger=lambda *a, **k: None,
+        _log_decode_parameter_residency=lambda *a, **k: None,
+    )
+    worker._kv_capacity_engine = SimpleNamespace(
+        _remap_reused_kv_pool=lambda *a, **k: None,
+        _assert_kv_pool_addresses_are_fixed=lambda *a, **k: None,
+    )
+    worker._decode_phase_context = lambda: None
+    worker.model = None
     worker._assert_phase_switch_clean = lambda *a, **k: None
     worker.set_phase = lambda phase: worker.events.append(("phase", phase))
     worker._install_decode_weight_copy_queue = lambda: None
-    worker._remap_reused_kv_pool = lambda: None
     return worker
 
 
@@ -189,7 +262,7 @@ def test_decode_configure_width_is_the_single_source(kwargs, width):
 
     worker._load_decode_model(comm="comm")
 
-    assert worker._decode_padding_bsz == width
+    assert worker._phase_runtime.decode_padding_bsz == width
     assert ("transition", ("key", "decode"), width) in worker.events
     # The reuse request still runs: it configures the manager, not the width.
     assert worker.events[0] == "reuse_request"
@@ -253,14 +326,23 @@ def test_every_decode_configure_width_derives_from_the_width_helper():
                         isinstance(kw.value, ast.Name) and kw.value.id in params
                     ):
                         sites.append((function.name, kw.value))
-            # Every write of the decode admission cap.
+            # Every write of the decode admission cap: a direct attribute
+            # store, or the owner's keyword write on PhaseRuntime.
             if isinstance(node, ast.Assign):
                 for target in node.targets:
                     if (
                         isinstance(target, ast.Attribute)
-                        and target.attr == "_decode_padding_bsz"
+                        and target.attr in {"_decode_padding_bsz", "decode_padding_bsz"}
                     ):
                         sites.append((function.name, node.value))
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "update_phase_state"
+            ):
+                for kw in node.keywords:
+                    if kw.arg == "decode_padding_bsz":
+                        sites.append((function.name, kw.value))
     assert {name for name, _ in sites} == {
         "_load_decode_model", "_build_persistent_phase_instances",
     }
@@ -301,8 +383,9 @@ def test_every_decode_model_load_lets_the_loader_size_the_width():
     assert len(direct_calls) + len(engine_calls) == 3
     for call in direct_calls:
         assert len(call.args) + len(call.keywords) == 1
+        # The communicator is the rank-sync engine's (Wave 2: no worker mirror).
         assert ast.unparse(call.args[0] if call.args else call.keywords[0].value) == (
-            "self.comm"
+            "self._rank_sync_engine.comm"
         )
     for call in engine_calls:
         assert len(call.args) + len(call.keywords) == 1
@@ -350,16 +433,30 @@ def test_page_table_request_carries_the_top_bucket_only_for_graph_deployments():
 
 
 def test_capture_logs_and_checks_the_derived_ladder():
-    # Repatriation: the capture loop runs in GraphRuntime; read it in the
-    # worker's shape through the delegation map.
-    setup = worker_shaped_method_node("_setup_cuda_graphs")
+    # Wave 2: the capture loop is GraphRuntime.setup_cuda_graphs, reached by
+    # the worker's _warmup_cuda_graphs with the worker's ladder callables.
+    runtime_tree = ast.parse(
+        (WORKER_SOURCE.parent / "worker" / "graph_runtime.py").read_text()
+    )
+    runtime = next(
+        node for node in runtime_tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "GraphRuntime"
+    )
+    setup = next(
+        node for node in runtime.body
+        if isinstance(node, ast.FunctionDef) and node.name == "setup_cuda_graphs"
+    )
     body = ast.unparse(setup)
-    assert "bucket_sizes = self._decode_graph_bucket_sizes()" in body
+    assert "bucket_sizes = decode_graph_bucket_sizes()" in body
     assert "check_decode_width_within_buckets(decode_width, bucket_sizes)" in body
     # No second ladder is generated from the raw flag.
     assert "generate_bucket_sizes(" not in body
     # S2: the one ladder construction goes through GraphRuntime.
-    assert body.count("self._graph.new_bucketing(") == 1
+    assert body.count("self.new_bucketing(") == 1
+    # The ladder the runtime checks is the worker's derived one.
+    warmup = ast.unparse(_worker_method_node("_warmup_cuda_graphs"))
+    assert "decode_graph_bucket_sizes=self._decode_graph_bucket_sizes" in warmup
+    assert "max_decode_rank_bsz=self._max_decode_rank_bsz" in warmup
 
 
 # ---- configure-time invariant ----------------------------------------------
@@ -393,9 +490,8 @@ def test_eager_deployments_are_untouched(kwargs):
     worker = _worker(**kwargs)
     worker._decode_graph_bucket_sizes = lambda: [1, 2]  # would trip if consulted
     assert not worker._whole_model_decode_graphs_requested()
-    worker._check_decode_width_within_graph_buckets(4096)
     worker._load_decode_model(comm="comm")
-    assert worker._decode_padding_bsz == 128
+    assert worker._phase_runtime.decode_padding_bsz == 128
     worker._assert_decode_step_within_graph_buckets(4096)
 
 
@@ -406,7 +502,7 @@ def _captured(worker, buckets):
     worker._graph.whole_model_graph = True
     worker._graph.cuda_graph_manager = object()
     worker._graph.whole_model_bucketing = BatchSizeBucketing(buckets)
-    worker._decode_padding_bsz = 128
+    worker._phase_runtime.update_phase_state(decode_padding_bsz=128)
 
 
 @pytest.mark.parametrize("model_name", [GLM5, GPT_OSS])
@@ -427,7 +523,7 @@ def test_decode_step_without_a_live_graph_checks_the_derived_ladder():
     worker._graph.whole_model_graph = False
     worker._graph.cuda_graph_manager = None
     worker._graph.whole_model_bucketing = None
-    worker._decode_padding_bsz = 128
+    worker._phase_runtime.update_phase_state(decode_padding_bsz=128)
     worker._assert_decode_step_within_graph_buckets(128)
     with pytest.raises(DecodeWidthExceedsGraphBucketError):
         worker._assert_decode_step_within_graph_buckets(129)

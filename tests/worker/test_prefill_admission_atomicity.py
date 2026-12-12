@@ -7,12 +7,19 @@ before IN_PREFILL or model/re-entry configuration can mutate worker state.
 
 from __future__ import annotations
 
+import ast
 from pathlib import Path
 
-from tests.worker_method_source import delegated_method_source
+from tests.kv_capacity_source import (
+    SOURCE as KV_CAPACITY_SOURCE,
+    method_node as kv_method_node,
+)
 
 
 _WORKER = Path(__file__).parents[2] / "batchgen" / "batchgen_worker.py"
+_PREFILL_ENGINE = (
+    Path(__file__).parents[2] / "batchgen" / "worker" / "prefill_engine.py"
+)
 _PREFILL_POLICY = (
     Path(__file__).parents[2]
     / "batchgen"
@@ -20,6 +27,14 @@ _PREFILL_POLICY = (
     / "admission"
     / "prefill_selection.py"
 )
+
+
+def _kv_engine_source(method_name: str) -> str:
+    text = ast.get_source_segment(
+        KV_CAPACITY_SOURCE.read_text(), kv_method_node(method_name)
+    )
+    assert text is not None, method_name
+    return text
 
 
 def _source() -> str:
@@ -32,22 +47,34 @@ def _policy_source() -> str:
 
 def test_prefill_reservation_precedes_status_and_phase_config():
     source = _source()
-    loop = source[source.index("prefill_uuids = self._prepare_prefill_batch()") :]
+    loop = source[source.index("prefill_uuids = self._run_prefill_wave_prepare()") :]
     reservation = loop.index(
-        "if prefill_uuids and not self._reserve_prefill_host_kv(prefill_uuids):"
+        "if prefill_uuids and not self._run_prefill_wave_reserve(prefill_uuids):"
     )
     status = loop.index(
-        "self._update_batch_status(prefill_uuids, SequenceStatus.IN_PREFILL, "
-        "StatusEdge.PREFILL)"
+        "update_batch_status(self.global_batch, self.rank, prefill_uuids, "
+        "SequenceStatus.IN_PREFILL, StatusEdge.PREFILL)"
     )
-    config = loop.index("self._config_prefill_for_batch(prefill_uuids)")
+    config = loop.index("self._run_prefill_wave_config(prefill_uuids)")
     assert reservation < status < config
 
 
 def test_config_prefill_cannot_allocate_host_pages_after_status_transition():
-    source = _source()
-    config = source[source.index("def _config_prefill_for_batch") :]
-    config = config[: config.index("def _load_decode_model")]
+    engine_text = _PREFILL_ENGINE.read_text()
+    tree = ast.parse(engine_text)
+    cls = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "PrefillEngine"
+    )
+    fn = next(
+        node
+        for node in cls.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "_config_prefill_for_batch"
+    )
+    config = ast.get_source_segment(engine_text, fn)
+    assert config is not None
     assert "allocate_pages_for_sequences" not in config
     assert "register_sequences" not in config
 
@@ -86,7 +113,7 @@ def test_reserve_time_reclaim_runs_once_and_falls_back_to_the_rejection():
 def test_reserve_time_reclaim_rechecks_capacity_exactly_once():
     # S10b: the retry and the reclaim helper run in KVCapacityEngine; their
     # engine source segments are located by AST, not by tab delimiters.
-    retry = delegated_method_source("_retry_prefill_host_capacity_after_reclaim")
+    retry = _kv_engine_source("_retry_prefill_host_capacity_after_reclaim")
     assert retry.count("self._collective_prefill_host_capacity_ok(") == 1
     assert "while " not in retry
     # The wave's attachments are already held here, so the reclaim cannot take
@@ -94,6 +121,6 @@ def test_reserve_time_reclaim_rechecks_capacity_exactly_once():
     # reclaim is the collective helper shared with boundary growth.
     assert retry.count("self._reclaim_host_prefix_pages_collective(") == 1
     assert 'reason="host_reserve"' in retry
-    helper = delegated_method_source("_reclaim_host_prefix_pages_collective")
+    helper = _kv_engine_source("_reclaim_host_prefix_pages_collective")
     assert helper.count("reclaim_prefix_pages_for_host_admission(") == 1
     assert "while " not in helper

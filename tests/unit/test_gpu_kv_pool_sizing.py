@@ -15,8 +15,9 @@ the measurement saw, and the same number every round), the headroom being the
 only free remainder, and the fail-loud paths.
 
 Torch-free by construction: ``batchgen.worker.kv_manager`` imports no torch,
-and the two worker methods are extracted from the worker source and executed
-against fake ``torch``/``dist``/``logging`` modules (the pattern of
+and the two ``KVCapacityEngine`` methods are compiled from their real engine
+source (``tests/kv_capacity_source.py``) and executed against fake
+``torch``/``dist``/``logging`` modules (the pattern of
 tests/unit/test_phase_memory_ledger.py), so the real sizing code runs on a
 plain CPU host.
 """
@@ -24,17 +25,14 @@ plain CPU host.
 from __future__ import annotations
 
 import ast
-import functools
-from dataclasses import replace
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from batchgen.worker.kv_capacity_state import KVCapacityState
 from batchgen.worker.kv_manager import GPU_KV_POOL_HEADROOM_GB, KVCacheManager
 from batchgen.worker.kv_plan import provisional_pool_gb
 from tests.kv_capacity_source import load_kv_capacity, method_node
-from tests.worker_method_source import delegated_method_names, worker_shaped_method_node
 
 _KV = load_kv_capacity()
 
@@ -168,32 +166,8 @@ def test_cached_pool_that_no_longer_fits_fails_loud_with_the_shortfall():
 
 
 # ---------------------------------------------------------------------------
-# The worker methods, executed against fake torch / dist / logging
+# The KVCapacityEngine methods, executed against fake torch / dist / logging
 # ---------------------------------------------------------------------------
-
-WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
-
-
-@functools.lru_cache(maxsize=1)
-def _worker_class():
-    tree = ast.parse(WORKER.read_text())
-    return next(
-        node
-        for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
-    )
-
-
-@functools.lru_cache(maxsize=8)
-def _method(name):
-    # S10a: the pool sizing runs in KVCapacityEngine (worker delegates).
-    if name in delegated_method_names():
-        return worker_shaped_method_node(name)
-    return next(
-        node
-        for node in _worker_class().body
-        if isinstance(node, ast.FunctionDef) and node.name == name
-    )
 
 
 class _Recorder:
@@ -224,8 +198,8 @@ def _fake_torch(free_gb: float, total_gb: float):
     )
 
 
-def _callable(name, free_gb, total_gb):
-    """Load the engine against device fakes; returns (method, recorder)."""
+def _callable(name, free_gb, total_gb, kv_state=None):
+    """Load the engine against device fakes; returns (method, kv_state, recorder)."""
     recorder = _Recorder()
     collections = []
     namespace = {
@@ -238,7 +212,8 @@ def _callable(name, free_gb, total_gb):
         "provisional_pool_gb": provisional_pool_gb,
     }
     ns = load_kv_capacity(namespace)
-    return getattr(ns["KVCapacityEngine"](), name), recorder
+    state = kv_state if kv_state is not None else KVCapacityState()
+    return getattr(ns["KVCapacityEngine"](state), name), state, recorder
 
 
 def _manager(num_total_pages: int):
@@ -249,29 +224,38 @@ def _manager(num_total_pages: int):
     )
 
 
-def _finalize_context(provisional_gb=PROVISIONAL_GB, max_bucket=128):
+def _finalize_setup(provisional_gb=PROVISIONAL_GB, max_bucket=128):
     pages = int(provisional_gb * GIB / BYTES_PER_PAGE)
-    return _KV["GPUKVFinalizeContext"](
-        rank=0, local_rank=0, torch_device="cuda:0", gpu_memory_frac=0.93,
-        gpu_kv_cache_size_gb=provisional_gb, _gpu_kv_sizing_provisional=True,
-        gpu_paged_kv_cache_manager=_manager(pages),
+    mgr = _manager(pages)
+    state = KVCapacityState()
+    state.update_gpu_pool_state(
+        manager=mgr,
+        cache_size_gb=provisional_gb,
+        sizing_provisional=True,
+    )
+    kwargs = dict(
+        rank=0,
+        local_rank=0,
+        torch_device="cuda:0",
+        gpu_memory_frac=0.93,
         whole_model_bucketing=SimpleNamespace(bucket_sizes=[1, 16, 64, max_bucket]),
     )
+    return state, mgr, kwargs
 
 
 def test_finalize_caches_the_measured_size_and_reports_the_headroom():
     used = STEADY_GB + PROVISIONAL_GB
-    finalize, recorder = _callable(
-        "_finalize_gpu_kv_pool_after_capture", TOTAL_GB - used, TOTAL_GB
+    state, mgr, kwargs = _finalize_setup()
+    finalize, state, recorder = _callable(
+        "_finalize_gpu_kv_pool_after_capture", TOTAL_GB - used, TOTAL_GB, kv_state=state
     )
-    ctx = _finalize_context()
-    outcome = finalize(ctx, ctx.gpu_paged_kv_cache_manager)
+    finalize(mgr, **kwargs)
 
-    assert abs(outcome._gpu_kv_cached_pool_gb - 18.23) < 0.01
+    assert abs(state.gpu_kv_cached_pool_gb - 18.23) < 0.01
     # The live round keeps its provisional pool (captured graphs bake its
     # addresses and this codebase refuses to recapture).
-    assert ctx.gpu_kv_cache_size_gb == PROVISIONAL_GB
-    assert outcome._gpu_kv_sizing_provisional is False
+    assert state.gpu_kv_cache_size_gb == PROVISIONAL_GB
+    assert state.gpu_kv_sizing_provisional is False
 
     log = "\n".join(recorder.lines)
     assert "Finalized pool size: 18.23 GB" in log
@@ -279,7 +263,7 @@ def test_finalize_caches_the_measured_size_and_reports_the_headroom():
     # count divided into its size), not a re-derived profile constant.
     provisional_pages = int(PROVISIONAL_GB * GIB / BYTES_PER_PAGE)
     bytes_per_page = PROVISIONAL_GB * GIB / provisional_pages
-    expected_pages = int(outcome._gpu_kv_cached_pool_gb * GIB / bytes_per_page)
+    expected_pages = int(state.gpu_kv_cached_pool_gb * GIB / bytes_per_page)
     assert expected_pages == 3300
     assert f"~{expected_pages} pages" in log
     assert expected_pages > provisional_pages  # round 1 was the smaller pool
@@ -290,38 +274,38 @@ def test_finalize_caches_the_measured_size_and_reports_the_headroom():
 
 
 def test_finalize_is_idempotent_so_a_later_capture_cannot_resize_the_pool():
-    finalize, _ = _callable(
+    state, mgr, kwargs = _finalize_setup()
+    finalize, state, _ = _callable(
         "_finalize_gpu_kv_pool_after_capture",
         TOTAL_GB - (STEADY_GB + PROVISIONAL_GB),
         TOTAL_GB,
+        kv_state=state,
     )
-    ctx = _finalize_context()
-    outcome = finalize(ctx, ctx.gpu_paged_kv_cache_manager)
-    cached = outcome._gpu_kv_cached_pool_gb
+    finalize(mgr, **kwargs)
+    cached = state.gpu_kv_cached_pool_gb
     # Second call (e.g. a later warmup entry): the measure-once flag is down.
-    ctx = replace(ctx, gpu_kv_cache_size_gb=1.0,
-                  _gpu_kv_sizing_provisional=outcome._gpu_kv_sizing_provisional)
-    assert finalize(ctx, ctx.gpu_paged_kv_cache_manager) is None
-    assert outcome._gpu_kv_cached_pool_gb == cached
+    state.update_gpu_pool_state(cache_size_gb=1.0)
+    assert finalize(mgr, **kwargs) is None
+    assert state.gpu_kv_cached_pool_gb == cached
 
 
 def test_finalize_fails_loud_when_the_steady_state_leaves_no_usable_pool():
     # Residency grew to within 2.1 GB of the device: the remainder after the
     # headroom cannot even hold the largest decode bucket.
     used = TOTAL_GB - 2.1
-    finalize, _ = _callable(
-        "_finalize_gpu_kv_pool_after_capture", TOTAL_GB - used, TOTAL_GB
+    state, mgr, kwargs = _finalize_setup(provisional_gb=1.0)
+    finalize, state, _ = _callable(
+        "_finalize_gpu_kv_pool_after_capture", TOTAL_GB - used, TOTAL_GB, kv_state=state
     )
     # Provisional pool of 1 GB inside that residency: the 1.1 GB remainder is
     # ~199 pages, below the 512 the largest bucket needs.
-    ctx = _finalize_context(provisional_gb=1.0)
     with pytest.raises(RuntimeError) as excinfo:
-        finalize(ctx, ctx.gpu_paged_kv_cache_manager)
+        finalize(mgr, **kwargs)
     message = str(excinfo.value)
     assert "below floor" in message
     assert "512 pages" in message  # bucket 128 * 4 pages
     assert "2.00 GB pool headroom" in message
-    assert ctx._gpu_kv_sizing_provisional is True
+    assert state.gpu_kv_sizing_provisional is True
 
 
 def test_finalize_does_not_pass_the_memory_fraction_to_the_sizing_helper():
@@ -346,30 +330,29 @@ def test_the_provisional_measurement_still_bounds_itself_with_the_fraction():
     # and keep its fail-loud policy (no floor).
     body = ast.unparse(method_node("_init_gpu_kv_with_actual_size"))
     assert (
-        "provisional_pool_gb(total_mem_gb, ctx.gpu_memory_frac, used_mem_gb, floor_gb=None)"
+        "provisional_pool_gb(total_mem_gb, gpu_memory_frac, used_mem_gb, floor_gb=None)"
         in body
     )
     assert "KVCacheManager.provisional_pool_gb" not in body
 
 
-def _cached_path_context(cached_gb):
+def _cached_path_setup(cached_gb):
     created = []
-    ctx = _KV["GPUKVInitContext"](
-        rank=0, local_rank=0, torch_device="cuda:0", _phase="decode",
-        gpu_memory_frac=0.93, _gpu_kv_cached_pool_gb=cached_gb,
-        gpu_paged_kv_cache_manager=None,
-    )
+    state = KVCapacityState()
+    state.update_gpu_pool_state(cached_pool_gb=cached_gb)
 
     def initialize(*, gpu_kv_cache_size_gb):
         created.append(gpu_kv_cache_size_gb)
         return _manager(int(gpu_kv_cache_size_gb * GIB / BYTES_PER_PAGE))
 
-    helpers = dict(
+    kwargs = dict(
+        rank=0, local_rank=0, torch_device="cuda:0", phase="decode",
+        gpu_memory_frac=0.93,
         _initialize_gpu_kv_manager_fixed_size=initialize,
         _verify_deployment_max_model_len=lambda size: pytest.fail("cached pool reverified"),
         _remap_reused_kv_pool=lambda: pytest.fail("allocator pool remapped"),
     )
-    return ctx, helpers, created
+    return state, kwargs, created
 
 
 def test_every_later_round_creates_the_pool_at_the_one_cached_size():
@@ -380,11 +363,11 @@ def test_every_later_round_creates_the_pool_at_the_one_cached_size():
     # Rounds 2 and 3, with different free memory each time (prefill leaves a
     # different allocator state behind): the pool must not follow it.
     for free_gb in (TOTAL_GB - STEADY_GB, TOTAL_GB - STEADY_GB - 1.5):
-        init, recorder = _callable(
-            "_init_gpu_kv_with_actual_size", free_gb, TOTAL_GB
+        state, kwargs, created = _cached_path_setup(cached)
+        init, _, recorder = _callable(
+            "_init_gpu_kv_with_actual_size", free_gb, TOTAL_GB, kv_state=state
         )
-        ctx, helpers, created = _cached_path_context(cached)
-        init(ctx, **helpers)
+        init(**kwargs)
         sizes.append(created)
         assert "Cached pool size" in "\n".join(recorder.lines)
     assert sizes == [[cached], [cached]]
@@ -395,11 +378,11 @@ def test_a_cached_pool_that_no_longer_fits_fails_loud_instead_of_shrinking():
         TOTAL_GB, STEADY_GB + PROVISIONAL_GB, PROVISIONAL_GB
     )
     # Residency grew by 3 GB after the measurement: more than the headroom.
-    init, _ = _callable(
-        "_init_gpu_kv_with_actual_size", cached - 1.0, TOTAL_GB
+    state, kwargs, created = _cached_path_setup(cached)
+    init, _, _ = _callable(
+        "_init_gpu_kv_with_actual_size", cached - 1.0, TOTAL_GB, kv_state=state
     )
-    ctx, helpers, created = _cached_path_context(cached)
     with pytest.raises(RuntimeError) as excinfo:
-        init(ctx, **helpers)
+        init(**kwargs)
     assert "no longer fits" in str(excinfo.value)
     assert created == []  # no pool was created at a silently smaller size

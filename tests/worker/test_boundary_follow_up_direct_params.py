@@ -1,6 +1,7 @@
 """CPU tests for the decode boundary verifier and its caller."""
 
 import ast
+import functools
 import inspect
 from dataclasses import FrozenInstanceError, fields
 from pathlib import Path
@@ -15,17 +16,16 @@ from batchgen.worker.decode_engine import BoundaryFollowUpOutcome, verify_bounda
 
 _BEFORE_DISPATCH = """
 if _pending_step is not None:
-    _finish = self._finish_deferred_decode_step(
-        _pending_step, _readback_ring, overlapped=False
+    _finish = finish_deferred_decode_step(
+        deps, _pending_step, _readback_ring, overlapped=False
     )
     _pending_step = None
     if _finish != _DECODE_WAIT_COMPLETED:
-        self._cohort_shutdown_observed = True
-        self._quiesce_decode_for_cohort_shutdown(pending_async_task)
+        handle_decode_cohort_shutdown(deps, pending_async_task)
         return decode_uuids, batch
     if _bad_rows_drain_due:
         _bad_rows_drain_due = False
-        self._warn_sampling_bad_rows(_sampling_residency)
+        warn_sampling_bad_rows_for_round(deps, _sampling_residency)
 last_boundary = local_iteration
 force_host_boundary = False
 """
@@ -34,19 +34,21 @@ _DISPATCH_THROUGH_REBIND = """
 (decode_uuids, batch,
  pending_async_task, pending_load_uuids,
  pending_load_local, pending_load_global,
- timing, watermark_triggered) = self._page_boundary_fast(
-    decode_uuids, batch, gpu_manager,
+ timing, watermark_triggered) = page_boundary_fast_for_round(
+    deps, decode_uuids, batch, gpu_manager,
     pending_async_task, pending_load_uuids,
-    pending_load_local, pending_load_global
+    pending_load_local, pending_load_global,
 )
-self._bump_decode_row_epoch()
-self._cumulative_boundary_ms += timing.total_ms
-self._cumulative_decode_boundaries += 1
+deps.seq_table.bump_row_epoch()
+deps.decode_state.cumulative_boundary_ms += timing.total_ms
+deps.decode_state.cumulative_decode_boundaries += 1
 _page_table_verified_this_batch = False
 _follow_up_out = verify_boundary_page_table(
     batch=batch,
     gpu_manager=gpu_manager,
-    local_indices_to_global_seq_ids=self._local_indices_to_global_seq_ids,
+    local_indices_to_global_seq_ids=functools.partial(
+        local_indices_to_global_seq_ids_for_round, deps
+    ),
 )
 _page_table_verified_this_batch = _follow_up_out.page_table_verified_this_batch
 """
@@ -63,23 +65,16 @@ return BoundaryFollowUpOutcome(page_table_verified_this_batch=_page_table_verifi
 """
 
 
-def _worker_tree():
-    path = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
-    return ast.parse(path.read_text(), filename=str(path))
-
-
 def _boundary(tree):
-    worker_cls = next(node for node in tree.body
-                      if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker")
-    run = next(node for node in worker_cls.body
-               if isinstance(node, ast.FunctionDef) and node.name == "_run_decoupled_gpu_decode")
+    run = next(node for node in tree.body
+               if isinstance(node, ast.FunctionDef) and node.name == "run_decoupled_gpu_decode")
     loop = next(node for node in run.body
                 if isinstance(node, ast.While) and ast.unparse(node.test) == "decode_uuids")
     (boundary,) = [
         node for node in loop.body
         if isinstance(node, ast.If)
         and ast.unparse(node.test)
-        == "force_host_boundary or local_iteration - last_boundary >= self.DECISION_INTERVAL"
+        == "force_host_boundary or local_iteration - last_boundary >= deps.decision_interval"
     ]
     return run, boundary
 
@@ -88,7 +83,8 @@ def _assert_caller_order(tree):
     run, boundary = _boundary(tree)
     dispatch = [
         node for node in ast.walk(run)
-        if isinstance(node, ast.Call) and ast.unparse(node.func) == "self._page_boundary_fast"
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func) == "page_boundary_fast_for_round"
     ]
     verifier = [
         node for node in ast.walk(run)
@@ -96,8 +92,8 @@ def _assert_caller_order(tree):
     ]
     mapper_refs = [
         node for node in ast.walk(run)
-        if isinstance(node, ast.Attribute)
-        and ast.unparse(node) == "self._local_indices_to_global_seq_ids"
+        if isinstance(node, ast.Name)
+        and node.id == "local_indices_to_global_seq_ids_for_round"
     ]
     assert len(dispatch) == 1
     assert len(verifier) == 1
@@ -114,7 +110,7 @@ def _assert_caller_order(tree):
     ]
     assert boundary.body[start].value is dispatch[0]
     assert boundary.body[end - 2].value is verifier[0]
-    assert mapper_refs == [verifier[0].keywords[2].value]
+    assert mapper_refs == [verifier[0].keywords[2].value.args[0]]
     (decision,) = [
         node for node in ast.walk(run)
         if isinstance(node, ast.Call) and ast.unparse(node.func) == "decide_after_page_boundary"
@@ -133,23 +129,27 @@ def _assert_caller_order(tree):
         "gpu_manager": "gpu_manager",
         "force_host_boundary": "force_host_boundary",
         "new_tokens": "new_tokens",
-        "rank": "self.rank",
+        "rank": "deps.rank_ctx.rank",
         "global_batch_size": "global_batch_size",
-        "admission_queue": "self._admission_queue",
-        "global_batch": "self.global_batch",
-        "host_kv_page_stats": "getattr(self, '_host_kv_page_stats', None)",
-        "cumulative_decode_iterations": "self._cumulative_decode_iterations",
-        "cumulative_decode_boundaries": "self._cumulative_decode_boundaries",
-        "wait_pending_kv_append_tasks": "self._wait_pending_kv_append_tasks",
-        "integrate_pending_async_load": "self._integrate_pending_async_load",
-        "put_sequences_on_hold": "self._put_sequences_on_hold",
-        "poll_admissions": "self._poll_admissions",
-        "rebuild_page_table_for_batch": "self._rebuild_page_table_for_batch",
-        "sync_decode_moe_rank_counts": "self._sync_decode_moe_rank_counts",
-        "rebuild_input_tokens": "self._rebuild_input_tokens",
-        "host_capacity_due_all_ranks": "self._host_capacity_due_all_ranks",
+        "admission_queue": "deps.admission_queue",
+        "global_batch": "deps.global_batch",
+        "host_kv_page_stats": "deps.kv_state.host_kv_page_stats",
+        "cumulative_decode_iterations": "deps.decode_state.cumulative_decode_iterations",
+        "cumulative_decode_boundaries": "deps.decode_state.cumulative_decode_boundaries",
+        "wait_pending_kv_append_tasks": "functools.partial(wait_pending_kv_append_tasks, deps)",
+        "integrate_pending_async_load": "functools.partial(integrate_pending_async_load, deps)",
+        "put_sequences_on_hold": "functools.partial(put_sequences_on_hold, deps)",
+        "poll_admissions": "deps.poll_admissions",
+        "rebuild_page_table_for_batch": (
+            "functools.partial(rebuild_page_table_for_batch_for_round, deps)"
+        ),
+        "sync_decode_moe_rank_counts": (
+            "functools.partial(sync_decode_moe_rank_counts_for_round, deps)"
+        ),
+        "rebuild_input_tokens": "functools.partial(rebuild_input_tokens, deps)",
+        "host_capacity_due_all_ranks": "functools.partial(host_capacity_due_all_ranks, deps)",
     }
-    (helper,) = [node for node in _engine_tree().body if isinstance(node, ast.FunctionDef)
+    (helper,) = [node for node in tree.body if isinstance(node, ast.FunctionDef)
                  and node.name == "decide_after_page_boundary"]
     watermark = helper.body[1]
     assert isinstance(watermark, ast.If)
@@ -287,11 +287,18 @@ def test_boundary_and_empty_paths(case, expected):
         mapper.assert_not_called()
 
 
+class _RecordingState(SimpleNamespace):
+    """decode_state fake recording the single-writer counter stores."""
+
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        if name in {"cumulative_boundary_ms", "cumulative_decode_boundaries"}:
+            self.events.append((name, value))
+
+
 class _BoundaryWorker:
     rank = 0
     _decode_row_epoch = 8
-    _cumulative_boundary_ms = 10.0
-    _cumulative_decode_boundaries = 3
     _cohort_shutdown_observed = False
 
     def __init__(self, completed, failure):
@@ -307,11 +314,17 @@ class _BoundaryWorker:
         self.load_lists = (["load"], [7], [70])
         self.new_uuids = ["new"]
         self.new_batch = [2]
+        self.decode_state = _RecordingState(
+            events=self.events,
+            cumulative_decode_iterations=0,
+            cumulative_decode_boundaries=3,
+            cumulative_boundary_ms=10.0,
+            cumulative_forward_ms=0.0,
+        )
 
     def __setattr__(self, name, value):
         super().__setattr__(name, value)
-        if name in {"_cumulative_boundary_ms", "_cumulative_decode_boundaries",
-                    "_cohort_shutdown_observed"}:
+        if name == "_cohort_shutdown_observed":
             self.events.append((name, value))
 
     def _finish_deferred_decode_step(self, step, ring, *, overlapped):
@@ -342,8 +355,6 @@ class _BoundaryWorker:
 
     def _assert_published(self):
         assert self._decode_row_epoch == 9
-        assert self._cumulative_boundary_ms == 12.5
-        assert self._cumulative_decode_boundaries == 4
 
     def _local_indices_to_global_seq_ids(self, rows):
         self._assert_published()
@@ -371,9 +382,9 @@ class _BoundaryWorker:
 
 
 def _execute_boundary(worker):
-    _, boundary = _boundary(_worker_tree())
+    _, boundary = _boundary(_engine_tree())
     entry = ast.parse("""
-def execute(self, gpu_manager):
+def execute(self, gpu_manager, deps):
     decode_uuids, batch = self.initial_uuids, self.initial_batch
     new_tokens = None
     global_batch_size = len(decode_uuids)
@@ -392,27 +403,97 @@ def execute(self, gpu_manager):
     def verifier(**kwargs):
         assert kwargs["batch"] is worker.new_batch
         assert kwargs["gpu_manager"] is worker.manager
-        assert kwargs["local_indices_to_global_seq_ids"] == worker._local_indices_to_global_seq_ids
+        mapper = kwargs["local_indices_to_global_seq_ids"]
+        assert isinstance(mapper, functools.partial)
+        assert mapper.func is scope["local_indices_to_global_seq_ids_for_round"]
         worker.events.append("verify")
         outcome = verify_boundary_page_table(**kwargs)
         worker.events.append("outcome")
         return outcome
 
-    scope = dict(verify_boundary_page_table=verifier,
-                 decide_after_page_boundary=decode_engine.decide_after_page_boundary,
-                 _BOUNDARY_BREAK=decode_engine._BOUNDARY_BREAK,
-                 _BOUNDARY_CONTINUE=decode_engine._BOUNDARY_CONTINUE,
-                 _DECODE_WAIT_COMPLETED=decode_engine._DECODE_WAIT_COMPLETED,
-                 logging=Mock())
+    def handle_shutdown(deps, task):
+        worker._cohort_shutdown_observed = True
+        worker._quiesce_decode_for_cohort_shutdown(task)
+
+    def unexpected_default(*args, **kwargs):
+        raise AssertionError("unexpected post-boundary collaborator")
+
+    deps = SimpleNamespace(
+        rank_ctx=SimpleNamespace(rank=worker.rank),
+        decision_interval=1,
+        admission_queue=getattr(worker, "_admission_queue", None),
+        global_batch=getattr(worker, "global_batch", None),
+        decode_state=worker.decode_state,
+        seq_table=SimpleNamespace(bump_row_epoch=worker._bump_decode_row_epoch),
+        kv_state=SimpleNamespace(
+            host_kv_page_stats=getattr(worker, "_host_kv_page_stats", None)
+        ),
+        poll_admissions=getattr(worker, "_poll_admissions", unexpected_default),
+    )
+    scope = dict(
+        functools=functools,
+        finish_deferred_decode_step=(
+            lambda deps, step, ring, *, overlapped:
+            worker._finish_deferred_decode_step(step, ring, overlapped=overlapped)
+        ),
+        handle_decode_cohort_shutdown=handle_shutdown,
+        warn_sampling_bad_rows_for_round=(
+            lambda deps, sampling: worker._warn_sampling_bad_rows(sampling)
+        ),
+        page_boundary_fast_for_round=(
+            lambda deps, *args: worker._page_boundary_fast(*args)
+        ),
+        verify_boundary_page_table=verifier,
+        local_indices_to_global_seq_ids_for_round=(
+            lambda deps, rows: worker._local_indices_to_global_seq_ids(rows)
+        ),
+        decide_after_page_boundary=decode_engine.decide_after_page_boundary,
+        wait_pending_kv_append_tasks=(
+            lambda deps, **kwargs: worker._wait_pending_kv_append_tasks(**kwargs)
+        ),
+        integrate_pending_async_load=(
+            lambda deps, *a, **kw: getattr(
+                worker, "_integrate_pending_async_load", unexpected_default
+            )(*a, **kw)
+        ),
+        put_sequences_on_hold=(
+            lambda deps, uuids: worker._put_sequences_on_hold(uuids)
+        ),
+        rebuild_page_table_for_batch_for_round=(
+            lambda deps, *a, **kw: getattr(
+                worker, "_rebuild_page_table_for_batch", unexpected_default
+            )(*a, **kw)
+        ),
+        sync_decode_moe_rank_counts_for_round=(
+            lambda deps, *a, **kw: getattr(
+                worker, "_sync_decode_moe_rank_counts", unexpected_default
+            )(*a, **kw)
+        ),
+        rebuild_input_tokens=(
+            lambda deps, *a, **kw: getattr(
+                worker, "_rebuild_input_tokens", unexpected_default
+            )(*a, **kw)
+        ),
+        host_capacity_due_all_ranks=(
+            lambda deps, *a, **kw: getattr(
+                worker, "_host_capacity_due_all_ranks", unexpected_default
+            )(*a, **kw)
+        ),
+        _BOUNDARY_BREAK=decode_engine._BOUNDARY_BREAK,
+        _BOUNDARY_CONTINUE=decode_engine._BOUNDARY_CONTINUE,
+        _DECODE_WAIT_COMPLETED=decode_engine._DECODE_WAIT_COMPLETED,
+        logging=Mock(),
+    )
     exec(compile(ast.fix_missing_locations(entry), decode_engine.__file__, "exec"), scope)
     worker.manager = _Manager(worker.events, page_table=_PageTable([10], worker.events),
                               repair=worker.rebuild)
-    return scope["execute"](worker, worker.manager)
+    return scope["execute"](worker, worker.manager, deps)
 
 
 _SUCCESS_THROUGH_LOOKUP = [
-    "drain", "warn rows", "dispatch", ("row epoch", 9), ("_cumulative_boundary_ms", 12.5),
-    ("_cumulative_decode_boundaries", 4), "verify", "manager truthiness", "check initialization",
+    "drain", "warn rows", "dispatch", ("row epoch", 9),
+    ("cumulative_boundary_ms", 12.5), ("cumulative_decode_boundaries", 4),
+    "verify", "manager truthiness", "check initialization",
     "get page table", "read slots", "map rows",
 ]
 
@@ -429,6 +510,9 @@ def test_invalid_input_and_failing_repair_publish_counters_first(failure):
     if isinstance(failure, RuntimeError):
         expected += [("rebuild", [20]), "repair callback"]
     assert worker.events == expected
+    # The single-writer counters were already published in place.
+    assert worker.decode_state.cumulative_boundary_ms == 12.5
+    assert worker.decode_state.cumulative_decode_boundaries == 4
 
 
 @pytest.mark.parametrize(
@@ -460,13 +544,13 @@ def test_recovery_rebuilds_once_from_the_pre_mapper_snapshot(slots, mutate_durin
 
 
 def test_boundary_wiring_preserves_dispatch_and_shutdown_order():
-    _assert_caller_order(_worker_tree())
+    _assert_caller_order(_engine_tree())
 
     def unexpected(*args, **kwargs):
         raise AssertionError("unexpected post-boundary collaborator")
 
     worker = _BoundaryWorker(completed=True, failure=None)
-    worker._cumulative_decode_iterations = 2
+    worker.decode_state.cumulative_decode_iterations = 2
     worker._admission_queue = None
     worker.global_batch = object()
     worker._integrate_pending_async_load = unexpected
@@ -479,8 +563,12 @@ def test_boundary_wiring_preserves_dispatch_and_shutdown_order():
     assert worker.events == _SUCCESS_THROUGH_LOOKUP + [
         ("rebuild", [20]), "repair callback", "outcome", "watermark", "hold",
     ]
+    assert worker.decode_state.cumulative_boundary_ms == 12.5
+    assert worker.decode_state.cumulative_decode_boundaries == 4
 
     worker = _BoundaryWorker(completed=False, failure=None)
-    uuids, batch = _execute_boundary(worker)
+    result = _execute_boundary(worker)
+    assert len(result) == 2
+    uuids, batch = result
     assert uuids is worker.initial_uuids and batch is worker.initial_batch
     assert worker.events == ["drain", ("_cohort_shutdown_observed", True), "quiesce"]

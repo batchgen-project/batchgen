@@ -104,9 +104,9 @@ from __future__ import annotations
 
 MODULE_CONTRACT = {
     "purpose": (
-        "Maintain device-resident per-request sampling parameter tensors and "
-        "cast host branch decisions across decode steps, rebuilding only on "
-        "composition or row-epoch changes."
+        "Maintain device-resident per-request sampling parameter tensors, "
+        "cast host branch decisions, and token selection / TP broadcast / "
+        "logprob staging across decode and prefill steps."
     ),
     "state_lifetime": "round",
     "owned_mutable_state": (
@@ -136,6 +136,7 @@ MODULE_CONTRACT = {
     "allowed_collaborators": ("batchgen.sampling",),
 }
 
+import logging
 from dataclasses import dataclass, replace
 from typing import Any, Callable, List, Optional, Sequence, Tuple
 
@@ -600,3 +601,162 @@ class DecodeSamplingResidency:
         delta = total - self._bad_rows_reported
         self._bad_rows_reported = total
         return delta if delta > 0 else 0
+
+
+def select_tokens_resident(
+    logits: torch.Tensor,
+    batch_sequences: list,
+    residency: DecodeSamplingResidency,
+    batch_rows: list,
+    sample_tokens_fn: Callable[..., torch.Tensor],
+    *,
+    membership_epoch: int,
+    row_epoch: int,
+    verify: bool,
+    rank: int,
+    logged_sampling: bool,
+) -> Tuple[torch.Tensor, bool]:
+    """Select tokens over device-resident sampling-parameter tensors.
+
+    Reproduces the three branches of the rebuild path exactly:
+
+    * no row carries ``sampling_params`` (``None``, not ``{}``) -> plain
+      ``torch.argmax``;
+    * every row is effectively greedy -> ``logits.argmax`` on the lm_head
+      dtype, with no parameter tensor built and ``sample_tokens`` not entered;
+    * otherwise -> ``sample_tokens`` on the resident tensors.
+
+    Returns ``(selected_tokens, logged_sampling_now)``.
+    """
+    plan = residency.plan(
+        batch_sequences,
+        logits=logits,
+        membership_epoch=membership_epoch,
+        row_epoch=row_epoch,
+        batch_rows=batch_rows,
+        verify=verify,
+    )
+    if not plan.has_params:
+        return torch.argmax(logits, dim=-1, keepdim=True), False
+    if plan.all_greedy:
+        # argmax directly on the lm_head dtype: an fp32 upcast preserves
+        # bf16 ordering exactly, and the .float() copy was a fresh
+        # [bs, vocab] fp32 allocation on every decode step.
+        return logits.argmax(dim=-1, keepdim=True), False
+    logged_now = False
+    if not logged_sampling and rank == 0:
+        logging.info(
+            f"Using PER-SEQUENCE sampling for {logits.shape[0]} sequences"
+        )
+        logged_now = True
+    selected = sample_tokens_fn(
+        logits,
+        temperature=plan.temps,
+        top_p=plan.top_ps,
+        top_k=plan.top_ks,
+        host_decisions=plan.decisions,
+        bad_row_counter=residency.bad_row_counter,
+    )
+    return selected, logged_now
+
+
+def select_tokens(
+    logits: torch.Tensor,
+    batch_sequences: Optional[list] = None,
+    *,
+    residency: Optional[DecodeSamplingResidency] = None,
+    batch_rows: Optional[list] = None,
+    attn_tp_size: Optional[int] = None,
+    rank: int,
+    server_layout: Any,
+    parallel_manager: Any,
+    batch_logprobs: Any,
+    owns_host_kv: Optional[Callable[[Any], bool]],
+    is_sequence_completed: Optional[Callable[[Any], bool]],
+    decode_batch_all_greedy: Callable[[list], bool],
+    build_sampling_tensors: Callable[[list], Tuple[Any, Any, Any]],
+    logged_sampling: bool,
+    select_tokens_resident_fn: Optional[Callable[..., torch.Tensor]] = None,
+) -> Tuple[torch.Tensor, bool]:
+    """Select next tokens from logits, sync across attention-TP, stage logprobs.
+
+    Returns ``(selected_tokens, logged_sampling_now)`` so the caller owns the
+    one-shot sampling log latch.
+    """
+    from batchgen.sampling import sample_tokens
+
+    logged_now = False
+    if residency is not None:
+        if batch_rows is None:
+            raise ValueError(
+                "_select_tokens: batch_rows is required with residency "
+                "(it is the row-order identity the resident tensors key on)"
+            )
+        if select_tokens_resident_fn is None:
+            raise RuntimeError(
+                "_select_tokens: select_tokens_resident_fn is required with residency"
+            )
+        selected = select_tokens_resident_fn(
+            logits, batch_sequences or [], residency, batch_rows, sample_tokens
+        )
+    elif batch_sequences is not None and any(
+        getattr(seq, "sampling_params", None) is not None
+        for seq in batch_sequences
+    ):
+        # All-greedy fast path: if every sequence's effective temperature is
+        # <= 0, argmax directly on the lm_head dtype instead of entering
+        # sample_tokens (skips per-token .any() device->host syncs and H2D
+        # sampling-tensor builds).
+        if decode_batch_all_greedy(batch_sequences):
+            selected = logits.argmax(dim=-1, keepdim=True)
+        else:
+            temps, top_ps, top_ks = build_sampling_tensors(batch_sequences)
+            if not logged_sampling and rank == 0:
+                logging.info(
+                    f"Using PER-SEQUENCE sampling for {logits.shape[0]} sequences"
+                )
+                logged_now = True
+            if temps is not None:
+                selected = sample_tokens(
+                    logits, temperature=temps, top_p=top_ps, top_k=top_ks
+                )
+            else:
+                selected = torch.argmax(logits, dim=-1, keepdim=True)
+    else:
+        selected = torch.argmax(logits, dim=-1, keepdim=True)
+
+    tp_size = attn_tp_size
+    if tp_size is None:
+        tp_size = (
+            int(server_layout.decode.attention.group_size)
+            if server_layout is not None
+            else 1
+        )
+    if tp_size > 1 and selected.numel() > 0:
+        import torch.distributed as dist
+
+        tp_group = getattr(parallel_manager, "attn_tp_group", None)
+        if tp_group is None:
+            raise RuntimeError(
+                f"Rank {rank}: _select_tokens requires parallel_manager.attn_tp_group "
+                f"when attn_tp_size={tp_size} (>1) to keep sampled tokens synchronized across TP ranks"
+            )
+        if not selected.is_contiguous():
+            selected = selected.contiguous()
+        src_rank = (int(rank) // int(tp_size)) * int(tp_size)
+        dist.broadcast(selected, src=src_rank, group=tp_group)
+
+    if batch_logprobs and batch_sequences:
+        for row, seq in enumerate(batch_sequences):
+            history = batch_logprobs.get(seq.uuid)
+            if history is None:
+                continue
+            if owns_host_kv is None or is_sequence_completed is None:
+                raise ValueError(
+                    "select_tokens requires owns_host_kv and is_sequence_completed "
+                    "callbacks when staging batch_logprobs"
+                )
+            if owns_host_kv(seq) and not is_sequence_completed(seq):
+                history.stage(seq.decoded_length, logits[row], selected[row])
+
+    return selected, logged_now

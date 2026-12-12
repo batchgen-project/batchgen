@@ -21,9 +21,14 @@ are static checks on the method bodies, like the host-KV append drain test
 next to this one.
 """
 import ast
+import inspect
+import textwrap
 from pathlib import Path
 
-from tests.worker_method_source import delegated_method_names, worker_shaped_method_node
+from batchgen.worker import decode_engine
+from batchgen.worker.admission.intake import IntakePolicy
+from batchgen.worker.trajectory_store import TrajectoryStore
+from tests.kv_capacity_source import method_node as kv_method_node
 
 WORKER = Path(__file__).resolve().parents[1] / "batchgen" / "batchgen_worker.py"
 ENGINE = Path(__file__).resolve().parents[1] / "batchgen" / "worker" / "decode_engine.py"
@@ -31,15 +36,15 @@ SOURCE = WORKER.read_text()
 TREE = ast.parse(SOURCE)
 
 
-def _method(name):
-    if name == "decoding_continuous":
-        cls = next(n for n in TREE.body if isinstance(n, ast.ClassDef) and n.name == "BatchGenWorker")
-        return next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "_run_decoupled_gpu_decode")
-    # S10c: a delegated method resolves to its engine body (worker shape).
-    if name in delegated_method_names():
-        return worker_shaped_method_node(name)
-    return next(n for n in ast.walk(TREE)
-                if isinstance(n, ast.FunctionDef) and n.name == name)
+def _worker_method(name):
+    cls = next(
+        n for n in TREE.body
+        if isinstance(n, ast.ClassDef) and n.name == "BatchGenWorker"
+    )
+    return next(
+        n for n in cls.body
+        if isinstance(n, ast.FunctionDef) and n.name == name
+    )
 
 
 def _calls(node, func_src):
@@ -65,18 +70,23 @@ def _assign_to(node, target):
 # ---------------------------------------------------------------- gid index
 
 def test_host_kv_append_capacity_uses_the_maintained_gid_index():
-    fn = _method("_ensure_host_kv_append_capacity")
+    fn = kv_method_node("_ensure_host_kv_append_capacity")
     assert not [n for n in ast.walk(fn) if isinstance(n, ast.DictComp)], (
         "the per-step gid dict rebuild is back"
     )
-    assert len(_calls(fn, "self.global_batch.get_sequence_by_global_idx")) == 1
+    assert len(_calls(fn, "ctx.sched.pool.get_sequence_by_global_idx")) == 1
 
 
 def test_decode_step_resolves_host_kv_metadata_from_batch_sequences():
     # batch_sequences is resolved once per step for the forward; re-resolving
     # the same rows for the host-KV append metadata was pure duplication.
-    # S4b: the KV metadata producer moved to the worker binder method.
-    fn = _method("_install_decode_kv_append_callbacks")
+    # Slice 3 moved the KV metadata producer to KVCapacityEngine.install_decode_kv_append_callbacks.
+    kv_engine = Path(__file__).resolve().parents[1] / "batchgen" / "worker" / "kv_capacity_engine.py"
+    kv_tree = ast.parse(kv_engine.read_text())
+    fn = next(
+        n for n in ast.walk(kv_tree)
+        if isinstance(n, ast.FunctionDef) and n.name == "install_decode_kv_append_callbacks"
+    )
     assert len(_assign_to(fn, "_kv_seq_ids")) == 1
     loop = next(
         n for n in ast.walk(fn)
@@ -168,12 +178,18 @@ def test_the_per_row_update_loop_still_skips_retired_rows():
 def test_the_batched_helper_does_not_decide_which_rows_are_live():
     # The helper takes the rows it must append to; if it ever grew a
     # completion check of its own, the skip would live in two places.
-    fn = _method("_append_trajectory_tokens")
-    assert not _calls(fn, "self._is_sequence_completed")
-    # S3.5 migration: the helper now appends through the TrajectoryStore
-    # delegate (self._traj.append_tokens), not the raw QueryBook attribute.
-    # migrated: self._trajectory_book.append_tokens -> self._traj.append_tokens, same owner object.
-    assert len(_calls(fn, "self._traj.append_tokens")) == 1
+    decode_fn = ast.parse(
+        inspect.getsource(decode_engine.append_decode_trajectory_tokens)
+    )
+    assert not _calls(decode_fn, "is_sequence_completed")
+    assert not _calls(decode_fn, "is_sequence_completed_for_round")
+    assert len(_calls(decode_fn, "deps.traj_store.append_tokens_for_batch")) == 1
+
+    store_fn = ast.parse(
+        textwrap.dedent(inspect.getsource(TrajectoryStore.append_tokens_for_batch))
+    )
+    assert not _calls(store_fn, "is_sequence_completed")
+    assert len(_calls(store_fn, "self.append_tokens")) == 1
 
 
 # ------------------------------------------------------------- debug scanning
@@ -181,14 +197,16 @@ def test_the_batched_helper_does_not_decide_which_rows_are_live():
 def test_reading_the_debug_state_on_a_step_scans_no_sequence():
     # The server's debug state is adopted once per phase entry; a decode step
     # reads the adopted value back, per row, with no loop over the batch.
-    fn = _method("_debug_values")
+    fn = _worker_method("_debug_values")
     assert not [n for n in ast.walk(fn) if isinstance(n, (ast.For, ast.While))]
     (returned,) = [n for n in ast.walk(fn) if isinstance(n, ast.Return)]
     assert ast.unparse(returned.value) == "self._debug_state_values"
 
 
 def test_admission_gives_a_sequence_no_debug_flags():
-    fn = _method("_admit_sequences_from_message")
+    fn = ast.parse(
+        textwrap.dedent(inspect.getsource(IntakePolicy.admit_sequences_from_message))
+    )
     assert "batchgen_debug" not in ast.unparse(fn)
 
 

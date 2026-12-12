@@ -8,6 +8,12 @@ cannot see most of it — the KV pool is CUDA-VMM, captured graphs own private
 pools, weight buffers are C++ — so the ledger reports the DRIVER's used/total
 beside them and names the holders that survive a model.
 
+The ledger itself lives on ``StepObservabilityEngine`` (D2) and is exercised
+directly; the stage wiring stays where each stage lives — the teardown
+composition root ``deep_free_model_memory`` and the decode configure on
+``BatchGenWorker`` (kept orchestrator methods, ast-inspected from the real
+source), and the prefill configure on ``PrefillEngine``.
+
 Structural test: the stages are wired, the line carries the fields a per-cycle
 subtraction needs, and the probe stays cheap (rank 0, no synchronize, no
 ``.item()``).
@@ -16,63 +22,64 @@ subtraction needs, and the probe stays cheap (rank 0, no synchronize, no
 import ast
 import functools
 from pathlib import Path
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
+import torch
 
+import batchgen.worker.step_observability_engine as soe
+from batchgen.worker.admission.context import (
+    DecodePhaseContext,
+    RankFacts,
+    SchedulingState,
+)
+from batchgen.worker.step_observability_engine import StepObservabilityEngine
 from tests.worker.worker_fakes import attach_trajectory_state
-from tests.worker_method_source import prefill_engine_method_node, worker_shaped_method_node
 
 
-WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
-# S3.5: the KDA pool read moved to TrajectoryStore.kda_stats (the worker's
+REPO = Path(__file__).resolve().parents[2]
+WORKER = REPO / "batchgen" / "batchgen_worker.py"
+ENGINE = REPO / "batchgen" / "worker" / "step_observability_engine.py"
+PREFILL_ENGINE = REPO / "batchgen" / "worker" / "prefill_engine.py"
+# S3.5: the KDA pool read moved to TrajectoryStore.kda_stats (the engine's
 # ledger calls it), so the pins on that block follow the logic to its owner.
-STORE = Path(__file__).resolve().parents[2] / "batchgen" / "worker" / "trajectory_store.py"
-
-
-def _kda_stats_source():
-    tree = ast.parse(STORE.read_text())
-    cls = next(node for node in tree.body
-               if isinstance(node, ast.ClassDef) and node.name == "TrajectoryStore")
-    return ast.unparse(next(
-        node for node in cls.body
-        if isinstance(node, ast.FunctionDef) and node.name == "kda_stats"
-    ))
-
-
-@functools.lru_cache(maxsize=1)
-def _worker_class():
-    tree = ast.parse(WORKER.read_text())
-    return next(node for node in tree.body
-                if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker")
+STORE = REPO / "batchgen" / "worker" / "trajectory_store.py"
 
 
 @functools.lru_cache(maxsize=8)
-def _method(name):
-    # S7: the ledger and its siblings run in StepObservabilityEngine; resolve
-    # them to the engine body in the worker's shape.
-    return worker_shaped_method_node(name)
+def _class_method_node(path, class_name, name):
+    tree = ast.parse(path.read_text(), filename=str(path))
+    cls = next(node for node in tree.body
+               if isinstance(node, ast.ClassDef) and node.name == class_name)
+    return next(node for node in cls.body
+                if isinstance(node, ast.FunctionDef) and node.name == name)
 
 
-def _ledger_labels(method_name):
-    if method_name == "_config_prefill_for_batch":
-        body = prefill_engine_method_node(method_name)
-        ledger_call = "log_phase_memory_ledger"
-    else:
-        body = _method(method_name)
-        ledger_call = "self._log_phase_memory_ledger"
+def _kda_stats_source():
+    return ast.unparse(_class_method_node(STORE, "TrajectoryStore", "kda_stats"))
+
+
+def _ledger_node():
+    return _class_method_node(
+        ENGINE, "StepObservabilityEngine", "_log_phase_memory_ledger"
+    )
+
+
+def _ledger_labels(path, class_name, method_name, ledger_call, *, arg_index=0):
+    body = _class_method_node(path, class_name, method_name)
     return [
-        node.args[0].value
+        node.args[arg_index].value
         for node in ast.walk(body)
         if isinstance(node, ast.Call)
         and ast.unparse(node.func) == ledger_call
-        and node.args and isinstance(node.args[0], ast.Constant)
+        and len(node.args) > arg_index
+        and isinstance(node.args[arg_index], ast.Constant)
     ]
 
 
 def test_the_ledger_method_exists_and_is_rank_zero_only():
-    body = ast.unparse(_method("_log_phase_memory_ledger"))
-    assert "if self.rank != 0 or not torch.cuda.is_available():" in body
+    body = ast.unparse(_ledger_node())
+    assert "if ctx.facts.rank != 0 or not torch.cuda.is_available():" in body
     assert "return" in body
 
 
@@ -82,11 +89,10 @@ def test_the_ledger_method_exists_and_is_rank_zero_only():
     "kda_slots", "kda_live", "switch=", "stage=",
 ])
 def test_the_line_carries_every_field_a_subtraction_needs(field):
-    assert field in ast.unparse(_method("_log_phase_memory_ledger"))
+    assert field in ast.unparse(_ledger_node())
 
 
-def _code_without_docstring(name):
-    node = _method(name)
+def _code_without_docstring(node):
     statements = [
         item for item in node.body
         if not (isinstance(item, ast.Expr) and isinstance(item.value, ast.Constant)
@@ -96,7 +102,7 @@ def _code_without_docstring(name):
 
 
 def test_the_probe_stays_cheap():
-    body = _code_without_docstring("_log_phase_memory_ledger")
+    body = _code_without_docstring(_ledger_node())
     # A synchronize or a device-to-host read per switch stage would make the
     # observable change what it measures.
     assert "synchronize" not in body
@@ -105,11 +111,21 @@ def test_the_probe_stays_cheap():
 
 
 def test_deep_free_brackets_itself_and_counts_the_switch():
-    labels = _ledger_labels("deep_free_model_memory")
+    labels = _ledger_labels(
+        WORKER, "BatchGenWorker", "deep_free_model_memory",
+        "self._step_observability_engine._log_phase_memory_ledger",
+        arg_index=1,
+    )
     assert labels == ["deep_free_enter", "deep_free_done"]
-    body = ast.unparse(_method("deep_free_model_memory"))
-    # The counter advances once per switch, so a cycle is one subtraction.
-    assert "self._phase_mem_switch_index = getattr(self, '_phase_mem_switch_index', 0) + 1" in body
+    body = ast.unparse(
+        _class_method_node(WORKER, "BatchGenWorker", "deep_free_model_memory")
+    )
+    # The counter advances once per switch (on its single owner, the phase
+    # runtime), so a cycle is one subtraction.
+    assert (
+        "self._phase_runtime.update_phase_state("
+        "phase_mem_switch_index=self._phase_runtime.phase_mem_switch_index + 1)"
+    ) in body
     enter = body.index("'deep_free_enter'")
     delete = body.index("del self.model")
     cache = body.rindex("torch.cuda.empty_cache()")
@@ -120,23 +136,24 @@ def test_deep_free_brackets_itself_and_counts_the_switch():
 
 
 def test_both_configure_steps_report_after_staging():
-    assert "after_configure_decoding" in _ledger_labels("_load_decode_model")
-    prefill = [
-        label
-        for name in ("_load_prefill_model", "_config_prefill_for_batch",
-                     "generate", "_load_model_for_prefill")
-        if any(node.name == name for node in _worker_class().body
-               if isinstance(node, ast.FunctionDef))
-        for label in _ledger_labels(name)
-    ]
-    assert "after_configure_prefill" in prefill
+    assert "after_configure_decoding" in _ledger_labels(
+        WORKER, "BatchGenWorker", "_load_decode_model",
+        "self._step_observability_engine._log_phase_memory_ledger",
+        arg_index=1,
+    )
+    # The prefill configure lives on PrefillEngine; the worker hands the
+    # ledger down as the `log_phase_memory_ledger` collaborator.
+    assert "after_configure_prefill" in _ledger_labels(
+        PREFILL_ENGINE, "PrefillEngine", "_config_prefill_for_batch",
+        "log_phase_memory_ledger",
+    )
 
 
 def test_the_kda_pools_are_reported_so_the_reuse_stays_observable():
     # The pools are deliberately kept across a rebuild, so their slot count
     # must stay flat; a growing one would mean the reuse decision stopped
     # matching and every cycle allocated a new pool.
-    assert "self._traj.kda_stats()" in ast.unparse(_method("_log_phase_memory_ledger"))
+    assert "ctx.sched.trajectories.kda_stats()" in ast.unparse(_ledger_node())
     body = _kda_stats_source()
     assert "num_state_items" in body
     assert "sequence_state_items" in body
@@ -167,36 +184,48 @@ def _fake_torch():
     ))
 
 
-@functools.lru_cache(maxsize=1)
-def _ledger_callable():
-    module = ast.fix_missing_locations(
-        ast.Module(body=[_method("_log_phase_memory_ledger")], type_ignores=[])
-    )
-    namespace = {"torch": _fake_torch(), "logging": _Recorder()}
-    exec(compile(module, str(WORKER), "exec"), namespace)
-    return namespace["_log_phase_memory_ledger"], namespace
-
-
-def _run_ledger(label="after_configure_decoding"):
-    function, namespace = _ledger_callable()
+def _run_ledger(monkeypatch, label="after_configure_decoding"):
+    """Drive the real engine method with the CPU stand-ins for CUDA."""
     recorder = _Recorder()
-    namespace["logging"] = recorder
-    worker = SimpleNamespace(
-        rank=0,
-        local_rank=0,
-        model=None,
-        _phase_mem_switch_index=2,
+    monkeypatch.setattr(soe, "torch", _fake_torch())
+    monkeypatch.setattr(soe, "logging", recorder)
+    # A real TrajectoryStore with the owner the Kimi-Linear PSM declares.
+    holder = attach_trajectory_state(SimpleNamespace())
+    ctx = DecodePhaseContext(
+        facts=RankFacts(
+            rank=0,
+            world_size=1,
+            local_rank=0,
+            local_world_size=1,
+            rank_ctx=None,
+            attn_tp_size=1,
+            device=torch.device("cpu"),
+            page_size=1,
+            decision_interval=1,
+            enable_prefix_cache=False,
+            enable_host_kv_eviction=False,
+            host_kv_chunk_size=1,
+        ),
+        sched=SchedulingState(
+            pool=None, seq_table=None, trajectories=holder._traj
+        ),
+        gpu_kv=SimpleNamespace(pool_is_mapped=True),
+        host_view=None,
+        core_engine=None,
+        gpu_resident=None,
+        prefix_coordinator=None,
+        prefix_runtime=None,
+        chunk_sizer=None,
         parallel_manager=SimpleNamespace(
             model=None,
             _resident_ep_built=False,
             _streamed_sp8_buffer=None,
             _decode_graph=None,
         ),
-        gpu_paged_kv_cache_manager=SimpleNamespace(pool_is_mapped=True),
     )
-    # A real TrajectoryStore with the owner the Kimi-Linear PSM declares.
-    attach_trajectory_state(worker)
-    MethodType(function, worker)(label)
+    StepObservabilityEngine()._log_phase_memory_ledger(
+        ctx, label, decode_model=None, phase_mem_switch_index=2
+    )
     assert len(recorder.lines) == 1
     return recorder.lines[0]
 
@@ -241,7 +270,7 @@ def test_a_half_initialized_manager_cannot_fail_the_phase_switch(
     )
 
     monkeypatch.setattr(KimiLinearKDAWrapper, "state_manager", manager)
-    line = _run_ledger()
+    line = _run_ledger(monkeypatch)
     assert wanted in line
     if isinstance(manager, _WrongTypeManager):
         # The slot count was read before the failure and is still reported.
@@ -261,7 +290,7 @@ def test_a_healthy_manager_still_reports_the_real_slot_counts(monkeypatch):
         config=SimpleNamespace(num_state_items=320),
         sequence_state_items={7: 0, 8: 1, 9: 2},
     ))
-    line = _run_ledger()
+    line = _run_ledger(monkeypatch)
     assert "kda_slots=320" in line
     assert "kda_live=3" in line
 
@@ -272,7 +301,7 @@ def test_no_manager_at_all_reports_the_sentinel(monkeypatch):
     )
 
     monkeypatch.setattr(KimiLinearKDAWrapper, "state_manager", None)
-    line = _run_ledger()
+    line = _run_ledger(monkeypatch)
     assert "kda_slots=-1 kda_live=-1" in line
 
 

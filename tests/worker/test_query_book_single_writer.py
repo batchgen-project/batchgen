@@ -46,8 +46,47 @@ def _is_target(expr: ast.AST) -> bool:
     )
 
 
+def _is_worker_init_null_decl(tree: ast.Module) -> set[int]:
+    """Return line numbers of the ``self.query_book = None`` slot declaration
+    in ``BatchGenWorker.__init__`` when immediately followed by
+    ``reset_query_book(self)`` (required by the K15 AST uninitialized-read
+    audit; every live lifecycle transition still goes through
+    ``reset_query_book`` / ``ensure_query_book``).
+    """
+    allowed: set[int] = set()
+    for node in tree.body:
+        if not (isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"):
+            continue
+        for member in node.body:
+            if not (isinstance(member, ast.FunctionDef) and member.name == "__init__"):
+                continue
+            body = member.body
+            for idx, stmt in enumerate(body[:-1]):
+                nxt = body[idx + 1]
+                if (
+                    isinstance(stmt, ast.Assign)
+                    and len(stmt.targets) == 1
+                    and isinstance(stmt.targets[0], ast.Attribute)
+                    and isinstance(stmt.targets[0].value, ast.Name)
+                    and stmt.targets[0].value.id == "self"
+                    and stmt.targets[0].attr == TARGET
+                    and isinstance(stmt.value, ast.Constant)
+                    and stmt.value.value is None
+                    and isinstance(nxt, ast.Expr)
+                    and isinstance(nxt.value, ast.Call)
+                    and isinstance(nxt.value.func, ast.Name)
+                    and nxt.value.func.id == "reset_query_book"
+                    and len(nxt.value.args) == 1
+                    and isinstance(nxt.value.args[0], ast.Name)
+                    and nxt.value.args[0].id == "self"
+                ):
+                    allowed.add(stmt.targets[0].lineno)
+    return allowed
+
+
 def _offences(path: Path):
     tree = ast.parse(path.read_text(), filename=str(path))
+    allowed_init_decl_lines = _is_worker_init_null_decl(tree)
     found = []
     for node in ast.walk(tree):
         if (
@@ -55,6 +94,8 @@ def _offences(path: Path):
             and node.attr == TARGET
             and isinstance(node.ctx, (ast.Store, ast.Del))
         ):
+            if node.lineno in allowed_init_decl_lines:
+                continue
             found.append((node.lineno, f"rebinding .{TARGET}"))
         elif isinstance(node, ast.Subscript) and isinstance(
             node.ctx, (ast.Store, ast.Del)
@@ -109,3 +150,18 @@ def test_the_guard_sees_each_kind_of_write(tmp_path):
     # Line 7 rebinds a bare local name (no state mutation) and line 8 touches
     # a different dict; neither is flagged.
     assert lines == [2, 3, 4, 5, 6]
+
+    # Only BatchGenWorker.__init__'s None-declaration paired with
+    # reset_query_book(self) is exempted; any dict rebind or non-init None
+    # assignment is still flagged.
+    init_sample = tmp_path / "init_sample.py"
+    init_sample.write_text(
+        "class BatchGenWorker:\n"
+        "    def __init__(self):\n"
+        "        self.query_book = None\n"
+        "        reset_query_book(self)\n"
+        "        self.query_book = {}\n"
+        "    def other(self):\n"
+        "        self.query_book = None\n"
+    )
+    assert sorted(line for line, _ in _offences(init_sample)) == [5, 7]

@@ -65,6 +65,10 @@ MODULE_CONTRACT = {
         "gpu_manager.get_stats",
         "gpu_manager.is_initialized",
         "kv._make_boundary_decision_request",
+        "kv_state.gpu_paged_kv_cache_manager",
+        "kv_state.gpu_paged_kv_cache_manager.get_stats",
+        "kv_state.gpu_paged_kv_cache_manager.is_initialized",
+        "kv_state.host_paged_kv_worker_view",
         "seq.uuid",
         "state.get",
     ),
@@ -91,7 +95,7 @@ MODULE_CONTRACT = {
 
 import logging
 import time
-from typing import Callable, List
+from typing import Any, Callable, List, Optional
 
 import torch.distributed as dist
 
@@ -158,11 +162,15 @@ class BoundaryPlanner:
         self,
         ctx,
         is_sequence_completed: Callable,
-        max_rank_bsz: int,
+        max_rank_bsz: Optional[int],
         decode_uuids: List[str],
         gpu_manager,
         timing,
         t0: float,
+        *,
+        kv_engine: Optional[Any] = None,
+        phase_runtime: Optional[Any] = None,
+        kv_state: Optional[Any] = None,
     ):
         """Gather, decide on rank 0, broadcast.
 
@@ -171,14 +179,24 @@ class BoundaryPlanner:
         carry-out reads, the host view the decision was computed against, the
         effective host chunk size, and the timer mark for the next section.
         """
-        kv = KVCapacityEngine()
+        kv = kv_engine if kv_engine is not None else KVCapacityEngine()
+        resolved_max_rank_bsz = (
+            int(max_rank_bsz)
+            if max_rank_bsz is not None
+            else int(getattr(phase_runtime, "decode_padding_bsz", 0) or 0)
+        )
+        resolved_gpu = gpu_manager
+        if resolved_gpu is None and kv_state is not None:
+            resolved_gpu = kv_state.gpu_paged_kv_cache_manager
+        if resolved_gpu is None:
+            resolved_gpu = getattr(ctx, "gpu_kv", None)
         # ========== PHASE 1: SINGLE BATCHED ALL_GATHER ==========
         t0 = time.perf_counter()
 
         local_payload_error = None
         try:
-            if gpu_manager is not None and gpu_manager.is_initialized:
-                gpu_stats = gpu_manager.get_stats()
+            if resolved_gpu is not None and resolved_gpu.is_initialized:
+                gpu_stats = resolved_gpu.get_stats()
                 local_free_pages = int(gpu_stats.num_free_pages)
                 local_total_pages = int(gpu_stats.num_total_pages)
             else:
@@ -496,14 +514,18 @@ class BoundaryPlanner:
         # The worker owns the mirrored coordinator for DSA.  Using the engine's
         # primary view here would let a partial primary/aux growth split escape the
         # coordinator's transaction guard.
-        worker_view = ctx.host_view
+        worker_view = (
+            kv_state.host_paged_kv_worker_view
+            if kv_state is not None and kv_state.host_paged_kv_worker_view is not None
+            else ctx.host_view
+        )
         if worker_view is None:
             worker_view = getattr(ctx.core_engine, "host_paged_kv_worker_view", None)
         per_node_host_stats = kv._gather_host_kv_stats_by_node(ctx, worker_view)
 
         if ctx.facts.rank == 0:
             try:
-                decisions = _compute_decisions(ctx, kv, max_rank_bsz,
+                decisions = _compute_decisions(ctx, kv, resolved_max_rank_bsz,
                     decode_uuids, global_seq_state, global_candidate_info,
                     per_rank_free, per_rank_total, chunk_size, per_node_host_stats,
                 )

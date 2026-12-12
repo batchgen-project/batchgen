@@ -815,9 +815,11 @@ def test_undeferred_mode_never_touches_a_staging_event():
 # ------------------------------------------- (d) shipping-loop structure
 
 def _loop():
-    # Slot 19 moved the decode composition root to BatchGenWorker._run_decoupled_gpu_decode;
-    # same statements, same order.
-    fn = _method_node("_run_decoupled_gpu_decode")
+    # Slice 3 moved the decoupled GPU decode loop into decode_engine.run_decoupled_gpu_decode.
+    fn = next(
+        n for n in ENGINE_TREE.body
+        if isinstance(n, ast.FunctionDef) and n.name == "run_decoupled_gpu_decode"
+    )
     return fn, next(
         n for n in fn.body if isinstance(n, ast.While) and ast.unparse(n.test) == "decode_uuids"
     )
@@ -892,13 +894,13 @@ def test_deferred_tail_enqueues_the_forward_before_waiting_the_previous_step():
 def test_boundary_drains_the_deferred_step_before_the_planner():
     _, loop = _loop()
     boundary = next(n for n in loop.body if isinstance(n, ast.If)
-                    and "self.DECISION_INTERVAL" in ast.unparse(n.test))
+                    and "deps.decision_interval" in ast.unparse(n.test))
     first = boundary.body[0]
     assert ast.unparse(first.test) == "_pending_step is not None"
     call = next(c for c in ast.walk(first) if isinstance(c, ast.Call)
-                and ast.unparse(c.func) == "self._finish_deferred_decode_step")
+                and ast.unparse(c.func) == "finish_deferred_decode_step")
     assert [(k.arg, ast.unparse(k.value)) for k in call.keywords] == [("overlapped", "False")]
-    planner = _call_index(boundary.body, "self._page_boundary_fast")
+    planner = _call_index(boundary.body, "page_boundary_fast_for_round")
     assert planner > 0
 
 
@@ -913,11 +915,18 @@ def test_every_deferred_teardown_exit_is_the_ordered_three_statement_exit():
     ]
     assert len(exits) == 2
     for check in exits:
-        assert [ast.unparse(s) for s in check.body] == [
-            "self._cohort_shutdown_observed = True",
-            "self._quiesce_decode_for_cohort_shutdown(pending_async_task)",
-            "return (decode_uuids, batch)",
-        ]
+        assert ast.unparse(check.body[0]) == (
+            "handle_decode_cohort_shutdown(deps, pending_async_task)"
+        )
+        assert isinstance(check.body[1], ast.Return)
+        assert ast.unparse(check.body[1].value) == "(decode_uuids, batch)"
+    shutdown_handler = next(
+        n for n in ENGINE_TREE.body
+        if isinstance(n, ast.FunctionDef) and n.name == "handle_decode_cohort_shutdown"
+    )
+    shutdown_src = ast.unparse(shutdown_handler)
+    assert "deps.rank_sync.mark_cohort_shutdown_observed()" in shutdown_src
+    assert "deps.quiesce_decode(" in shutdown_src
 
 
 def test_loop_exit_with_a_step_still_deferred_raises():
@@ -976,9 +985,17 @@ def test_both_step_shapes_share_one_stop_implementation():
 
 
 def test_overlapped_drain_is_the_only_caller_without_device_sync():
-    calls = [c for c in ast.walk(TREE) if isinstance(c, ast.Call)
-             and ast.unparse(c.func) == "self._wait_pending_kv_append_tasks"
-             and any(k.arg == "device_sync" for k in c.keywords)]
+    deferred_path = Path(__file__).resolve().parents[1] / "batchgen" / "worker" / "deferred_readback.py"
+    deferred_tree = ast.parse(deferred_path.read_text())
+    calls = [
+        c for c in ast.walk(TREE) if isinstance(c, ast.Call)
+        and ast.unparse(c.func) == "self._wait_pending_kv_append_tasks"
+        and any(k.arg == "device_sync" for k in c.keywords)
+    ] + [
+        c for c in ast.walk(deferred_tree) if isinstance(c, ast.Call)
+        and ast.unparse(c.func) == "wait_pending_kv_append_tasks"
+        and any(k.arg == "device_sync" for k in c.keywords)
+    ]
     assert len(calls) == 1
     (kw,) = [k for k in calls[0].keywords if k.arg == "device_sync"]
     assert ast.unparse(kw.value) == "not overlapped"

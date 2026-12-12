@@ -42,7 +42,6 @@ from batchgen.models.glm.glm5.criticality_probe import (
 )
 from batchgen.models.glm.glm5.cuda_graph_adapter import Glm5CudaGraphAdapter
 from tests.worker.worker_fakes import make_graph_state
-from tests.worker_method_source import delegated_method_names, worker_shaped_method_node
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKER = ROOT / "batchgen" / "batchgen_worker.py"
@@ -65,17 +64,10 @@ def _worker_class():
 
 def _method_ast(name):
     if name == "decoding_continuous":
-        cls = next(
-            node for node in WORKER_TREE.body
-            if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
-        )
         return next(
-            node for node in cls.body
-            if isinstance(node, ast.FunctionDef) and node.name == "_run_decoupled_gpu_decode"
+            node for node in ENGINE_TREE.body
+            if isinstance(node, ast.FunctionDef) and node.name == "run_decoupled_gpu_decode"
         )
-    # S8/S7/S9: a delegated method resolves to its engine body (worker shape).
-    if name in delegated_method_names():
-        return worker_shaped_method_node(name)
     return next(
         node for node in _worker_class().body
         if isinstance(node, ast.FunctionDef) and node.name == name
@@ -121,11 +113,11 @@ def _worker(*, adapter="glm5", installed=None, enable_cuda_graph=True):
     worker.rank = 0
     worker.args = SimpleNamespace(enable_cuda_graph=enable_cuda_graph, disable_cuda_graphs=False)
     worker._graph = make_graph_state(
-        cuda_graph_adapter=_adapter() if adapter == "glm5" else adapter
+        cuda_graph_adapter=_adapter() if adapter == "glm5" else adapter,
+        # Wave 2: the probe, its request and the recapture latch are
+        # GraphRuntime's (no worker mirror).
+        criticality_probe=installed,
     )
-    worker._criticality_probe = installed
-    worker._criticality_probe_request = None
-    worker._criticality_probe_recapture = False
     return worker, log
 
 
@@ -137,8 +129,8 @@ def test_inactive_round_keeps_the_graph():
     worker, log = _worker()
     for debug in (None, {}, {"glm5_dispatch_trace": True}):
         worker._configure_criticality_probe(debug)
-        assert worker._criticality_probe_request is None
-        assert worker._criticality_probe_recapture is False
+        assert worker._graph.criticality_probe_request is None
+        assert worker._graph.criticality_probe_recapture is False
         assert worker._graph.cuda_graph_adapter._round_criticality_probe_request is None
     assert log.lines == []
 
@@ -147,8 +139,8 @@ def test_first_probe_round_arms_one_recapture():
     worker, log = _worker()
     worker._configure_criticality_probe({DEBUG_KEY: _RAW})
     spec = CriticalityProbeSpec.parse(_RAW)
-    assert worker._criticality_probe_request == spec.signature()
-    assert worker._criticality_probe_recapture is True
+    assert worker._graph.criticality_probe_request == spec.signature()
+    assert worker._graph.criticality_probe_recapture is True
     assert worker._graph.cuda_graph_adapter._round_criticality_probe_request == spec.signature()
     assert len(log.lines) == 1
 
@@ -156,7 +148,7 @@ def test_first_probe_round_arms_one_recapture():
 def test_same_request_keeps_the_instrumented_graph():
     worker, _ = _worker(installed=_probe())
     worker._configure_criticality_probe({DEBUG_KEY: dict(_RAW)})
-    assert worker._criticality_probe_recapture is False
+    assert worker._graph.criticality_probe_recapture is False
 
 
 @pytest.mark.parametrize(
@@ -167,14 +159,14 @@ def test_same_request_keeps_the_instrumented_graph():
 def test_a_changed_request_arms_a_recapture(debug):
     worker, _ = _worker(installed=_probe())
     worker._configure_criticality_probe(debug)
-    assert worker._criticality_probe_recapture is True
+    assert worker._graph.criticality_probe_recapture is True
 
 
 def test_without_an_adapter_there_is_no_request():
     worker, _ = _worker(adapter=None)
     worker._configure_criticality_probe({DEBUG_KEY: _RAW})
-    assert worker._criticality_probe_request is None
-    assert worker._criticality_probe_recapture is False
+    assert worker._graph.criticality_probe_request is None
+    assert worker._graph.criticality_probe_recapture is False
 
 
 def test_request_without_the_decode_graph_fails_loud():
@@ -351,10 +343,11 @@ def test_configure_runs_before_the_graph_warmup_decision_and_can_trigger_it():
     )
     assert trigger is not None
     decision = _method_ast("_decode_graph_capture_needed_at_configure")
+    assert "should_warmup_decode_graphs_before_decode(" in ast.unparse(decision)
     returned = [node for node in ast.walk(decision) if isinstance(node, ast.Return)]
     assert len(returned) == 1
-    assert "generic_cuda_graph_warmup_needed" in ast.unparse(returned[0].value)
-    assert "self._criticality_probe_recapture" in ast.unparse(returned[0].value)
+    assert "generic_needed" in ast.unparse(returned[0].value)
+    assert "self._graph.criticality_probe_recapture" in ast.unparse(returned[0].value)
 
 
 def _guards(method, predicate):
@@ -366,10 +359,36 @@ def _guards(method, predicate):
     ]
 
 
+def _graph_runtime_method(name):
+    tree = ast.parse((ROOT / "batchgen" / "worker" / "graph_runtime.py").read_text())
+    runtime = next(
+        node for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "GraphRuntime"
+    )
+    return next(
+        node for node in runtime.body
+        if isinstance(node, ast.FunctionDef) and node.name == name
+    )
+
+
+def _warmup_setup_call():
+    """The worker's one ``self._graph.setup_cuda_graphs(...)`` call."""
+    calls = [
+        node for node in ast.walk(_method_ast("_warmup_cuda_graphs"))
+        if isinstance(node, ast.Call)
+        and ast.unparse(node.func) == "self._graph.setup_cuda_graphs"
+    ]
+    assert len(calls) == 1
+    return {kw.arg: ast.unparse(kw.value) for kw in calls[0].keywords}
+
+
 def test_capture_path_admits_only_the_armed_recapture():
-    setup = _method_ast("_setup_cuda_graphs")
+    # Wave 2: the capture loop is GraphRuntime.setup_cuda_graphs, reached by
+    # the worker's _warmup_cuda_graphs with the capture-once guard and the
+    # counter bound to the same GraphRuntime.
+    setup = _graph_runtime_method("setup_cuda_graphs")
     # E2-b: changed-state guard lives in Glm5CudaGraphAdapter.check_capture_reuse;
-    # the capture-once guard stays the single K1 gate in GraphRuntime._setup_cuda_graphs.
+    # the capture-once guard stays the single K1 gate in GraphRuntime.
     adapter_src = (
         ROOT / "batchgen" / "models" / "glm" / "glm5" / "cuda_graph_adapter.py"
     ).read_text()
@@ -381,30 +400,35 @@ def test_capture_path_admits_only_the_armed_recapture():
     inline = _guards(check_fn, lambda test: "capture_attempted" in test)
     assert len(inline) == 1
     assert "criticality_probe_recapture" in ast.unparse(inline[0].test)
-    assert not _guards(setup, lambda test: "holds_instance" in test)
+    assert not _guards(setup, lambda test: "persistent_phase" in test)
     once = _guards(
-        _method_ast("_assert_decode_graph_capture_allowed"),
-        lambda test: "holds_instance" in test,
+        _graph_runtime_method("assert_capture_allowed"),
+        lambda test: "persistent_phase" in test,
     )
     assert len(once) == 1
-    assert "_criticality_probe_recapture" in ast.unparse(once[0].test)
+    assert "self.criticality_probe_recapture" in ast.unparse(once[0].test)
+    # The reuse lifecycle is the manager's decode-instance hold.
+    kwargs = _warmup_setup_call()
+    guard = kwargs["assert_decode_graph_capture_allowed"]
+    assert "self._graph.assert_capture_allowed" in guard
+    assert "persistent_phase=self.parallel_manager.holds_instance('decode')" in guard
     src = ast.unparse(setup)
     # prepare_capture installs the probe before warmup_and_capture_buckets runs.
     assert "install_criticality_probe(" in adapter_src
     assert src.index("prepare_capture(") < src.index(
         "manager.warmup_and_capture_buckets"
     )
-    assert src.index("self._record_decode_graph_capture()") < src.rindex(
-        "self._criticality_probe_recapture = False"
+    assert src.index("record_decode_graph_capture()") < src.rindex(
+        "self.criticality_probe_recapture = False"
     )
 
 
 def test_every_decode_graph_capture_is_guarded_then_counted():
     # Each capture call is preceded by the single K1 capture-once guard and
     # followed by a count, so a reused instance of any model is captured once.
-    src = ast.unparse(_method_ast("_setup_cuda_graphs"))
-    guard = "self._assert_decode_graph_capture_allowed()"
-    record = "self._record_decode_graph_capture()"
+    src = ast.unparse(_graph_runtime_method("setup_cuda_graphs"))
+    guard = "assert_decode_graph_capture_allowed()"
+    record = "record_decode_graph_capture()"
     captures = [
         index
         for call in ("warmup_and_capture_buckets(", "warmup_and_capture_all(")
@@ -416,8 +440,11 @@ def test_every_decode_graph_capture_is_guarded_then_counted():
     for capture in captures:
         assert any(g < capture for g in guards)
         assert any(r > capture for r in records)
-    counter = ast.unparse(_method_ast("_record_decode_graph_capture"))
-    assert "self._graph.decode_graph_captures = " in counter
+    # The worker binds the guard and the counter to its own GraphRuntime.
+    kwargs = _warmup_setup_call()
+    assert kwargs["record_decode_graph_capture"] == "self._graph.record_capture"
+    counter = ast.unparse(_graph_runtime_method("record_capture"))
+    assert "self.decode_graph_captures = " in counter
 
 
 def _find_all(text, needle):
@@ -430,20 +457,17 @@ def _find_all(text, needle):
 
 def test_release_drops_the_installed_probe():
     # The probe's spin nodes live in the decode graphs, so it goes with them.
-    assert "self._criticality_probe = None" in ast.unparse(
+    assert "self._graph.update_graph_state(criticality_probe=None)" in ast.unparse(
         _method_ast("_release_stale_whole_model_graph_state")
     )
-    # D5: the decode release is a plain engine function; it returns the probe
-    # as None in its outcome and the worker binds it at the call site.
+    # Wave 2: the decode release is a plain engine function that clears the
+    # probe on the GraphRuntime it is handed; the deep free calls it directly.
     import inspect as _inspect
 
     from batchgen.worker.worker_lifecycle_engine import release_decode_graph_state
 
-    wrapper = ast.unparse(_method_ast("_release_decode_graph_state"))
-    assert "release_decode_graph_state(graph=self._graph)" in wrapper
-    assert "self._criticality_probe = outcome.criticality_probe" in wrapper
-    assert "criticality_probe=None" in _inspect.getsource(release_decode_graph_state)
-    assert "self._release_decode_graph_state()" in ast.unparse(
+    assert "graph.criticality_probe = None" in _inspect.getsource(release_decode_graph_state)
+    assert "release_decode_graph_state(graph=self._graph)" in ast.unparse(
         _method_ast("deep_free_model_memory")
     )
 

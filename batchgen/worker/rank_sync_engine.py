@@ -5,9 +5,10 @@ the cohort-shutdown probe and the bounded LOCAL quiesce (with its self-exit),
 the gloo / PyNccl / NVSHMEM communicator handles, the ``SyncCoordinator``
 facade, and the per-step MoE token-count agreement.
 
-The engine owns its communicator handles and shutdown probe. Frozen contexts
-carry input values; helpers are keyword-only call arguments. Values retained
-by the caller return in frozen outcomes. Process exit stays with the caller.
+The engine owns its communicator handles, port-range config, and shutdown
+probe. Values arrive directly as explicit parameters; round-scoped decode
+count state is updated directly on ``DecodeRuntimeState``. Process exit stays
+with the caller via ``QuiesceOutcome``.
 """
 
 from __future__ import annotations
@@ -19,12 +20,15 @@ MODULE_CONTRACT = {
     "state_lifetime": "process",
     "owned_mutable_state": (
         "RankSyncEngine._nccl_port",
+        "RankSyncEngine._pynccl_port_base",
+        "RankSyncEngine._pynccl_port_span",
         "RankSyncEngine._nccl_group",
         "RankSyncEngine._gloo_migration_group",
         "RankSyncEngine.comm",
         "RankSyncEngine._sync_coordinator",
         "RankSyncEngine._nvshmem_initialized_this_run",
         "RankSyncEngine._cohort_shutdown_probe_value",
+        "RankSyncEngine._cohort_shutdown_observed",
     ),
     "allowed_collaborators": (
         "batchgen.decode_dp_group",
@@ -32,27 +36,26 @@ MODULE_CONTRACT = {
         "batchgen.distributed.utils",
         "batchgen.worker.admission.context",
         "batchgen.worker.decode_engine",
+        "batchgen.worker.decode_state",
         "batchgen.worker.sync",
         "batchgen.lifespan",
     ),
     "reads": (
         "collective.all_gather_object",
         "context.global_batch",
-        "context.local_rank",
-        "context.parallel_manager",
-        "context.pynccl_port_base",
-        "context.pynccl_port_span",
         "context.rank",
         "context.torch_device",
         "context.uuid_to_local",
-        "context.world_size",
         "ctx.facts",
         "ctx.parallel_manager",
-        "decode_all_rank_counts.detach",
-        "decode_all_rank_counts.max",
-        "decode_all_rank_counts.shape",
-        "decode_all_rank_counts.tolist",
-        "decode_local_count_tensor.fill_",
+        "decode_state.current_decode_max_rank_batch_size",
+        "decode_state.decode_all_rank_counts",
+        "decode_state.decode_all_rank_counts.detach",
+        "decode_state.decode_all_rank_counts.max",
+        "decode_state.decode_all_rank_counts.tolist",
+        "decode_state.decode_local_count_tensor",
+        "decode_state.decode_local_count_tensor.fill_",
+        "parallel_manager.set_num_tokens_per_rank",
         "pending_tasks[].done",
         "pool.get_sequence",
         "pool.get_sequence().current_context_length",
@@ -80,7 +83,13 @@ MODULE_CONTRACT = {
         "trajectories.metadata",
         "trajectories.slot_for",
     ),
-    "writes": (),
+    "writes": (
+        "decode_state.current_decode_local_batch_size",
+        "decode_state.current_decode_max_rank_batch_size",
+        "decode_state.current_decode_rank_token_counts",
+        "decode_state.decode_all_rank_counts",
+        "decode_state.decode_local_count_tensor",
+    ),
     "writes_via_local": (
         "pool.get_sequence()._rep_detected",
         "pool.get_sequence().eos_reached",
@@ -91,7 +100,7 @@ MODULE_CONTRACT = {
         "pool.get_sequence().total_decoded_before_eviction",
     ),
     "mutates": (
-        "decode_local_count_tensor.fill_()",
+        "decode_state.decode_local_count_tensor.fill_()",
     ),
     "orderings": (
         "every rank issues the same collective in the same order; communicator cleanup and its barrier precede collective recreation.",
@@ -114,13 +123,14 @@ import torch.distributed as dist
 
 from batchgen.distributed.device_communicators.pynccl import PyNcclCommunicator
 from batchgen.distributed.utils import StatelessProcessGroup
+from batchgen.worker.admission.context import DecodePhaseContext
 from batchgen.worker.decode_engine import BATCHGEN_MULTI_BATCH_DIAG
+from batchgen.worker.decode_state import DecodeRuntimeState
 from batchgen.worker.sync import (
     SyncContext,
     SyncCoordinator,
     TorchDistCollectiveBackend,
 )
-from batchgen.worker.admission.context import DecodePhaseContext, MoeCountsOutcome
 
 
 BATCHGEN_ENABLE_ALL_TO_ALL = os.environ.get("BATCHGEN_ENABLE_ALL_TO_ALL")
@@ -165,7 +175,7 @@ class QuiesceProbeProtocol(Protocol):
 
     def pending_kv_appends_done(self, *, pending_tasks: Any) -> bool: ...
 
-    def record_quiesce_device_event(self, context: "QuiesceContext") -> Any: ...
+    def record_quiesce_device_event(self, *, torch_device: Any) -> Any: ...
 
 
 def _is_port_available(host: str, port: int) -> bool:
@@ -201,66 +211,46 @@ def _find_available_port(host: str, start_port: int, max_attempts: int = 100) ->
 
 
 @dataclass(frozen=True)
-class QuiesceContext:
-    rank: int
-    torch_device: Any
-    pending_kv_append_tasks: Any = ()
-
-
-@dataclass(frozen=True)
-class PortRangeContext:
-    pynccl_port_base: int
-    pynccl_port_span: int
-
-
-@dataclass(frozen=True)
-class CommunicatorContext:
-    rank: int
-    world_size: int
-    local_rank: int
-    torch_device: Any
-    pynccl_port_base: int
-    pynccl_port_span: int
-
-
-@dataclass(frozen=True)
-class PrefillMoeContext:
-    rank: int
-    world_size: int
-    torch_device: Any
-    parallel_manager: Any
-
-
-@dataclass(frozen=True)
-class CommunicatorOutcome:
-    comm: Any
-    healthy: bool = True
-
-
-@dataclass(frozen=True)
 class QuiesceOutcome:
     self_exit_required: bool
     diagnostics: Tuple[str, ...] = ()
 
 
-@dataclass(frozen=True)
-class SelfExitOutcome:
-    exit_code: int
-
-
 class RankSyncEngine:
     """Cross-rank coordination and its communication-service lifecycle."""
 
-    def __init__(self, *, nccl_port: int = 0) -> None:
+    def __init__(
+        self,
+        *,
+        nccl_port: int = 0,
+        pynccl_port_base: int = 0,
+        pynccl_port_span: int = 0,
+    ) -> None:
         self._nccl_group = None
         self._nccl_port = nccl_port
+        self._pynccl_port_base = pynccl_port_base
+        self._pynccl_port_span = pynccl_port_span
         self.comm = None
         self._sync_coordinator = None
         self._gloo_migration_group = None
         self._nvshmem_initialized_this_run = False
         self._cohort_shutdown_probe_value = None
+        self._cohort_shutdown_observed = False
 
     # ---- Cohort shutdown and the bounded local quiesce ---------------------
+
+    @property
+    def cohort_shutdown_observed(self) -> bool:
+        """Whether this rank has observed cohort shutdown during the active run."""
+        return self._cohort_shutdown_observed
+
+    def mark_cohort_shutdown_observed(self) -> None:
+        """Record that cohort shutdown has been observed on this rank."""
+        self._cohort_shutdown_observed = True
+
+    def reset_cohort_shutdown_observed(self) -> None:
+        """Clear the observed cohort-shutdown latch."""
+        self._cohort_shutdown_observed = False
 
     def set_cohort_shutdown_probe(self, *, probe) -> None:
         """Install the zero-argument cohort-teardown probe.
@@ -336,10 +326,10 @@ class RankSyncEngine:
                 return False
         return True
 
-    def record_quiesce_device_event(self, context: QuiesceContext):
+    def record_quiesce_device_event(self, *, torch_device: Any) -> Any:
         """A non-blocking probe for the device work this rank already queued.
 
-        This replaces the ``torch.cuda.synchronize(context.torch_device)`` the load
+        This replaces the ``torch.cuda.synchronize(torch_device)`` the load
         drain used to end in: on an abandoned step that sync is unbounded, and
         it is the last thing standing between the teardown and the unwakeable
         state one level down.  An event recorded on the worker's current stream
@@ -352,19 +342,19 @@ class RankSyncEngine:
         """
         try:
             event = torch.cuda.Event()
-            event.record(torch.cuda.current_stream(context.torch_device))
+            event.record(torch.cuda.current_stream(torch_device))
             return event
         except BaseException:
             # Never perform synchronous logging on the deadline-critical quiesce
             # path; diagnostics are emitted on the bounded self-exit path.
             return None
 
-    def _self_exit_on_quiesce_deadline(
+    def self_exit_on_quiesce_deadline(
         self,
         *,
         rank: int,
         diagnostics: Tuple[str, ...] = (),
-    ) -> SelfExitOutcome:
+    ) -> int:
         """End this process instead of unwinding past a quiesce that did not land.
 
         The ordered teardown releases the very mappings the parked waits hold
@@ -425,7 +415,7 @@ class RankSyncEngine:
             diag.join(timeout=_COHORT_SELF_EXIT_DIAG_TIMEOUT_S)
         except BaseException:
             pass
-        return SelfExitOutcome(exit_code=WORKER_SELF_EXIT_CODE)
+        return WORKER_SELF_EXIT_CODE
 
     # ---- Communicator handles ----------------------------------------------
 
@@ -448,7 +438,14 @@ class RankSyncEngine:
             logging.debug(f"Rank {rank}: Gloo process group created")
         return self._gloo_migration_group
 
-    def _ensure_pynccl_communicator(self, context: CommunicatorContext) -> CommunicatorOutcome:
+    def ensure_pynccl_communicator(
+        self,
+        *,
+        rank: int,
+        world_size: int,
+        local_rank: int,
+        torch_device: Any,
+    ) -> Any:
         """Create the PyNccl communicator unless every rank already holds one.
 
         Collective and idempotent: the need-init vote, the port broadcast and
@@ -457,33 +454,33 @@ class RankSyncEngine:
         vote fails and nothing is created.
         """
         if os.getenv("BATCHGEN_ENABLE_ALL_TO_ALL", "0") != "0":
-            return CommunicatorOutcome(comm=self.comm)
+            return self.comm
 
         # Verify rank consistency
         if dist.is_initialized():
-            assert context.rank == dist.get_rank(), \
-                f"Rank mismatch: self.rank={context.rank}, dist.get_rank()={dist.get_rank()}"
+            assert rank == dist.get_rank(), \
+                f"Rank mismatch: self.rank={rank}, dist.get_rank()={dist.get_rank()}"
 
         # Skip PyNccl initialization for single GPU (no inter-GPU communication needed)
-        if context.world_size == 1:
+        if world_size == 1:
             logging.debug("Single GPU mode: skipping PyNccl communicator initialization")
-            return CommunicatorOutcome(comm=self.comm)
+            return self.comm
 
         comm_master_addr = os.getenv("COMM_MASTER_ADDR")
 
         # Coordinate PyNccl initialization across all ranks
         # Use all_reduce to check if ANY rank needs to (re)init the communicator
         need_init = 1 if self.comm is None else 0
-        need_init_tensor = torch.tensor([need_init], dtype=torch.int32, device=context.torch_device)
+        need_init_tensor = torch.tensor([need_init], dtype=torch.int32, device=torch_device)
         dist.all_reduce(need_init_tensor, op=dist.ReduceOp.MAX)
         any_rank_needs_init = need_init_tensor.item() > 0
 
         if not any_rank_needs_init:
-            return CommunicatorOutcome(comm=self.comm)
+            return self.comm
 
         # All ranks must participate in init - destroy any existing comm first
         if self.comm is not None:
-            logging.info(f"Rank {context.rank}: Destroying existing comm for coordinated reinit")
+            logging.info(f"Rank {rank}: Destroying existing comm for coordinated reinit")
             try:
                 self.comm.destroy()
             except Exception:
@@ -493,17 +490,16 @@ class RankSyncEngine:
                 del self._nccl_group
                 self._nccl_group = None
 
-        device = torch.device("cuda", context.local_rank)
+        device = torch.device("cuda", local_rank)
 
         if comm_master_addr is None:
-            logging.warning(f"Rank {context.rank}: COMM_MASTER_ADDR not set, skipping PyNccl init")
+            logging.warning(f"Rank {rank}: COMM_MASTER_ADDR not set, skipping PyNccl init")
         elif StatelessProcessGroup is not None and PyNcclCommunicator is not None:
             # Rank 0 finds an available port, then broadcasts to all ranks
             selected_port = self._nccl_port
-            if context.rank == 0:
+            if rank == 0:
                 try:
-                    selected_port = self._find_available_pynccl_port(
-                        PortRangeContext(context.pynccl_port_base, context.pynccl_port_span),
+                    selected_port = self.find_available_pynccl_port(
                         host=comm_master_addr,
                         start_port=self._nccl_port,
                     )
@@ -513,7 +509,7 @@ class RankSyncEngine:
                     selected_port = -1
 
             # Broadcast the chosen port from rank 0 to all ranks
-            port_tensor = torch.tensor([selected_port], dtype=torch.int32, device=context.torch_device)
+            port_tensor = torch.tensor([selected_port], dtype=torch.int32, device=torch_device)
             dist.broadcast(port_tensor, src=0)
             self._nccl_port = port_tensor.item()
             if self._nccl_port < 0:
@@ -524,18 +520,18 @@ class RankSyncEngine:
             # CRITICAL: Barrier before TCPStore creation to ensure rank 0 (the server)
             # is ready before other ranks try to connect. Different ranks may reach
             # this point at very different times due to tokenization workload.
-            logging.debug(f"Rank {context.rank}: Waiting for all ranks before PyNccl init...")
+            logging.debug(f"Rank {rank}: Waiting for all ranks before PyNccl init...")
             dist.barrier()
 
             try:
-                logging.debug(f"Rank {context.rank}: Creating PyNccl communicator on port {self._nccl_port}")
+                logging.debug(f"Rank {rank}: Creating PyNccl communicator on port {self._nccl_port}")
 
                 # Store group separately so we can properly destroy it on reinit
                 self._nccl_group = StatelessProcessGroup.create(
                     host=comm_master_addr,
                     port=self._nccl_port,
-                    rank=context.rank,
-                    world_size=context.world_size,
+                    rank=rank,
+                    world_size=world_size,
                     data_expiration_seconds=36000,  # 10 hours
                 )
                 self.comm = PyNcclCommunicator(
@@ -543,68 +539,75 @@ class RankSyncEngine:
                     device=device
                 )
                 # Only rank 0 logs at INFO level to reduce verbosity
-                if context.rank == 0:
+                if rank == 0:
                     logging.info(f"PyNccl communicator initialized on port {self._nccl_port}")
                 else:
-                    logging.debug(f"Rank {context.rank}: PyNccl communicator initialized on port {self._nccl_port}")
+                    logging.debug(f"Rank {rank}: PyNccl communicator initialized on port {self._nccl_port}")
             except Exception as e:
-                logging.error(f"Rank {context.rank}: PyNccl communicator initialization failed - {e}")
-                raise RuntimeError(f"Rank {context.rank}: PyNccl communicator initialization failed - {e}") from e
+                logging.error(f"Rank {rank}: PyNccl communicator initialization failed - {e}")
+                raise RuntimeError(f"Rank {rank}: PyNccl communicator initialization failed - {e}") from e
 
-        return CommunicatorOutcome(comm=self.comm)
+        return self.comm
 
-    def _find_available_pynccl_port(self, context: PortRangeContext, *, host: str, start_port: int) -> int:
-        end_port = context.pynccl_port_base + context.pynccl_port_span
-        start_port = max(start_port, context.pynccl_port_base)
+    def find_available_pynccl_port(self, *, host: str, start_port: int) -> int:
+        end_port = self._pynccl_port_base + self._pynccl_port_span
+        start_port = max(start_port, self._pynccl_port_base)
         remaining = end_port - start_port
         if remaining <= 0:
             raise RuntimeError(
                 "PyNccl port range exhausted: "
-                f"[{context.pynccl_port_base}, {end_port})"
+                f"[{self._pynccl_port_base}, {end_port})"
             )
         return _find_available_port(host, start_port, remaining)
 
-    def _check_and_reinit_pynccl(self, context: CommunicatorContext) -> CommunicatorOutcome:
+    def check_and_reinit_pynccl(
+        self,
+        *,
+        rank: int,
+        world_size: int,
+        local_rank: int,
+        torch_device: Any,
+    ) -> bool:
         """
         Check if PyNccl communicator is healthy. If not, attempt to reinitialize.
         Returns True if communicator is healthy (or was successfully reinitialized).
         """
         if self.comm is None:
             # Will be lazily initialized in generate()
-            return CommunicatorOutcome(comm=self.comm, healthy=True)
+            return True
 
         # Skip health check if communicator is not available (e.g., single GPU)
         if not self.comm.available:
-            logging.debug(f"Rank {context.rank}: PyNccl communicator not available, skipping health check")
-            return CommunicatorOutcome(comm=self.comm, healthy=True)
+            logging.debug(f"Rank {rank}: PyNccl communicator not available, skipping health check")
+            return True
 
         try:
             # Quick health check using PyNccl all_reduce
             # CRITICAL: Must enable the communicator first - it's disabled by default after init
-            health_tensor = torch.ones(1, device=context.torch_device, dtype=torch.float32)
+            health_tensor = torch.ones(1, device=torch_device, dtype=torch.float32)
             with self.comm.change_state(enable=True):
                 self.comm.all_reduce(health_tensor, op=dist.ReduceOp.SUM, stream=torch.cuda.current_stream())
-            torch.cuda.synchronize(context.torch_device)
+            torch.cuda.synchronize(torch_device)
 
-            expected = float(context.world_size)
+            expected = float(world_size)
             if abs(health_tensor.item() - expected) > 1e-6:
                 raise RuntimeError(f"PyNccl health check mismatch: got {health_tensor.item()}, expected {expected}")
 
-            logging.debug(f"Rank {context.rank}: PyNccl health check passed")
-            return CommunicatorOutcome(comm=self.comm, healthy=True)
-        
+            logging.debug(f"Rank {rank}: PyNccl health check passed")
+            return True
+
         except Exception as e:
-            logging.warning(f"Rank {context.rank}: PyNccl health check failed: {e}")
-            logging.info(f"Rank {context.rank}: Attempting to reinitialize PyNccl communicator...")
+            logging.warning(f"Rank {rank}: PyNccl health check failed: {e}")
+            logging.info(f"Rank {rank}: Attempting to reinitialize PyNccl communicator...")
 
             # Destroy old communicator
             try:
                 if self.comm is not None:
                     self.comm.destroy()
                     self.comm = None
-                    logging.info(f"Rank {context.rank}: NCCL communicator destroyed successfully")
+                    logging.info(f"Rank {rank}: NCCL communicator destroyed successfully")
             except Exception as destroy_e:
-                logging.warning(f"Rank {context.rank}: Error destroying PyNccl communicator: {destroy_e}")
+                logging.warning(f"Rank {rank}: Error destroying PyNccl communicator: {destroy_e}")
                 self.comm = None
 
             # Destroy old group (releases TCPStore and port)
@@ -615,9 +618,9 @@ class RankSyncEngine:
                     self._nccl_group = None
                     # Force garbage collection to release TCPStore socket
                     gc.collect()
-                    logging.info(f"Rank {context.rank}: NCCL group destroyed successfully")
+                    logging.info(f"Rank {rank}: NCCL group destroyed successfully")
             except Exception as group_e:
-                logging.warning(f"Rank {context.rank}: Error destroying NCCL group: {group_e}")
+                logging.warning(f"Rank {rank}: Error destroying NCCL group: {group_e}")
                 self._nccl_group = None
 
             # Synchronize all ranks before any tries to recreate (uses torch.distributed)
@@ -626,18 +629,17 @@ class RankSyncEngine:
             try:
                 if dist.is_initialized():
                     dist.barrier()
-                    logging.debug(f"Rank {context.rank}: Barrier after NCCL cleanup passed")
+                    logging.debug(f"Rank {rank}: Barrier after NCCL cleanup passed")
             except Exception as barrier_e:
-                logging.warning(f"Rank {context.rank}: Barrier after NCCL cleanup failed: {barrier_e}")
+                logging.warning(f"Rank {rank}: Barrier after NCCL cleanup failed: {barrier_e}")
 
             # Find next available port for reinitialization
             # Rank 0 finds the port, then broadcasts to all ranks
             comm_master_addr = os.getenv("COMM_MASTER_ADDR", "127.0.0.1")
             selected_port = self._nccl_port
-            if context.rank == 0:
+            if rank == 0:
                 try:
-                    selected_port = self._find_available_pynccl_port(
-                        PortRangeContext(context.pynccl_port_base, context.pynccl_port_span),
+                    selected_port = self.find_available_pynccl_port(
                         host=comm_master_addr,
                         start_port=self._nccl_port + 1,
                     )
@@ -646,22 +648,22 @@ class RankSyncEngine:
                     logging.error(f"Rank 0: Failed to find available port: {e}")
                     selected_port = -1
             # Broadcast port to all ranks
-            port_tensor = torch.tensor([selected_port], dtype=torch.int32, device=context.torch_device)
+            port_tensor = torch.tensor([selected_port], dtype=torch.int32, device=torch_device)
             dist.broadcast(port_tensor, src=0)
             self._nccl_port = port_tensor.item()
             if self._nccl_port < 0:
-                return CommunicatorOutcome(comm=self.comm, healthy=False)
-            logging.debug(f"Rank {context.rank}: Next PyNccl port will be {self._nccl_port}")
+                return False
+            logging.debug(f"Rank {rank}: Next PyNccl port will be {self._nccl_port}")
 
             # Delay to allow OS to fully release resources
             # Rank 0 needs extra time since it's the TCPStore server
-            if context.rank == 0:
+            if rank == 0:
                 time.sleep(1.0)
             else:
                 time.sleep(0.5)
 
             # Will be reinitialized lazily in generate()
-            return CommunicatorOutcome(comm=self.comm, healthy=True)
+            return True
 
     def init_nvshmem(self, *, rank: int):
         """Initialize NVSHMEM only once per batch, not per decode iteration."""
@@ -727,41 +729,41 @@ class RankSyncEngine:
 
     # ---- Rank agreement on per-step MoE token counts -----------------------
 
-    def _sync_decode_moe_rank_counts(
+    def sync_decode_moe_rank_counts(
         self,
         ctx: DecodePhaseContext,
         batch: List[int],
         *,
         reason: str,
-        decode_local_count_tensor,
-        decode_all_rank_counts,
-        previous_max: int,
-    ) -> MoeCountsOutcome:
+        decode_state: DecodeRuntimeState,
+    ) -> int:
         """Synchronize per-rank decode row counts for 3D MoE padding masks."""
         local_count = int(len(batch))
-        if decode_local_count_tensor is None:
-            decode_local_count_tensor = torch.empty(
+        if decode_state.decode_local_count_tensor is None:
+            decode_state.decode_local_count_tensor = torch.empty(
                 (1,), dtype=torch.int64, device=ctx.facts.device
             )
         if (
-            decode_all_rank_counts is None
-            or decode_all_rank_counts.shape[0] != ctx.facts.world_size
+            not isinstance(decode_state.decode_all_rank_counts, torch.Tensor)
+            or decode_state.decode_all_rank_counts.shape[0] != ctx.facts.world_size
         ):
-            decode_all_rank_counts = torch.empty(
+            decode_state.decode_all_rank_counts = torch.empty(
                 (ctx.facts.world_size,), dtype=torch.int64, device=ctx.facts.device
             )
-        local_count_tensor = decode_local_count_tensor
-        all_rank_counts = decode_all_rank_counts
+        local_count_tensor = decode_state.decode_local_count_tensor
+        all_rank_counts = decode_state.decode_all_rank_counts
         local_count_tensor.fill_(local_count)
         dist.all_gather_into_tensor(all_rank_counts, local_count_tensor)
         max_batch_size = int(all_rank_counts.max().item())
         # The max this sync replaces: its unit is the one the phase ran at
         # until now, so a changed unit is reported once, here, not per step.
-        previous_max_batch_size = previous_max
+        previous_max_batch_size = int(
+            decode_state.current_decode_max_rank_batch_size or 0
+        )
 
-        current_local_batch_size = local_count
-        current_max_batch_size = max_batch_size
-        rank_token_counts = all_rank_counts
+        decode_state.current_decode_local_batch_size = local_count
+        decode_state.current_decode_max_rank_batch_size = max_batch_size
+        decode_state.current_decode_rank_token_counts = all_rank_counts
 
         if max_batch_size > 0 and ctx.parallel_manager is not None:
             # M2b: under DP-(world/G) x TP-G decode the 32-way max above is the
@@ -801,34 +803,35 @@ class RankSyncEngine:
             except RuntimeError:
                 counts_list = ["<unavailable>"]
             logging.info(
-                f"[GLM5_MOE_COUNTS] Rank {ctx.facts.rank}: reason={reason} "
+                f"[DECODE_MOE_COUNTS] Rank {ctx.facts.rank}: reason={reason} "
                 f"local={local_count} max={max_batch_size} counts={counts_list}"
             )
-        return MoeCountsOutcome(
-            local_count_tensor=local_count_tensor,
-            all_rank_counts=all_rank_counts,
-            current_local_batch_size=current_local_batch_size,
-            max_batch_size=current_max_batch_size,
-            rank_token_counts=rank_token_counts,
-        )
+        return max_batch_size
 
-    def _sync_prefill_moe_rank_counts(
-        self, context: PrefillMoeContext, *, local_token_count: int, reason: str,
+    def sync_prefill_moe_rank_counts(
+        self,
+        *,
+        rank: int,
+        world_size: int,
+        torch_device: Any,
+        parallel_manager: Any,
+        local_token_count: int,
+        reason: str,
         decode_attn_tp_size: Callable[[], int],
     ) -> int:
         """Size resident-EP prefill collectives after TP-group row scattering."""
         local = torch.tensor(
             [int(local_token_count)],
             dtype=torch.int64,
-            device=context.torch_device,
+            device=torch_device,
         )
         counts = torch.empty(
-            (context.world_size,), dtype=torch.int64, device=context.torch_device
+            (world_size,), dtype=torch.int64, device=torch_device
         )
         dist.all_gather_into_tensor(counts, local)
         G = decode_attn_tp_size()
         counts_list = [int(value) for value in counts.cpu().tolist()]
-        for start in range(0, context.world_size, G):
+        for start in range(0, world_size, G):
             group = counts_list[start:start + G]
             if len(set(group)) != 1:
                 raise RuntimeError(
@@ -838,13 +841,13 @@ class RankSyncEngine:
         max_group_tokens = max(counts_list)
         from batchgen.decode_dp_group import moe_ntp_from_group_max
         moe_ntp = moe_ntp_from_group_max(max_group_tokens, G)
-        context.parallel_manager.set_num_tokens_per_rank(moe_ntp)
-        if context.rank == 0:
+        parallel_manager.set_num_tokens_per_rank(moe_ntp)
+        if rank == 0:
             logging.info(
-                "[K3_PREFILL_MOE] reason=%s group_token_counts=%s "
+                "[PREFILL_MOE] reason=%s group_token_counts=%s "
                 "post_scatter_ntp=%s",
                 reason,
-                [counts_list[start] for start in range(0, context.world_size, G)],
+                [counts_list[start] for start in range(0, world_size, G)],
                 moe_ntp,
             )
         return moe_ntp

@@ -40,14 +40,11 @@ original first-statement order.
 from __future__ import annotations
 
 import ast
-import logging
 import pathlib
 from types import SimpleNamespace
-from typing import Dict, List, Optional, Tuple
 
 import pytest
 
-from batchgen.query_book import release_query_book_slot
 from batchgen.sequence import SequenceBatch, SequenceEntry, SequenceStatus
 import batchgen.sequence as sequence_module
 from batchgen.worker.admission.context import (
@@ -56,6 +53,7 @@ from batchgen.worker.admission.context import (
     SchedulingState,
 )
 from batchgen.worker.admission import prefill_selection
+from batchgen.worker.admission.prefill_selection import PrefillPolicy
 from batchgen.worker.admission.plan import (
     StatusEdge,
     Transition,
@@ -63,11 +61,11 @@ from batchgen.worker.admission.plan import (
     apply_or_raise,
 )
 from batchgen.worker.prefill import PrefillCandidate
+from batchgen.worker.prefill_state import PrefillRuntimeState
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker.rank_context import RankContext
 from batchgen.worker.sequence_table import SequenceTable
 from batchgen.worker.trajectory_store import TrajectoryStore
-from tests.worker_method_source import load_worker_methods
 
 _ROOT = pathlib.Path(__file__).resolve().parents[2]
 PAGE = SequenceEntry.PAGE_SIZE
@@ -174,47 +172,46 @@ def _ctx(pool, *, prefix=None, **facts_kwargs):
     )
 
 
-# The two worker-bodied methods, compiled from the real worker source onto a
-# recording stub (no live worker).
-_WORKER_METHODS = load_worker_methods(
-    ["_reject_unsatisfiable_prefill_requests", "_prefill_admission_guard_state"],
-    {
-        "List": List, "Dict": Dict, "Tuple": Tuple, "Optional": Optional,
-        "logging": logging,
-        "release_query_book_slot": release_query_book_slot,
-    },
-)
-
-
 def _stub_worker(pool, *, rank=0, table=None, query_book=None,
                  response_queue=None, trajectory_book=None,
                  admission_state=None, reservation_outcome=None):
     traj = TrajectoryStore()
     traj.trajectory_book = trajectory_book
-    worker = SimpleNamespace(
+    seq_table = table if table is not None else SequenceTable()
+    qb = query_book if query_book is not None else {}
+    publishes = []
+    ctx = PrefillPhaseContext(
+        facts=_facts(rank=rank),
+        sched=SchedulingState(
+            pool=pool, seq_table=seq_table, trajectories=traj
+        ),
+        prefix=PrefixReuseState(),
+    )
+    return SimpleNamespace(
         rank=rank,
         global_batch=pool,
-        seq_table=table if table is not None else SequenceTable(),
-        query_book=query_book if query_book is not None else {},
+        seq_table=seq_table,
+        query_book=qb,
         _traj=traj,
         _response_queue=response_queue,
         _prefill_admission_state=admission_state,
         _prefill_reservation_outcome=reservation_outcome,
-        publishes=[],
-    )
-    worker._publish_trajectory_pool_capacity = (
-        lambda: worker.publishes.append(1)
-    )
-    worker._prefill_phase_context = lambda: PrefillPhaseContext(
-        facts=_facts(rank=rank),
-        sched=SchedulingState(
-            pool=pool, seq_table=worker.seq_table, trajectories=traj
+        publishes=publishes,
+        _prefill_admission_guard_state=lambda: PrefillPolicy.guard_state(
+            admission_state, reservation_outcome
         ),
-        prefix=PrefixReuseState(),
+        _reject_unsatisfiable_prefill_requests=lambda selection, totals, required: (
+            PrefillPolicy.reject_unsatisfiable_requests(
+                ctx,
+                selection,
+                totals,
+                required,
+                query_book=qb,
+                response_queue=response_queue,
+                publish_capacity=lambda: publishes.append(1),
+            )
+        ),
     )
-    for name, function in _WORKER_METHODS.items():
-        setattr(worker, name, function.__get__(worker))
-    return worker
 
 
 def _candidate(uuid, *, node_id=0, is_evicted=False):
@@ -606,3 +603,48 @@ def test_the_selection_delegator_resolves_segments_before_the_module_call():
     assert args[:3] == [
         "self._prefill_phase_context()", "all_candidates", "shared_segments",
     ]
+
+
+def test_selection_request_resolves_shared_segments_directly_from_owners():
+    import torch
+    from batchgen.query_book import QueryBook
+
+    pool = SequenceBatch()
+    _add_seq(pool, "s0", 0, prompt_length=2 * PAGE, prefill_order=0)
+    _add_seq(pool, "s1", 1, prompt_length=2 * PAGE, prefill_order=1)
+
+    traj = TrajectoryStore()
+    book = QueryBook(capacity_bytes=8 * PAGE * 4, page_tokens=PAGE)
+    traj.trajectory_book = book
+    s0_slot, s1_slot = book.bind_batch(["s0", "s1"], [4 * PAGE, 4 * PAGE])
+    shared_prefix = list(range(1, PAGE + 1))
+    book.write_prompt(s0_slot, torch.tensor(shared_prefix + [100] * PAGE, dtype=torch.int32))
+    book.write_prompt(s1_slot, torch.tensor(shared_prefix + [200] * PAGE, dtype=torch.int32))
+
+    prefix = PrefixReuseState()
+    prefix.update_prefix_cache_state(shared_prefix_admission=True)
+    prefill_state = PrefillRuntimeState()
+    prefill_state.update_pool_state(pool_page_budget=8)
+    rank_ctx = RankContext(
+        rank=0, world_size=1, local_rank=0, local_world_size=1, decode_group_size=1
+    )
+
+    request = prefill_selection._make_prefill_selection_request(
+        None,
+        ["s0", "s1"],
+        None,
+        [50],
+        1,
+        PAGE,
+        rank_ctx=rank_ctx,
+        pool=pool,
+        prefix_reuse=prefix,
+        traj_store=traj,
+        prefill_state=prefill_state,
+        enable_prefix_cache=True,
+        pool_enabled=True,
+    )
+    assert prefix.shared_prefix_credit_applied is True
+    assert request.candidates[0].shared_prefix_segments == request.candidates[1].shared_prefix_segments
+    assert len(request.candidates[0].shared_prefix_segments) == 1
+    assert request.candidates[0].shared_prefix_segments[0][1] == 1

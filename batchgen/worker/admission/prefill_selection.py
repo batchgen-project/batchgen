@@ -44,30 +44,32 @@ MODULE_CONTRACT = {
     "reads": (
         "ctx.facts",
         "ctx.prefix",
-        "ctx.prefix.drop_wave_refs",
-        "ctx.prefix.prefix_sequence_states",
-        "ctx.prefix.resume_shared_prefix_credit",
         "ctx.sched",
         "ctx.sched.pool.get_sequence",
         "ctx.sched.pool.get_sequence().PAGE_SIZE",
-        "ctx.sched.pool.get_sequence().assigned_rank",
         "ctx.sched.pool.get_sequence().commit_host_reservation",
-        "ctx.sched.pool.get_sequence().decode_dp_group",
         "ctx.sched.pool.get_sequence().global_idx",
-        "ctx.sched.pool.get_sequence().kv_token_budget",
-        "ctx.sched.pool.get_sequence().prompt_length",
-        "ctx.sched.pool.get_sequence().release_buffer_slot",
         "ctx.sched.pool.get_sequence().share_owned_pages",
-        "ctx.sched.pool.get_sequence().status",
-        "ctx.sched.pool.remove_sequence",
-        "ctx.sched.trajectories.trajectory_book",
+        "decode_state.batch_logprobs",
         "host_view.allocate_pages_for_sequences",
         "host_view.register_sequences",
         "host_view.release_sequence_pages",
         "host_view.unregister_sequences",
+        "kv_engine._collective_prefill_host_capacity_ok",
+        "kv_engine._host_views_by_group",
+        "kv_engine._prefill_host_reservation_plan",
+        "kv_engine._release_prefix_cache_attachments",
+        "kv_engine._retry_prefill_host_capacity_after_reclaim",
+        "kv_state.host_paged_kv_worker_view",
+        "kv_state.host_paged_kv_worker_view.allocate_pages_for_sequences",
+        "kv_state.host_paged_kv_worker_view.register_sequences",
+        "kv_state.host_paged_kv_worker_view.release_sequence_pages",
+        "kv_state.host_paged_kv_worker_view.unregister_sequences",
         "plan[].needed_pages",
         "plan[].pool_total_pages",
         "plan[].uuid",
+        "prefill_state.pool_wave",
+        "rank_ctx.rank",
         "response_queue.put",
         "selection.candidates",
         "selection.candidates[].is_evicted",
@@ -75,9 +77,14 @@ MODULE_CONTRACT = {
         "selection.candidates[].uuid",
         "shared_segments.get",
     ),
-    "writes": (),
+    "writes": (
+        "prefill_state.pool_wave",
+        "prefill_state.reservation_outcome",
+    ),
     "writes_via_local": (),
-    "mutates": (),
+    "mutates": (
+        "decode_state.batch_logprobs.pop()",
+    ),
     "orderings": (
         "the candidate digest and selection snapshot are pure functions of the candidates they receive.",
         "unsatisfiable rejection releases trajectory and local QueryBook slots before removing the sequence and publishing updated trajectory capacity.",
@@ -88,7 +95,7 @@ MODULE_CONTRACT = {
 from dataclasses import dataclass
 import hashlib
 import logging
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 import torch.distributed as dist
@@ -101,7 +108,12 @@ from batchgen.worker.prefill import (
 )
 
 
-def _prefill_candidate_digest(ctx, candidate_uuids: List[str]) -> int:
+def _prefill_candidate_digest(
+    ctx,
+    candidate_uuids: List[str],
+    *,
+    pool: Optional[Any] = None,
+) -> int:
     """Digest the inputs the prefill candidate snapshot is derived from.
 
     Covers identity and ORDER plus every field
@@ -110,9 +122,10 @@ def _prefill_candidate_digest(ctx, candidate_uuids: List[str]) -> int:
     the admission collective so a divergence is named instead of letting one
     rank reclaim, raise, or enter a collective the others do not.
     """
+    resolved_pool = pool if pool is not None else ctx.sched.pool
     hasher = hashlib.blake2b(digest_size=7)
     for uuid in candidate_uuids:
-        seq = ctx.sched.pool.get_sequence(uuid)
+        seq = resolved_pool.get_sequence(uuid)
         hasher.update(
             f"{uuid}:{int(seq.status)}:{seq.global_idx}:{seq.prompt_length}:"
             f"{seq.kv_token_budget}:{seq.PAGE_SIZE}:{seq.assigned_rank}:"
@@ -123,21 +136,81 @@ def _prefill_candidate_digest(ctx, candidate_uuids: List[str]) -> int:
 
 
 def _make_prefill_selection_request(
-    ctx, all_candidates: List[str],
-    shared_segments: Dict[str, Tuple[Tuple[int, int], ...]],
+    ctx,
+    all_candidates: List[str],
+    shared_segments: Optional[Dict[str, Tuple[Tuple[int, int], ...]]],
     per_node_host_free: List[int],
-    num_nodes: int, chunk_size: int, *,
-    per_rank_sequence_free=None, per_node_sequence_free=None,
+    num_nodes: int,
+    chunk_size: int,
+    *,
+    per_rank_sequence_free=None,
+    per_node_sequence_free=None,
     per_node_host_reclaimable=None,
-    kda_record_pages: int = 0,
+    kda_record_pages: Optional[int] = None,
+    rank_ctx: Optional[Any] = None,
+    pool: Optional[Any] = None,
+    prefix_reuse: Optional[Any] = None,
+    traj_store: Optional[Any] = None,
+    kv_state: Optional[Any] = None,
+    prefill_state: Optional[Any] = None,
+    enable_prefix_cache: Optional[bool] = None,
+    pool_enabled: Any = False,
+    model_context_length: Optional[int] = None,
+    core_engine: Optional[Any] = None,
+    parallel_manager: Optional[Any] = None,
 ) -> PrefillSelectionRequest:
     """Snapshot the candidate metadata `select_prefill_batch` consumes."""
-    ctx.prefix.note_wave_credit(bool(shared_segments))
+    resolved_pool = pool if pool is not None else ctx.sched.pool
+    resolved_prefix = prefix_reuse if prefix_reuse is not None else ctx.prefix
+    resolved_traj = traj_store if traj_store is not None else (
+        ctx.sched.trajectories if ctx is not None else None
+    )
+    resolved_rank_ctx = rank_ctx if rank_ctx is not None else ctx.facts.rank_ctx
+    resolved_attn_tp = (
+        resolved_rank_ctx.decode_group_size
+        if rank_ctx is not None
+        else ctx.facts.attn_tp_size
+    )
+    resolved_local_world_size = (
+        resolved_rank_ctx.local_world_size
+        if rank_ctx is not None
+        else ctx.facts.local_world_size
+    )
+    resolved_enable_prefix = (
+        enable_prefix_cache
+        if enable_prefix_cache is not None
+        else (ctx.facts.enable_prefix_cache if ctx is not None else False)
+    )
+
+    if shared_segments is None:
+        shared_segments = resolved_prefix.admission_shared_prefix_segments(
+            all_candidates,
+            global_batch=resolved_pool,
+            traj_store=resolved_traj,
+            prefill_state=prefill_state,
+            enable_prefix_cache=resolved_enable_prefix,
+            pool_enabled=pool_enabled,
+        )
+    if kda_record_pages is None:
+        kda_record_pages = (
+            resolved_traj.kda_record_pages_per_sequence(
+                rank_ctx=resolved_rank_ctx,
+                kv_state=kv_state,
+                prefix_reuse=resolved_prefix,
+                model_context_length=model_context_length,
+                core_engine=core_engine,
+                parallel_manager=parallel_manager,
+            )
+            if resolved_traj is not None
+            else 0
+        )
+
+    resolved_prefix.note_wave_credit(bool(shared_segments))
     candidates = []
     for uuid in all_candidates:
-        seq = ctx.sched.pool.get_sequence(uuid)
-        seq_node = ctx.facts.rank_ctx.node_of(seq.assigned_rank)
-        G = ctx.facts.attn_tp_size
+        seq = resolved_pool.get_sequence(uuid)
+        seq_node = resolved_rank_ctx.node_of(seq.assigned_rank)
+        G = resolved_attn_tp
         if G > 1:
             if seq.decode_dp_group is None:
                 raise RuntimeError(
@@ -145,7 +218,7 @@ def _make_prefill_selection_request(
                     "TP prefill selection"
                 )
             from batchgen.decode_dp_group import host_kv_owner_rank
-            seq_node = ctx.facts.rank_ctx.node_of(
+            seq_node = resolved_rank_ctx.node_of(
                 host_kv_owner_rank(seq.decode_dp_group, G)
             )
         candidates.append(PrefillCandidate(
@@ -174,7 +247,7 @@ def _make_prefill_selection_request(
         per_node_host_free=tuple(per_node_host_free),
         chunk_size=chunk_size,
         num_nodes=num_nodes,
-        gpus_per_node=ctx.facts.local_world_size,
+        gpus_per_node=resolved_local_world_size,
         initial_gpu_page_buffer=_sequence_module.INITIAL_GPU_PAGE_BUFFER,
         per_rank_sequence_free=(
             tuple(per_rank_sequence_free)
@@ -189,8 +262,7 @@ def _make_prefill_selection_request(
             if per_node_host_reclaimable is not None else None
         ),
         # 方案甲: each admitted sequence also reserves its KDA record pages
-        # in the combined host budget. A VALUE the delegator resolved (the
-        # record store is worker state), like the shared segments above.
+        # in the combined host budget.
         kda_record_pages=int(kda_record_pages),
     )
 
@@ -265,7 +337,13 @@ class PrefillPolicy:
         *,
         query_book,
         response_queue,
-        publish_capacity: Callable[[], None],
+        rank_ctx: Optional[Any] = None,
+        pool: Optional[Any] = None,
+        seq_table: Optional[Any] = None,
+        traj_store: Optional[Any] = None,
+        decode_state: Optional[Any] = None,
+        model_context_length: Optional[int] = None,
+        publish_capacity: Optional[Callable[[], None]] = None,
         release_slot: Optional[Callable] = None,
     ) -> List[str]:
         """Apply planned unsatisfiable-prefill rejections on this rank."""
@@ -274,16 +352,16 @@ class PrefillPolicy:
         if release_slot is None:
             from batchgen.query_book import release_query_book_slot as release_slot
 
-        rank = ctx.facts.rank
-        pool = ctx.sched.pool
-        traj = ctx.sched.trajectories
-        seq_table = ctx.sched.seq_table
+        rank = rank_ctx.rank if rank_ctx is not None else ctx.facts.rank
+        resolved_pool = pool if pool is not None else ctx.sched.pool
+        traj = traj_store if traj_store is not None else ctx.sched.trajectories
+        resolved_table = seq_table if seq_table is not None else ctx.sched.seq_table
         rejected: List[str] = []
         for item in plan:
             uuid = item.uuid
             needed = item.needed_pages
             total = item.pool_total_pages
-            seq = pool.get_sequence(uuid)
+            seq = resolved_pool.get_sequence(uuid)
             if seq is None:
                 continue
             rejected.append(uuid)
@@ -302,7 +380,7 @@ class PrefillPolicy:
             release_slot(
                 uuid,
                 query_book=query_book,
-                table=seq_table,
+                table=resolved_table,
             )
             if rank == 0 and response_queue is not None:
                 response_queue.put({
@@ -318,8 +396,18 @@ class PrefillPolicy:
                     },
                     "text": "",
                 })
-            pool.remove_sequence(uuid)
-        publish_capacity()
+            resolved_pool.remove_sequence(uuid)
+        if publish_capacity is not None:
+            publish_capacity()
+        elif model_context_length is not None and hasattr(traj, "publish_pool_capacity"):
+            traj.publish_pool_capacity(
+                response_queue=response_queue,
+                rank=rank,
+                model_context_length=model_context_length,
+            )
+        if rejected and decode_state is not None and decode_state.batch_logprobs:
+            for uuid in rejected:
+                decode_state.batch_logprobs.pop(uuid, None)
         return rejected
 
     @staticmethod
@@ -331,9 +419,15 @@ class PrefillPolicy:
         *,
         query_book,
         response_queue,
-        publish_capacity: Callable[[], None],
+        rank_ctx: Optional[Any] = None,
+        pool: Optional[Any] = None,
+        seq_table: Optional[Any] = None,
+        traj_store: Optional[Any] = None,
+        decode_state: Optional[Any] = None,
+        model_context_length: Optional[int] = None,
+        publish_capacity: Optional[Callable[[], None]] = None,
     ) -> List[str]:
-        """Plan and apply unsatisfiable-prefill rejections from ``PrefillPhaseContext``."""
+        """Plan and apply unsatisfiable-prefill rejections from owners or context."""
         plan = PrefillPolicy.plan_unsatisfiable_rejections(
             selection, per_node_host_total, required_pages
         )
@@ -342,6 +436,12 @@ class PrefillPolicy:
             plan,
             query_book=query_book,
             response_queue=response_queue,
+            rank_ctx=rank_ctx,
+            pool=pool,
+            seq_table=seq_table,
+            traj_store=traj_store,
+            decode_state=decode_state,
+            model_context_length=model_context_length,
             publish_capacity=publish_capacity,
         )
 
@@ -350,30 +450,124 @@ class PrefillPolicy:
         ctx,
         prefill_uuids: List[str],
         *,
-        host_view,
-        pool_wave_getter: Callable[[], object],
-        prefix_cache_coordinator,
-        attach_prefix_cache: Callable[[List[str]], None],
-        build_reservation_plan: Callable[
-            [List[str]], Tuple[Dict[str, Tuple[int, int]], List[Tuple[str, int]]]
-        ],
-        collective_capacity_ok: Callable[..., Tuple[bool, Optional[object]]],
-        retry_capacity_after_reclaim: Callable[[List[Tuple[str, int]], object], bool],
-        suspend_shared_prefix_credit: Callable[[str], None],
-        release_prefix_attachments: Callable[[List[int]], None],
-        host_views_by_group: Callable[[], dict],
-        allocate_pool_host_pages: Callable[[dict, dict], None],
-        reserve_kda_records: Callable[[List[str]], None],
-        rollback_kda_record_reservations: Callable[[List[int]], None],
-        kda_record_pages_per_sequence: Callable[[], int],
+        host_view: Optional[Any] = None,
+        prefill_state: Optional[Any] = None,
+        kv_state: Optional[Any] = None,
+        prefix_reuse: Optional[Any] = None,
+        traj_store: Optional[Any] = None,
+        kv_engine: Optional[Any] = None,
+        decode_ctx: Optional[Any] = None,
+        rank_ctx: Optional[Any] = None,
+        core_engine: Optional[Any] = None,
+        parallel_manager: Optional[Any] = None,
+        model_context_length: Optional[int] = None,
+        debug_values: Optional[Any] = None,
+        huggingface_ckpt_name: str = "",
+        pool_enabled: Any = False,
+        plan_prefill_pool_wave: Optional[Callable[[List[str], dict], object]] = None,
+        replace_prefix_lookup_hits: Optional[Callable[[list, dict, List[int]], None]] = None,
+        settle_trajectory_restore_plan: Optional[Callable[[list, dict, str], None]] = None,
+        pool_segment_pages_provider: Optional[Callable[[], int]] = None,
+        pool_wave_getter: Optional[Callable[[], object]] = None,
+        prefix_cache_coordinator: Optional[Any] = None,
+        attach_prefix_cache: Optional[Callable[[List[str]], None]] = None,
+        build_reservation_plan: Optional[
+            Callable[[List[str]], Tuple[Dict[str, Tuple[int, int]], List[Tuple[str, int]]]]
+        ] = None,
+        collective_capacity_ok: Optional[Callable[..., Tuple[bool, Optional[object]]]] = None,
+        retry_capacity_after_reclaim: Optional[Callable[[List[Tuple[str, int]], object], bool]] = None,
+        suspend_shared_prefix_credit: Optional[Callable[[str], None]] = None,
+        release_prefix_attachments: Optional[Callable[[List[int]], None]] = None,
+        host_views_by_group: Optional[Callable[[], dict]] = None,
+        allocate_pool_host_pages: Optional[Callable[[dict, dict], None]] = None,
+        reserve_kda_records: Optional[Callable[[List[str]], None]] = None,
+        rollback_kda_record_reservations: Optional[Callable[[List[int]], None]] = None,
+        kda_record_pages_per_sequence: Optional[Callable[[], int]] = None,
     ) -> PrefillReservationOutcome:
         """Atomically reserve Host-KV pages before ``IN_PREFILL`` is published."""
-        rank = ctx.facts.rank
-        world_size = ctx.facts.world_size
+        resolved_rank_ctx = (
+            rank_ctx if rank_ctx is not None else getattr(ctx.facts, "rank_ctx", None)
+        )
+        rank = resolved_rank_ctx.rank if rank_ctx is not None else ctx.facts.rank
+        world_size = (
+            resolved_rank_ctx.world_size if rank_ctx is not None else ctx.facts.world_size
+        )
         device = ctx.facts.device
         enable_prefix_cache = ctx.facts.enable_prefix_cache
         pool = ctx.sched.pool
-        prefix = ctx.prefix
+        prefix = prefix_reuse if prefix_reuse is not None else ctx.prefix
+        traj = traj_store if traj_store is not None else ctx.sched.trajectories
+        resolved_decode_ctx = decode_ctx if decode_ctx is not None else ctx
+
+        resolved_host_view = host_view
+        if resolved_host_view is None and kv_state is not None:
+            resolved_host_view = kv_state.host_paged_kv_worker_view
+        if resolved_host_view is None and core_engine is not None:
+            resolved_host_view = getattr(core_engine, "host_paged_kv_worker_view", None)
+
+        resolved_coordinator = (
+            prefix_cache_coordinator
+            if prefix_cache_coordinator is not None
+            else getattr(prefix, "prefix_cache_coordinator", None)
+        )
+
+        def _current_pool_wave():
+            if pool_wave_getter is not None:
+                return pool_wave_getter()
+            if prefill_state is not None:
+                return prefill_state.pool_wave
+            return None
+
+        def _kda_pages_per_seq() -> int:
+            if kda_record_pages_per_sequence is not None:
+                return int(kda_record_pages_per_sequence())
+            if traj is not None and hasattr(traj, "kda_record_pages_per_sequence"):
+                return int(
+                    traj.kda_record_pages_per_sequence(
+                        rank_ctx=resolved_rank_ctx,
+                        kv_state=kv_state,
+                        prefix_reuse=prefix,
+                        model_context_length=model_context_length,
+                        core_engine=core_engine,
+                        parallel_manager=parallel_manager,
+                    )
+                )
+            return 0
+
+        def _pool_seg_pages(owner_reqs) -> int:
+            if not owner_reqs:
+                return 0
+            if pool_segment_pages_provider is not None:
+                return int(pool_segment_pages_provider())
+            return 0
+
+        def _host_views() -> dict:
+            if host_views_by_group is not None:
+                return host_views_by_group()
+            if kv_engine is not None:
+                return kv_engine._host_views_by_group(resolved_decode_ctx)
+            if traj is not None and kv_state is not None:
+                return traj.host_views_by_group(
+                    kv_state=kv_state,
+                    prefix_reuse=prefix,
+                    core_engine=core_engine,
+                )
+            return {0: resolved_host_view}
+
+        def _suspend_credit(reason: str) -> None:
+            if suspend_shared_prefix_credit is not None:
+                suspend_shared_prefix_credit(reason)
+            elif prefix is not None:
+                prefix.suspend_shared_prefix_credit(reason, rank=rank)
+
+        def _release_attachments(gids: List[int]) -> None:
+            if release_prefix_attachments is not None:
+                release_prefix_attachments(gids)
+            elif kv_engine is not None:
+                kv_engine._release_prefix_cache_attachments(resolved_decode_ctx, gids)
+
+        if prefill_state is not None:
+            prefill_state.pool_wave = None
 
         wave_global_ids = [
             seq.global_idx
@@ -384,9 +578,33 @@ class PrefillPolicy:
         owner_requests: List[Tuple[str, int]] = []
         plan_error = False
         try:
-            if enable_prefix_cache and prefix_cache_coordinator is not None:
-                attach_prefix_cache(prefill_uuids)
-            reservations, owner_requests = build_reservation_plan(prefill_uuids)
+            if enable_prefix_cache and resolved_coordinator is not None:
+                if attach_prefix_cache is not None:
+                    attach_prefix_cache(prefill_uuids)
+                else:
+                    prefix.attach_for_prefill(
+                        prefill_uuids,
+                        global_batch=pool,
+                        rank_ctx=resolved_rank_ctx,
+                        traj_store=traj,
+                        kv_state=kv_state,
+                        prefill_state=prefill_state,
+                        core_engine=core_engine,
+                        debug_values=debug_values,
+                        huggingface_ckpt_name=huggingface_ckpt_name,
+                        pool_enabled=pool_enabled,
+                        plan_prefill_pool_wave=plan_prefill_pool_wave,
+                        replace_prefix_lookup_hits=replace_prefix_lookup_hits,
+                        settle_trajectory_restore_plan=settle_trajectory_restore_plan,
+                    )
+            if build_reservation_plan is not None:
+                reservations, owner_requests = build_reservation_plan(prefill_uuids)
+            else:
+                reservations, owner_requests = kv_engine._prefill_host_reservation_plan(
+                    resolved_decode_ctx,
+                    prefill_uuids,
+                    _owns_host_kv=resolved_rank_ctx.owns_host_kv,
+                )
         except Exception:
             # Every rank must still reach the capacity collective below, or the
             # peers wait in all_gather forever while this rank raises.
@@ -396,11 +614,22 @@ class PrefillPolicy:
                 "host-KV capacity collective",
                 rank,
             )
-        capacity_ok, capacity_rows = collective_capacity_ok(
-            owner_requests, local_error=plan_error
-        )
+        if collective_capacity_ok is not None:
+            capacity_ok, capacity_rows = collective_capacity_ok(
+                owner_requests, local_error=plan_error
+            )
+        else:
+            capacity_ok, capacity_rows = kv_engine._collective_prefill_host_capacity_ok(
+                resolved_decode_ctx,
+                owner_requests,
+                plan_error,
+                kda_record_pages_per_sequence=_kda_pages_per_seq(),
+                pool_segment_pages=_pool_seg_pages(owner_requests),
+            )
         if plan_error:
-            release_prefix_attachments(wave_global_ids)
+            _release_attachments(wave_global_ids)
+            if prefill_state is not None:
+                prefill_state.pool_wave = None
             raise RuntimeError(
                 f"Rank {rank}: host-KV prefill plan failed; the wave was "
                 "rejected collectively before any allocator mutation"
@@ -412,17 +641,29 @@ class PrefillPolicy:
             # Selection sized this wave against free PLUS reclaimable pages, so
             # a shortfall here is the part of the budget still retained rather
             # than free. Release it once and re-decide on the rank-uniform pair.
-            capacity_ok = retry_capacity_after_reclaim(
-                owner_requests, capacity_rows
-            )
+            if retry_capacity_after_reclaim is not None:
+                capacity_ok = retry_capacity_after_reclaim(
+                    owner_requests, capacity_rows
+                )
+            else:
+                capacity_ok = kv_engine._retry_prefill_host_capacity_after_reclaim(
+                    resolved_decode_ctx,
+                    owner_requests,
+                    capacity_rows,
+                    kda_record_pages_per_sequence=_kda_pages_per_seq(),
+                    pool_segment_pages=_pool_seg_pages(owner_requests),
+                )
         if not capacity_ok:
-            suspend_shared_prefix_credit("rejected_by_capacity_snapshot")
+            _suspend_credit("rejected_by_capacity_snapshot")
             if rank == 0:
                 logging.warning(
                     "[PREFILL] Host KV admission rejected by fresh capacity snapshot; "
                     "leaving candidates queueing/evicted"
                 )
-            release_prefix_attachments(wave_global_ids)
+            _release_attachments(wave_global_ids)
+            if prefill_state is not None:
+                prefill_state.pool_wave = None
+                prefill_state.reservation_outcome = "rejected_by_capacity_snapshot"
             return PrefillReservationOutcome(
                 committed=False,
                 reservation_outcome="rejected_by_capacity_snapshot",
@@ -442,10 +683,10 @@ class PrefillPolicy:
         registered = bool(owner_requests)
         try:
             if owner_requests:
-                host_view.register_sequences(global_ids)
-                if pool_wave_getter() is not None:
+                resolved_host_view.register_sequences(global_ids)
+                if _current_pool_wave() is not None and allocate_pool_host_pages is not None:
                     allocate_pool_host_pages(
-                        host_views_by_group(),
+                        _host_views(),
                         {
                             pool.get_sequence(uuid).global_idx:
                             prefix.prefix_sequence_states[
@@ -457,7 +698,7 @@ class PrefillPolicy:
                         },
                     )
                 if enable_prefix_cache:
-                    host_views = host_views_by_group()
+                    host_views = _host_views()
                     for uuid, _ in owner_requests:
                         seq = pool.get_sequence(uuid)
                         state = prefix.prefix_sequence_states.get(seq.global_idx)
@@ -470,8 +711,21 @@ class PrefillPolicy:
                                     seq.global_idx, list(shared)
                                 )
                 if allocation_requests:
-                    host_view.allocate_pages_for_sequences(allocation_requests)
-                reserve_kda_records([uuid for uuid, _ in owner_requests])
+                    resolved_host_view.allocate_pages_for_sequences(allocation_requests)
+                owner_uuids = [uuid for uuid, _ in owner_requests]
+                if reserve_kda_records is not None:
+                    reserve_kda_records(owner_uuids)
+                elif traj is not None and hasattr(traj, "reserve_kda_records"):
+                    traj.reserve_kda_records(
+                        owner_uuids,
+                        global_batch=pool,
+                        rank_ctx=resolved_rank_ctx,
+                        kv_state=kv_state,
+                        prefix_reuse=prefix,
+                        model_context_length=model_context_length,
+                        core_engine=core_engine,
+                        parallel_manager=parallel_manager,
+                    )
         except Exception:
             local_success = False
             logging.exception(
@@ -493,48 +747,54 @@ class PrefillPolicy:
         if not all_success:
             if registered:
                 try:
-                    host_view.release_sequence_pages(global_ids)
+                    resolved_host_view.release_sequence_pages(global_ids)
                 except Exception:
                     logging.exception(
                         "Rank %s: failed to rollback host-KV prefill pages",
                         rank,
                     )
                 try:
-                    host_view.unregister_sequences(global_ids)
+                    resolved_host_view.unregister_sequences(global_ids)
                 except Exception:
                     logging.exception(
                         "Rank %s: failed to rollback host-KV prefill registrations",
                         rank,
                     )
                 try:
-                    rollback_kda_record_reservations(global_ids)
+                    if rollback_kda_record_reservations is not None:
+                        rollback_kda_record_reservations(global_ids)
+                    elif traj is not None and hasattr(traj, "rollback_kda_record_reservations"):
+                        traj.rollback_kda_record_reservations(global_ids)
                 except Exception:
                     logging.exception(
                         "Rank %s: failed to rollback KDA record reservations",
                         rank,
                     )
-            wave = pool_wave_getter()
+            wave = _current_pool_wave()
             if wave is not None:
                 for sid in prefix.drop_wave_refs(
                     wave.global_ids, wave.segment_sids.values()
                 ):
                     try:
-                        host_view.release_sequence_pages([sid])
+                        resolved_host_view.release_sequence_pages([sid])
                     except Exception:
                         pass
                     try:
-                        host_view.unregister_sequences([sid])
+                        resolved_host_view.unregister_sequences([sid])
                     except Exception:
                         pass
-            release_prefix_attachments(wave_global_ids)
-            suspend_shared_prefix_credit("rolled_back_after_allocator_failure")
+            _release_attachments(wave_global_ids)
+            _suspend_credit("rolled_back_after_allocator_failure")
+            if prefill_state is not None:
+                prefill_state.pool_wave = None
+                prefill_state.reservation_outcome = "rolled_back_after_allocator_failure"
             return PrefillReservationOutcome(
                 committed=False,
                 reservation_outcome="rolled_back_after_allocator_failure",
                 clear_pool_wave=True,
             )
 
-        kda_record_pages = kda_record_pages_per_sequence()
+        kda_record_pages = _kda_pages_per_seq()
         for uuid, (pages, tokens) in reservations.items():
             seq = pool.get_sequence(uuid)
             seq.commit_host_reservation(
@@ -552,6 +812,8 @@ class PrefillPolicy:
                 attached_pages, where="prefill reservation commit"
             )
         prefix.resume_shared_prefix_credit()
+        if prefill_state is not None:
+            prefill_state.reservation_outcome = "committed"
         return PrefillReservationOutcome(
             committed=True,
             reservation_outcome="committed",
