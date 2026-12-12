@@ -8,10 +8,10 @@ execution-path runtime contract on CPU without CUDA or ``BatchGenWorker``.
 from __future__ import annotations
 
 import ast
-from dataclasses import FrozenInstanceError
-from pathlib import Path
 import re
 import sys
+from dataclasses import FrozenInstanceError
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -32,6 +32,13 @@ from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker.rank_context import RankContext
 from batchgen.worker.sequence_table import SequenceTable
 from batchgen.worker.trajectory_store import TrajectoryStore
+
+
+def setup_module():
+    from batchgen.composition_root import ensure_kv_catalog_initialized
+
+    ensure_kv_catalog_initialized()
+
 
 ENGINE_SOURCE_PATH = (
     Path(__file__).resolve().parents[2]

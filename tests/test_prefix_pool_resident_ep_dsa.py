@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import importlib
-import logging
 import sys
 import types
 from types import SimpleNamespace
@@ -11,21 +9,6 @@ from unittest.mock import patch
 
 import pytest
 import torch
-
-
-def _install_native_loader_stub() -> None:
-    if "batchgen.native_loader" in sys.modules:
-        return
-    try:
-        importlib.import_module("batchgen.native_loader")
-    except (ImportError, RuntimeError) as exc:
-        logging.warning("Installing CPU test stub for batchgen.native_loader: %s", exc)
-        stub = types.ModuleType("batchgen.native_loader")
-        stub.core_engine = SimpleNamespace()
-        sys.modules["batchgen.native_loader"] = stub
-
-
-_install_native_loader_stub()
 
 from batchgen.prefix_reuse.config import (
     PrefixKVGroupSemantic,
@@ -41,6 +24,12 @@ from batchgen.worker.prefill_state import PrefillRuntimeState
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker.rank_context import RankContext
 from batchgen.worker.sequence_table import SequenceTable
+
+
+def setup_module():
+    from batchgen.composition_root import ensure_kv_catalog_initialized
+
+    ensure_kv_catalog_initialized()
 
 
 def _dummy_host_kv_cfg(num_layers: int, k_head_dim: int, elem_bytes: int, page_size: int = 64):

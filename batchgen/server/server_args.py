@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Optional
 
 from batchgen.composition_root import (
+    ensure_kv_catalog_initialized,
     get_model_launch_capabilities,
     require_cuda_graph_flag_supported,
     verify_published_distributed_weight_store,
@@ -1037,6 +1038,7 @@ def validate_server_args(args: ServerArgs) -> None:
             require_prefix_cache_model_support,
         )
 
+        ensure_kv_catalog_initialized()
         model_type = require_prefix_cache_model_support(args.model)
         if (
             args.prefill_moe_mode == "resident_ep"

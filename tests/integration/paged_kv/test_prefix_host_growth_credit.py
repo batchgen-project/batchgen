@@ -6,10 +6,14 @@ shows why the growth planner must credit it instead of host_pages_allocated.
 """
 
 import os
+import sys
 import uuid
 from dataclasses import replace
 
 import pytest
+
+if sys.platform != "linux":
+    pytest.skip("host paged KV backend is Linux-only", allow_module_level=True)
 
 from batchgen.continuous_batching import plan_host_kv_growth_evictions
 from batchgen.native_loader import core_engine as bg
@@ -28,6 +32,12 @@ from batchgen.prefix_reuse.prefill import (
 )
 
 PAGE_TOKENS = 4
+
+
+def setup_module():
+    from batchgen.composition_root import ensure_kv_catalog_initialized
+
+    ensure_kv_catalog_initialized()
 
 
 def _host_config(shm_name: str):
