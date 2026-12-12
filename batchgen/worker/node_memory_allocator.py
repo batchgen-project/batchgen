@@ -1,9 +1,9 @@
-"""Anonymous node-shared memfd tensor allocation for worker processes.
+"""Node-local shared memory for CPU tensors.
 
-Owns ``NodeSharedMemfd``, ``allocate_node_shared_int64``, and
-``allocate_node_shared_tensor`` as a CPU-importable L3 resource module so both
-``BatchGenWorker`` and ``replica_transport_engine`` depend on it directly with
-zero import cycle.
+Responsibility: Map shared CPU tensor storage across worker processes on a node.
+Owns: Linux memfd descriptors and their memory mappings.
+Depends on: Shared file descriptors, query book coordination and PyTorch tensor views.
+Out of scope: Choosing pool sizes or managing tensor contents.
 """
 
 from __future__ import annotations

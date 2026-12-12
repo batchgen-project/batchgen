@@ -1,4 +1,10 @@
-"""Pure stdlib contracts for model-declared host budgets and server launch capabilities."""
+"""Pure stdlib contracts for model-declared host budgets and server launch capabilities.
+
+Responsibility: Describe model launch capabilities and distributed store preflight inputs.
+Owns: None (stateless).
+Depends on: Standard library data classes and paths.
+Out of scope: Probing host resources or launching processes.
+"""
 
 from __future__ import annotations
 

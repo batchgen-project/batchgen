@@ -1,5 +1,10 @@
 """State owner for the worker's node-shared trajectory and frontier state.
 
+Responsibility: Manage shared sequence trajectories and coordinate frontier commit and restoration.
+Owns: The trajectory book, shared buffers, attachments, frontier helpers, mirrors and KDA records.
+Depends on: Host KV views, parallel layout, prefix reuse and recurrent state storage.
+Out of scope: Scheduling batches or running model forwards.
+
 ``TrajectoryStore`` is a non-leaf worker component by design.  It owns the
 trajectory book, frontier lifecycle objects and their small pieces of lazy
 state; orchestration, collectives, allocator transactions and identity
@@ -72,15 +77,13 @@ class TrajectoryStore:
     def __init__(self, recurrent_state_owner: Optional[Callable[[], Any]] = None) -> None:
         self._recurrent_state_owner = recurrent_state_owner
         self._parallel_manager = None
-        # The spelling mirrors the old worker fields, minus the leading
-        # underscore.  ``None`` is the eager sentinel required by S1.
+        # Use None until the corresponding resource is installed.
         self.trajectory_book = None
         self.trajectory_memfd = None
         self.trajectory_pool_capacity_signature = None
         self.trajectory_frontier_committer = None
         self.trajectory_restorer = None
-        # The per-sequence KDA record store (the DEFAULT host lifecycle,
-        # 方案甲) -- a different store from the frontier committer above,
+        # The per-sequence KDA record store is separate from the frontier committer,
         # which serves the optional prefix-reuse channel. None until built,
         # and permanently None for a model without recurrent state.
         self.kda_record_store = None

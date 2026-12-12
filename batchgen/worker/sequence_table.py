@@ -1,5 +1,10 @@
 """Local slot index <-> sequence uuid table of one ``BatchGenWorker`` rank.
 
+Responsibility: Bind sequence UUIDs to local slots and verify ordered rows against step plans.
+Owns: Both slot maps, free slots, the next slot index and the decode row epoch.
+Depends on: Rank ownership rules and immutable step plans.
+Out of scope: Choosing admissions or storing sequence payloads.
+
 ``SequenceTable`` exclusively owns four pieces of coupled state that used to
 be loose worker attributes:
 

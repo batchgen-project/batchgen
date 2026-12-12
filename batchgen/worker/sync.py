@@ -1,24 +1,12 @@
 """Cross-rank synchronization helpers.
 
-Slice 3 of the worker decouple initiative (issue #173). Ports the
-tensor-based completion / uuid sync methods previously inlined on
-``BatchGenWorker`` (``_sync_completion_status_tensor``,
-``_sync_decode_uuids_tensor``) into a single sibling module.
+Responsibility: Synchronize completion flags and decode sequence identifiers across ranks.
+Owns: None (stateless).
+Depends on: Tensor collectives, sequence batches and status transition plans.
+Out of scope: Creating process groups or choosing decode candidates.
 
-Design departs slightly from earlier slices because NCCL collectives
-must be called consistently across ranks — the same op, same order,
-same shapes. The handler does NOT call ``torch.distributed`` directly;
-it accepts a ``CollectiveBackend`` Protocol whose implementation is
-wired by the worker. This makes the unit-test surface tractable
-(production wires the real ``torch.distributed``; tests can stub the
-Protocol or skip when single-rank).
-
-Compare-mode caveat (vs Phases 1–2): the mutating sync method updates
-``seq.eos_reached`` / ``seq.status`` as a side effect, but those
-mutations are idempotent (set once, stays set; status transitions are
-guarded against double-COMPLETED). Running legacy and native in
-compare-mode produces the same final state; the NCCL collective runs
-twice (acceptable migration-window cost).
+All ranks must issue collectives in the same order with matching shapes.
+Completion updates follow the collective so they reflect the agreed result.
 """
 
 from __future__ import annotations
@@ -76,7 +64,7 @@ logger = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
-# CollectiveBackend Protocol — narrow surface this slice consumes
+# CollectiveBackend Protocol — operations used for rank synchronization
 # ---------------------------------------------------------------------------
 
 

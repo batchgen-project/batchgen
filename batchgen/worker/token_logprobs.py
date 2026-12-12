@@ -3,7 +3,13 @@
 #  Copyright (c) 2025-2026 BatchGen Team                                       #
 # ---------------------------------------------------------------------------- #
 
-"""Per-sequence top-k logprob readback history for batch API requests."""
+"""Per-sequence top-k logprob readback history for batch API requests.
+
+Responsibility: Stage and commit requested top-k token log probabilities across decode steps.
+Owns: Pending tensor readbacks and committed records for each sequence.
+Depends on: PyTorch tensors and caller-supplied sampling results.
+Out of scope: Computing model logits or deciding which tokens to sample.
+"""
 
 MODULE_CONTRACT = {
 	"purpose": (

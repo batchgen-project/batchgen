@@ -1,8 +1,9 @@
-"""Sole authorized process composition root bridging entrypoints to model providers.
+"""Model provider entry points for servers and workers.
 
-All model-specific imports and family bindings stay inside ``batchgen/models/composition.py``.
-Authorized server and worker entrypoints import narrow factory callables from this
-module rather than importing concrete model packages directly.
+Responsibility: Expose model factories and metadata queries to server and worker entry points.
+Owns: None (stateless).
+Depends on: Model provider registry and factory bindings.
+Out of scope: Selecting model implementations or managing their lifetimes.
 """
 
 from __future__ import annotations

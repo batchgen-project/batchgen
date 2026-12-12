@@ -1,4 +1,4 @@
-# Worker Control Plane (`batchgen/worker/`, L3)
+# Worker Control Plane (`batchgen/worker/`)
 
 `batchgen/worker/` implements the decoupled worker control plane behind explicit,
 statically enforced module boundaries (`MODULE_CONTRACT`: `purpose`,
@@ -75,7 +75,7 @@ state across module boundaries.
 
 ## Boundary Rules (Enforced Statically)
 
-1. **Zero L3 import cycles:** No module under `batchgen/worker/` may import
+1. **No imports from the worker facade:** No module under `batchgen/worker/` may import
    `batchgen.batchgen_worker`.
 2. **Zero model-family imports in `batchgen_worker.py`:** Model-specific
    attention, sparse-index, dispatch-trace, and timing hooks belong in

@@ -1,5 +1,10 @@
 """Pure host/GPU KV capacity arithmetic of one ``BatchGenWorker``.
 
+Responsibility: Compute KV demand and capacity verdicts and validate compressed page tables.
+Owns: None (stateless).
+Depends on: Caller-supplied page counts, pool geometry and sequence metadata.
+Out of scope: Allocating pools or applying eviction decisions.
+
 ``kv_plan`` owns the capacity terms the worker used to compute inline,
 in some cases twice:
 
@@ -159,7 +164,7 @@ def prefill_owner_demand_pages(
     demand: only the wave's host-KV leader allocates the segments).
 
     ``kda_record_pages_per_sequence`` is the per-sequence KDA state record
-    reservation (方案甲): every owned sequence reserves exactly that many
+    reservation: every owned sequence reserves exactly that many
     pages in the same transaction as its KV pages -- including a sequence
     whose KV demand is 0 tokens (a fully attached prefix still needs its
     record). 0 for a model without recurrent state.
