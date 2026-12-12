@@ -266,13 +266,14 @@ def test_moe_ntp_g1_identity_and_nonvacuity():
 #  Piece 1c: legacy host-KV migration is disabled under G>1                    #
 # --------------------------------------------------------------------------- #
 
-def _migration_ctx(rank=0, world_size=16):
+def _migration_ctx(rank=0, world_size=16, attn_tp_size=1):
     """A minimal phase context carrying the fields ``_plan_kv_migration`` reads."""
     return types.SimpleNamespace(
         facts=types.SimpleNamespace(
             rank=rank,
             local_rank=rank % 8,
             world_size=world_size,
+            attn_tp_size=attn_tp_size,
         )
     )
 
@@ -289,19 +290,12 @@ def test_plan_kv_migration_disabled_for_decode_tp_group(caplog, monkeypatch):
     monkeypatch.setattr(kv_capacity_engine.KVCacheManager, "plan_kv_migration", _must_not_run)
     engine = kv_capacity_engine.KVCapacityEngine(KVCapacityState())
     engine._make_migration_plan_request = _must_not_run
-    ctx = _migration_ctx(rank=0)
+    engine._get_host_kv_utilization = _must_not_run
+    ctx = _migration_ctx(rank=0, attn_tp_size=8)
 
     with caplog.at_level(logging.INFO):
-        assert engine._plan_kv_migration(
-            ctx,
-            _decode_attn_tp_size=lambda: 8,
-            _get_host_kv_utilization=_must_not_run,
-        ) == []
-        assert engine._plan_kv_migration(
-            ctx,
-            _decode_attn_tp_size=lambda: 8,
-            _get_host_kv_utilization=_must_not_run,
-        ) == []   # still safe on re-entry
+        assert engine._plan_kv_migration(ctx) == []
+        assert engine._plan_kv_migration(ctx) == []   # still safe on re-entry
 
     # One-shot: informative, and logged exactly once for the whole run.
     skips = [r for r in caplog.records
@@ -325,11 +319,8 @@ def test_plan_kv_migration_g1_still_plans(monkeypatch):
     engine._make_migration_plan_request = lambda ctx, node_stats: node_stats
     ctx = _migration_ctx(rank=0, world_size=2)
 
-    assert engine._plan_kv_migration(
-        ctx,
-        _decode_attn_tp_size=lambda: 1,
-        _get_host_kv_utilization=lambda: {"node_id": 0},
-    ) is planned
+    engine._get_host_kv_utilization = lambda ctx: {"node_id": 0}
+    assert engine._plan_kv_migration(ctx) is planned
 
 
 # --------------------------------------------------------------------------- #
@@ -473,7 +464,7 @@ def test_prefill_selection_groups_candidates_before_requiring_a_group():
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             if node.func.id == "assign_decode_dp_groups" and assign_line is None:
                 assign_line = node.lineno
-            if node.func.id == "make_prefill_selection_request" and selection_line is None:
+            if node.func.id == "_make_prefill_selection_request" and selection_line is None:
                 selection_line = node.lineno
     assert assign_line is not None, (
         "_prepare_prefill_batch must assign decode_dp_groups to its candidates"

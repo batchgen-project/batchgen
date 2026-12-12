@@ -1,4 +1,8 @@
-"""Decoupled GPU decode helpers behind explicit parameter and collaborator contracts."""
+"""Responsibility: Run decode rounds, replay steps and dispatch page boundaries.
+Owns: Step ordering and deferred token readback decisions.
+Depends on: DecodeRoundDeps, completion predicates and readback helpers.
+Out of scope: Construction of engines and ownership of KV pools.
+"""
 
 from __future__ import annotations
 
@@ -18,29 +22,25 @@ MODULE_CONTRACT = {
         "batchgen.prefill.batch_order",
         "batchgen.sequence",
         "batchgen.timing",
-        "batchgen.worker.admission.boundary_executor",
         "batchgen.worker.admission.boundary_planner",
         "batchgen.worker.admission.context",
         "batchgen.worker.async_dma_channel",
         "batchgen.worker.completion",
+        "batchgen.worker.server_config",
         "batchgen.worker.decode_profile",
         "batchgen.worker.decode_state",
         "batchgen.worker.deferred_readback",
         "batchgen.worker.gpu_residency",
         "batchgen.worker.graph_runtime",
         "batchgen.worker.indexing",
-        "batchgen.worker.kv_capacity_engine",
         "batchgen.worker.kv_capacity_state",
         "batchgen.worker.phase_runtime",
         "batchgen.worker.prefix_reuse_state",
         "batchgen.worker.rank_context",
-        "batchgen.worker.rank_sync_engine",
         "batchgen.worker.sampling_residency",
         "batchgen.worker.sequence_table",
-        "batchgen.worker.step_observability_engine",
         "batchgen.worker.step_timing",
         "batchgen.worker.trajectory_store",
-        "batchgen.worker.worker_lifecycle_engine",
     ),
     "reads": (
         "batch_sequences[]._lifespan_log",
@@ -230,13 +230,6 @@ MODULE_CONTRACT = {
     ),
     "writes": (
         "cache_seqlens_cpu_staging[]",
-        "deps.decode_state.cumulative_boundary_ms",
-        "deps.decode_state.cumulative_decode_boundaries",
-        "deps.decode_state.cumulative_decode_iterations",
-        "deps.decode_state.cumulative_forward_ms",
-        "deps.decode_state.decode_metadata_batch_key",
-        "deps.decode_state.decode_metadata_cpu_seqlens",
-        "deps.decode_state.step_counters",
         "seq._rep_count",
         "seq._rep_detected",
         "seq._rep_last_token",
@@ -288,6 +281,7 @@ from batchgen.lifespan import SeqEvent
 from batchgen.prefill.batch_order import local_indices_to_uuid_order
 from batchgen.sequence import SequenceEntry, SequenceStatus
 from batchgen.worker.completion import CompletionHandler
+from batchgen.worker.server_config import BATCHGEN_CB_DEBUG, BATCHGEN_MULTI_BATCH_DIAG
 from batchgen.worker.decode_profile import (
     DecodeProfileCapture,
     open_torch_decode_profiler,
@@ -320,14 +314,8 @@ from batchgen.worker.step_timing import (
 _DECODE_WAIT_COMPLETED = "completed"
 _DECODE_WAIT_ABANDONED = "abandoned"
 DECODE_DEFERRED_TOKEN_READBACK = True
-# Env-evaluated debug flags, evaluated once here (single owner; the worker
-# imports them).
-# Debug logging level for continuous batching page boundary.
-BATCHGEN_CB_DEBUG = os.environ.get("BATCHGEN_CB_LOG", "").upper() == "DEBUG"
 # Optional decode-time invariant check: assert cache_seqlens <= gpu_pages_allocated * PAGE_SIZE.
 BATCHGEN_DECODE_ASSERT = os.environ.get("BATCHGEN_DECODE_ASSERT", "0") == "1"
-# Multi-batch diagnostic logging for investigating metadata corruption.
-BATCHGEN_MULTI_BATCH_DIAG = os.environ.get("BATCHGEN_MULTI_BATCH_DIAG", "0") == "1"
 # Force synchronous KV offload (disable deferred flush) for debugging.
 BATCHGEN_SYNC_KV = os.environ.get("BATCHGEN_SYNC_KV", "0") == "1"
 # Consecutive-token repetition breaker (on by default).
@@ -3466,6 +3454,7 @@ def run_decoupled_gpu_decode(
                 pending_load_local,
                 pending_load_global,
                 timing=deps.boundary_timing_factory(),
+                dispatch_page_boundary=dispatch_page_boundary,
                 kv_engine=deps.kv_engine,
                 decode_state=deps.decode_state,
                 kv_state=deps.kv_state,

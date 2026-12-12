@@ -1,5 +1,10 @@
 """Named startup phases, shared lock-free between the server and its workers.
 
+Responsibility: Publish startup progress and detect phases that exceed their time budgets.
+Owns: Shared phase records, the watchdog thread, stop event and timeout flag.
+Depends on: Shared memory, clocks, phase budgets and timeout callbacks.
+Out of scope: Performing startup work or deciding how to recover.
+
 A cold start is a sequence of long, silent steps: the weight-store copy, the
 runtime-extension preloads, the communicator rendezvous, the decode shard
 build. A step that never returns -- a network-filesystem read that stalls

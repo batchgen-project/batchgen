@@ -53,7 +53,6 @@ from batchgen.worker.admission.context import (
 )
 from batchgen.worker.admission.prefill_selection import (
     PrefillPolicy,
-    _make_prefill_selection_request,
     _prefill_candidate_digest,
 )
 import batchgen.worker.kv_capacity_engine as kv_capacity_engine_module
@@ -168,9 +167,9 @@ def _engine_module_seams(monkeypatch):
     monkeypatch.setattr(
         prefill_engine_module, "native_core_engine", FakeCoreEngineModule
     )
-    monkeypatch.setattr(
-        kv_capacity_engine_module, "core_engine", FakeCoreEngineModule
-    )
+    from batchgen import native_loader
+
+    monkeypatch.setattr(native_loader, "core_engine", FakeCoreEngineModule)
 
 
 class FakeHostPool:
@@ -540,97 +539,34 @@ class FakeWorker:
     # ---- prefill admission: the real engine with the worker's seam wiring -- #
 
     def _prepare_prefill_batch(self):
+        self.prefill_engine.bind_runtime(
+            kv_engine=SimpleNamespace(
+                _get_effective_chunk_size=lambda ctx: 0,
+                _get_host_kv_free_pages=lambda ctx: self.host_pool.get_stats().num_free_pages,
+                _get_host_kv_total_pages=lambda: int(self.host_pool.get_stats().num_total_pages),
+                _host_views_by_group=lambda ctx: {0: self.host_pool},
+            ),
+            obs=SimpleNamespace(
+                _emit_prefix_cache_metric=self._emit_prefix_cache_metric,
+                _prefix_host_resource_fields=self._prefix_host_resource_fields,
+            ),
+            query_book=self.query_book, response_queue=self._response_queue,
+            publish_capacity=self._publish_trajectory_pool_capacity,
+        )
         return self.prefill_engine._prepare_prefill_batch(
             assign_decode_dp_groups=self._assign_decode_dp_groups,
-            check_decode_dp_group_plan_identical=lambda uuids: None,
-            describe_prefill_admission_blockers=(
-                self._describe_prefill_admission_blockers
-            ),
-            get_effective_chunk_size=lambda: 0,
-            get_host_kv_free_pages=self._get_host_kv_free_pages,
-            get_host_kv_total_pages=(
-                lambda: int(self.host_pool.get_stats().num_total_pages)
-            ),
-            make_prefill_selection_request=self._make_prefill_selection_request,
-            prefill_candidate_digest=self._prefill_candidate_digest,
-            prefill_prefix_pressure=self._prefill_prefix_pressure,
-            prefill_sequence_limits=self.parallel_manager.prefill_sequence_limits,
-            reject_unsatisfiable_prefill_requests=(
-                self._reject_unsatisfiable_prefill_requests
-            ),
-            emit_prefix_cache_metric=self._emit_prefix_cache_metric,
-            prefix_host_resource_fields=self._prefix_host_resource_fields,
-            host_views_by_group=self._host_views_by_group,
+            decode_ctx=self._decode_ctx(), prefill_ctx=None,
             trajectory_tokens=self._trajectory_tokens,
         )
-
-    def _get_host_kv_free_pages(self):
-        return self.host_pool.get_stats().num_free_pages
-
-    def _host_views_by_group(self):
-        return {0: self.host_pool}
 
     def _assign_decode_dp_groups(self, uuids):
         for uuid in uuids:
             self.global_batch.get_sequence(uuid).decode_dp_group = 0
 
-    def _make_prefill_selection_request(
-        self, all_candidates, per_node_host_free, num_nodes, chunk_size, *,
-        per_rank_sequence_free=None, per_node_sequence_free=None,
-        per_node_host_reclaimable=None,
-    ):
-        # shared_segments=None exercises the REAL shared-prefix credit gate on
-        # ``PrefixReuseState`` (declined here: the pool budget is unmeasured).
-        # kda_record_pages=0 models a deployment without recurrent state.
-        return _make_prefill_selection_request(
-            None, all_candidates, None, per_node_host_free, num_nodes,
-            chunk_size,
-            per_rank_sequence_free=per_rank_sequence_free,
-            per_node_sequence_free=per_node_sequence_free,
-            per_node_host_reclaimable=per_node_host_reclaimable,
-            kda_record_pages=0,
-            rank_ctx=self.rank_ctx,
-            pool=self.global_batch,
-            prefix_reuse=self._prefix,
-            traj_store=self._traj,
-            prefill_state=self.prefill_state,
-            enable_prefix_cache=self.enable_prefix_cache,
-            pool_enabled=self._pool_mode,
-        )
-
     def _prefill_candidate_digest(self, candidate_uuids):
         return _prefill_candidate_digest(
             None, candidate_uuids, pool=self.global_batch
         )
-
-    def _reject_unsatisfiable_prefill_requests(
-        self, selection, per_node_host_total, required_pages
-    ):
-        return PrefillPolicy.reject_unsatisfiable_requests(
-            None, selection, per_node_host_total, required_pages,
-            query_book=self.query_book,
-            response_queue=self._response_queue,
-            rank_ctx=self.rank_ctx,
-            pool=self.global_batch,
-            seq_table=self.seq_table,
-            traj_store=self._traj,
-            publish_capacity=self._publish_trajectory_pool_capacity,
-        )
-
-    def _prefill_prefix_pressure(self):
-        """The node leader's pressure read, verbatim from the worker wiring."""
-        coordinator = self.coordinator
-        if not self.enable_prefix_cache or coordinator is None:
-            return (-1, -1, -1)
-        try:
-            stats = coordinator.get_stats()
-            return (
-                int(stats.resident_nodes),
-                int(stats.active_attachments),
-                int(stats.pending_load_entries) + int(stats.pending_load_refs),
-            )
-        except Exception:
-            return (-1, -1, -1)
 
     def _describe_prefill_admission_blockers(self, selection, totals):
         if selection is None:

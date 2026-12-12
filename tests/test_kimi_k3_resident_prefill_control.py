@@ -3695,7 +3695,7 @@ def test_prefill_sync_happens_before_decoder_layers():
     # the pass holds the layer loop and makes no collective of its own.
     engine_path = ROOT / "batchgen" / "worker" / "prefill_engine.py"
     function = _function(engine_path, "PrefillEngine", "prefill_prepacked")
-    sync_lines = _called_at(function, "sync_prefill_moe_rank_counts")
+    sync_lines = _called_at(function, "_sync_prefill_moe_rank_counts")
     pass_lines = _called_at(function, "_prefill_model_pass")
     assert sync_lines and pass_lines
     assert min(sync_lines) < min(pass_lines)
@@ -3716,7 +3716,7 @@ def test_prefill_sync_happens_before_decoder_layers():
         node for node in ast.walk(model_pass)
         if isinstance(node, ast.Call)
         and (
-            (isinstance(node.func, ast.Attribute) and node.func.attr == "sync_prefill_moe_rank_counts")
+            (isinstance(node.func, ast.Attribute) and node.func.attr in {"_sync_prefill_moe_rank_counts", "sync_prefill_moe_rank_counts"})
             or (isinstance(node.func, ast.Name) and node.func.id == "sync_prefill_moe_rank_counts")
         )
     ], "no collective may live in the shared model pass"
@@ -3735,7 +3735,7 @@ def test_prefill_schedule_checks_microbatch_count_before_sync_loop():
         if isinstance(node, ast.If)
         and "len(micro_batches) > global_passes" in ast.unparse(node.test)
     ]
-    sync_lines = _called_at(function, "sync_prefill_moe_rank_counts")
+    sync_lines = _called_at(function, "_sync_prefill_moe_rank_counts")
     assert check_lines and sync_lines
     assert min(check_lines) < min(sync_lines)
 
@@ -4118,7 +4118,7 @@ def test_worker_preallocates_resident_output_before_configure_prefill():
     ]
     enter = min(line for line, name in calls if name == "transition_phase")
     sync = min(
-        line for line, name in calls if name == "sync_prefill_moe_rank_counts"
+        line for line, name in calls if name == "_sync_prefill_moe_rank_counts"
     )
     prepare = min(
         line

@@ -239,6 +239,10 @@ def iter_statements(node):
 
 
 def extract_base(fn: ast.AST, names: dict) -> list:
+    # A post-migration base already uses binders. Apply the same strict
+    # extraction to both revisions, including rejection of mixed raw writes.
+    if any(new_call_kind(n) or delegated_call(n) for n in ast.walk(fn)):
+        return extract_new(fn, names, set())
     entries = []
     for stmt in iter_statements(fn):
         restore = restore_loop_target(stmt, names)
@@ -371,6 +375,38 @@ def extract_new(fn: ast.AST, names: dict, base_tuple_rhs: set) -> list:
     return entries
 
 
+def expand_bridge(repo: pathlib.Path, worker: ast.Module) -> None:
+    """Inline the actual ordered phase writes and verify the attention view."""
+    bridge = ast.parse((repo / "batchgen/models/wrappers/bridge.py").read_text())
+    names = known_names(bridge)
+    writers = functions_with_writes(bridge, names)
+    if set(writers) != {"DefaultWrapperPhaseBridge.bind_phase"}:
+        raise SystemExit(f"unexpected bridge writers: {list(writers)}")
+    binder = writers["DefaultWrapperPhaseBridge.bind_phase"]
+    if [arg.arg for arg in binder.args.args] != ["self", "phase"] or not all(
+        isinstance(stmt, ast.Expr) and new_call_kind(stmt.value) == "bind_phase"
+        for stmt in binder.body
+    ):
+        raise SystemExit("expected straight-line phase bindings in the bridge")
+    views = [
+        fn for fn in ast.walk(bridge)
+        if isinstance(fn, ast.FunctionDef) and fn.name == "current_phase_state"
+    ]
+    if len(views) != 1 or ast.unparse(views[0].body) != "return AttnWrapperBase.current_phase_state()":
+        raise SystemExit("bridge does not target the attention state")
+
+    class ExpandPhaseCalls(ast.NodeTransformer):
+        def visit_Expr(self, node):
+            call = node.value
+            if isinstance(call, ast.Call) and ast.unparse(call.func) == "wrapper_phase.bind_phase":
+                if ast.unparse(call) != "wrapper_phase.bind_phase(phase)":
+                    raise SystemExit("unexpected bridge phase argument")
+                return binder.body
+            return node
+
+    ExpandPhaseCalls().visit(worker)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repo", required=True)
@@ -395,6 +431,9 @@ def main() -> int:
         new_tree = ast.parse(new_src)
         base_names = known_names(base_tree)
         new_names = known_names(new_tree)
+        if rel == "batchgen/batchgen_worker.py":
+            expand_bridge(repo, new_tree)
+            new_names["wrapper_phase"] = "AttnWrapperBase"
         base_funcs = functions_with_writes(base_tree, base_names)
         new_funcs = functions_with_writes(new_tree, new_names)
 

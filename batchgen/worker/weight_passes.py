@@ -1,5 +1,10 @@
 """Core-engine streamed weight-pass scope lifecycle and accounting.
 
+Responsibility: Bracket streamed forwards with weight passes and account for carry-over and cancellation.
+Owns: Active and carried passes, phase, end delay and per-scope totals.
+Depends on: Core engine pass operations and timing facilities.
+Out of scope: Selecting weight layouts or implementing weight transfers.
+
 ``WeightPasses`` (exported under both ``WeightPasses`` and ``_WeightPasses``)
 runs every model forward that can consume streamed weights inside one weight
 pass of the core engine, handling carry-over passes, cancellation, abort on

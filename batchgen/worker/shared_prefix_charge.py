@@ -1,5 +1,10 @@
 """Shared-prefix-aware capacity accounting — the charge ledger.
 
+Responsibility: Compute marginal page charges and track shared prefix use across admissions.
+Owns: Segment page counts, residency and reference counts for the phase.
+Depends on: Caller-supplied prefix segments and page budgets.
+Out of scope: Allocating physical pages or copying KV data.
+
 Admission charges a page to a resource (a node's Host-KV pool, a rank's GPU
 pool) so that the number of sequences it admits is bounded by what the
 allocator will actually consume.  When several sequences read ONE physical

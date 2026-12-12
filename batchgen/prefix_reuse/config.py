@@ -8,37 +8,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any
 
-
-# Support follows the prefill compute path (model type), never a model-name list.
-# One Host-KV region holding full K/V:
-_FULL_KV_MODEL_TYPES = frozenset({"gpt_oss"})
-# GLM-5.2 sparse DSA prefill: MLA latent in the primary Host-KV region and the
-# indexer keys in the auxiliary one. GLM-5/5.1 (glm_moe_dsa) prefill is dense.
-_GLM_DSA_MODEL_TYPES = frozenset({"glm_moe_dsa_5_2", "glm_moe_dsa_5_3"})
-# Kimi-K3.1 sparse DSA prefill: the same two-region shape -- the kimi_k3_mla
-# latent in the primary region, the kimi_k31_indexer page-split FP8 keys in the
-# auxiliary one, both on the same 24 physical rows and the same page size, so
-# one page table addresses both.
-_KIMI_DSA_MODEL_TYPES = frozenset({"kimi_k31"})
-# HY4-A49B sparse DSA prefill: dual-region -- 78 MLA latent layers in the
-# primary region and 21 full-indexer page-split FP8 layers in the auxiliary
-# region, both on page size 64.
-_HY_DSA_MODEL_TYPES = frozenset({"hy_v4_vl"})
-# Every dual-region (latent + indexer) prefill path, i.e. two KV groups.
-_DSA_MODEL_TYPES = _GLM_DSA_MODEL_TYPES | _KIMI_DSA_MODEL_TYPES | _HY_DSA_MODEL_TYPES
-# Kimi-K3 and Kimi-Linear-48B dense MLA prefill: one Host-KV region holding
-# the latent -- the kimi_k3_mla profile (24 physical layers of 1 head x 576
-# bf16, page 64) over 93 engine layers, or kimi_linear_mla over 27. No indexer,
-# so one group. Both are NoPE MLA of the same per-head widths, so they share
-# every pool seam.
-_MLA_LATENT_MODEL_TYPES = frozenset({"kimi_k3", "kimi_linear", "hy_v4_flash"})
-# Reuse for these types exists only on the in-wave prefill prefix pool: they
-# have no cross-wave materialization path, so prefix caching without a planner
-# pool workspace must be refused rather than silently served the other way.
-_POOL_ONLY_MODEL_TYPES = _DSA_MODEL_TYPES | _MLA_LATENT_MODEL_TYPES
-# Models whose resident-EP prefill path supports group-identical prefix pooling
-# with per-chunk EP token-count synchronization.
-_RESIDENT_EP_POOL_MODEL_TYPES = frozenset({"hy_v4_vl", "hy_v4_flash"})
+from batchgen.contracts.prefix_reuse import get_installed_prefix_reuse_catalog
 
 
 class PrefixKVGroupSemantic(str, Enum):
@@ -102,35 +72,21 @@ class PrefixCacheRuntimeConfig:
 def require_prefix_cache_model_support(model_name: str) -> str:
     """Return the model type or fail before allocating resources."""
 
-    if not isinstance(model_name, str):
-        raise ValueError("prefix cache model name must be a string")
-    from batchgen.config.model_registry import detect_model_type_from_identifier
-
-    # Reuse the exact model registry decision: both A49B and Flash implement
-    # host prefix cache support (Flash uses single MLA latent pool + resident EP).
-    model_type = detect_model_type_from_identifier(model_name.strip())
-    if (
-        model_type
-        not in _FULL_KV_MODEL_TYPES | _DSA_MODEL_TYPES | _MLA_LATENT_MODEL_TYPES
-    ):
-        raise ValueError(
-            "prefix cache reuse currently supports only GPT-OSS, Kimi-K3, "
-            "Kimi-K3.1, HY4-A49B, HY4-Flash and models on the GLM-5.2 sparse DSA prefill path; "
-            f"model {model_name!r} (type {model_type!r}) is unsupported"
-        )
-    return model_type
+    return get_installed_prefix_reuse_catalog().require_model(model_name).model_type
 
 
 def prefix_reuse_requires_prefill_pool(model_type: str) -> bool:
     """True when only the in-wave prefix pool can serve this model's reuse."""
 
-    return model_type in _POOL_ONLY_MODEL_TYPES
+    spec = get_installed_prefix_reuse_catalog().lookup_type(model_type)
+    return spec is not None and spec.requires_prefill_pool
 
 
 def prefix_reuse_supports_resident_ep(model_type: str) -> bool:
     """True when this model's resident-EP prefill path supports prefix pooling."""
 
-    return model_type in _RESIDENT_EP_POOL_MODEL_TYPES
+    spec = get_installed_prefix_reuse_catalog().lookup_type(model_type)
+    return spec is not None and spec.supports_resident_ep
 
 
 def host_kv_page_bytes_all_layers(
@@ -176,18 +132,19 @@ def build_prefix_cache_runtime_config(
 ) -> PrefixCacheRuntimeConfig:
     """Derive the prefix-cache shared-memory layout, one group per Host-KV region.
 
-    GPT-OSS has one full-K/V group and Kimi-K3 one MLA-latent group. A DSA
+    A single region holds either full K/V or MLA latent records. A DSA
     model has two, sharing page size and page count: group 0 the MLA latent
     (primary region), group 1 the indexer keys (``aux_host_kv_config``). A
     prefix is reusable only when every group holds it.
     """
 
-    model_type = require_prefix_cache_model_support(model_name)
+    support = get_installed_prefix_reuse_catalog().require_model(model_name)
+    model_type = support.model_type
     if not shm_name:
         # Diagnostic label only: the region is an anonymous memfd reached
         # through /proc/<pid>/fd/<fd>, so the name never hits /dev/shm.
         shm_name = _derive_prefix_cache_shm_name(model_name)
-    if model_type in _DSA_MODEL_TYPES:
+    if support.semantic == "dsa_dual_region":
         if aux_host_kv_config is None:
             raise ValueError(
                 "DSA prefix reuse needs the indexer-key (aux) Host-KV config"
@@ -199,12 +156,7 @@ def build_prefix_cache_runtime_config(
     else:
         if aux_host_kv_config is not None:
             raise ValueError(f"model type {model_type!r} has no aux Host-KV region")
-        layouts = ((
-            PrefixKVGroupSemantic.MLA_LATENT
-            if model_type in _MLA_LATENT_MODEL_TYPES
-            else PrefixKVGroupSemantic.FULL_KV,
-            host_kv_config,
-        ),)
+        layouts = ((PrefixKVGroupSemantic(support.semantic), host_kv_config),)
 
     page_tokens = int(host_kv_config.page_size_tokens)
     num_pages = int(host_kv_config.num_pages)

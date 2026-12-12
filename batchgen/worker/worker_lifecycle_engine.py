@@ -1,21 +1,12 @@
-"""Worker lifecycle behind a worker seam (S9, WorkerLifecycle).
+"""Worker startup checks, watchdogs and ordered shutdown.
 
-D5 ("engine builds, worker binds"): the engine owns the run and decode
-watchdogs and the startup-phase reporter — the worker bridges the three
-historical attribute spellings (``_watchdog``, ``_decode_watchdog``,
-``_startup_phase_reporter``) through safe properties, the D4 rank-sync
-pattern. Teardown steps that used to write worker attributes are plain
-module functions over declared inputs: FP8 weight unregistration operates
-on the model tree alone, and GraphRuntime releases the decode instance.
-The composition-root orchestration — ``Init``, batch-config updates,
-``prepare_deployment``, and the teardown composition root
-``deep_free_model_memory`` (its ``del self.model`` must drop the worker's
-reference between the CUDA synchronize and the ``empty_cache()`` calls, so
-no engine function over declared inputs can run it) — lives back on the
-worker, which is the composition root; only the separable pure build
-(``build_rank_context``) and the read-only manager phase-contract check
-stay here as plain functions. This file receives no worker and writes no
-worker attribute.
+Responsibility: Verify manager hooks, monitor worker progress and order runtime teardown.
+Owns: Watchdog handles, startup reporter and probe, configuration and lifecycle flags.
+Depends on: Model and phase contracts, rank topology, graph runtime and startup reporting.
+Out of scope: Orchestrating model initialization or running the batch loop.
+
+Teardown terminates the core engine before releasing model and graph
+references. Weight storage stays mapped until dependent resources are gone.
 """
 
 from __future__ import annotations

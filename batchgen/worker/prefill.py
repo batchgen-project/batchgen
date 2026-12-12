@@ -1,25 +1,7 @@
-"""Prefill scheduling — host-KV-capacity-bounded sequence selection.
-
-Slice 6 of the worker decouple initiative (issue #175). Extracts the
-pure *selection decision* from ``_prepare_prefill_batch``:
-
-  - ``PrefillScheduler.select_prefill_batch`` — greedily admit candidate
-    sequences (evicted first, by recompute priority; then queued, by
-    arrival) into a prefill batch, bounded by each node's free host-KV
-    pages.
-
-Only the *decision* is ported. The cross-rank ``dist.all_gather`` that
-collects per-node host-KV free pages, the candidate enumeration over
-``global_batch``, and the rank-0 logging stay on the worker, which
-builds the request and uses the returned uuid list.
-
-Host KV is per-node: a sequence assigned to a rank on node N draws from
-node N's host-KV capacity, so selection is a per-node bin-packing, not a
-global one.
-
-Design follows the per-slice frozen-snapshot pattern (no shared mutable
-``WorkerState``): the worker passes exactly the fields this decision
-consumes; the handler is pure and deterministic.
+"""Responsibility: Select prefill waves within per-node host KV budgets.
+Owns: Page accounting, candidate ordering and progress checks.
+Depends on: Candidate snapshots and per-node capacity totals.
+Out of scope: Cross-rank collection and allocation of host pages.
 """
 
 from __future__ import annotations
@@ -824,6 +806,7 @@ class PrefillProgressGuard:
 	    live: bool,
 	    state: object,
 	    describe=None,
+	    describe_args=(),
 	) -> None:
 		if int(admitted) > 0 or live or state is None:
 			self._state = None
@@ -835,7 +818,7 @@ class PrefillProgressGuard:
 			self._state = state
 			self._streak = 1
 		if self._streak >= self._limit:
-			detail = describe() if describe is not None else ""
+			detail = describe(*describe_args) if describe is not None else ""
 			raise PrefillAdmissionNoProgress(
 				f"prefill admission made no progress for {self._streak} "
 				"consecutive scheduler iterations: no sequence admitted, none "

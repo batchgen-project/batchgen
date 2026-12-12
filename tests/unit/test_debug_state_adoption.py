@@ -40,7 +40,7 @@ _NAMESPACE = {
     "Optional": Optional,
     "logging": logging,
     "DebugState": DebugState,
-    "DEBUG_KEY_REGISTRY": DEBUG_KEY_REGISTRY,
+    "get_debug_key_registry": lambda: DEBUG_KEY_REGISTRY,
     "format_debug_state_log_line": format_log_line,
 }
 
@@ -368,4 +368,4 @@ def test_every_rank_starts_under_rank_zeros_state_before_its_worker_is_built():
         "dist.broadcast_object_list(start_debug_state, src=0)"
     ) < taken < built
     worker_source = WORKER_SOURCE.read_text()
-    assert "DEBUG_KEY_REGISTRY.from_wire(args.debug_state)" in worker_source
+    assert "get_debug_key_registry().from_wire(args.debug_state)" in worker_source

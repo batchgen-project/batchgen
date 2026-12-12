@@ -17,6 +17,12 @@ from batchgen.prefix_reuse.config import (  # noqa: E402
 BUDGET = 280 * 1024**3
 
 
+def setup_module():
+    from batchgen.composition_root import ensure_kv_catalog_initialized
+
+    ensure_kv_catalog_initialized()
+
+
 def test_non_dsa_model_has_no_dual_configs():
     assert dual.DualHostKVCoordinator.build_host_configs(
         "openai/gpt-oss-120b", BUDGET

@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 
-
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -121,17 +120,22 @@ def test_resident_ep_prefill_with_the_prefix_cache_is_refused_at_startup(
 
 
 def test_resident_ep_prefill_with_prefix_cache_is_admitted_for_hy4(tmp_path):
-    validate_server_args(
-        _args(
-            tmp_path,
-            model="tencent/Hy4",
-            distributed_weight_config=None,
-            nnodes=1,
-            world_size=8,
-            enable_prefix_cache=True,
-            prefill_moe_mode="resident_ep",
-        )
+    from batchgen.contracts.prefix_reuse import (
+        override_prefix_reuse_catalog_for_test,
     )
+
+    with override_prefix_reuse_catalog_for_test(None):
+        validate_server_args(
+            _args(
+                tmp_path,
+                model="tencent/Hy4",
+                distributed_weight_config=None,
+                nnodes=1,
+                world_size=8,
+                enable_prefix_cache=True,
+                prefill_moe_mode="resident_ep",
+            )
+        )
 
 
 def test_prefill_moe_mode_flag_parses_to_server_args():
@@ -218,7 +222,8 @@ def test_layout_group_flags_reach_the_worker_and_the_model_initializer(field):
     assert f"{field}=self.args.{field}," in (root / "server" / "worker_manager.py").read_text()
     worker_source = (root / "batchgen_worker.py").read_text()
     assert f'"{field}": self.args.{field},' in worker_source
-    assert worker_source.count(f"\t{field}: Optional[int] = None") == 2
+    declarations = [line.strip() for line in worker_source.splitlines()]
+    assert declarations.count(f"{field}: Optional[int] = None") == 2
 
 
 def test_debug_num_layers_flag_parses_and_defaults_to_all_layers():

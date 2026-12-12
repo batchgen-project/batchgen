@@ -1,5 +1,10 @@
 """Pure-data bridge assembling and verifying ``StepPlan`` snapshots.
 
+Responsibility: Build immutable step snapshots and check page tables and prefix charges against them.
+Owns: None (stateless).
+Depends on: Step plan records, KV projections, sequence rows and prefix accounting.
+Out of scope: Mutating live worker state or executing the plan.
+
 Connects read-only projections from ``SequenceTable``, ``SharedPrefixLedger``,
 and ``kv_plan`` to the immutable ``batchgen.contracts.step_plan.StepPlan``
 contract for shadow-mode replay and cross-language parity checks.

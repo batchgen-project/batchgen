@@ -1,5 +1,10 @@
 """Continuous-decode step timing reported in the rank-0 ``[DECODE]`` heartbeat.
 
+Responsibility: Accumulate host timings and collect completed forward event durations for decode reports.
+Owns: Event pairs, pending and free slots, tags and round timing aggregates.
+Depends on: Caller-supplied timing events and host duration samples.
+Out of scope: Running the forward pass or scheduling heartbeat output.
+
 Two complementary measurements of one decode step:
 
 * A CPU wall split. Each segment is the host time between two fixed points

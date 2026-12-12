@@ -23,9 +23,6 @@ ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT / "core/HtoD_Engine/HtoD_Engine.cu"
 BUFFER = ROOT / "core/GPU_Weight_Buffer/GPU_Weight_Buffer.cpp"
 WORKER = ROOT / "batchgen/batchgen_worker.py"
-# The install body is a module-level function of a frozen context since D1;
-# the worker keeps a same-name delegator that builds the context and binds
-# the returned outcome.
 TRANSPORT_ENGINE = ROOT / "batchgen/worker/replica_transport_engine.py"
 PREFILL_ENGINE = ROOT / "batchgen/worker/prefill_engine.py"
 
@@ -101,20 +98,22 @@ def test_worker_installs_between_queue_set_and_producer_start():
     source = PREFILL_ENGINE.read_text()
     body = source[source.index("def install_prefill_weight_copy_pipeline"):]
     set_queue = body.index("set_weight_copy_queue(weight_copy_task)")
-    install = body.index("    install_replica_transport()")
+    transport = body.index("cross_transport.install_replica_transport(")
+    install = body.index("    install_replica_transport()", transport)
     start = body.index("start_h2d_worker()")
-    assert set_queue < install < start
+    assert set_queue < transport < install < start
 
 
 def test_worker_tears_down_with_a_group_barrier_before_uninstall():
-    source = WORKER.read_text()
-    body = source[source.index("def _uninstall_replica_transport"):]
+    source = TRANSPORT_ENGINE.read_text()
+    body = source[source.index("def uninstall_replica_transport"):]
     barrier = body.index("dist.barrier()")
     uninstall = body.index("uninstall_replica_plan()")
     assert barrier < uninstall
+    source = WORKER.read_text()
     exit_body = source[source.index("def _prepare_phase_exit"):]
     assert exit_body.index("stop_h2d_worker()") < exit_body.index(
-        "_uninstall_replica_transport()"
+        "self._cross_transport.uninstall_replica_transport("
     )
 
 
@@ -196,9 +195,11 @@ def test_produce_only_pass_alignment_is_wired():
     assert "release_unconsumed" in engine
 
     worker = WORKER.read_text()
-    assert 'replica = getattr(self, "_replica_plan_installed", False)' in worker
+    assert "replica_padding = not resident_padding and self._cross_transport.replica_plan_installed" in worker
     assert "produce_only=replica_padding" in worker
-    assert "cannot" in worker and "_carried_produce_only" in worker
+    passes = (ROOT / "batchgen/worker/weight_passes.py").read_text()
+    assert "if produce_only != self._carried_produce_only:" in passes
+    assert "cannot" in passes
 
 
 # --------------------------------------------------------------------------- #

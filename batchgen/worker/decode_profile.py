@@ -1,5 +1,10 @@
 """One-shot decode profile capture, armed through the server debug state.
 
+Responsibility: Capture a requested window of decode steps and report the resulting profile.
+Owns: The profiler handle, capture flags, step counts, trace directory and rows.
+Depends on: Server debug settings and CUDA or PyTorch profiling facilities.
+Out of scope: Configuring server debug policy or scheduling steps.
+
 ``decode_profile_steps = N`` asks the ranks listed in ``decode_profile_ranks``
 (default rank 0) to wrap N decode steps in a profiler and log the per-kernel
 table; ``decode_profile_trace = "<dir>"`` also writes the Chrome trace there.

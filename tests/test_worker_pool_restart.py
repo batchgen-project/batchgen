@@ -125,9 +125,11 @@ def _load_worker_manager_class():
     return namespace["WorkerManager"]
 
 
-@pytest.mark.parametrize("name", ["tencent/hy4", "tencent/Hy4-FP8", "hy4-a49b"])
-def test_local_dispatch_constructs_the_hy4_native_parameter_server(name, tmp_path, monkeypatch):
-    module_path = "batchgen.models.hy.hy_v4.hy_v4_parameter_server"
+@pytest.mark.parametrize("name", ["tencent/hy4", "tencent/Hy4-FP8", "hy4-a49b", "tencent/hy4-flash"])
+def test_local_dispatch_constructs_the_hy4_parameter_server(name, tmp_path, monkeypatch):
+    flash = name == "tencent/hy4-flash"
+    variant = "hy_v4_flash" if flash else "hy_v4"
+    module_path = f"batchgen.models.hy.{variant}.{variant}_parameter_server"
     model_module = type(sys)(module_path)
     checkpoint = tmp_path / "checkpoint"
     converted = tmp_path / "converted"
@@ -152,16 +154,20 @@ def test_local_dispatch_constructs_the_hy4_native_parameter_server(name, tmp_pat
         fast_init=True, debug_num_layers=None,
     )
     manager._store_skeleton_state_dict = lambda value: calls.append(value)
-    model_module.HyV4NativeParameterServer = HyV4NativeParameterServer
+    if flash:
+        model_module.HyV4FlashParameterServer = HyV4NativeParameterServer
+    else:
+        model_module.HyV4NativeParameterServer = HyV4NativeParameterServer
     monkeypatch.setitem(sys.modules, module_path, model_module)
 
     manager._load_model_locally(tmp_path, converted)
 
-    assert calls == [
-        ((name, checkpoint, converted, True), {"enable_thp": True, "debug_num_layers": None}),
-        "Init",
-        skeleton,
-    ]
+    expected_args = (name, checkpoint, converted, True)
+    expected_kwargs = {"enable_thp": True, "debug_num_layers": None}
+    if flash:
+        expected_args += (True, None)
+        expected_kwargs = {}
+    assert calls == [(expected_args, expected_kwargs), "Init", skeleton]
     assert isinstance(manager.parameter_server_instance, HyV4NativeParameterServer)
     assert manager.model_info == {
         "huggingface_ckpt_name": name,
@@ -173,7 +179,7 @@ def test_local_dispatch_constructs_the_hy4_native_parameter_server(name, tmp_pat
 
 
 @pytest.mark.parametrize(
-    "name", ["unknown-model", "tencent/hy4-flash", "other/hy4-a49b", "tencent/hy4-fp8-extra"],
+    "name", ["unknown-model", "tencent/hy4-flash-extra", "other/hy4-a49b", "tencent/hy4-fp8-extra"],
 )
 def test_local_dispatch_refuses_unknown_and_nearby_hy4_names(name, tmp_path):
     manager = object.__new__(_load_worker_manager_class())
@@ -2992,11 +2998,12 @@ def _decode_readback_helper() -> ast.FunctionDef:
 
 def _decode_shutdown_checks() -> List[ast.If]:
     return [
-        node for node in _decode_loop().body
+        node for node in ast.walk(_decode_loop())
         if isinstance(node, ast.If)
         and ast.unparse(node.test) in (
-            "cohort_shutdown_requested(deps)",
+            "deps.rank_sync._cohort_shutdown_requested()",
             "_rb_control == _READBACK_SHUTDOWN",
+            "_finish != _DECODE_WAIT_COMPLETED",
         )
     ]
 
@@ -3047,7 +3054,7 @@ def test_decode_loop_tests_the_cohort_flag_at_the_top_of_every_step():
     loop = _decode_loop()
     first = loop.body[0]
     assert isinstance(first, ast.If)
-    assert ast.unparse(first.test) == "cohort_shutdown_requested(deps)"
+    assert ast.unparse(first.test) == "deps.rank_sync._cohort_shutdown_requested()"
 
 
 def _decode_token_wait_index(rb: ast.FunctionDef) -> int:
@@ -3135,12 +3142,12 @@ def test_the_decode_exit_never_strands_in_flight_local_work():
     (tests/test_worker_host_kv_append_completion.py) exists because an earlier
     version of that race corrupted KV pages in production.
 
-    Both exits therefore route through one quiesce helper, and every wait in it
+    All three exits therefore route through one quiesce helper, and every wait in it
     is local: a cross-rank drain here would hang on the dead peer, which is the
     original defect.
     """
     checks = _decode_shutdown_checks()
-    assert len(checks) == 2
+    assert len(checks) == 3
     for check in checks:
         quiesce = [
             node for node in ast.walk(check)
@@ -3201,7 +3208,7 @@ def test_decode_loop_shutdown_exit_returns_rather_than_breaking():
     entire purpose of stopping at this boundary.
     """
     checks = _decode_shutdown_checks()
-    assert len(checks) == 2, f"expected two boundary tests, found {len(checks)}"
+    assert len(checks) == 3, f"expected three boundary tests, found {len(checks)}"
     for check in checks:
         kinds = [type(node) for node in ast.walk(check)]
         assert ast.Return in kinds, "the boundary exit must return"
@@ -3234,21 +3241,14 @@ def test_the_post_loop_drain_a_break_would_hit_is_really_a_collective():
     fn = _worker_method("decoding_continuous")
     loop = _decode_loop()
     tail = [node for node in fn.body if node.lineno > loop.end_lineno]
-    # The drain moved verbatim into finish_decode_round; the loop's tail must
-    # wire wait_pending_kv_append_tasks in, so the call below is still this drain.
+    # Follow the same round dependencies through the post-loop drain.
     (finish_call,) = [
         node.value for node in tail
         if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
         and ast.unparse(node.value.func) == "finish_decode_round"
     ]
-    wired = {kw.arg: ast.unparse(kw.value) for kw in finish_call.keywords}
-    assert wired["wait_pending_kv_append_tasks"] == (
-        "functools.partial(wait_pending_kv_append_tasks, deps)"
-    )
-    finish = next(
-        node for node in ast.walk(_decode_engine_tree_cache["run"])
-        if isinstance(node, ast.FunctionDef) and node.name == "finish_decode_round"
-    )
+    assert [ast.unparse(arg) for arg in finish_call.args] == ["deps"]
+    finish = _decode_engine_function("finish_decode_round")
     drains = [
         node for node in ast.walk(finish)
         if isinstance(node, ast.Call)
@@ -3262,6 +3262,15 @@ def test_the_post_loop_drain_a_break_would_hit_is_really_a_collective():
     assert len(drains) == 1, (
         "the post-loop cross-rank drain moved; re-derive whether the decode "
         "boundary may break instead of return"
+    )
+    assert [ast.unparse(arg) for arg in drains[0].args] == ["deps"]
+    wrapper = _decode_engine_function("wait_pending_kv_append_tasks")
+    assert any(
+        isinstance(call, ast.Call)
+        and ast.unparse(call.func) == "deps.kv_engine._wait_pending_kv_append_tasks"
+        and any(kw.arg == "sync_distributed_errors" and ast.unparse(kw.value) == kw.arg
+                for kw in call.keywords)
+        for call in ast.walk(wrapper)
     )
     inner = _worker_method("_wait_pending_kv_append_tasks")
     assert [
@@ -4407,10 +4416,8 @@ def test_the_abandoned_exit_reads_none_of_the_abandoned_step_s_outputs():
 
 
 def test_every_decode_teardown_exit_takes_the_same_ordered_route():
-    """The top-of-step flag, abandoned wait and flags on either side of
-    the append drain converge onto the decode loop's two identical ordered
-    exits (top-of-step flag and _rb_control == _READBACK_SHUTDOWN), so marker
-    accounting and D3 clean-restart behavior cannot diverge."""
+    """The step entry, deferred boundary drain and readback shutdown exits
+    must all mark shutdown and quiesce local work in the same order."""
     rb = _decode_readback_helper()
     rb_exits = [
         node for node in rb.body
@@ -4425,7 +4432,7 @@ def test_every_decode_teardown_exit_takes_the_same_ordered_route():
         assert "_READBACK_SHUTDOWN" in ast.unparse(rb_exit)
 
     exits = _decode_shutdown_checks()
-    assert len(exits) == 2
+    assert len(exits) == 3
     for check in exits:
         # The body only -- the `if` test itself differs between the two.
         body = ast.Module(body=check.body, type_ignores=[])
