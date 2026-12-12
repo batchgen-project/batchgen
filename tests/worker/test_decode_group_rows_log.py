@@ -152,9 +152,7 @@ def test_phase_entry_sync_runs_once_per_decode_phase():
     first_loop = next(i for i, stmt in enumerate(run.body) if isinstance(stmt, ast.While))
     assert any(isinstance(stmt, ast.Assign) and stmt.value is init_calls[0]
                for stmt in run.body[:first_loop])
-    assert {kw.arg: ast.unparse(kw.value) for kw in init_calls[0].keywords}[
-        SYNC_METHOD
-    ] == f"functools.partial({SYNC_METHOD}_for_round, deps)"
+    assert [ast.unparse(arg) for arg in init_calls[0].args] == ["deps"]
     entry_calls = [
         node for node in ast.walk(initialize)
         if _is_rank_count_sync(node)
@@ -162,6 +160,7 @@ def test_phase_entry_sync_runs_once_per_decode_phase():
                 == DECODE_PHASE_ENTRY_SYNC for kw in node.keywords)
     ]
     assert len(entry_calls) == 1
+    assert ast.unparse(entry_calls[0].func) == f"deps.rank_sync.{SYNC_METHOD}"
     # Straight-line in the phase body, before the step loop: not in any loop.
     assert any(isinstance(stmt, ast.Assign) and stmt.value is entry_calls[0]
                for stmt in initialize.body)

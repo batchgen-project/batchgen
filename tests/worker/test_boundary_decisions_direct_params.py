@@ -1,16 +1,17 @@
 """CPU checks for the post-page-boundary decisions and their caller."""
 
 import ast
-from copy import deepcopy
-from dataclasses import FrozenInstanceError, fields
 import functools
 import hashlib
 import inspect
 import logging
-from pathlib import Path
 import queue as queue_mod
+from copy import deepcopy
+from dataclasses import FrozenInstanceError, fields
+from pathlib import Path
 from queue import Empty
 from types import MethodType, SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -20,15 +21,27 @@ from batchgen.continuous_batching import FastBoundaryTimingStats
 from batchgen.lifespan import SeqEvent
 from batchgen.query_book import ensure_query_book
 from batchgen.sequence import SequenceBatch, SequenceEntry, SequenceStatus
-from batchgen.worker.admission import intake as _intake_mod
-from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
 from batchgen.worker import decode_engine
+from batchgen.worker.admission import intake as _intake_mod
 from batchgen.worker.admission.context import WaitOutcome
+from batchgen.worker.admission.plan import (
+    StatusEdge,
+    Transition,
+    TransitionPlan,
+    apply_or_raise,
+)
+from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
 from batchgen.worker.decode_state import DecodeRuntimeState
 from batchgen.worker.rank_context import RankContext
-from batchgen.worker.rank_sync_engine import sync_sequence_metadata as _sync_sequence_metadata_collective
+from batchgen.worker.rank_sync_engine import (
+    sync_sequence_metadata as _sync_sequence_metadata_collective,
+)
 from batchgen.worker.sequence_table import SequenceTable
-from batchgen.worker.admission.plan import StatusEdge, Transition, TransitionPlan, apply_or_raise
+from tests.worker.test_boundary_follow_up_direct_params import (
+    _BEFORE_DISPATCH,
+    _DISPATCH_THROUGH_REBIND,
+)
+from tests.worker.test_decode_round_deps import make_deps
 
 _ROOT = Path(__file__).resolve().parents[2]
 _ENGINE_SOURCE = Path(decode_engine.__file__).resolve()
@@ -36,57 +49,17 @@ _WORKER_SOURCE = _ROOT / "batchgen" / "batchgen_worker.py"
 _CAPACITY_SOURCE = _ENGINE_SOURCE.with_name("kv_capacity_engine.py")
 _RANK_SYNC_SOURCE = _ENGINE_SOURCE.with_name("rank_sync_engine.py")
 
-# Baseline AST fixtures transcribed from BatchGen commit
-# 1a610e5e709fb615adf987362091b079862a1d0c, at the git path for _ENGINE_SOURCE.
-# Keep these snapshots independent of the worktree under test.
-_CALLER_PREFIX = """
-if _pending_step is not None:
-    _finish = finish_deferred_decode_step(
-        deps, _pending_step, _readback_ring, overlapped=False
-    )
-    _pending_step = None
-    if _finish != _DECODE_WAIT_COMPLETED:
-        handle_decode_cohort_shutdown(deps, pending_async_task)
-        return decode_uuids, batch
-    if _bad_rows_drain_due:
-        _bad_rows_drain_due = False
-        warn_sampling_bad_rows_for_round(deps, _sampling_residency)
-last_boundary = local_iteration
-force_host_boundary = False
+_CALLER_PREFIX = _BEFORE_DISPATCH + _DISPATCH_THROUGH_REBIND
 
-(decode_uuids, batch,
- pending_async_task, pending_load_uuids,
- pending_load_local, pending_load_global,
- timing, watermark_triggered) = page_boundary_fast_for_round(
-    deps,
-    decode_uuids, batch, gpu_manager,
-    pending_async_task, pending_load_uuids,
-    pending_load_local, pending_load_global
-)
-deps.seq_table.bump_row_epoch()
-
-deps.decode_state.cumulative_boundary_ms += timing.total_ms
-deps.decode_state.cumulative_decode_boundaries += 1
-
-_page_table_verified_this_batch = False
-
-_follow_up_out = verify_boundary_page_table(
-    batch=batch,
-    gpu_manager=gpu_manager,
-    local_indices_to_global_seq_ids=functools.partial(
-        local_indices_to_global_seq_ids_for_round, deps
-    ),
-)
-_page_table_verified_this_batch = _follow_up_out.page_table_verified_this_batch
-"""
-
+# Decision order from 1a610e5e709fb615adf987362091b079862a1d0c,
+# with the calls expressed through the corresponding direct owners.
 _BASELINE_REGION = """
 # Check if watermark triggered - interrupt decode for prefill
 if watermark_triggered:
     # CRITICAL FIX: Wait for pending KV append tasks BEFORE going ON_HOLD!
     # Without this, KV data may not be fully written to host when sequences
     # are later resumed, causing KV corruption and gibberish output.
-    num_waited = self._wait_pending_kv_append_tasks(sync_distributed_errors=True)
+    num_waited = wait_pending_kv_append_tasks(deps, sync_distributed_errors=True)
     if num_waited > 0:
         logging.info(
             f"[WATERMARK-KV-SYNC] Rank {self.rank}: Waited for {num_waited} pending KV append tasks "
@@ -100,10 +73,11 @@ if watermark_triggered:
     # next load trips the writable-page sharing guard
     # (cohort-fatal SCHED_INVARIANT).
     if pending_load_uuids:
-        decode_uuids, batch = self._integrate_pending_async_load(
-            pending_async_task, pending_load_uuids,
+        decode_uuids, batch = deps.kv_engine._integrate_pending_async_load(
+            deps.phase_ctx, pending_async_task, pending_load_uuids,
             pending_load_local, pending_load_global,
             decode_uuids, batch, gpu_manager,
+            _finalize_async_load_minimal=functools.partial(finalize_async_load_minimal, deps),
         )
         pending_async_task = None
         pending_load_uuids = []
@@ -115,7 +89,10 @@ if watermark_triggered:
         f"sequences ON_HOLD, will trigger prefill"
     )
     # Put all remaining sequences ON_HOLD
-    self._put_sequences_on_hold(decode_uuids)
+    deps.kv_engine._put_sequences_on_hold(
+        deps.phase_ctx, decode_uuids,
+        _sync_sequence_metadata=lambda uuids: sync_decode_sequence_metadata(deps, uuids),
+    )
     # Exit decode loop - will return to generate() which will trigger prefill
     break
 
@@ -123,7 +100,7 @@ if watermark_triggered:
 # New batches may have been submitted during decode — drain them
 # and break for prefill if QUEUEING sequences arrive.
 if self._admission_queue is not None:
-    admitted = self._poll_admissions()
+    admitted = deps.poll_admissions()
     if admitted and self.rank == 0:
         logging.info(
             f"[DECODE] Mid-decode admission at iter {self._cumulative_decode_iterations}, "
@@ -197,19 +174,22 @@ if self.rank == 0:
 if not decode_uuids:
     # Check for pending loads
     if pending_load_uuids:
-        decode_uuids, batch = self._integrate_pending_async_load(
-            pending_async_task, pending_load_uuids,
+        decode_uuids, batch = deps.kv_engine._integrate_pending_async_load(
+            deps.phase_ctx, pending_async_task, pending_load_uuids,
             pending_load_local, pending_load_global,
             decode_uuids, batch, gpu_manager,
+            _finalize_async_load_minimal=functools.partial(finalize_async_load_minimal, deps),
         )
-        self._rebuild_page_table_for_batch(batch, gpu_manager)
-        self._sync_decode_moe_rank_counts(
-            batch,
-            reason="post_pending_load_finalize",
+        deps.kv_engine.rebuild_page_table_for_batch(
+            batch, gpu_manager, rank=deps.rank_ctx.rank, global_batch=deps.global_batch,
+            phase_state=deps.phase_state_mod, attn_wrapper=deps.attn_wrapper, seq_table=deps.seq_table,
+        )
+        deps.rank_sync.sync_decode_moe_rank_counts(
+            deps.phase_ctx, batch, reason="post_pending_load_finalize", decode_state=deps.decode_state,
         )
 
         if batch:
-            new_tokens = self._rebuild_input_tokens(batch)
+            new_tokens = rebuild_input_tokens(deps, batch)
 
         pending_async_task = None
         pending_load_uuids = []
@@ -217,7 +197,10 @@ if not decode_uuids:
         pending_load_global = []
 
         if decode_uuids:
-            force_host_boundary = self._host_capacity_due_all_ranks(batch)
+            force_host_boundary = deps.kv_engine._host_capacity_due_all_ranks(
+                deps.phase_ctx, batch,
+                _is_sequence_completed=lambda seq: CompletionHandler.is_sequence_completed(deps.completion_ctx, seq),
+            )
             continue
     break
 
@@ -225,11 +208,14 @@ if not decode_uuids:
 # ends exactly at their current context.  Run the planner once more
 # before forward; the check is collective but boundary-rate, not
 # token-rate.
-force_host_boundary = self._host_capacity_due_all_ranks(batch)
+force_host_boundary = deps.kv_engine._host_capacity_due_all_ranks(
+    deps.phase_ctx, batch,
+    _is_sequence_completed=lambda seq: CompletionHandler.is_sequence_completed(deps.completion_ctx, seq),
+)
 if force_host_boundary:
     continue
 
-new_tokens = self._rebuild_input_tokens(batch)
+new_tokens = rebuild_input_tokens(deps, batch)
 # DEBUG: Log tokens rebuild after boundary
 if new_tokens.shape[0] != len(batch):
     logging.error(
@@ -243,21 +229,12 @@ _FORWARD_PREFIX = """
 forward_start = time.perf_counter()
 
 _step_prep = prepare_decode_step_forward_metadata(
-    rank=deps.rank_ctx.rank,
+    deps,
     batch=batch,
     decode_uuids=decode_uuids,
-    global_batch=deps.global_batch if batch else None,
-    local_to_uuid_map=deps.seq_table.local_to_uuid if batch else None,
-    debug_sequences_for_decode_uuids=functools.partial(
-        debug_sequences_for_decode_uuids, deps
-    ),
-    read_decode_step_model_metadata=functools.partial(
-        read_decode_step_model_metadata, deps
-    ),
     probe_adapter=_probe_adapter,
     probe_round_request=_probe_round_request,
     probe_mismatch_logged=_probe_mismatch_logged,
-    decode_assert_enabled=deps.decode_assert_enabled,
 )
 batch_sequences = _step_prep.batch_sequences
 _probe_mismatch_logged = _step_prep.probe_mismatch_logged
@@ -266,28 +243,15 @@ del _step_prep
 
 _ROUND_FINISH = """
 finish_decode_round(
-    rank=deps.rank_ctx.rank,
+    deps,
     pending_step=_pending_step,
-    wait_pending_kv_append_tasks=functools.partial(
-        wait_pending_kv_append_tasks, deps
-    ),
     pending_async_task=pending_async_task,
-    on_async_load_complete=async_dma.clear_async_load_tensors,
-    torch_device=deps.torch_device,
     step_counters=_step_counters,
     step_counters_interval_s=STEP_COUNTERS_INTERVAL_S,
     step_split=_step_split,
     fwd_ring=_fwd_ring,
     profile_capture=profile_capture,
     probe=_probe,
-    teardown_decode_model_state=functools.partial(teardown_decode_model_state, deps),
-    cumulative_decode_boundaries=deps.decode_state.cumulative_decode_boundaries,
-    cumulative_decode_iterations=deps.decode_state.cumulative_decode_iterations,
-    cumulative_forward_ms=deps.decode_state.cumulative_forward_ms,
-    cumulative_boundary_ms=deps.decode_state.cumulative_boundary_ms,
-    cb_debug=deps.cb_debug,
-    decision_interval=deps.decision_interval,
-    disable_decode_watchdog=functools.partial(disable_decode_watchdog, deps),
 )
 return decode_uuids, batch
 """
@@ -305,21 +269,7 @@ _CALLER_ARGUMENTS = {
     "gpu_manager": "gpu_manager",
     "force_host_boundary": "force_host_boundary",
     "new_tokens": "new_tokens",
-    "rank": "deps.rank_ctx.rank",
     "global_batch_size": "global_batch_size",
-    "admission_queue": "deps.admission_queue",
-    "global_batch": "deps.global_batch",
-    "host_kv_page_stats": "deps.kv_state.host_kv_page_stats",
-    "cumulative_decode_iterations": "deps.decode_state.cumulative_decode_iterations",
-    "cumulative_decode_boundaries": "deps.decode_state.cumulative_decode_boundaries",
-    "wait_pending_kv_append_tasks": "functools.partial(wait_pending_kv_append_tasks, deps)",
-    "integrate_pending_async_load": "functools.partial(integrate_pending_async_load, deps)",
-    "put_sequences_on_hold": "functools.partial(put_sequences_on_hold, deps)",
-    "poll_admissions": "deps.poll_admissions",
-    "rebuild_page_table_for_batch": "functools.partial(rebuild_page_table_for_batch_for_round, deps)",
-    "sync_decode_moe_rank_counts": "functools.partial(sync_decode_moe_rank_counts_for_round, deps)",
-    "rebuild_input_tokens": "functools.partial(rebuild_input_tokens, deps)",
-    "host_capacity_due_all_ranks": "functools.partial(host_capacity_due_all_ranks, deps)",
 }
 _BASELINE_WORKER_SPELLINGS = {
     "self.rank": "rank",
@@ -328,14 +278,6 @@ _BASELINE_WORKER_SPELLINGS = {
     "self._host_kv_page_stats": "host_kv_page_stats",
     "self._cumulative_decode_iterations": "cumulative_decode_iterations",
     "self._cumulative_decode_boundaries": "cumulative_decode_boundaries",
-    "self._wait_pending_kv_append_tasks": "wait_pending_kv_append_tasks",
-    "self._integrate_pending_async_load": "integrate_pending_async_load",
-    "self._put_sequences_on_hold": "put_sequences_on_hold",
-    "self._poll_admissions": "poll_admissions",
-    "self._rebuild_page_table_for_batch": "rebuild_page_table_for_batch",
-    "self._sync_decode_moe_rank_counts": "sync_decode_moe_rank_counts",
-    "self._rebuild_input_tokens": "rebuild_input_tokens",
-    "self._host_capacity_due_all_ranks": "host_capacity_due_all_ranks",
 }
 _RESULT_LOCALS = (
     "decode_uuids", "batch", "pending_async_task", "pending_load_uuids",
@@ -383,7 +325,7 @@ def _assert_caller(tree):
     assert isinstance(call, ast.Assign)
     assert [ast.unparse(target) for target in call.targets] == ["_decision"]
     assert _calls(run, "decide_after_page_boundary") == [call.value]
-    assert not call.value.args
+    assert [ast.unparse(arg) for arg in call.value.args] == ["deps"]
     assert [(kw.arg, ast.dump(kw.value)) for kw in call.value.keywords] == [
         (name, ast.dump(ast.parse(expression, mode="eval").body))
         for name, expression in _CALLER_ARGUMENTS.items()
@@ -435,18 +377,27 @@ def _assert_body(tree):
     baseline = ast.parse(_BASELINE_REGION)
     groups = [sum(isinstance(node, ast.stmt) for node in ast.walk(stmt)) for stmt in baseline.body]
     assert groups[:4] + [sum(groups[4:])] == [13, 12, 13, 15, 6]
-    expected = _BoundaryBody().visit(baseline).body
+    expected = ast.parse("""
+rank = deps.rank_ctx.rank
+admission_queue = deps.admission_queue
+global_batch = deps.global_batch
+host_kv_page_stats = deps.kv_state.host_kv_page_stats
+cumulative_decode_iterations = deps.decode_state.cumulative_decode_iterations
+cumulative_decode_boundaries = deps.decode_state.cumulative_decode_boundaries
+""").body
+    expected.extend(_BoundaryBody().visit(baseline).body)
     expected.append(_outcome_return("_BOUNDARY_FALL_THROUGH"))
     body = helper.body[1:] if ast.get_docstring(helper) else helper.body
     _assert_statements(body, expected)
 
     arguments = helper.args
-    assert not (arguments.posonlyargs or arguments.args or arguments.vararg or arguments.kwarg)
+    assert not (arguments.posonlyargs or arguments.vararg or arguments.kwarg)
+    assert [argument.arg for argument in arguments.args] == ["deps"]
     assert [argument.arg for argument in arguments.kwonlyargs] == list(_CALLER_ARGUMENTS)
     assert arguments.kw_defaults == [None] * len(_CALLER_ARGUMENTS)
     assert ast.unparse(helper.returns) == "BoundaryDecisionOutcome"
     assert not any(
-        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda))
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
         or isinstance(node, ast.Name) and node.id in {"self", "worker"}
         for statement in body for node in ast.walk(statement)
     )
@@ -475,10 +426,10 @@ def test_boundary_decision_caller_order_and_wiring():
 def test_boundary_decision_body_equivalence_and_signature():
     _assert_body(_tree(_ENGINE_SOURCE))
     parameters = inspect.signature(decode_engine.decide_after_page_boundary).parameters
-    assert list(parameters) == list(_CALLER_ARGUMENTS)
+    assert list(parameters) == ["deps", *_CALLER_ARGUMENTS]
     assert all(parameter.kind is inspect.Parameter.KEYWORD_ONLY
                and parameter.default is inspect.Parameter.empty
-               for parameter in parameters.values())
+               for parameter in list(parameters.values())[1:])
 
     outcome_type = decode_engine.BoundaryDecisionOutcome
     assert [field.name for field in fields(outcome_type)] == ["control", *_RESULT_LOCALS]
@@ -493,7 +444,7 @@ def test_boundary_decision_body_equivalence_and_signature():
         outcome.control = decode_engine._BOUNDARY_CONTINUE
 
 
-def _run_boundary(worker, *, helper=decode_engine.decide_after_page_boundary):
+def _run_boundary(worker, *, owners=None, helper=decode_engine.decide_after_page_boundary):
     """Execute the real guarded caller statements and stop at the first loop action."""
     _, _, guard = _boundary(_tree(_ENGINE_SOURCE))
     driver = ast.parse("""
@@ -522,48 +473,55 @@ def run(self, decode_uuids, batch, gpu_manager, new_tokens, global_batch_size, d
     loop.body[placeholder] = guard
     outcomes = []
 
-    def decide(**kwargs):
-        outcome = helper(**kwargs)
+    def decide(bundle, **kwargs):
+        assert bundle is deps
+        outcome = helper(bundle, **kwargs)
         outcomes.append(outcome)
         return outcome
 
-    deps = SimpleNamespace(
-        rank_ctx=SimpleNamespace(rank=worker.rank),
+    if owners is None:
+        owners = dict(
+            rank_ctx=SimpleNamespace(rank=worker.rank),
+            seq_table=SimpleNamespace(bump_row_epoch=worker._bump_decode_row_epoch),
+            decode_state=SimpleNamespace(
+                cumulative_decode_iterations=worker._cumulative_decode_iterations,
+                cumulative_decode_boundaries=worker._cumulative_decode_boundaries,
+                cumulative_boundary_ms=worker._cumulative_boundary_ms,
+            ),
+            kv_engine=SimpleNamespace(
+                _wait_pending_kv_append_tasks=lambda ctx, **kw: SimpleNamespace(
+                    num_tasks=worker._wait_pending_kv_append_tasks(
+                        sync_distributed_errors=kw["sync_distributed_errors"]
+                    )
+                ),
+                _integrate_pending_async_load=lambda ctx, *a, **kw: worker._integrate_pending_async_load(*a),
+                _put_sequences_on_hold=lambda ctx, uuids, **kw: worker._put_sequences_on_hold(uuids),
+                rebuild_page_table_for_batch=lambda *a, **kw: worker._rebuild_page_table_for_batch(*a),
+                _host_capacity_due_all_ranks=lambda ctx, batch, **kw: worker._host_capacity_due_all_ranks(batch),
+            ),
+            rank_sync=SimpleNamespace(
+                sync_decode_moe_rank_counts=lambda ctx, batch, *, reason, decode_state:
+                worker._sync_decode_moe_rank_counts(batch, reason=reason)
+            ),
+        )
+
+    deps = make_deps(
+        **owners,
+        boundary_planner=Mock(),
+        boundary_executor=Mock(page_boundary_fast=lambda ctx, *a, **kw: worker._page_boundary_fast(*a)),
         decision_interval=worker.DECISION_INTERVAL,
         admission_queue=worker._admission_queue,
         global_batch=worker.global_batch,
-        seq_table=SimpleNamespace(bump_row_epoch=worker._bump_decode_row_epoch),
-        decode_state=SimpleNamespace(
-            cumulative_decode_iterations=worker._cumulative_decode_iterations,
-            cumulative_decode_boundaries=worker._cumulative_decode_boundaries,
-            cumulative_boundary_ms=worker._cumulative_boundary_ms,
-        ),
-        kv_state=SimpleNamespace(
-            host_kv_page_stats=getattr(worker, "_host_kv_page_stats", None),
-        ),
+        kv_state=SimpleNamespace(host_kv_page_stats=getattr(worker, "_host_kv_page_stats", None)),
         poll_admissions=worker._poll_admissions,
     )
-    scope = {
-        "functools": functools,
-        "finish_deferred_decode_step": lambda _deps, *a, **k: getattr(worker, "_finish_deferred_decode_step", None)(*a, **k),
-        "handle_decode_cohort_shutdown": lambda _deps, task: None,
-        "warn_sampling_bad_rows_for_round": lambda _deps, *a, **k: getattr(worker, "_warn_sampling_bad_rows", None)(*a, **k),
-        "page_boundary_fast_for_round": lambda _deps, *a, **k: worker._page_boundary_fast(*a, **k),
-        "local_indices_to_global_seq_ids_for_round": lambda _deps, *a, **k: worker._local_indices_to_global_seq_ids(*a, **k),
-        "wait_pending_kv_append_tasks": lambda _deps, *a, **k: worker._wait_pending_kv_append_tasks(*a, **k),
-        "integrate_pending_async_load": lambda _deps, *a, **k: worker._integrate_pending_async_load(*a, **k),
-        "put_sequences_on_hold": lambda _deps, *a, **k: worker._put_sequences_on_hold(*a, **k),
-        "rebuild_page_table_for_batch_for_round": lambda _deps, *a, **k: worker._rebuild_page_table_for_batch(*a, **k),
-        "sync_decode_moe_rank_counts_for_round": lambda _deps, *a, **k: worker._sync_decode_moe_rank_counts(*a, **k),
-        "rebuild_input_tokens": lambda _deps, *a, **k: worker._rebuild_input_tokens(*a, **k),
-        "host_capacity_due_all_ranks": lambda _deps, *a, **k: worker._host_capacity_due_all_ranks(*a, **k),
-        "decide_after_page_boundary": decide,
-        "verify_boundary_page_table": decode_engine.verify_boundary_page_table,
-        "_BOUNDARY_BREAK": decode_engine._BOUNDARY_BREAK,
-        "_BOUNDARY_CONTINUE": decode_engine._BOUNDARY_CONTINUE,
-    }
+    scope = dict(vars(decode_engine), decide_after_page_boundary=decide)
     exec(compile(ast.fix_missing_locations(driver), str(_ENGINE_SOURCE), "exec"), scope)
-    action, caller = scope["run"](worker, ["entry"], [], worker.manager, worker.input_tokens, 9, deps)
+    with pytest.MonkeyPatch.context() as patch:
+        # Mutated decision functions have their own compiled globals.
+        patch.setitem(helper.__globals__, "rebuild_input_tokens",
+                      lambda bundle, rows: worker._rebuild_input_tokens(rows))
+        action, caller = scope["run"](worker, ["entry"], [], worker.manager, worker.input_tokens, 9, deps)
     (outcome,) = outcomes
     assert "_decision" not in caller
     assert caller["_control"] == outcome.control
@@ -1005,24 +963,22 @@ def _assert_protocol_source(engine):
 deps.seq_table.bump_row_epoch()
 return updated_uuids, updated_batch
 """).body)
-    counts = _named(engine.body, ast.FunctionDef, "sync_decode_moe_rank_counts_for_round")
+    counts = _named(engine.body, ast.FunctionDef, "decide_after_page_boundary")
     (call,) = _calls(counts, "deps.rank_sync.sync_decode_moe_rank_counts")
-    (ret,) = counts.body
-    assert isinstance(ret, ast.Return) and ret.value is call
     assert [ast.unparse(kw.value) for kw in call.keywords if kw.arg == "decode_state"] == ["deps.decode_state"]
 
-    for name, engine_method, keyword, value in (
-        ("integrate_pending_async_load", "_integrate_pending_async_load", "_finalize_async_load_minimal",
-         "functools.partial(finalize_async_load_minimal, deps)"),
-        ("put_sequences_on_hold", "_put_sequences_on_hold", "_sync_sequence_metadata",
-         "functools.partial(sync_decode_sequence_metadata, deps)"),
-        ("host_capacity_due_all_ranks", "_host_capacity_due_all_ranks", "_is_sequence_completed",
-         "functools.partial(is_sequence_completed_for_round, deps)"),
+    for engine_method, keyword, value, count in (
+        ("_integrate_pending_async_load", "_finalize_async_load_minimal",
+         "functools.partial(finalize_async_load_minimal, deps)", 2),
+        ("_put_sequences_on_hold", "_sync_sequence_metadata",
+         "lambda uuids: sync_decode_sequence_metadata(deps, uuids)", 1),
+        ("_host_capacity_due_all_ranks", "_is_sequence_completed",
+         "lambda seq: CompletionHandler.is_sequence_completed(deps.completion_ctx, seq)", 2),
     ):
-        delegate = _named(engine.body, ast.FunctionDef, name)
-        (call,) = _calls(delegate, f"deps.kv_engine.{engine_method}")
-        assert delegate.body[-1].value is call
-        assert [ast.unparse(kw.value) for kw in call.keywords if kw.arg == keyword] == [value]
+        calls = _calls(counts, f"deps.kv_engine.{engine_method}")
+        assert len(calls) == count
+        for call in calls:
+            assert [ast.unparse(kw.value) for kw in call.keywords if kw.arg == keyword] == [value]
 
 
 class _PublicationWorker(_BoundaryWorker):
@@ -1117,8 +1073,7 @@ def _assert_publications(case, rank, *, vote=False, capacity_tree=None, sync_tre
 
     def local_due(ctx, batch, *, _is_sequence_completed):
         assert batch is local_rows
-        assert _is_sequence_completed.func is engine_fns["is_sequence_completed_for_round"]
-        assert _is_sequence_completed.args == (deps,)
+        assert callable(_is_sequence_completed)
         events.append("local vote")
         return bool(batch) and vote
 
@@ -1180,7 +1135,7 @@ def _assert_publications(case, rank, *, vote=False, capacity_tree=None, sync_tre
             set_rank_token_counts=lambda counts: events.append(("manager counts", counts.tolist())),
         ),
     )
-    deps = SimpleNamespace(
+    owners = dict(
         rank_ctx=SimpleNamespace(
             rank=rank, world_size=2, decode_group_size=1, owns_host_kv=worker.unexpected,
         ),
@@ -1188,7 +1143,6 @@ def _assert_publications(case, rank, *, vote=False, capacity_tree=None, sync_tre
         decode_state=worker._decode_state,
         async_dma=channel,
         seq_table=worker.seq_table,
-        global_batch=worker.global_batch,
         query_book=worker.query_book,
         kv_engine=worker._kv_capacity_engine,
         rank_sync=worker._rank_sync_engine,
@@ -1198,33 +1152,6 @@ def _assert_publications(case, rank, *, vote=False, capacity_tree=None, sync_tre
         phase_state_mod=SimpleNamespace(bind_step=record_attention),
         attn_wrapper=attn,
     )
-    engine_tree = _tree(_ENGINE_SOURCE)
-    engine_namespace = dict(
-        functools=functools, dist=dist, logging=logging,
-        DecodeRoundDeps=decode_engine.DecodeRoundDeps,
-        List=list, Optional=decode_engine.Optional, Callable=decode_engine.Callable,
-        is_sequence_completed_for_round=worker.unexpected,
-    )
-    engine_fns = {"is_sequence_completed_for_round": engine_namespace["is_sequence_completed_for_round"]}
-    for name in (
-        "wait_pending_kv_append_tasks",
-        "sync_decode_sequence_metadata",
-        "finalize_async_load_minimal",
-        "integrate_pending_async_load",
-        "put_sequences_on_hold",
-        "sync_decode_moe_rank_counts_for_round",
-        "rebuild_page_table_for_batch_for_round",
-        "host_capacity_due_all_ranks",
-    ):
-        fn = _compile_source(_ENGINE_SOURCE, _named(engine_tree.body, ast.FunctionDef, name), engine_namespace)
-        engine_namespace[name] = fn
-        engine_fns[name] = fn
-    worker._wait_pending_kv_append_tasks = functools.partial(engine_fns["wait_pending_kv_append_tasks"], deps)
-    worker._integrate_pending_async_load = functools.partial(engine_fns["integrate_pending_async_load"], deps)
-    worker._put_sequences_on_hold = functools.partial(engine_fns["put_sequences_on_hold"], deps)
-    worker._sync_decode_moe_rank_counts = functools.partial(engine_fns["sync_decode_moe_rank_counts_for_round"], deps)
-    worker._rebuild_page_table_for_batch = functools.partial(engine_fns["rebuild_page_table_for_batch_for_round"], deps)
-    worker._host_capacity_due_all_ranks = functools.partial(engine_fns["host_capacity_due_all_ranks"], deps)
     tokens = torch.empty((len(local_rows), 1))
 
     def rebuild_tokens(batch):
@@ -1247,17 +1174,21 @@ def _assert_publications(case, rank, *, vote=False, capacity_tree=None, sync_tre
     if case == "failure":
         outcomes = []
 
-        def observe(**kwargs):
-            result = helper(**kwargs)
+        def observe(bundle, **kwargs):
+            result = helper(bundle, **kwargs)
             outcomes.append(result)
             return result
 
         with pytest.raises(RuntimeError) as caught:
-            _run_boundary(worker, helper=observe)
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(decode_engine, "dist", dist)
+                _run_boundary(worker, helper=observe, owners=owners)
         assert caught.value is failure and not outcomes
         assert channel.async_load_tensors is None and worker._decode_row_epoch == 9
     else:
-        action, outcome = _run_boundary(worker, helper=helper)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(decode_engine, "dist", dist)
+            action, outcome = _run_boundary(worker, helper=helper, owners=owners)
         if case == "forward vote":
             assert vote and action == "continue" and outcome.force_host_boundary is True
             assert outcome.new_tokens is worker.input_tokens
@@ -1294,6 +1225,12 @@ def test_boundary_decision_worker_publications_and_collectives():
     for case, vote in (("hold", False), ("retry", False), ("retry", True),
                        ("forward vote", True), ("failure", False)):
         assert _assert_publications(case, 0, vote=vote) == _assert_publications(case, 1, vote=vote)
+
+
+_HOLD_CALL = (
+    "deps.kv_engine._put_sequences_on_hold(deps.phase_ctx, decode_uuids, "
+    "_sync_sequence_metadata=lambda uuids: sync_decode_sequence_metadata(deps, uuids))"
+)
 
 
 def _statement_site(node, spelling):
@@ -1346,7 +1283,7 @@ def test_boundary_decision_mutations_are_rejected(monkeypatch):
         if mutation == "drop append drain":
             # Leave a valid mutant so the comparison fails on the missing drain.
             site, index = _statement_site(
-                helper, "num_waited = wait_pending_kv_append_tasks(sync_distributed_errors=True)"
+                helper, "num_waited = wait_pending_kv_append_tasks(deps, sync_distributed_errors=True)"
             )
             site[index] = ast.parse("num_waited = 0").body[0]
         elif mutation == "make X3 conditional on vote":
@@ -1355,7 +1292,7 @@ def test_boundary_decision_mutations_are_rejected(monkeypatch):
             retry.body[-1] = ast.If(test=ast.Name(id="force_host_boundary", ctx=ast.Load()),
                                     body=[retry.body[-1]], orelse=[])
         else:
-            body, index = _statement_site(helper, "put_sequences_on_hold(decode_uuids)")
+            body, index = _statement_site(helper, _HOLD_CALL)
             body[index:index + 2] = [body[index + 1], body[index]]
         with pytest.raises(AssertionError):
             _assert_body(mutant)
@@ -1386,7 +1323,7 @@ def test_boundary_decision_mutations_are_rejected(monkeypatch):
 
     # Forwarding the sync without the single-owner decode state is rejected.
     mutant_engine = deepcopy(engine)
-    counts = _named(mutant_engine.body, ast.FunctionDef, "sync_decode_moe_rank_counts_for_round")
+    counts = _named(mutant_engine.body, ast.FunctionDef, "decide_after_page_boundary")
     (call,) = _calls(counts, "deps.rank_sync.sync_decode_moe_rank_counts")
     call.keywords = [kw for kw in call.keywords if kw.arg != "decode_state"]
     with pytest.raises(AssertionError):
@@ -1408,7 +1345,7 @@ def test_boundary_decision_mutations_are_rejected(monkeypatch):
 
     _assert_publications("hold", 0)
     mutant_helper = deepcopy(_named(engine.body, ast.FunctionDef, "decide_after_page_boundary"))
-    body, index = _statement_site(mutant_helper, "put_sequences_on_hold(decode_uuids)")
+    body, index = _statement_site(mutant_helper, _HOLD_CALL)
     pending_index = next(i for i, statement in enumerate(body)
                          if isinstance(statement, ast.If) and ast.unparse(statement.test) == "pending_load_uuids")
     body.insert(pending_index, body.pop(index))

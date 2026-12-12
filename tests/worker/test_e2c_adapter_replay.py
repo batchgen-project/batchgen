@@ -22,6 +22,7 @@ from batchgen.models.glm.glm5.cuda_graph_adapter import (
 from batchgen.models.wrappers import AttnWrapperBase
 from batchgen.worker.decode_engine import execute_decode_step_forward_and_sample
 from batchgen.worker.graph_runtime import GraphRuntime
+from tests.worker.test_decode_round_deps import make_deps
 
 
 def _make_glm5_adapter(*, max_seqlen_cap: int = 8192, buckets=(1, 2, 4)) -> Glm5CudaGraphAdapter:
@@ -233,8 +234,25 @@ def _run_forward_and_sample(adapter, *, graph_required=True, manager=None):
     ps.attention_mask = None
     ps.cur_batch = [101]
 
+    deps = make_deps(
+        rank_ctx=SimpleNamespace(rank=0),
+        torch_device=torch.device("cpu"),
+        graph_runtime=graph_state,
+        attn_wrapper_base=AttnWrapperBase,
+        weight_passes=SimpleNamespace(begin=lambda **kw: None, end=lambda: None),
+        obs=SimpleNamespace(
+            _warn_decode_graph_span_exceeded=lambda ctx, cur, cap, **kw: events.append(("span_warn", cur, cap)),
+            _nsys_decode_profile_end_forward=lambda idx, **kw: None,
+        ),
+        select_decode_tokens=lambda logits_2d, seqs, **kw: (
+            events.append(("sample", tuple(logits_2d.shape))) or torch.tensor([[1]])
+        ),
+        decode_model_forward=lambda tokens: (
+            events.append("eager_forward") or SimpleNamespace(logits=logits)
+        ),
+    )
     out = execute_decode_step_forward_and_sample(
-        rank=0,
+        deps,
         batch=[101],
         batch_sequences=[SimpleNamespace(uuid=101)],
         new_tokens=torch.tensor([[5]], dtype=torch.int64),
@@ -242,28 +260,11 @@ def _run_forward_and_sample(adapter, *, graph_required=True, manager=None):
         all_rank_counts=torch.tensor([1], dtype=torch.int64),
         local_iteration=0,
         nsys_forward_idx=None,
-        torch_device=torch.device("cpu"),
         gpu_manager=SimpleNamespace(),
-        graph_state=graph_state,
-        weight_passes=SimpleNamespace(begin=lambda **kw: None, end=lambda: None),
         decode_step_graph=None,
         sampling_residency=None,
         probe=None,
         whole_model_graph_requested=graph_required,
-        assert_decode_step_within_graph_buckets=lambda max_bs: events.append(("bucket_ok", max_bs)),
-        read_decode_max_seqlen=lambda: 16,
-        read_decode_cache_seqlens=lambda: ps.cache_seqlens,
-        read_decode_position_ids=lambda: ps.position_ids,
-        read_decode_cur_batch=lambda: ps.cur_batch,
-        warn_decode_graph_span_exceeded=lambda cur, cap: events.append(("span_warn", cur, cap)),
-        decode_whole_model_segment_name=lambda: "stub_whole_model",
-        select_tokens=lambda logits_2d, seqs, **kw: (
-            events.append(("sample", tuple(logits_2d.shape))) or torch.tensor([[1]])
-        ),
-        decode_model_forward=lambda tokens: (
-            events.append("eager_forward") or SimpleNamespace(logits=logits)
-        ),
-        nsys_decode_profile_end_forward=lambda idx: None,
     )
     return out.new_tokens, events
 

@@ -115,7 +115,7 @@ def test_decode_step_reads_the_sampled_tokens_once_per_step():
 
 def test_decode_step_appends_trajectory_tokens_in_one_batched_call():
     fn = _readback_helper()
-    batched = _calls(fn, "append_trajectory_tokens")
+    batched = _calls(fn, "append_decode_trajectory_tokens")
     assert len(batched) == 1, "the decode step must append once per step"
     assert not _calls(fn, "self._append_trajectory_token"), (
         "a per-row trajectory append is back in the decode step"
@@ -124,7 +124,7 @@ def test_decode_step_appends_trajectory_tokens_in_one_batched_call():
 
 def test_decode_step_decides_each_row_once_and_keeps_the_completed_row_skip():
     fn = _readback_helper()
-    completed = _calls(fn, "is_sequence_completed")
+    completed = _calls(fn, "CompletionHandler.is_sequence_completed")
     assert len(completed) == 1, (
         "the completion predicate must be evaluated once per row, in the "
         "row-active mask"
@@ -136,19 +136,20 @@ def test_decode_step_decides_each_row_once_and_keeps_the_completed_row_skip():
     assert isinstance(value, ast.ListComp)
     assert isinstance(value.elt, ast.UnaryOp)
     assert isinstance(value.elt.op, ast.Not)
-    assert ast.unparse(value.elt.operand) == "is_sequence_completed(seq)"
+    assert ast.unparse(value.elt.operand) == "CompletionHandler.is_sequence_completed(deps.completion_ctx, seq)"
     assert ast.unparse(value.generators[0].iter) == "batch_sequences"
 
 
 def test_the_batched_append_receives_only_the_live_rows():
     fn = _readback_helper()
-    call = _calls(fn, "append_trajectory_tokens")[0]
+    call = _calls(fn, "append_decode_trajectory_tokens")[0]
     mask = _assign_to(fn, "row_active")[0]
     assert mask.lineno < call.lineno, (
         "rows must be classified before any token is appended"
     )
-    assert len(call.args) == 2
-    for argument in call.args:
+    assert len(call.args) == 3
+    assert ast.unparse(call.args[0]) == "deps"
+    for argument in call.args[1:]:
         assert isinstance(argument, ast.ListComp), (
             "the append must be filtered at the call site, not inside the "
             "helper"
@@ -177,14 +178,14 @@ def test_the_batched_helper_does_not_decide_which_rows_are_live():
     decode_fn = ast.parse(
         inspect.getsource(decode_engine.append_decode_trajectory_tokens)
     )
-    assert not _calls(decode_fn, "is_sequence_completed")
+    assert not _calls(decode_fn, "CompletionHandler.is_sequence_completed")
     assert not _calls(decode_fn, "is_sequence_completed_for_round")
     assert len(_calls(decode_fn, "deps.traj_store.append_tokens_for_batch")) == 1
 
     store_fn = ast.parse(
         textwrap.dedent(inspect.getsource(TrajectoryStore.append_tokens_for_batch))
     )
-    assert not _calls(store_fn, "is_sequence_completed")
+    assert not _calls(store_fn, "CompletionHandler.is_sequence_completed")
     assert len(_calls(store_fn, "self.append_tokens")) == 1
 
 

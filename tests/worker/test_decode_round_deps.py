@@ -1,4 +1,4 @@
-"""Shape and single-writer mutation tests for DecodeRoundDeps (Wave 4E).
+"""Shape and single-writer mutation tests for DecodeRoundDeps (Wave 5).
 
 Pins:
 1. The frozen deps bundle's exact field inventory, with exactly four
@@ -94,6 +94,15 @@ def make_deps(**overrides):
     }
     values.update({name: Mock() for name in ORCHESTRATOR_HOOKS})
     values.update(
+        rank_ctx=SimpleNamespace(rank=1, local_rank=0, world_size=1, node_id=0,
+                                 decode_group_size=1, owns_host_kv=False),
+        torch_device="cuda:0",
+        decision_interval=50,
+        model=SimpleNamespace(parameters=Mock()),
+        parallel_manager=SimpleNamespace(decode_step_graph=None),
+        graph_runtime=SimpleNamespace(
+            criticality_probe=None, cuda_graph_adapter=None, criticality_probe_request=None,
+        ),
         quiesce_decode=Mock(),
         sync_seq_metadata_collective=Mock(),
         host_kv_owner_reports=Mock(),
@@ -219,47 +228,51 @@ def test_sync_decode_sequence_metadata_routes_through_the_injected_collective():
     assert kwargs["owner_reports"] is deps.host_kv_owner_reports
 
 
-def test_page_boundary_fast_dispatches_through_the_injected_boundary_modules():
-    sentinel = object()
-    executor_mod = SimpleNamespace(
-        page_boundary_fast=Mock(return_value=sentinel),
-        CompletionIO=Mock(),
-        BoundaryExecutor=Mock(),
+def test_graph_rank_counts_refresh_before_replay_and_stay_cached():
+    state = SimpleNamespace(
+        current_decode_local_batch_size=2,
+        current_decode_max_rank_batch_size=2,
+        current_decode_rank_token_counts=[2, 2],
     )
-    planner_mod = SimpleNamespace(BoundaryPlanner=Mock())
-    timing_factory = Mock()
-    outlet = SimpleNamespace(
-        gather_completed_tokens=Mock(), report_completion=Mock()
-    )
+
+    def refresh(ctx, batch, *, reason, decode_state):
+        assert ctx is deps.phase_ctx and decode_state is state
+        assert reason == "decode_step_batch_change"
+        state.current_decode_local_batch_size = len(batch)
+        state.current_decode_max_rank_batch_size = 3
+        state.current_decode_rank_token_counts = [0, 3]
+        return 3
+
+    sync = Mock(side_effect=refresh)
     deps = make_deps(
-        boundary_executor=executor_mod,
-        boundary_planner=planner_mod,
-        boundary_timing_factory=timing_factory,
-        completion_outlet_factory=lambda: outlet,
+        decode_state=state,
+        graph_runtime=SimpleNamespace(whole_model_graph=True),
+        rank_sync=SimpleNamespace(sync_decode_moe_rank_counts=sync),
     )
+    resolve = decode_engine.resolve_decode_step_rank_batch_size
+    assert resolve(deps, batch=[1, 2]) == (2, [2, 2])
+    sync.assert_not_called()
+    assert resolve(deps, batch=[]) == (3, [0, 3])
+    assert resolve(deps, batch=[]) == (3, [0, 3])
+    sync.assert_called_once()
 
-    result = decode_engine.page_boundary_fast_for_round(
-        deps, ["u"], [0], None, None, [], [], [],
-    )
 
-    assert result is sentinel
-    (call_args,) = executor_mod.page_boundary_fast.call_args_list
-    args, kwargs = call_args
-    assert args[0] is deps.phase_ctx
-    assert kwargs["timing"] is timing_factory.return_value
-    assert kwargs["boundary_planner"] is planner_mod.BoundaryPlanner.return_value
-    assert kwargs["boundary_executor"] is executor_mod.BoundaryExecutor.return_value
-    assert kwargs["completion"] is executor_mod.CompletionIO.return_value
-    assert kwargs["kv_engine"] is deps.kv_engine
-    assert kwargs["decode_state"] is deps.decode_state
-    assert kwargs["kv_state"] is deps.kv_state
-    assert kwargs["async_dma"] is deps.async_dma
-    assert kwargs["rank_sync"] is deps.rank_sync
-    assert kwargs["phase_runtime"] is deps.phase_runtime
-    executor_mod.CompletionIO.assert_called_once_with(
-        gather_completed_tokens=outlet.gather_completed_tokens,
-        report_completion=outlet.report_completion,
-    )
+def test_driver_uses_deps_without_forwarding_shells():
+    tree = ast.parse(Path(decode_engine.__file__).read_text())
+    functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+    assert not functions.keys() & {
+        "feed_watchdog", "feed_decode_watchdog", "enable_decode_watchdog",
+        "disable_decode_watchdog", "cohort_shutdown_requested", "log_host_kv_health",
+        "sync_decode_moe_rank_counts_for_round", "page_boundary_fast_for_round",
+    }
+    calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)]
+    partials = {node for node in calls if ast.unparse(node.func) in {"partial", "functools.partial"}}
+    assert len(partials) <= 5
+    # Only callbacks crossing a module boundary may still require binding.
+    for call in calls:
+        if isinstance(call.func, ast.Name) and call.func.id in functions:
+            assert not partials.intersection(call.args)
+            assert not partials.intersection(kw.value for kw in call.keywords)
 
 
 _SIBLING_FORBIDDEN_IMPORTS = {

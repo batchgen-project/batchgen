@@ -104,7 +104,7 @@ def test_forward_event_pair_brackets_forward_and_sample():
 
     assert begin == t0 + 1 and begin < forward < t1 < end < readback
     # The end marker is recorded on the stream that produced the tokens.
-    assert "current_stream(ctx.torch_device)" in ast.unparse(body[end])
+    assert "current_stream(deps.torch_device)" in ast.unparse(body[end])
     # Every begun slot reaches end(): nothing between them can leave the
     # decode-loop iteration early.
     assert _loop_exits(body[begin + 1:end]) == []

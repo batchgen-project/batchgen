@@ -23,24 +23,17 @@ def _stored(nodes) -> set[str]:
 
 def _target_functions() -> list[ast.FunctionDef]:
     tree = ast.parse(SOURCE.read_text())
-    worker_tree = ast.parse((SOURCE.parents[1] / "batchgen_worker.py").read_text())
-    found = []
-    for node in tree.body:
-        if isinstance(node, ast.FunctionDef) and node.name == "prepare_decode_step_replay_metadata":
-            found.append(node)
-    for node in worker_tree.body:
-        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker":
-            for item in node.body:
-                if isinstance(item, ast.FunctionDef) and item.name == "_run_decoupled_gpu_decode":
-                    found.append(item)
-    if len(found) != 2:
-        raise AssertionError("_run_decoupled_gpu_decode or prepare_decode_step_replay_metadata not found")
+    targets = {"prepare_decode_step_replay_metadata", "run_decoupled_gpu_decode",
+               "rebind_decode_replay_model_metadata"}
+    found = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in targets]
+    assert {fn.name for fn in found} == targets
     return found
 
 
 def test_names_bound_only_for_rows_are_not_read_after_the_branch():
     problems = []
     for fn in _target_functions():
+        params = {arg.arg for arg in (*fn.args.args, *fn.args.kwonlyargs)}
         for parent in ast.walk(fn):
             body = getattr(parent, "body", None)
             if not isinstance(body, list):
@@ -48,7 +41,7 @@ def test_names_bound_only_for_rows_are_not_read_after_the_branch():
             for index, stmt in enumerate(body):
                 if not (isinstance(stmt, ast.If) and isinstance(stmt.test, ast.Name) and stmt.test.id == "batch"):
                     continue
-                only_rows = _stored(stmt.body) - _stored(stmt.orelse) - _stored(body[:index])
+                only_rows = _stored(stmt.body) - params - _stored(stmt.orelse) - _stored(body[:index])
                 for later in body[index + 1:]:
                     for node in ast.walk(later):
                         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in only_rows:
