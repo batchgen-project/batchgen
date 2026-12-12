@@ -66,8 +66,7 @@ _DISPATCH_THROUGH_REBIND = """
     finalize_async_load_minimal=functools.partial(finalize_async_load_minimal, deps),
 )
 deps.seq_table.bump_row_epoch()
-deps.decode_state.cumulative_boundary_ms += timing.total_ms
-deps.decode_state.cumulative_decode_boundaries += 1
+deps.decode_state.record_boundary_timing(timing.total_ms)
 _page_table_verified_this_batch = False
 _follow_up_out = verify_boundary_page_table(deps, batch=batch, gpu_manager=gpu_manager)
 _page_table_verified_this_batch = _follow_up_out.page_table_verified_this_batch
@@ -300,6 +299,10 @@ class _RecordingState(SimpleNamespace):
         super().__setattr__(name, value)
         if name in {"cumulative_boundary_ms", "cumulative_decode_boundaries"}:
             self.events.append((name, value))
+
+    def record_boundary_timing(self, elapsed_ms):
+        self.cumulative_boundary_ms += float(elapsed_ms)
+        self.cumulative_decode_boundaries += 1
 
 
 class _BoundaryWorker:

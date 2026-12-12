@@ -2576,8 +2576,7 @@ def rebind_decode_replay_model_metadata(
         parallel_manager.on_decode_step_empty()
         # Empty step: the device-side +1 advance cache no longer matches any
         # row set, so the next non-empty bind must restage from the CPU.
-        deps.decode_state.decode_metadata_batch_key = None
-        deps.decode_state.decode_metadata_cpu_seqlens = None
+        deps.decode_state.invalidate_metadata_cache()
 
     if batch:
         phase_state.bind_step(
@@ -2999,7 +2998,7 @@ def handle_decode_cohort_shutdown(
 
 def publish_decode_round_obs(deps: DecodeRoundDeps, step_counters) -> None:
     deps.decode_state.update_batch_sizing(tokens_unread=0)
-    deps.decode_state.step_counters = step_counters
+    deps.decode_state.publish_step_counters(step_counters)
 
 
 def sync_decode_sequence_metadata(
@@ -3275,8 +3274,7 @@ def _ensure_decode_metadata_capacity(deps: DecodeRoundDeps, batch_size: int) -> 
         seqlens_i32=seqlens_i32,
         position_ids_i64=position_ids_i64,
     )
-    deps.decode_state.decode_metadata_batch_key = None
-    deps.decode_state.decode_metadata_cpu_seqlens = None
+    deps.decode_state.invalidate_metadata_cache()
 
 
 def bind_decode_attention_metadata_for_round(
@@ -3399,7 +3397,7 @@ def run_decoupled_gpu_decode(
             cumulative_decode_iterations=deps.decode_state.cumulative_decode_iterations,
         )
         local_iteration = _sc_out.local_iteration
-        deps.decode_state.cumulative_decode_iterations = (
+        deps.decode_state.set_cumulative_iterations(
             _sc_out.cumulative_decode_iterations
         )
 
@@ -3494,8 +3492,7 @@ def run_decoupled_gpu_decode(
             )
             deps.seq_table.bump_row_epoch()
 
-            deps.decode_state.cumulative_boundary_ms += timing.total_ms
-            deps.decode_state.cumulative_decode_boundaries += 1
+            deps.decode_state.record_boundary_timing(timing.total_ms)
 
             _page_table_verified_this_batch = False
 
@@ -3633,7 +3630,7 @@ def run_decoupled_gpu_decode(
         if _rb_control == _READBACK_SHUTDOWN:
             handle_decode_cohort_shutdown(deps, pending_async_task)
             return decode_uuids, batch
-        deps.decode_state.cumulative_forward_ms += _rb_ms_delta
+        deps.decode_state.add_forward_time(_rb_ms_delta)
 
     finish_decode_round(
         deps,

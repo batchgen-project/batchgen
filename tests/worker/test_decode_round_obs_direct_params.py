@@ -94,7 +94,7 @@ def test_decode_round_observability_direct_params_contract(obs_inputs, actions):
         ast.parse(getsource(decode_engine.publish_decode_round_obs))
     )
     assert "deps.decode_state.update_batch_sizing(tokens_unread=0)" in publish_src
-    assert "deps.decode_state.step_counters = step_counters" in publish_src
+    assert "deps.decode_state.publish_step_counters(step_counters)" in publish_src
 
     outcome = initialize_decode_round_observability(**obs_inputs)
     assert isinstance(outcome, DecodeRoundObservabilityOutcome)
@@ -183,6 +183,23 @@ def test_model_device_mismatch_raises_before_sampling_and_heartbeat(obs_inputs, 
 class RecordingDecodeState(SimpleNamespace):
     def update_batch_sizing(self, *, tokens_unread):
         self.decode_tokens_unread = int(tokens_unread)
+
+    def publish_step_counters(self, counters):
+        self.step_counters = counters
+
+    def set_cumulative_iterations(self, iterations):
+        self.cumulative_decode_iterations = iterations
+
+    def record_boundary_timing(self, elapsed_ms):
+        self.cumulative_boundary_ms += float(elapsed_ms)
+        self.cumulative_decode_boundaries += 1
+
+    def add_forward_time(self, elapsed_ms):
+        self.cumulative_forward_ms += float(elapsed_ms)
+
+    def invalidate_metadata_cache(self):
+        self.decode_metadata_batch_key = None
+        self.decode_metadata_cpu_seqlens = None
 
 
 @pytest.mark.parametrize(

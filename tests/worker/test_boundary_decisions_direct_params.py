@@ -480,14 +480,16 @@ def run(self, decode_uuids, batch, gpu_manager, new_tokens, global_batch_size, d
         return outcome
 
     if owners is None:
+        ds = DecodeRuntimeState()
+        ds.update_counters(
+            cumulative_decode_iterations=worker._cumulative_decode_iterations,
+            cumulative_decode_boundaries=worker._cumulative_decode_boundaries,
+            cumulative_boundary_ms=worker._cumulative_boundary_ms,
+        )
         owners = dict(
             rank_ctx=SimpleNamespace(rank=worker.rank),
             seq_table=SimpleNamespace(bump_row_epoch=worker._bump_decode_row_epoch),
-            decode_state=SimpleNamespace(
-                cumulative_decode_iterations=worker._cumulative_decode_iterations,
-                cumulative_decode_boundaries=worker._cumulative_decode_boundaries,
-                cumulative_boundary_ms=worker._cumulative_boundary_ms,
-            ),
+            decode_state=ds,
             kv_engine=SimpleNamespace(
                 _wait_pending_kv_append_tasks=lambda ctx, **kw: SimpleNamespace(
                     num_tasks=worker._wait_pending_kv_append_tasks(
@@ -1263,8 +1265,8 @@ def test_boundary_decision_mutations_are_rejected(monkeypatch):
         body = guard.body
         if mutation == "swap cumulative publications":
             left, right = (next(i for i, node in enumerate(body)
-                                if ast.unparse(node).startswith(f"deps.decode_state.{field} +="))
-                           for field in ("cumulative_boundary_ms", "cumulative_decode_boundaries"))
+                                if ast.unparse(node).startswith(prefix))
+                           for prefix in ("deps.seq_table.bump_row_epoch(", "deps.decode_state.record_boundary_timing("))
             body[left], body[right] = body[right], body[left]
         elif mutation == "helper before flag rebind":
             body[prefix_length - 1], body[prefix_length] = body[prefix_length], body[prefix_length - 1]

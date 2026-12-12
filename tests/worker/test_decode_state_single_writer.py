@@ -38,7 +38,6 @@ def test_decode_state_has_no_external_writes():
     assert_single_writer(
         DecodeRuntimeState,
         DecodeRuntimeState.__slots__,
-        exempt=("worker/decode_engine.py",),
     )
 
 

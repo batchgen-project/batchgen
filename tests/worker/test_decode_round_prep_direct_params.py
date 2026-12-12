@@ -145,6 +145,23 @@ class RecordingDecodeState(SimpleNamespace):
         self.trace.append(("store", "tokens_unread", tokens_unread))
         super().__setattr__("decode_tokens_unread", tokens_unread)
 
+    def publish_step_counters(self, counters):
+        self.step_counters = counters
+
+    def set_cumulative_iterations(self, iterations):
+        self.cumulative_decode_iterations = iterations
+
+    def record_boundary_timing(self, elapsed_ms):
+        self.cumulative_boundary_ms += float(elapsed_ms)
+        self.cumulative_decode_boundaries += 1
+
+    def add_forward_time(self, elapsed_ms):
+        self.cumulative_forward_ms += float(elapsed_ms)
+
+    def invalidate_metadata_cache(self):
+        self.decode_metadata_batch_key = None
+        self.decode_metadata_cpu_seqlens = None
+
 
 class RecordingSeqTable(SimpleNamespace):
     def __getattribute__(self, name):
