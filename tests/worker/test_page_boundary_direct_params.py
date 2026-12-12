@@ -23,6 +23,7 @@ from batchgen.worker.decode_engine import (
 )
 from batchgen.worker.decode_state import DecodeRuntimeState
 from batchgen.worker.deferred_readback import DeferredTokenReadbackError
+from batchgen.worker.indexing import IndexLookupRequest, IndexManager
 from batchgen.worker.sequence_table import SequenceTable
 from batchgen.worker import kv_capacity_engine
 
@@ -71,13 +72,13 @@ def inputs(actions):
         wait_pending_kv_append_tasks=actions.wait_pending_kv_append_tasks,
         finalize_async_load_minimal=actions.finalize_async_load_minimal,
         rebuild_page_table_for_batch=actions.rebuild_page_table_for_batch,
-        local_indices_to_global_seq_ids=actions.local_indices_to_global_seq_ids,
+        indices=IndexLookupRequest(0, {1: "live"}, {"live": 1}, actions.global_batch),
         plan_boundary=actions.plan_boundary,
         apply_boundary_decisions=actions.apply_boundary_decisions,
         sync_decode_moe_rank_counts=actions.sync_decode_moe_rank_counts,
-        get_local_indices_for_uuids=actions.get_local_indices_for_uuids,
         advance_boundary_count=actions.advance_boundary_count,
-        get_effective_chunk_size=actions.get_effective_chunk_size,
+        kv_engine=actions.kv_capacity_engine,
+        ctx=object(),
         check_host_kv_watermark_trigger=actions.check_host_kv_watermark_trigger,
         timing=FastBoundaryTimingStats(),
     )
@@ -195,8 +196,14 @@ def test_executor_empty_returns_its_rows_and_timing_without_final_steps(inputs, 
 
 
 def test_count_is_published_before_debug_summary_and_raising_watermark(
-    inputs, actions, caplog,
+    inputs, actions, caplog, monkeypatch,
 ):
+    monkeypatch.setattr(
+        IndexManager, "local_indices_to_global_seq_ids", actions.local_indices_to_global_seq_ids
+    )
+    monkeypatch.setattr(
+        IndexManager, "get_local_indices_for_uuids", actions.get_local_indices_for_uuids
+    )
     decode_state = DecodeRuntimeState()
     decode_state.boundary_count = 9
 
@@ -209,7 +216,7 @@ def test_count_is_published_before_debug_summary_and_raising_watermark(
     actions.apply_boundary_decisions.return_value = ["live"], [1], None, [], [], [], False
     actions.local_indices_to_global_seq_ids.return_value = [11]
     actions.global_batch.get_sequence.return_value = SimpleNamespace(host_pages_allocated=4)
-    actions.get_effective_chunk_size.return_value = 64
+    actions.kv_capacity_engine._get_effective_chunk_size.return_value = 64
 
     def get_stats():
         assert decode_state.boundary_count == 10
@@ -240,18 +247,18 @@ def test_count_is_published_before_debug_summary_and_raising_watermark(
         call.all_gather_object([("live",), ("live",)], ("live",)),
         call.plan_boundary(["live"], None, timing, 1.001),
         call.apply_boundary_decisions("decisions", ["live"], [1], None, None, None, 64, timing, 1.0, 3.0),
-        call.local_indices_to_global_seq_ids([1]),
+        call.local_indices_to_global_seq_ids(inputs["indices"], [1]),
         call.rebuild_page_table_for_batch([1], None),
         call.sync_decode_moe_rank_counts([1], reason="page_boundary"),
         call.barrier(),
         call.global_batch.get_sequences_by_status(SequenceStatus.PREFILLED),
         call.global_batch.get_sequences_by_status(SequenceStatus.COMPLETED),
-        call.get_local_indices_for_uuids(["live"]),
+        call.get_local_indices_for_uuids(inputs["indices"], ["live"]),
         call.advance_boundary_count(),
         call.get_stats(),
         *(call.global_batch.get_sequences_by_status(status) for status in SequenceStatus),
         call.global_batch.get_sequence("live"),
-        call.get_effective_chunk_size(),
+        call.kv_capacity_engine._get_effective_chunk_size(inputs["ctx"]),
         call.check_host_kv_watermark_trigger(),
     ]
 
@@ -269,7 +276,6 @@ def test_worker_tuple_projection_preserves_the_load_bundle_until_finalize(
     pending_uuids, pending_local, pending_global = ["pending"], [3], [17]
     pointer_bundle = object()
     pending_seq = Mock(assigned_rank=0, global_idx=17)
-    actions.kv_capacity_engine._get_effective_chunk_size = lambda _ctx: inputs["get_effective_chunk_size"]()
     context = SimpleNamespace(
         facts=SimpleNamespace(rank=0, local_rank=0, attn_tp_size=1, world_size=1, device="cpu"),
         core_engine=inputs["core_engine"],

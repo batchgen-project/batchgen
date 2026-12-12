@@ -30,7 +30,7 @@ if _pending_step is not None:
         deps.obs._warn_sampling_bad_rows(_sampling_residency)
 last_boundary = local_iteration
 force_host_boundary = False
-outlet = deps.completion_outlet_factory()
+outlet = deps.completion_outlet
 """
 
 _DISPATCH_THROUGH_REBIND = """

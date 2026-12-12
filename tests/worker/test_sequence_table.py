@@ -372,8 +372,9 @@ def test_kv_release_precedes_report_completion_at_every_ordering_fix_site(name):
         ]
         releases = [
             node.lineno for node in ast.walk(method)
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-            and node.func.id in ("release_gpu_kv_pages", "release_host_kv_pages_for_batch")
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and ast.unparse(node.func.value) == "kv_engine"
+            and node.func.attr in ("_release_gpu_kv_pages", "_release_host_kv_pages_for_batch")
         ]
     else:
         method = _worker_method(name)
@@ -384,7 +385,7 @@ def test_kv_release_precedes_report_completion_at_every_ordering_fix_site(name):
         )
     assert report, f"{name} no longer reports completions"
     assert releases, f"{name} no longer releases KV before reporting"
-    assert min(releases) < max(report), (
+    assert max(releases) < min(report), (
         f"{name}: every KV release must precede the _report_completion that "
         "unbinds the local row; see SequenceTable.unbind"
     )
