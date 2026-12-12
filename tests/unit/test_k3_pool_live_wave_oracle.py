@@ -353,8 +353,8 @@ class LiveKeyOracle:
 
     def __call__(self, *, q, k_cache, v_cache, cache_seqlens, page_table,
                  cu_seqlens_q, max_seqlen_q, sinks=None, softmax_scale=None,
-                 sliding_window=None):
-        assert sinks is None and sliding_window is None
+                 sliding_window=None, flashinfer_plan=None):
+        assert sinks is None and sliding_window is None and flashinfer_plan is None
         bounds = cu_seqlens_q.tolist()
 
         if len(self.expected) != len(bounds) - 1:

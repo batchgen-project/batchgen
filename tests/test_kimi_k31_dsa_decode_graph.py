@@ -111,6 +111,8 @@ class LatentWriterRef:
         self.calls += 1
         flat = k_cache.view(-1, k_cache.shape[-1])
         for b in range(int(num_valid_tokens.reshape(()))):
+            if int(slot_indices[b]) < 0:
+                continue
             slot = _physical_slots(page_table[int(slot_indices[b])], token_indices[b:b + 1])[0]
             flat[slot] = k_tokens[b].to(flat.dtype)
 

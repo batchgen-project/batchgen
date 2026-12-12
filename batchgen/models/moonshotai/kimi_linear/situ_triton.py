@@ -24,17 +24,27 @@ except Exception as _exc:  # noqa: BLE001
     _TRITON_IMPORT_ERROR = _exc
 
 
+def _reset_fallback_warned() -> None:
+    global _FALLBACK_WARNED
+    _FALLBACK_WARNED = False
+
+
 def warn_situ_eager_fallback_once() -> None:
     """One WARNING when a CUDA SiTU-and-mul runs the eager ~10-kernel form."""
     global _FALLBACK_WARNED
     if _FALLBACK_WARNED:
         return
+    from batchgen.eventlog import process as eventlog_process
+
+    reason = (str(_TRITON_IMPORT_ERROR) if _TRITON_IMPORT_ERROR is not None
+              else "triton imported but the kernel is disabled")
     _FALLBACK_WARNED = True
-    logging.getLogger(__name__).warning(
-        "[K3] Triton situ_and_mul unavailable on CUDA; using the eager "
-        "~10-kernel form: %s",
-        _TRITON_IMPORT_ERROR if _TRITON_IMPORT_ERROR is not None
-        else "triton imported but the kernel is disabled",
+    eventlog_process.emit_or_defer_startup_log(
+        lambda reason=reason: logging.getLogger(__name__).warning(
+            "[K3] Triton situ_and_mul unavailable on CUDA; using the eager "
+            "~10-kernel form: %s", reason,
+        ),
+        on_discard=_reset_fallback_warned,
     )
 
 

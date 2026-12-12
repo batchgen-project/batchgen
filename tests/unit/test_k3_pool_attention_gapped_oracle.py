@@ -239,6 +239,8 @@ class FakeAttnWrapperBase:
 def _load_kimi_linear():
     """``serving_modules`` and ``wrappers`` as one alias package."""
 
+    from batchgen.config.model_registry import CONFIG_REGISTRY
+    saved_configs = dict(CONFIG_REGISTRY)
     package = types.ModuleType("_kl_gapped_oracle")
     package.__path__ = [str(_KL_DIR)]
     sys.modules["_kl_gapped_oracle"] = package
@@ -262,6 +264,8 @@ def _load_kimi_linear():
             importlib.import_module("_kl_gapped_oracle.wrappers"),
         )
     finally:
+        CONFIG_REGISTRY.clear()
+        CONFIG_REGISTRY.update(saved_configs)
         for name, module in previous.items():
             if module is None:
                 del sys.modules[name]
@@ -330,8 +334,9 @@ class KernelArgOracle:
 
     def __call__(self, *, q, k_cache, v_cache, cache_seqlens, page_table,
                  cu_seqlens_q, max_seqlen_q, sinks=None, softmax_scale=None,
-                 sliding_window=None):
+                 sliding_window=None, flashinfer_plan=None):
         assert sinks is None and sliding_window is None
+        assert flashinfer_plan is None
         bounds = cu_seqlens_q.tolist()
 
         if len(self.expected) != len(bounds) - 1:
@@ -419,6 +424,7 @@ def harness(monkeypatch):
     # restores it afterwards), so this fake is the one resolved and no fake is
     # left cached for another file.
     dispatch = importlib.import_module("batchgen.attention.varlen_dispatch")
+    monkeypatch.setattr(dispatch, "_detect_capability", lambda: (9, 0))
     monkeypatch.setattr(dispatch, "_BACKEND_CACHE", None)
     monkeypatch.setattr(dispatch, "_BACKEND_CAPABILITY", None)
     FakeAttnWrapperBase.pinned = []

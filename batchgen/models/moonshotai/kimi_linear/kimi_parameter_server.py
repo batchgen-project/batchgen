@@ -219,7 +219,7 @@ class KimiLinear_Parameter_Server:
             return _KIMI_LINEAR_48B_BYTE_SIZE
         from .k3.tensor_map import k3_shm_byte_size
 
-        return k3_shm_byte_size(self.cache_dir)
+        return k3_shm_byte_size(self.cache_dir, converted_ckpt_dir=self.converted_ckpt_dir)
 
     def Init(self):
         self._parse_state_dict()
@@ -300,8 +300,9 @@ class KimiLinear_Parameter_Server:
         cleanly and hands the GEMM a transposed weight. Header mode compares
         shape and dtype per tensor. Measured on the released checkpoint: 6.1 s
         (vs 2.5 s), against a multi-hour conversion and a 1.5 TB load. The
-        shards are necessarily mounted here — the converter is about to read
-        them.
+        source can instead be a pre-converted directory: its sidecars describe
+        the actual stored tensors, including Marlin repacking, without requiring
+        the original HF shards to remain mounted.
         """
         from .k3.tensor_map import (
             build_k3_state_dict_name_map,
@@ -313,6 +314,7 @@ class KimiLinear_Parameter_Server:
         )
         report = reconcile_k3_checkpoint(
             self.cache_dir, self.model_config, use_shard_headers=True,
+            converted_ckpt_dir=self.converted_ckpt_dir,
         )
         logging.info("\n" + report.render())
         report.raise_for_status()

@@ -3,27 +3,12 @@
 #  Copyright (c) 2025-2026 BatchGen Team                                        #
 #  Licensed under the Apache License, Version 2.0                               #
 # ---------------------------------------------------------------------------- #
-"""K3 decode prewarm issues the same EP-world collectives as the first step (CPU).
+"""CPU contract for collective ordering in the Kimi decode readiness ladder.
 
-``prewarm_decode_graphs`` runs on every rank at decode configure. The K3 MoE
-build (exchange pool setup + DeepEP self-check), a whole-model graph capture
-and a legacy per-layer MoE graph capture all contain EP-world collectives, so
-every rank must issue them in the same sequence. Steady state already
-guarantees this: ``_begin_step`` on a rowed rank and
-``_begin_empty_whole_step`` on an empty rank capture/replay the same
-synchronized whole-model bucket. Prewarm used to diverge from that: an empty
-rank returned at ``bsz == 0`` while the rowed ranks entered the collective
-build and then a legacy MoE capture that steady state would not take, which
-deadlocked the cohort whenever the first decode batch left a group empty.
-
-These tests drive the real ``KimiLinearDecodeGraph`` methods with the graph
-builders and captures replaced by recorders, and assert per scenario that:
-
-  * each rank's prewarm records exactly the EP-world calls its first step
-    would record from a fresh state (prewarm is a rehearsal of that step);
-  * a rowed rank and an empty rank record the same EP-world sequence.
-
-Run: python -m pytest tests/test_kimi_prewarm_collective_moe_build.py -x -q
+Every rank captures the same full bucket ladder before readiness, including
+ranks with no local rows. A later step only selects and refreshes a captured
+bucket: it must not repeat capture or exchange-pool setup. Native/CUDA work
+is replaced by recording seams while the actual adapter methods execute.
 """
 
 from __future__ import annotations
@@ -79,6 +64,13 @@ def _make_graph(*, whole_available: bool, all_nonempty: bool):
     g._statics = {}
     g._moe_built_flag = False
     g._compare_step = False
+    g._ladder_captured = False
+    g._moe_built = True
+    g._whole_built = whole_available
+    g.moe_bucketing = _Bucketing()
+    g._whole_model_ladder_available = lambda: whole_available
+    g._whole_model_ladder = lambda: [WHOLE_BUCKET]
+    g._require_moe_shards_resident = lambda: None
 
     def ensure_moe_built():
         if not g._moe_built_flag:
@@ -120,6 +112,7 @@ def _make_graph(*, whole_available: bool, all_nonempty: bool):
 
 @pytest.fixture(autouse=True)
 def _decode_phase(monkeypatch):
+    monkeypatch.setattr(cgs.AttnWrapperBase.current_phase_state(), "cur_batch", None)
     monkeypatch.setattr(cgs, "_debug_mode", lambda: None)
     monkeypatch.setattr(cgs.AttnWrapperBase.current_phase_state(), "phase", "decode", raising=False)
     monkeypatch.setattr(cgs.AttnWrapperBase.current_phase_state(), "gpu_paged_kv_manager", _KV(), raising=False)
@@ -137,6 +130,8 @@ def _calls(run, rows: List[int], **scenario) -> List[tuple]:
     if run == "prewarm":
         g.prewarm_decode_graphs()
     else:
+        g.prewarm_decode_graphs()
+        g.ep_calls.clear()
         g._begin_step()
     return list(g.ep_calls)
 
@@ -148,13 +143,10 @@ SCENARIOS = [
 
 
 @pytest.mark.parametrize("scenario", SCENARIOS)
-def test_prewarm_rehearses_first_step_on_every_rank(scenario):
-    rowed, empty = [101], []
-    for rows in (rowed, empty):
-        assert _calls("prewarm", rows, **scenario) == _calls("step", rows, **scenario), (
-            f"prewarm must issue the same EP-world collectives as the first "
-            f"step on a {'rowed' if rows else 'empty'} rank"
-        )
+def test_first_step_never_repeats_readiness_collectives(scenario):
+    for rows in ([101], []):
+        assert _calls("prewarm", rows, **scenario)
+        assert _calls("step", rows, **scenario) == []
 
 
 @pytest.mark.parametrize("scenario", SCENARIOS)
@@ -202,7 +194,7 @@ def test_graph_attention_reads_cache_without_an_active_page_table():
         assert "get_layer_kv_cache" in called, function.name
 
 
-def test_legacy_moe_capture_only_when_every_rank_has_rows():
+def test_legacy_moe_ladder_captured_before_any_step():
     calls = _calls("prewarm", [101], whole_available=False, all_nonempty=True)
     assert ("capture_moe", WHOLE_BUCKET) in calls
-    assert _calls("step", [101], whole_available=False, all_nonempty=True) == calls
+    assert _calls("step", [101], whole_available=False, all_nonempty=True) == []

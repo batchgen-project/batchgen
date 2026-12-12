@@ -233,7 +233,7 @@ def test_the_blackwell_k31_contract_carries_the_dsa_runtime():
     for name in dsa_runtime.K31_DSA_AOT_EXTENSIONS:
         assert name in contract.extensions
     assert contract.require_deepgemm
-    assert set(contract.modules) == {"flash_mla", "flashinfer"}
+    assert set(contract.modules) == {"flash_mla", "flashinfer", "libucx"}
     assert len(set(contract.extensions)) == len(contract.extensions)
 
 

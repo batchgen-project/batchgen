@@ -472,6 +472,7 @@ class KimiLinearAttnWrapper(AttnWrapperBase):
                 cu_seqlens,
                 AttnWrapperBase.current_phase_state().prepack_max_seqlen,
                 AttnWrapperBase.current_phase_state().prepack_num_sequences,
+                sequence_lengths=AttnWrapperBase.current_phase_state().prepack_seq_lengths,
                 **self._pool_prefill_kwargs(),
             )
         if profiler is not None:

@@ -33,9 +33,9 @@ def test_begin_step_routes_an_empty_rank_into_the_whole_graph_in_graph_mode():
 def test_whole_model_step_does_not_wait_for_every_rank_to_be_non_empty():
     src = _method("_begin_step")
     whole = src[src.index('if mode == "graph":'):]
-    whole = whole[: whole.index("self._capture_bucket(bucket)")]
+    whole = whole[: whole.index("if bucket not in self._captured:")]
     assert "_moe_all_ranks_nonempty" not in whole
-    assert "self._moe_group_bucket_for_step() is not None" in whole
+    assert "self._whole_model_bucket_for_step()" in whole
 
 
 def test_empty_whole_step_arms_zero_rows_on_the_synced_bucket():
@@ -43,7 +43,8 @@ def test_empty_whole_step_arms_zero_rows_on_the_synced_bucket():
     # decode prewarm so an empty rank issues the same EP collectives at both.
     collective = _method("_prepare_empty_whole_bucket")
     assert "self._whole_model_bucket_for_step()" in collective
-    assert "self._capture_whole_bucket(whole_bucket)" in collective
+    assert "whole_bucket not in self._whole_captured" in collective
+    assert "_capture_whole_bucket" not in collective
     assert "self._refresh_statics(whole_bucket, 0, [], None)" in collective
     # the KV-storage signature check must not be skipped on the empty rank
     assert "self._signature(kv_manager)" in collective
@@ -55,9 +56,10 @@ def test_empty_whole_step_arms_zero_rows_on_the_synced_bucket():
 
 def test_prewarm_runs_the_empty_rank_collective_half():
     src = _method("prewarm_decode_graphs")
-    empty = src[src.index("if bsz == 0:"):]
-    empty = empty[: empty.index("kv_manager = AttnWrapperBase.gpu_paged_kv_manager")]
-    assert "self._prepare_empty_whole_bucket()" in empty
+    assert "cur_batch" not in src
+    assert "self._whole_model_ladder()" in src
+    assert "self._capture_whole_bucket(bucket)" in src
+    assert "self._ladder_captured = True" in src
 
 
 def test_refresh_statics_handles_zero_rows_without_wrapper_batch_tensors():

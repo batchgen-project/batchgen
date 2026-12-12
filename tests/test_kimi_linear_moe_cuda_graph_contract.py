@@ -572,6 +572,8 @@ def test_whole_model_setup_and_release_reach_inline_moe_segments(monkeypatch):
     segment.index_key_buffer = None
     segment._mla_schedules = {}
     segment._kda_cu_seqlens = {}
+    segment.capture_layer_indices = ()
+    segment._capture_buffers = {}
     segment.device = torch.device("cpu")
     monkeypatch.setattr(segment, "_make_bucket_maps", lambda bucket: object())
 

@@ -82,7 +82,13 @@ def _load_serving_modules(alias="_kl_kdaseg"):
         wrappers.KimiLinearExpertWrapper = type(
             "KimiLinearExpertWrapper", (), {})
         sys.modules[alias + ".wrappers"] = wrappers
-    return importlib.import_module(alias + ".serving_modules")
+    from batchgen.config.model_registry import CONFIG_REGISTRY
+    saved = dict(CONFIG_REGISTRY)
+    try:
+        return importlib.import_module(alias + ".serving_modules")
+    finally:
+        CONFIG_REGISTRY.clear()
+        CONFIG_REGISTRY.update(saved)
 
 
 SM = _load_serving_modules()

@@ -228,7 +228,7 @@ def mla_prefill_nope(self, hidden_states, attention_mask, position_ids):
 
 def mla_prefill_nope_prepacked(
     self, hidden_states_2d, position_ids, cu_seqlens, max_seqlen, num_sequences,
-    pool=None, pool_batch=None, pool_layer=None,
+    pool=None, pool_batch=None, pool_layer=None, sequence_lengths=None,
 ):
     """NoPE MLA prefill for PREPACKED (varlen) sequences.
 
@@ -307,6 +307,8 @@ def mla_prefill_nope_prepacked(
             max_seqlen_k=max_seqlen,
             softmax_scale=self.scaling,
             causal=True,
+            sequence_lengths_q=sequence_lengths,
+            sequence_lengths_k=sequence_lengths,
         )
         if isinstance(attn_output, tuple):
             attn_output = attn_output[0]

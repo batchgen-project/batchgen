@@ -67,6 +67,7 @@ from batchgen.models.weight_reconciler import (
     ReconcileSpec,
     ReconcileReport,
     read_index,
+    read_converted_ckpt_headers,
     read_safetensors_headers,
     reconcile,
 )
@@ -77,6 +78,7 @@ from .mxfp4_layout import (
     routed_expert_tensor_names,
     validate_quantization_config,
 )
+from . import mxfp4_layout
 
 
 # --------------------------------------------------------------------------- #
@@ -840,8 +842,8 @@ def k3_paged_kv_bytes_per_token(cfg) -> int:
 #  3. SHM reservation — computed, never a constant                             #
 # --------------------------------------------------------------------------- #
 
-def k3_shm_byte_size(cache_dir: str) -> int:
-    """Shm reservation for K3, from the checkpoint index. Cheap (one JSON read).
+def k3_shm_byte_size(cache_dir: str, converted_ckpt_dir: Optional[str] = None) -> int:
+    """Shm reservation from converted sidecars, or the HF index before conversion.
 
     ``metadata.total_size`` is the exact sum of tensor bytes; the parameter
     server additionally 4 KiB-aligns each converted file's global offset
@@ -850,6 +852,9 @@ def k3_shm_byte_size(cache_dir: str) -> int:
     Released K3: 1,560,860,324,864 + 96*4096 = 1,560,860,718,080 B = 1453.66 GiB
     — 13.2x the 110 GiB constant the 48B path uses, which would SIGBUS mid-load.
     """
+    if converted_ckpt_dir is not None and os.path.isdir(converted_ckpt_dir):
+        index = read_converted_ckpt_headers(converted_ckpt_dir)
+        return index.total_bytes + index.num_shards * _SHM_ALIGNMENT
     index_path = os.path.join(cache_dir or "", "model.safetensors.index.json")
     if not os.path.isfile(index_path):
         raise FileNotFoundError(
@@ -897,12 +902,13 @@ def k3_reconcile_spec(cfg,
 
 
 def reconcile_k3_checkpoint(cache_dir: str, cfg, use_shard_headers: bool = True,
+                            converted_ckpt_dir: Optional[str] = None,
                             **spec_kwargs: Any) -> ReconcileReport:
     """Prove the name map + skeleton + ignore list partition the checkpoint.
 
     ``use_shard_headers=True`` (DEFAULT) reads every shard's safetensors JSON
     header — a few hundred KB each, no weight byte — and compares shape AND
-    dtype per tensor.  This is the only mode that catches a BYTE-NEUTRAL shape
+    dtype per tensor. Header and sidecar checks catch a BYTE-NEUTRAL shape
     error: declaring ``o_proj.weight`` as [12288, 7168] instead of [7168, 12288]
     passes the aggregate byte total, sizes the ``torch::zeros`` slot correctly
     (GPU_Weight_Buffer.cpp:121-122), copies without complaint, and hands the
@@ -913,9 +919,38 @@ def reconcile_k3_checkpoint(cache_dir: str, cfg, use_shard_headers: bool = True,
     any error in the declared byte TOTAL, and needs no shards, but it is blind
     to a transpose.  Use it only where the shards are genuinely unavailable, and
     never as the production gate.
+
+    A supplied converted directory is the actual load source, so its sidecars
+    take precedence even if raw HF shards remain mounted. Marlin's stored
+    geometry differs from the raw-byte ring views but preserves their byte
+    sizes. Only this disk comparison uses the repacked shapes; the ring-slot
+    declarations stay unchanged.
     """
     spec = k3_reconcile_spec(cfg, **spec_kwargs)
-    if use_shard_headers:
+    if converted_ckpt_dir is not None and os.path.isdir(converted_ckpt_dir):
+        checkpoint = read_converted_ckpt_headers(converted_ckpt_dir)
+        if mxfp4_layout.K3_ROUTED_EXPERTS_MARLIN:
+            for name, entry in spec.name_map.items():
+                if not entry["module_key"].startswith("routed_expert_"):
+                    continue
+                actual = checkpoint.tensors.get(name)
+                key = entry["tensor_key"]
+                if actual is not None and key.endswith(".weight_packed") and actual.dtype == torch.uint8:
+                    raise ValueError(
+                        f"{converted_ckpt_dir}: {name} contains raw uint8 routed-expert weights, "
+                        "but K3_ROUTED_EXPERTS_MARLIN=True requires Marlin int32 weights. "
+                        "Reconvert the HF checkpoint with Marlin repacking and pass "
+                        "--converted-ckpt-dir pointing to converted_ckpt_marlin."
+                    )
+            shapes = spec.module_shapes["routed_expert"]
+            dtypes = spec.tensor_dtypes["routed_expert"]
+            for projection in ("w1", "w2", "w3"):
+                packed, scale = projection + ".weight_packed", projection + ".weight_scale"
+                n, half_k = shapes[packed]
+                k = half_k * 2
+                shapes[packed], shapes[scale] = [k // 16, n * 2], [k // 32, n]
+                dtypes[packed], dtypes[scale] = torch.int32, torch.uint8
+    elif use_shard_headers:
         checkpoint = read_safetensors_headers(cache_dir)
     else:
         index_path = os.path.join(cache_dir, "model.safetensors.index.json")

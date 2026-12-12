@@ -70,7 +70,7 @@ def test_multinode_without_a_weight_source_names_the_store_flag(tmp_path):
     message = str(excinfo.value)
     assert "--distributed-weight-config" in message
     assert "--replicated-weights" in message
-    assert "deploy-kimi-k3-h200.md" in message
+    assert "python -m batchgen.models.moonshotai.kimi_linear.store_builder" in message
 
 
 def test_multinode_accepts_the_replicated_opt_in(tmp_path):
@@ -105,7 +105,7 @@ def test_distributed_store_constraints_still_apply(tmp_path):
             _args(tmp_path, with_config=True, nnodes=3, world_size=24)
         )
     with pytest.raises(
-        ValueError, match="currently supports Kimi-K3 only"
+        ValueError, match="currently supports Kimi-K3 and HY4-A49B only"
     ):
         validate_server_args(
             _args(tmp_path, with_config=True, model="openai/gpt-oss-120b")

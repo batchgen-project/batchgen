@@ -846,8 +846,10 @@ def test_worker_uses_model_prefill_last_token_gather_seam():
     # the gather epilogue lives in the ONE model pass both drivers call, so
     # the seam is pinned there and the driver is pinned to drive the pass.
     engine_path = ROOT / "batchgen" / "worker" / "prefill_engine.py"
+    wrapper = _function(engine_path, "PrefillEngine", "_prefill_model_pass")
+    assert _called_at(wrapper, "_run_prefill_model_pass")
     model_pass = ast.unparse(
-        _function(engine_path, "PrefillEngine", "_prefill_model_pass")
+        _function(engine_path, "PrefillEngine", "_run_prefill_model_pass")
     )
     assert "gather_prefill_last_token_hidden" in model_pass
     assert "input_ids.numel()" in model_pass
@@ -3700,7 +3702,9 @@ def test_prefill_sync_happens_before_decoder_layers():
     assert sync_lines and pass_lines
     assert min(sync_lines) < min(pass_lines)
 
-    model_pass = _function(engine_path, "PrefillEngine", "_prefill_model_pass")
+    wrapper = _function(engine_path, "PrefillEngine", "_prefill_model_pass")
+    assert _called_at(wrapper, "_run_prefill_model_pass")
+    model_pass = _function(engine_path, "PrefillEngine", "_run_prefill_model_pass")
     layer_loops = [
         node.lineno
         for node in ast.walk(model_pass)
@@ -3713,7 +3717,7 @@ def test_prefill_sync_happens_before_decoder_layers():
     ]
     assert layer_loops
     assert not [
-        node for node in ast.walk(model_pass)
+        node for method in (wrapper, model_pass) for node in ast.walk(method)
         if isinstance(node, ast.Call)
         and (
             (isinstance(node.func, ast.Attribute) and node.func.attr in {"_sync_prefill_moe_rank_counts", "sync_prefill_moe_rank_counts"})
