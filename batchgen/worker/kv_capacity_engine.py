@@ -2649,7 +2649,7 @@ class KVCapacityEngine:
         local_to_uuid_map: Dict[int, str],
         sequences_with_gpu_kv: Any,
         cb_debug: bool,
-        allocate_gpu_kv_two_page_buffer: Callable[..., bool],
+        ctx: DecodePhaseContext,
     ) -> None:
         """Configure decoding for a batch: repair context lengths, validate, allocate GPU KV."""
         from batchgen.phase_lifecycle import AdmitContext
@@ -2765,7 +2765,8 @@ class KVCapacityEngine:
             "Ensure _init_gpu_kv_with_actual_size() was called first."
         )
 
-        alloc_ok = allocate_gpu_kv_two_page_buffer(
+        alloc_ok = self._allocate_gpu_kv_two_page_buffer(
+            ctx,
             local_decode_indices,
             load_from_host=True,
             collective_preflight=True,

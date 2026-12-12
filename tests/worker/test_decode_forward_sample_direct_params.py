@@ -13,6 +13,7 @@ from batchgen.worker.decode_engine import (
     DecodeStepForwardOutcome,
     execute_decode_step_forward_and_sample,
 )
+from batchgen.worker.decode_state import DecodeRuntimeState
 from tests.worker.test_decode_round_deps import make_deps
 
 _WORKER_PATH = (
@@ -21,7 +22,7 @@ _WORKER_PATH = (
 
 
 def _base_kwargs(
-    *, graph_state=None, weight_passes=None, decode_model_forward=None,
+    *, graph_state=None, weight_passes=None, model=None,
     nsys_decode_profile_end_forward=None, max_seqlen=128, warn=None,
     segment_name="whole_model", **overrides,
 ):
@@ -36,6 +37,7 @@ def _base_kwargs(
         max_seqlen=max_seqlen,
         cache_seqlens=torch.tensor([128, 128]),
         position_ids=torch.tensor([[127], [127]]),
+        attention_mask=None,
         cur_batch=[0, 1],
     )
     obs = SimpleNamespace(
@@ -43,15 +45,20 @@ def _base_kwargs(
         _nsys_decode_profile_end_forward=nsys_decode_profile_end_forward or (lambda idx, **kw: None),
     )
     deps = make_deps(
-        rank_ctx=SimpleNamespace(rank=0),
+        rank_ctx=SimpleNamespace(rank=0, owns_host_kv=lambda seq: True),
+        decode_state=DecodeRuntimeState(),
+        global_batch=SimpleNamespace(composition_epoch=7),
+        seq_table=SimpleNamespace(row_epoch=11),
+        phase_runtime=SimpleNamespace(
+            server_layout=SimpleNamespace(decode=SimpleNamespace(attention=SimpleNamespace(group_size=1)))
+        ),
         torch_device=torch.device("cpu"),
         graph_runtime=graph_state,
         whole_model_graphs_requested=overrides.get("whole_model_graph_requested", False),
         attn_wrapper_base=SimpleNamespace(current_phase_state=lambda: state),
         obs=obs,
         weight_passes=weight_passes or SimpleNamespace(begin=lambda **kw: None, end=lambda: None),
-        select_decode_tokens=lambda logits, seqs, **kw: torch.argmax(logits, dim=-1, keepdim=True),
-        decode_model_forward=decode_model_forward or (lambda inp: SimpleNamespace(logits=torch.zeros(2, 1, 8))),
+        model=model or (lambda inp, **kw: SimpleNamespace(logits=torch.zeros(2, 1, 8))),
     )
     defaults = dict(
         deps=deps,
@@ -120,7 +127,7 @@ def test_eager_path_returns_selected_tokens_and_ends_nsys():
     out = execute_decode_step_forward_and_sample(
         **_base_kwargs(
             weight_passes=wp,
-            decode_model_forward=lambda _inp: (
+            model=lambda _inp, **kw: (
                 events.append("eager_fwd") or SimpleNamespace(logits=logits)
             ),
             nsys_decode_profile_end_forward=lambda idx, **kw: events.append(("nsys_end", idx)),
@@ -165,6 +172,7 @@ def test_required_graph_warns_and_runs_eager_when_span_exceeded():
             reason="max_seqlen_exceeds_capture",
             span_exceeded=(8192, 4096),
         ),
+        decode_eager_forward=lambda model, tokens, **kw: model(tokens, use_cache=False, **kw),
     )
     graph_state = SimpleNamespace(
         whole_model_graph=True,
@@ -210,9 +218,18 @@ def test_adapter_graph_replay_stages_kv_and_returns_probe_tag():
     )
     probe = SimpleNamespace(before_replay=lambda it: f"lvl_{it}")
 
+    def plan(sequences, *, logits, membership_epoch, row_epoch, batch_rows, verify):
+        assert sequences == ["s0", "s1"]
+        assert logits.shape == (2, 6)
+        assert batch_rows == [0, 1]
+        assert verify is False
+        events.append(("sample", membership_epoch, row_epoch))
+        return SimpleNamespace(has_params=False)
+
     out = execute_decode_step_forward_and_sample(
         **_base_kwargs(
             graph_state=graph_state,
+            sampling_residency=SimpleNamespace(plan=plan),
             probe=probe,
             segment_name="glm5_whole_model",
         )
@@ -223,6 +240,7 @@ def test_adapter_graph_replay_stages_kv_and_returns_probe_tag():
         "eligibility",
         "prepare_replay",
         ("replay", "glm5_whole_model", 4),
+        ("sample", 7, 11),
         "stage_kv",
     ]
 
