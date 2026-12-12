@@ -175,7 +175,6 @@ MODULE_CONTRACT = {
         "k_tensor.dim",
         "k_tensor.unsqueeze",
         "kv_worker_view.async_append_decode_kv_to_host",
-        "lifecycle_observer.on_sequences_resumed",
         "live_phase_key.phase",
         "manager.allocate_pages_for_sequences",
         "manager.allocate_pages_for_sequences_with_page_keys",
@@ -2856,8 +2855,7 @@ class KVCapacityEngine:
         local_to_uuid_map: Dict[int, str],
         sequences_with_gpu_kv: Any,
         cb_debug: bool,
-        allocate_gpu_kv_for_decode: Callable[..., bool],
-        max_step_tokens: int = 1, crossing_reserve_pages: int = 0, lifecycle_observer=None,
+        ctx: DecodePhaseContext,
     ) -> None:
         """Configure decoding for a batch: repair context lengths, validate, allocate GPU KV."""
         from batchgen.phase_lifecycle import AdmitContext
@@ -2973,7 +2971,8 @@ class KVCapacityEngine:
             "Ensure _init_gpu_kv_with_actual_size() was called first."
         )
 
-        alloc_ok = allocate_gpu_kv_for_decode(
+        alloc_ok = self._allocate_gpu_kv_for_decode(
+            ctx,
             local_decode_indices,
             load_from_host=True,
             collective_preflight=True,
@@ -2983,7 +2982,7 @@ class KVCapacityEngine:
                 uuid = local_to_uuid_map[local_idx]
                 seq = global_batch.get_sequence(uuid)
                 seq.grant_gpu_pages(seq.get_gpu_pages_for_initial_load(
-                    max_step_tokens=max_step_tokens, crossing_reserve_pages=crossing_reserve_pages,
+                    max_step_tokens=ctx.facts.max_step_tokens, crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
                 ), initial=True)
                 sequences_with_gpu_kv.mark_resident(uuid)
         else:
@@ -2993,8 +2992,8 @@ class KVCapacityEngine:
                 "decode admission exceeded the available replica capacity"
             )
 
-        if lifecycle_observer is not None and local_decode_indices:
-            lifecycle_observer.on_sequences_resumed(
+        if ctx.lifecycle_observer is not None and local_decode_indices:
+            ctx.lifecycle_observer.on_sequences_resumed(
                 [global_batch.get_sequence(local_to_uuid_map[i]).global_idx for i in local_decode_indices]
             )
         if rank == 0:

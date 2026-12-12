@@ -3193,7 +3193,7 @@ def test_rebuild_page_table_for_batch_covers_empty_filter_and_rebuild(monkeypatc
     assert events[1:] == [("bind", []), "clear"]
 
 
-def test_hold_delegator_injects_its_collaborators():
+def test_hold_delegator_injects_its_collaborators(monkeypatch):
     from unittest.mock import Mock
 
     from batchgen.worker import decode_engine
@@ -3213,4 +3213,8 @@ def test_hold_delegator_injects_its_collaborators():
     hold.assert_called_once()
     assert hold.call_args.args == (deps.phase_ctx, ["u0"])
     sync = hold.call_args.kwargs["_sync_sequence_metadata"]
-    assert sync.func is decode_engine.sync_decode_sequence_metadata and sync.args == (deps,)
+    sync_metadata = Mock()
+    monkeypatch.setattr(decode_engine, "sync_decode_sequence_metadata", sync_metadata)
+    deadline, shutdown = Mock(), Mock()
+    sync(["u0"], deadline_check=deadline, shutdown_probe=shutdown)
+    sync_metadata.assert_called_once_with(deps, ["u0"], deadline_check=deadline, shutdown_probe=shutdown)
