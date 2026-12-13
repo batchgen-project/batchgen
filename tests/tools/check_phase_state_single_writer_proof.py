@@ -72,7 +72,7 @@ DELETED_ATTRS = {
 
 # The worker has moved since the phase-state migration. Resolve each side
 # against its own layout so a missing source fails the proof.
-BASE_WORKER = "batchgen/worker/engine/batchgen_worker.py"
+BASE_WORKER = "batchgen/batchgen_worker.py"
 CURRENT_WORKER = "batchgen/worker/engine/batchgen_worker.py"
 FILES = [
     BASE_WORKER,
