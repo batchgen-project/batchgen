@@ -258,7 +258,7 @@ def test_server_args_invalid_decode_options(options):
 
 
 def test_boundary_lifecycle_release_and_resume_order(monkeypatch):
-    from batchgen.continuous_batching import BoundaryDecisions
+    from batchgen.worker.engine.continuous_batching import BoundaryDecisions
     seqs = [sequence(i) for i in range(4)]
     for seq in seqs:
         seq.status = SequenceStatus.IN_DECODE

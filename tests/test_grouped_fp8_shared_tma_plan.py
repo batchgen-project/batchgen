@@ -242,7 +242,7 @@ def test_the_python_wrapper_runs_both_gemms_on_one_plan():
     _gemm()
     ops = _ops()
     try:
-        from batchgen.moe import grouped_fp8_blockwise_moe as w
+        from batchgen.ops.moe import grouped_fp8_blockwise_moe as w
     except Exception as exc:  # noqa: BLE001
         pytest.skip(f"batchgen wrapper unavailable: {exc}")
     if not hasattr(w, "prepare_grouped_fp8_s1_s3_tma"):

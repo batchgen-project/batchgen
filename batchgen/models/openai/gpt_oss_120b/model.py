@@ -52,14 +52,14 @@ from .speculative import GptOssCapturedOutput, validate_capture_layer_indices
 
 # CUDA routing kernels (fused gate + dispatch + reduce)
 try:
-    from batchgen.moe.routing import gate_topk_softmax_cuda
+    from batchgen.ops.moe.routing import gate_topk_softmax_cuda
     _HAS_CUDA_ROUTING = True
 except ImportError:
     _HAS_CUDA_ROUTING = False
 
 # WGMMA single-expert kernels (per-expert WGMMA, highest priority decode path)
 try:
-    from batchgen.moe.fused_wgmma_expert import (
+    from batchgen.ops.moe.fused_wgmma_expert import (
         fused_mxfp4_expert_forward,
         wgmma_single_expert_moe_forward_cuda_routing,
         is_wgmma_available,
@@ -82,7 +82,7 @@ _WGMMA_SINGLE_LOGGED = False
 # WGMMA grouped kernels (fused gate+up+SwiGLU + down, 1D+offsets layout)
 # Default: enabled on SM90+ (Hopper). Use BATCHGEN_DISABLE_WGMMA_GROUPED=1 to force-disable.
 try:
-    from batchgen.moe.fused_wgmma_grouped import (
+    from batchgen.ops.moe.fused_wgmma_grouped import (
         fused_mxfp4_grouped_moe_forward_cuda_routing,
         is_grouped_wgmma_available,
     )
@@ -254,7 +254,7 @@ class RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        from batchgen.attention.fused_kernels import cuda_rmsnorm
+        from batchgen.ops.attention.fused_kernels import cuda_rmsnorm
         return cuda_rmsnorm(x, self.weight, self.eps)
 
 
@@ -441,7 +441,7 @@ class GptOssAttention(nn.Module):
 
         # Project Q, K, V (packed QKV)
         qkv = self.qkv_proj(hidden_states)
-        from batchgen.attention.fused_kernels import cuda_qkv_split
+        from batchgen.ops.attention.fused_kernels import cuda_qkv_split
         query_states, key_states, value_states = cuda_qkv_split(qkv, self.q_size, self.kv_size)
 
         # Reshape for attention
@@ -1185,7 +1185,7 @@ class GptOssMoEPrefill(nn.Module):
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Forward pass: grouped WGMMA for persistent experts, per-expert loop for the rest."""
         import os
-        from batchgen.moe.fused_wgmma_expert import (
+        from batchgen.ops.moe.fused_wgmma_expert import (
             fused_mxfp4_expert_forward_from_dict,
             is_wgmma_available,
         )
@@ -1197,7 +1197,7 @@ class GptOssMoEPrefill(nn.Module):
         if self._fused_gate_ctx is None and _HAS_CUDA_ROUTING:
             w = self.router.weight  # [E, K_dim] BF16
             if w.dtype == torch.bfloat16:
-                from batchgen.moe.routing import FusedGateContext
+                from batchgen.ops.moe.routing import FusedGateContext
                 _bias = self.router.bias
                 _bias_bf16 = _bias.to(torch.bfloat16) if _bias is not None else None
                 self._fused_gate_ctx = FusedGateContext(w, _bias_bf16, topk=self.num_experts_per_tok)
@@ -1291,7 +1291,7 @@ class GptOssMoEPrefill(nn.Module):
 
     def _forward_expert_cute(self, expert_input: torch.Tensor, expert_idx: int) -> torch.Tensor:
         """Fallback path using CuTe dequant + torch.matmul."""
-        from batchgen.moe.cute_mxfp4_dequant import mxfp4_dequant_single_expert_cute
+        from batchgen.ops.moe.cute_mxfp4_dequant import mxfp4_dequant_single_expert_cute
 
         num_tokens = expert_input.shape[0]
 
@@ -1469,7 +1469,7 @@ class GptOssDecoderLayer(nn.Module):
             pass
         elif attn_residual is not None:
             # Eager path: fuse residual add + post-attn layernorm (1 kernel)
-            from batchgen.attention.fused_kernels import cuda_add_rmsnorm
+            from batchgen.ops.attention.fused_kernels import cuda_add_rmsnorm
             hidden_states, residual = cuda_add_rmsnorm(
                 attn_residual, hidden_states,
                 self.post_attention_layernorm.weight,

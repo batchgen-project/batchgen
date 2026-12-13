@@ -82,7 +82,7 @@ def install_sparse_attention_ref(monkeypatch):
     """Route the sparse-attention seam (``sparse_dispatch``) to its Hopper
     backend with ``fa3_ref`` as the kernel: the orchestration under test is
     the production one, the FA3 launch the CPU reference."""
-    from batchgen.attention.mla import sparse_dispatch
+    from batchgen.ops.attention.mla import sparse_dispatch
 
     monkeypatch.setattr(sparse_dispatch, "_BACKEND", "fa3")
     monkeypatch.setattr(sparse_dispatch, "_fa3_with_kvcache", lambda: fa3_ref)

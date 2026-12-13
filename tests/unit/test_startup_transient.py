@@ -349,7 +349,7 @@ def _published():
 
 
 def test_main_loop_publishes_the_transient_in_the_capacity_message():
-    tree = ast.parse((ROOT / "batchgen/server_worker_main_loop.py").read_text())
+    tree = ast.parse((ROOT / "batchgen/worker/engine/server_worker_main_loop.py").read_text())
     (message,) = [
         node for node in ast.walk(tree) if isinstance(node, ast.Dict)
         and any(isinstance(v, ast.Constant) and v.value == "deployment_capacity"

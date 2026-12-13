@@ -17,7 +17,7 @@ def _assert_bf16_wgmma_close(actual: torch.Tensor, expected: torch.Tensor) -> No
 
 @pytest.mark.parametrize("rows", [1, 4])
 def test_act_quant_valid_tokens_zeroes_padding_rows(rows: int):
-    from batchgen.attention.mla.fa3_backend import act_quant
+    from batchgen.ops.attention.mla.fa3_backend import act_quant
 
     valid_rows = min(rows, 2)
     x = torch.randn(rows, 128, device="cuda", dtype=torch.bfloat16)
@@ -483,7 +483,7 @@ def test_fused_rmsnorm_rope_native_accepts_strided_kv_input():
 
 
 def test_triton_rmsnorm_matches_cuda_on_strided_q_a_view():
-    from batchgen.attention.fused_kernels import cuda_rmsnorm
+    from batchgen.ops.attention.fused_kernels import cuda_rmsnorm
     from batchgen_kernels.triton.rmsnorm import fused_rmsnorm
 
     torch.manual_seed(20260820)
@@ -536,7 +536,7 @@ def test_act_quant_contains_non_finite_padding_rows(poison: float):
     non-finite FP8 row, and the live rows must be bit-identical to the same
     call with clean padding.
     """
-    from batchgen.attention.mla.fa3_backend import act_quant
+    from batchgen.ops.attention.mla.fa3_backend import act_quant
 
     rows, valid_rows, cols = 8, 3, 256
     torch.manual_seed(0)

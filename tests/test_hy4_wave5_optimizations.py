@@ -45,7 +45,7 @@ def _one_hop_graph(monkeypatch, dp=4, dp_rank=1):
 @pytest.fixture
 def resident(monkeypatch):
     # The resident layer imports CUDA kernels; only its boundary state is used.
-    module = ModuleType("batchgen.moe.fused_moe_bf16_resident")
+    module = ModuleType("batchgen.ops.moe.fused_moe_bf16_resident")
 
     class Resident:
         num_tokens_per_rank = None

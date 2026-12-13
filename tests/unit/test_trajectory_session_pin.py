@@ -41,7 +41,7 @@ from batchgen.worker.kv_capacity_state import KVCapacityState
 from batchgen.worker.prefill_mirror import mirror_group_host_kv
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker.rank_context import RankContext
-from batchgen.worker.trajectory_store import TrajectoryStore
+from batchgen.worker.state.trajectory_store import TrajectoryStore
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]

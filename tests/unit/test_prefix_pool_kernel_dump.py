@@ -90,9 +90,9 @@ def stub_kernel(monkeypatch):
         rows = kwargs["q"].shape[0]
         return kwargs["q"].new_zeros(rows, HEADS, V_DIM), None
 
-    module = types.ModuleType("batchgen.attention.gqa")
+    module = types.ModuleType("batchgen.ops.attention.gqa")
     module.gqa_extend_fa = fake_extend
-    monkeypatch.setitem(sys.modules, "batchgen.attention.gqa", module)
+    monkeypatch.setitem(sys.modules, "batchgen.ops.attention.gqa", module)
     return calls
 
 

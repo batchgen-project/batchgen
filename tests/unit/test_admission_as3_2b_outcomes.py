@@ -17,7 +17,7 @@ from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
 from batchgen.worker.gpu_residency import GpuResidencySet
 from batchgen.worker.kv_capacity_engine import KVCapacityEngine
 from batchgen.worker.rank_context import RankContext
-from batchgen.worker.sequence_table import SequenceTable
+from batchgen.worker.state.sequence_table import SequenceTable
 
 
 class _FakeSeq:

@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from batchgen.query_book import QueryBook, QueryBookCapacityError, QueryBookTurn
+from batchgen.worker.state.query_book import QueryBook, QueryBookCapacityError, QueryBookTurn
 
 
 def test_query_book_allocates_fixed_page_store():

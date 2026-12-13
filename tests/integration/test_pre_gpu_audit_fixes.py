@@ -329,7 +329,7 @@ def test_p1_4_spec_skips_vanilla_graph_and_rank_hooks():
 
 
 def test_p1_5_boundary_break_precedes_rebind():
-    source=(ROOT/'batchgen/batchgen_worker.py').read_text()
+    source=(ROOT/'batchgen/worker/engine/batchgen_worker.py').read_text()
     loop=source[source.index('\tdef _run_decoupled_gpu_decode'):]
     decision=loop[loop.index('_control = _decision.control'):]
     assert decision.index('if _control == _BOUNDARY_BREAK')<decision.index('step_control.bind(')

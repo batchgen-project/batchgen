@@ -33,8 +33,8 @@ from typing import Dict, List
 import torch
 
 from batchgen.cuda_graph.graph_manager import TensorSpec
-from batchgen.moe.dispatch_scatter_3d import dispatch_scatter_3d, reduce_weighted_scatter
-from batchgen.moe.routing import gate_sigmoid_topk_cuda
+from batchgen.ops.moe.dispatch_scatter_3d import dispatch_scatter_3d, reduce_weighted_scatter
+from batchgen.ops.moe.routing import gate_sigmoid_topk_cuda
 
 logger = logging.getLogger(__name__)
 
@@ -275,7 +275,7 @@ class K25MoEGraphSegment:
         self._N = int(mw["N"])
         self._K = int(mw["K"])
 
-        from batchgen.moe.marlin_grouped_moe import _load_module
+        from batchgen.ops.moe.marlin_grouped_moe import _load_module
         self._marlin_mod = _load_module()
 
     def setup_static_buffers(self, bucket_size: int) -> None:

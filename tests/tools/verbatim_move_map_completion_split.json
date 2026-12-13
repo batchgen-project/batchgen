@@ -1,10 +1,10 @@
 {
   "entries": [
     {
-      "file": "batchgen/batchgen_worker.py",
+      "file": "batchgen/worker/engine/batchgen_worker.py",
       "class": "BatchGenWorker",
       "functions": ["_completion_outlet_read"],
-      "base": {"function": "_report_completion", "statements": [0, 6]},
+      "base": {"file": "batchgen/batchgen_worker.py", "function": "_report_completion", "statements": [0, 6]},
       "new_omitted_statements": [
         "return (seq, fallback_text, trajectory_slot)"
       ]
@@ -40,10 +40,10 @@
       }
     },
     {
-      "file": "batchgen/batchgen_worker.py",
+      "file": "batchgen/worker/engine/batchgen_worker.py",
       "class": "BatchGenWorker",
       "functions": ["_completion_outlet_send"],
-      "base": {"function": "_report_completion", "statements": [12, 18]}
+      "base": {"file": "batchgen/batchgen_worker.py", "function": "_report_completion", "statements": [12, 18]}
     }
   ]
 }

@@ -12,7 +12,7 @@ unparsed return annotation; for a class, its base classes, annotated field
 names, class-level members, the set of public method names, and each of
 those methods' parameters and return annotation.
 
-Nothing here imports batchgen. ``sequence.py``, ``query_book.py`` and
+Nothing here imports batchgen. ``sequence/__init__.py``, ``query_book.py`` and
 ``continuous_batching.py`` import torch at module scope. Every assertion is
 therefore made against the defining module's own AST, so this suite passes
 on a machine with no GPU toolchain and costs milliseconds.
@@ -59,7 +59,7 @@ PINS = {
             "returns": "List[int]",
         },
     },
-    "batchgen/continuous_batching.py": {
+    "batchgen/worker/engine/continuous_batching.py": {
         "AdaptiveChunkSizer": {
             "kind": "class",
             "bases": [],
@@ -197,7 +197,7 @@ PINS = {
             },
         },
     },
-    "batchgen/query_book.py": {
+    "batchgen/worker/state/query_book.py": {
         "QueryBook": {
             "kind": "class",
             "bases": [],
@@ -403,6 +403,8 @@ PINS = {
                 },
             },
         },
+    },
+    "batchgen/worker/state/query_slots.py": {
         "bind_local_sequence_to_query_book": {
             "kind": "function",
             "params": [
@@ -434,7 +436,7 @@ PINS = {
             "returns": "Optional[int]",
         },
     },
-    "batchgen/sequence.py": {
+    "batchgen/sequence/__init__.py": {
         "SequenceBatch": {
             "kind": "class",
             "bases": [],

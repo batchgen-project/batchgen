@@ -44,7 +44,7 @@ from batchgen.worker.rank_sync_engine import RankSyncEngine
 from batchgen.worker.admission.context import DecodePhaseContext, RankFacts, SchedulingState
 
 ROOT = Path(__file__).resolve().parents[2]
-WORKER = ROOT / "batchgen" / "batchgen_worker.py"
+WORKER = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 DECODE_ENGINE = ROOT / "batchgen" / "worker" / "decode_engine.py"
 SYNC_METHOD = "sync_decode_moe_rank_counts"
 

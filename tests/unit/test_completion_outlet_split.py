@@ -16,7 +16,7 @@ import ast
 import pathlib
 
 _ROOT = pathlib.Path(__file__).resolve().parents[2]
-_WORKER = _ROOT / "batchgen" / "batchgen_worker.py"
+_WORKER = _ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 _COMPLETION = _ROOT / "batchgen" / "worker" / "completion.py"
 _ENGINE = _ROOT / "batchgen" / "worker" / "kv_capacity_engine.py"
 

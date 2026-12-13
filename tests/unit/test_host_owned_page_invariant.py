@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from batchgen.continuous_batching import (
+from batchgen.worker.engine.continuous_batching import (
     HostKVGrowthEvictionPlan,
     plan_host_kv_growth_evictions,
 )

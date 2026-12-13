@@ -40,7 +40,7 @@ import tempfile
 import pytest
 import torch
 
-from batchgen.moe.routing import gate_sigmoid_topk_cuda, gate_sigmoid_topk_warp_cuda
+from batchgen.ops.moe.routing import gate_sigmoid_topk_cuda, gate_sigmoid_topk_warp_cuda
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="gate_sigmoid_topk is a CUDA kernel"

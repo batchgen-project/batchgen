@@ -689,7 +689,7 @@ class DualKVCacheCoordinator:
 		required to agree for correctness: each pool is addressed through its
 		own page table (the indexer path reads
 		``gpu_paged_kv_manager_aux._gpu_page_table_manager.gpu_table``,
-		batchgen/attention/dsa/glm5_decode_selector.py:922, and the dual host
+		batchgen/models/glm/glm5/glm5_decode_selector.py:922, and the dual host
 		load takes each pool's own pointers,
 		batchgen_worker.py:5376-5379). What must stay mirrored is the SHAPE --
 		the sequence set, the page count per sequence, the slot order and the

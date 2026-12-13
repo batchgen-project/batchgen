@@ -30,7 +30,7 @@ import torch
 import torch.nn as nn
 
 from batchgen.models.wrappers import ExpertWrapperBase, AttnWrapperBase
-from batchgen.quantization.fp8e4m3 import deepseek_v3_dequantization
+from batchgen_kernels.triton.fp8_quantize import deepseek_v3_dequantization
 
 
 class DeepSeekExpertWrapper(ExpertWrapperBase):

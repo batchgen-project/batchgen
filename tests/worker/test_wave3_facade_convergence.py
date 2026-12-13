@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import ast
+from importlib.util import resolve_name
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+FACADE = "batchgen.worker.engine.batchgen_worker"
+ENTRYPOINT = "batchgen/worker/engine/server_worker_main_loop.py"
 VALID_LIFETIMES = {"process", "batch", "phase", "round", "stateless"}
 
 CORE_WORKER_MODULES = (
@@ -16,8 +19,11 @@ CORE_WORKER_MODULES = (
     "batchgen/worker/rank_sync_engine.py",
     "batchgen/worker/prefix_reuse_state.py",
     "batchgen/worker/graph_runtime.py",
-    "batchgen/worker/sequence_table.py",
-    "batchgen/worker/trajectory_store.py",
+    "batchgen/worker/state/query_slots.py",
+    "batchgen/worker/state/query_book.py",
+    "batchgen/worker/engine/continuous_batching.py",
+    "batchgen/worker/state/sequence_table.py",
+    "batchgen/worker/state/trajectory_store.py",
     "batchgen/worker/completion.py",
     "batchgen/worker/token_logprobs.py",
     "batchgen/worker/phase_runtime.py",
@@ -78,7 +84,7 @@ def test_every_control_plane_module_declares_valid_k15_contract() -> None:
                 assert collab not in forbidden_roots, (rel_path, collab)
                 assert "*" not in collab and not collab.endswith("/"), (rel_path, collab)
             if sub == "batchgen/worker":
-                assert "batchgen.batchgen_worker" not in contract["allowed_collaborators"], rel_path
+                assert (FACADE in contract["allowed_collaborators"]) == (rel_path == ENTRYPOINT), rel_path
             checked += 1
     mh_contract = _read_module_contract("batchgen/model_hooks.py")
     assert mh_contract["state_lifetime"] in VALID_LIFETIMES
@@ -86,20 +92,20 @@ def test_every_control_plane_module_declares_valid_k15_contract() -> None:
 
 
 def test_every_core_worker_module_declares_valid_k15_contract() -> None:
-    assert len(CORE_WORKER_MODULES) == 29
+    assert len(CORE_WORKER_MODULES) == 32
     for rel_path in CORE_WORKER_MODULES:
         contract = _read_module_contract(rel_path)
         assert isinstance(contract.get("purpose"), str) and contract["purpose"].strip(), rel_path
         assert contract.get("state_lifetime") in VALID_LIFETIMES, (rel_path, contract.get("state_lifetime"))
         assert isinstance(contract.get("owned_mutable_state"), (list, tuple)), rel_path
         assert isinstance(contract.get("allowed_collaborators"), (list, tuple)), rel_path
-        assert "batchgen.batchgen_worker" not in contract["allowed_collaborators"], rel_path
+        assert FACADE not in contract["allowed_collaborators"], rel_path
 
 
 def test_control_plane_entrypoint_contracts():
     for path, lifetime in (
-        ("batchgen/batchgen_worker.py", "process"),
-        ("batchgen/server_worker_main_loop.py", "process"),
+        ("batchgen/worker/engine/batchgen_worker.py", "process"),
+        (ENTRYPOINT, "process"),
         ("batchgen/server/__init__.py", "stateless"),
         ("batchgen/kv_cache/__init__.py", "stateless"),
         ("batchgen/worker/admission/__init__.py", "stateless"),
@@ -130,12 +136,21 @@ def test_control_plane_routing_tables_match_module_lifetimes():
             assert matches[0][3].strip() == f"`{lifetime}`", rel
 
 
-def test_no_worker_submodule_imports_batchgen_worker() -> None:
+def test_only_process_entrypoint_imports_worker_facade() -> None:
+    importers = set()
     for path in sorted((REPO / "batchgen" / "worker").rglob("*.py")):
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
-            if isinstance(node, ast.ImportFrom) and node.module:
-                assert node.module != "batchgen.batchgen_worker", str(path)
+            if isinstance(node, ast.ImportFrom):
+                module = node.module or ""
+                if node.level:
+                    package = ".".join(path.parent.relative_to(REPO).parts)
+                    module = resolve_name("." * node.level + module, package)
+                imported = {module, *(f"{module}.{alias.name}" for alias in node.names)}
             elif isinstance(node, ast.Import):
-                for alias in node.names:
-                    assert alias.name != "batchgen.batchgen_worker", str(path)
+                imported = {alias.name for alias in node.names}
+            else:
+                continue
+            if FACADE in imported:
+                importers.add(path.relative_to(REPO).as_posix())
+    assert importers == {ENTRYPOINT}

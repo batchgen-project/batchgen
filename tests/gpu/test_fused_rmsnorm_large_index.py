@@ -4,7 +4,7 @@ import torch
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_fused_rmsnorm_offsets_beyond_int32():
-    from batchgen.attention.fused_kernels import cuda_add_rmsnorm, cuda_rmsnorm
+    from batchgen.ops.attention.fused_kernels import cuda_add_rmsnorm, cuda_rmsnorm
 
     hidden = 6144
     crossing_row = (1 << 31) // hidden + 1

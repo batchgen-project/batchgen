@@ -216,15 +216,15 @@ def _fa3_and_executor(monkeypatch):
     """Serve FA3 from plain torch, and the lazy import from the loaded file.
 
     ``mla_prefill_nope_prepacked`` imports ``batchgen.prefix_reuse.executor``
-    and that imports ``batchgen.attention.gqa``; registering both names keeps
+    and that imports ``batchgen.ops.attention.gqa``; registering both names keeps
     the real package (and its compiled kernels) out of this test.
     """
     monkeypatch.setitem(
         sys.modules, "batchgen.prefix_reuse.executor", _EXEC,
     )
-    gqa = types.ModuleType("batchgen.attention.gqa")
+    gqa = types.ModuleType("batchgen.ops.attention.gqa")
     gqa.gqa_extend_fa = _paged_extend_reference
-    monkeypatch.setitem(sys.modules, "batchgen.attention.gqa", gqa)
+    monkeypatch.setitem(sys.modules, "batchgen.ops.attention.gqa", gqa)
     fa3 = types.ModuleType("flash_attn_interface")
     fa3.flash_attn_varlen_func = _varlen_reference
     monkeypatch.setitem(sys.modules, "flash_attn_interface", fa3)
@@ -232,7 +232,7 @@ def _fa3_and_executor(monkeypatch):
     # module global that outlives this file. Clear it for the test (monkeypatch
     # restores it afterwards), so this fake is the one resolved and no fake is
     # left cached for another file.
-    dispatch = importlib.import_module("batchgen.attention.varlen_dispatch")
+    dispatch = importlib.import_module("batchgen.ops.attention.varlen_dispatch")
     monkeypatch.setattr(dispatch, "_BACKEND_CACHE", None)
     monkeypatch.setattr(dispatch, "_BACKEND_CAPABILITY", None)
     _Fa3Calls.varlen = _Fa3Calls.paged = 0

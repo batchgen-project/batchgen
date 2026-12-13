@@ -431,9 +431,9 @@ def harness(monkeypatch):
 
     monkeypatch.setitem(sys.modules, "batchgen.prefix_reuse.executor", _EXEC)
     oracle = LiveKeyOracle("unset")
-    gqa = types.ModuleType("batchgen.attention.gqa")
+    gqa = types.ModuleType("batchgen.ops.attention.gqa")
     gqa.gqa_extend_fa = oracle
-    monkeypatch.setitem(sys.modules, "batchgen.attention.gqa", gqa)
+    monkeypatch.setitem(sys.modules, "batchgen.ops.attention.gqa", gqa)
     fa3 = types.ModuleType("flash_attn_interface")
     fa3.flash_attn_varlen_func = _varlen_reference
     monkeypatch.setitem(sys.modules, "flash_attn_interface", fa3)
@@ -441,7 +441,7 @@ def harness(monkeypatch):
     # module global that outlives this file. Clear it for the test (monkeypatch
     # restores it afterwards), so this fake is the one resolved and no fake is
     # left cached for another file.
-    dispatch = importlib.import_module("batchgen.attention.varlen_dispatch")
+    dispatch = importlib.import_module("batchgen.ops.attention.varlen_dispatch")
     monkeypatch.setattr(dispatch, "_BACKEND_CACHE", None)
     monkeypatch.setattr(dispatch, "_BACKEND_CAPABILITY", None)
     FakeAttnWrapperBase.pinned = []

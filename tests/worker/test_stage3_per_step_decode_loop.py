@@ -27,7 +27,7 @@ from batchgen.worker.step_control_transport import (
     LocalSingleRankStepControlTransport,
 )
 from batchgen.worker.step_scheduler import StepScheduler
-from batchgen.worker.trajectory_store import TrajectoryStore
+from batchgen.worker.state.trajectory_store import TrajectoryStore
 from tests.test_decode_deferred_token_readback import Book
 from tests.worker.test_decode_round_deps import make_deps
 

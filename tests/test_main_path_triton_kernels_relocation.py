@@ -55,7 +55,7 @@ TRITON_DECORATORS = frozenset(
 #: ``private_not_reexported`` module-private names deliberately left behind
 RELOCATIONS: dict[str, dict] = {
     "batchgen_kernels/triton/w8a8_grouped_gemm_stage_1.py": {
-        "shim": "batchgen/gemm/w8a8_grouped_gemm_stage_1.py",
+        "shim": "batchgen/ops/gemm/w8a8_grouped_gemm_stage_1.py",
         "file_sha256": "7b461180aac57ccce5c975f0fd3550a0cb7160ebd7dbf5f1b80c745bea4cdc0a",
         "kernels": {
             "fused_fp8_moe_parallel_experts_kernel_optimized": "71932d8c45c5226daf67baf54705e8b2238463a9e217aaa41e1768a951411fdb",
@@ -72,7 +72,7 @@ RELOCATIONS: dict[str, dict] = {
         "private_not_reexported": {"_setup_allocator_once", "_allocator_set"},
     },
     "batchgen_kernels/triton/w8a8_grouped_gemm_stage_2.py": {
-        "shim": "batchgen/gemm/w8a8_grouped_gemm_stage_2.py",
+        "shim": "batchgen/ops/gemm/w8a8_grouped_gemm_stage_2.py",
         "file_sha256": "0c5f1770f69b42045345dbfa7565ad761b21491ebc4db22911c9a8e29c307488",
         "kernels": {
             "fused_dequant_grouped_gemm_fp8_fp8_kernel_optimized": "20cf64e7e5b76e13d725894c2ba7e2e2c04f8b8e0212e6ba3bcf0a1a73e36858",
@@ -82,7 +82,7 @@ RELOCATIONS: dict[str, dict] = {
         "private_not_reexported": set(),
     },
     "batchgen_kernels/triton/fused_grouped_dequant_gemm.py": {
-        "shim": "batchgen/moe/fused_grouped_dequant_gemm.py",
+        "shim": "batchgen/ops/moe/fused_grouped_dequant_gemm.py",
         "file_sha256": "1a4bc529eef8eaa84593f7e6a5ba284575f7bc021458c1b9550e71798431d04d",
         "kernels": {
             "fused_dequant_grouped_gemm_bf16_fp8_kernel": "33cb47916decc11dfc274eb0ceac25ecfc9c1b55327f0348632e850649681ba0",
@@ -95,7 +95,7 @@ RELOCATIONS: dict[str, dict] = {
         "private_not_reexported": set(),
     },
     "batchgen_kernels/triton/fused_dequant_moe.py": {
-        "shim": "batchgen/moe/fused_dequant_moe.py",
+        "shim": "batchgen/ops/moe/fused_dequant_moe.py",
         "file_sha256": "12c24e07f591996bb73821d07ca1b667a836aa2a30a52a475143556baa8f55f0",
         "kernels": {
             "fused_dequant_weighted_moe_stage_1_kernel": "29ef1387f3ac00615fc8369e0c361cd23b3800f44c6a7ef4d0a240e926904ef6",

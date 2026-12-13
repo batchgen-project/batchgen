@@ -14,7 +14,7 @@ nested under any branch) so every rank that emits the metrics line took them.
 import ast
 from pathlib import Path
 
-WORKER = Path(__file__).resolve().parents[1] / "batchgen" / "batchgen_worker.py"
+WORKER = Path(__file__).resolve().parents[1] / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 # S5b: prefill_prepacked's body moved verbatim to PrefillEngine (self = worker
 # rebinding is its first statement after the docstring).
 ENGINE = (

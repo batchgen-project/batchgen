@@ -653,7 +653,7 @@ def test_empty_decode_uuids():
 
 
 def test_select_for_loading_checks_slots_before_pages_and_counts_admitted_only():
-    from batchgen.continuous_batching import select_sequences_for_loading
+    from batchgen.worker.engine.continuous_batching import select_sequences_for_loading
 
     candidates = {
         "big": {"decoded_length": 90, "pages_needed": 50, "assigned_rank": 0},

@@ -19,7 +19,7 @@ from batchgen.worker.decode_engine import (
 from tests.worker.test_decode_round_deps import make_deps
 
 _WORKER_PATH = (
-    Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
+    Path(__file__).resolve().parents[2] / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 )
 
 
@@ -236,7 +236,7 @@ def test_prepare_decode_step_kv_and_profiling_order_and_adapter_pre_forward():
 
 
 def test_slot10_helpers_called_inside_inference_mode_in_decode_engine():
-    engine_path = _WORKER_PATH.parent / "worker" / "decode_engine.py"
+    engine_path = _WORKER_PATH.parents[1] / "decode_engine.py"
     tree = ast.parse(engine_path.read_text())
     run_fn = next(
         (item for item in tree.body

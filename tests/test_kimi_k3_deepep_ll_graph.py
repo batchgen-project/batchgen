@@ -80,9 +80,9 @@ class _FakeLowLatencyExchange:
 def _build(monkeypatch, *, tp_size=4, tp_rank=1, world=8, bucket=8, latent=128,
            hidden=16, intermediate=64, num_local=2):
     monkeypatch.setattr(
-        "batchgen.moe.deepep_ll.DeepEPLowLatencyExchange", _FakeLowLatencyExchange
+        "batchgen.ops.moe.deepep_ll.DeepEPLowLatencyExchange", _FakeLowLatencyExchange
     )
-    monkeypatch.setattr("batchgen.moe.deepep_ll._EXCHANGES", {})
+    monkeypatch.setattr("batchgen.ops.moe.deepep_ll._EXCHANGES", {})
     pool = K3MoEGraphBufferPool(
         world_size=world, tp_size=tp_size, num_local_experts=num_local,
         intermediate_size=intermediate, latent_size=latent, hidden_size=hidden,
@@ -239,7 +239,7 @@ def test_planner_gate_requires_sharded_latent(monkeypatch):
     except Exception as exc:  # noqa: BLE001 - planner needs the JIT core_engine
         pytest.skip(f"planner import unavailable here: {exc}")
     # default (--enable-deepep absent) = NCCL, even when the DeepEP build is present
-    monkeypatch.setattr("batchgen.moe.deepep_ll.deepep_available", lambda: True)
+    monkeypatch.setattr("batchgen.ops.moe.deepep_ll.deepep_available", lambda: True)
     assert k3_deepep_low_latency(sharded_latent=True) is False
     assert k3_deepep_low_latency(sharded_latent=True, enable_deepep=False) is False
     # --enable-deepep on, sharded-latent gate + build present -> DeepEP
@@ -248,7 +248,7 @@ def test_planner_gate_requires_sharded_latent(monkeypatch):
     with pytest.raises(RuntimeError, match="enable-deepep"):
         k3_deepep_low_latency(sharded_latent=False, enable_deepep=True)
     # build absent -> off stays NCCL; on fails fast
-    monkeypatch.setattr("batchgen.moe.deepep_ll.deepep_available", lambda: False)
+    monkeypatch.setattr("batchgen.ops.moe.deepep_ll.deepep_available", lambda: False)
     assert k3_deepep_low_latency(sharded_latent=True, enable_deepep=False) is False
     with pytest.raises(RuntimeError, match="enable-deepep"):
         k3_deepep_low_latency(sharded_latent=True, enable_deepep=True)
@@ -256,9 +256,9 @@ def test_planner_gate_requires_sharded_latent(monkeypatch):
 
 def test_smaller_bucket_views_stay_contiguous(monkeypatch):
     monkeypatch.setattr(
-        "batchgen.moe.deepep_ll.DeepEPLowLatencyExchange", _FakeLowLatencyExchange
+        "batchgen.ops.moe.deepep_ll.DeepEPLowLatencyExchange", _FakeLowLatencyExchange
     )
-    monkeypatch.setattr("batchgen.moe.deepep_ll._EXCHANGES", {})
+    monkeypatch.setattr("batchgen.ops.moe.deepep_ll._EXCHANGES", {})
     pool = K3MoEGraphBufferPool(
         world_size=8, tp_size=4, num_local_experts=2, intermediate_size=64,
         latent_size=128, hidden_size=16, top_k=16, expert_buckets=[4, 8, 16],
@@ -274,9 +274,9 @@ def test_smaller_bucket_views_stay_contiguous(monkeypatch):
 
 def test_exchange_is_process_lifetime(monkeypatch):
     monkeypatch.setattr(
-        "batchgen.moe.deepep_ll.DeepEPLowLatencyExchange", _FakeLowLatencyExchange
+        "batchgen.ops.moe.deepep_ll.DeepEPLowLatencyExchange", _FakeLowLatencyExchange
     )
-    monkeypatch.setattr("batchgen.moe.deepep_ll._EXCHANGES", {})
+    monkeypatch.setattr("batchgen.ops.moe.deepep_ll._EXCHANGES", {})
     group = _FakeGroup(8)
     kw = dict(world_size=8, tp_size=4, num_local_experts=2, intermediate_size=64,
               latent_size=128, hidden_size=16, top_k=16, expert_buckets=[8],
@@ -288,9 +288,9 @@ def test_exchange_is_process_lifetime(monkeypatch):
 
 def test_pool_rejects_stride_mismatch(monkeypatch):
     monkeypatch.setattr(
-        "batchgen.moe.deepep_ll.DeepEPLowLatencyExchange", _FakeLowLatencyExchange
+        "batchgen.ops.moe.deepep_ll.DeepEPLowLatencyExchange", _FakeLowLatencyExchange
     )
-    monkeypatch.setattr("batchgen.moe.deepep_ll._EXCHANGES", {})
+    monkeypatch.setattr("batchgen.ops.moe.deepep_ll._EXCHANGES", {})
     # world*max_lt not a multiple of 16 -> the graph's rounded stride differs
     pool = K3MoEGraphBufferPool(
         world_size=3, tp_size=4, num_local_experts=2, intermediate_size=64,

@@ -9,7 +9,7 @@
 ParallelStrategyManager via types.MethodType).
 
 Contents:
-  - NoPE-MLA prefill / paged decode (adapted from batchgen.attention.mla
+  - NoPE-MLA prefill / paged decode (adapted from batchgen.ops.attention.mla
     fa3/flashmla backends with all RoPE calls removed; q_lora_rank=None
     direct q_proj path; optional output gate).
   - KDA prefill / decode using the validated kernels:
@@ -24,7 +24,7 @@ Contents:
     DECODE (decode_moe_mode="resident_ep", M4 P0.3) uses the
     resident EP-8 shard: all-gather tokens -> local experts via
     fused_moe_bf16 (masked routing) -> all-reduce partial sums
-    (batchgen.moe.fused_moe_bf16_resident seam).
+    (batchgen.ops.moe.fused_moe_bf16_resident seam).
 
 KDA state pools are owned by the KDAStateGPUManager (M5.1 unification); the
 KDALayerState objects consumed here hold fixed-address VIEWS of the manager's
@@ -37,7 +37,7 @@ from typing import Optional, Tuple
 import torch
 import torch.nn.functional as F
 
-from batchgen.attention.varlen_dispatch import varlen_attention_func
+from batchgen.ops.attention.varlen_dispatch import varlen_attention_func
 from batchgen.models.wrappers.expert import skip_idle_streamed_experts
 
 from .config import is_k3_model_type
@@ -232,7 +232,7 @@ def mla_prefill_nope_prepacked(
 ):
     """NoPE MLA prefill for PREPACKED (varlen) sequences.
 
-    Adapted from batchgen.attention.mla.fa3_backend.mla_prefill_flashattention3_prepacked
+    Adapted from batchgen.ops.attention.mla.fa3_backend.mla_prefill_flashattention3_prepacked
     with: (1) no rotary embedding (NoPE), (2) direct q_proj (q_lora_rank=None),
     (3) optional output gate.
 
@@ -511,7 +511,7 @@ def mla_decode_nope_core(
     dropped by ``num_valid_tokens``) and returns the bucket's static table,
     whose address a graph may bake in. The dense paged decode itself goes
     through the capability-selected seam
-    (``batchgen.attention.mla.paged_decode``): flash_mla on Hopper, flashinfer
+    (``batchgen.ops.attention.mla.paged_decode``): flash_mla on Hopper, flashinfer
     trtllm-gen on Blackwell. It avoids the legacy BatchGen MLA backend, which
     would import fa3_backend and DeepGEMM for nothing.
 
@@ -527,7 +527,7 @@ def mla_decode_nope_core(
     Returns:
         (attn_output (bsz, 1, hidden), k_tensor (bsz, 1, 1, kv_dim)).
     """
-    from batchgen.attention.mla.paged_decode import mla_paged_decode
+    from batchgen.ops.attention.mla.paged_decode import mla_paged_decode
 
     bsz = hidden_states.shape[0]
     hidden_2d = hidden_states.squeeze(1)
@@ -1551,7 +1551,7 @@ def moe_forward_resident_ep_decode(self, hidden_states, resident):
         # latent config MUST have built ResidentEPMXFP4MoELayer (PSM
         # is_mxfp4_quantized branch); the BF16 stacked shard has no latent seam
         # and is refused here rather than silently run in the wrong space.
-        from batchgen.moe.fused_moe_mxfp4_resident import ResidentEPMXFP4MoELayer
+        from batchgen.models.moonshotai.kimi_linear.k3.fused_moe_mxfp4_resident import ResidentEPMXFP4MoELayer
 
         if not isinstance(resident, ResidentEPMXFP4MoELayer):
             raise RuntimeError(

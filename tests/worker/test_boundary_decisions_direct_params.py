@@ -16,9 +16,9 @@ import numpy as np
 import pytest
 import torch
 
-from batchgen.continuous_batching import FastBoundaryTimingStats
+from batchgen.worker.engine.continuous_batching import FastBoundaryTimingStats
 from batchgen.lifespan import SeqEvent
-from batchgen.query_book import ensure_query_book
+from batchgen.worker.state.query_slots import ensure_query_book
 from batchgen.sequence import SequenceBatch, SequenceEntry, SequenceStatus
 from batchgen.worker import decode_engine
 from batchgen.worker.admission import intake as _intake_mod
@@ -36,7 +36,7 @@ from batchgen.worker.rank_context import RankContext
 from batchgen.worker.rank_sync_engine import (
     sync_sequence_metadata as _sync_sequence_metadata_collective,
 )
-from batchgen.worker.sequence_table import SequenceTable
+from batchgen.worker.state.sequence_table import SequenceTable
 from tests.worker.test_boundary_follow_up_direct_params import (
     _assert_caller_order,
 )
@@ -44,7 +44,7 @@ from tests.worker.test_decode_round_deps import make_deps
 
 _ROOT = Path(__file__).resolve().parents[2]
 _ENGINE_SOURCE = Path(decode_engine.__file__).resolve()
-_WORKER_SOURCE = _ROOT / "batchgen" / "batchgen_worker.py"
+_WORKER_SOURCE = _ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 _CAPACITY_SOURCE = _ENGINE_SOURCE.with_name("kv_capacity_engine.py")
 _RANK_SYNC_SOURCE = _ENGINE_SOURCE.with_name("rank_sync_engine.py")
 

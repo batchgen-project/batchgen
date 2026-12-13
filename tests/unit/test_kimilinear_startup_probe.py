@@ -210,15 +210,15 @@ def _build_probe_manager(monkeypatch, *, num_slots=8, cap=4, indexer=None,
         KimiLinearExpertWrapper, "phase", "decode", raising=False
     )
 
-    bf16_mod = types.ModuleType("batchgen.moe.fused_moe_bf16_resident")
+    bf16_mod = types.ModuleType("batchgen.ops.moe.fused_moe_bf16_resident")
     bf16_mod.ResidentEPMoELayer = _FakeResidentBF16
-    mxfp4_mod = types.ModuleType("batchgen.moe.fused_moe_mxfp4_resident")
+    mxfp4_mod = types.ModuleType("batchgen.models.moonshotai.kimi_linear.k3.fused_moe_mxfp4_resident")
     mxfp4_mod.ResidentEPMXFP4MoELayer = _FakeResidentMXFP4
     monkeypatch.setitem(
-        sys.modules, "batchgen.moe.fused_moe_bf16_resident", bf16_mod
+        sys.modules, "batchgen.ops.moe.fused_moe_bf16_resident", bf16_mod
     )
     monkeypatch.setitem(
-        sys.modules, "batchgen.moe.fused_moe_mxfp4_resident", mxfp4_mod
+        sys.modules, "batchgen.models.moonshotai.kimi_linear.k3.fused_moe_mxfp4_resident", mxfp4_mod
     )
     _FakeResidentBF16.num_tokens_per_rank = None
     _FakeResidentMXFP4.num_tokens_per_rank = None
@@ -647,7 +647,7 @@ def test_measure_eager_reuses_prepared_inputs_and_restores_slots(monkeypatch):
 @pytest.mark.parametrize("outcome", ["no_graph", "captured", "refused", "forward_error", "capture_error", "gather_error"])
 def test_cold_sparse_probe_announces_only_after_startup_collectives(monkeypatch, caplog, outcome):
     import logging
-    from batchgen.attention.mla import sparse_dispatch
+    from batchgen.ops.attention.mla import sparse_dispatch
     from tests.models.test_kimi_verify_graph import capture_graph, graph_fixture
     from tests.unit.test_startup_transient import FakeCuda, _worker, _worker_probe
 

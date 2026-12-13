@@ -42,7 +42,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def _load_worker_methods(names, namespace):
     """Compile kept orchestration methods from ``BatchGenWorker`` without GPU imports."""
-    path = ROOT / "batchgen/batchgen_worker.py"
+    path = ROOT / "batchgen/worker/engine/batchgen_worker.py"
     tree = ast.parse(path.read_text())
     cls = next(
         node for node in tree.body
@@ -145,7 +145,7 @@ def test_pool_input_matches_the_residency_formula():
 
 
 def test_launch_limit_is_a_worker_argument():
-    tree = ast.parse((ROOT / "batchgen/batchgen_worker.py").read_text())
+    tree = ast.parse((ROOT / "batchgen/worker/engine/batchgen_worker.py").read_text())
     node = next(node for node in tree.body
                 if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorkerArgs")
     scope = {"__name__": __name__, "dataclass": dataclasses.dataclass, "Optional": Optional}
@@ -562,7 +562,7 @@ def test_real_models_endpoints_read_the_published_length_after_restart(tmp_path)
 
 
 def test_worker_verifies_and_publishes_before_signalling_ready():
-    tree = ast.parse((ROOT / "batchgen/server_worker_main_loop.py").read_text())
+    tree = ast.parse((ROOT / "batchgen/worker/engine/server_worker_main_loop.py").read_text())
     prepare = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
                and isinstance(node.func, ast.Attribute) and node.func.attr == "prepare_deployment"]
     ready = [node for node in ast.walk(tree) if isinstance(node, ast.Call)

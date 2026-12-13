@@ -656,7 +656,7 @@ def row_kernel_entries(model, config, act_dtype, device) -> List[PrewarmEntry]:
     routed = getattr(config, "moe_intermediate_size", None)
     if routed and getattr(config, "routed_expert_hidden_size", None):
         try:
-            from batchgen.moe.k3_prefill_dequant_once import (
+            from batchgen.models.moonshotai.kimi_linear.k3.k3_prefill_dequant_once import (
                 dequant_marlin_bf16,
                 situ_gated,
             )

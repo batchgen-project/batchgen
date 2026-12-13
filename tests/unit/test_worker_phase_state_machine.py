@@ -28,7 +28,7 @@ from batchgen.worker.worker_lifecycle_engine import (
 from tests.kimi_layout_fixture import planned_kimi_layout
 
 ROOT = Path(__file__).resolve().parents[2]
-WORKER = ROOT / "batchgen" / "batchgen_worker.py"
+WORKER = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 PREFILL_ENGINE = ROOT / "batchgen" / "worker" / "prefill_engine.py"
 
 

@@ -38,7 +38,7 @@ from batchgen.worker.decode_engine import (  # noqa: E402
 )
 
 ROOT = Path(__file__).resolve().parents[2]
-WORKER = ROOT / "batchgen" / "batchgen_worker.py"
+WORKER = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 ENGINE = ROOT / "batchgen" / "worker" / "decode_engine.py"
 SEGMENTS = (
     ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear"

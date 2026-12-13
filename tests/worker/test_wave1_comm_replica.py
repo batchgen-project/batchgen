@@ -58,7 +58,7 @@ def test_replica_transport_engine_does_not_import_batchgen_worker():
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 imported_modules.add(alias.name)
-    assert "batchgen.batchgen_worker" not in imported_modules
+    assert "batchgen.worker.engine.batchgen_worker" not in imported_modules
     assert "batchgen.worker.node_memory_allocator" in imported_modules
 
 
@@ -96,7 +96,7 @@ def test_allocate_node_shared_attacher_fails_loud_when_no_creator_published():
 
 
 def test_trajectory_and_replica_storage_share_the_bound_memfd_exchange():
-    tree = ast.parse((ROOT / "batchgen" / "batchgen_worker.py").read_text())
+    tree = ast.parse((ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py").read_text())
     exchanges = {
         ast.unparse(node.func): ast.unparse(kw.value)
         for node in ast.walk(tree) if isinstance(node, ast.Call)

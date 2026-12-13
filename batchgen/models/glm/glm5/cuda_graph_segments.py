@@ -35,26 +35,26 @@ try:
 except ImportError:  # pragma: no cover - resolved by the node's FA3 install
     _fa3_with_kvcache = None
 
-from batchgen.attention.mla.fa3_backend import act_quant
+from batchgen.ops.attention.mla.fa3_backend import act_quant
 from batchgen.models.glm.glm5.qb_wqb_merge_policy import glm5_qb_wqb_merge_enabled
-from batchgen.attention.mla.fused_rmsnorm_rope import (
+from batchgen_kernels.triton.fused_rmsnorm_rope import (
     fused_rmsnorm_rope_with_q_native as _fused_rmsnorm_rope,
 )
-from batchgen.attention.dsa.aux_indexer_k_writer import (
+from batchgen.ops.attention.dsa.aux_indexer_k_writer import (
     aux_cache_applies_hadamard,
     aux_cache_data_dim,
     aux_cache_is_page_split,
     write_aux_indexer_k,
     write_aux_indexer_k_norm_rope,
 )
-from batchgen.attention.dsa.sparse_decode_mla import (
+from batchgen.ops.attention.dsa.sparse_decode_mla import (
     prepare_sparse_flash_mla_decode_tensor_metadata,
     prepare_sparse_flash_mla_decode_inputs,
     run_prepared_sparse_flash_mla_decode,
 )
-from batchgen.attention.dsa.unified_selector import select_mla_kv_for_flashmla_bf16_out
+from batchgen.ops.attention.dsa.unified_selector import select_mla_kv_for_flashmla_bf16_out
 from batchgen.cuda_graph.graph_manager import TensorSpec
-from batchgen.gemm.w8a8_deepgemm import w8a8_deepgemm
+from batchgen.ops.gemm.w8a8_deepgemm import w8a8_deepgemm
 from batchgen_kernels.attention.dsa.fp8_absorb import (
     FP8AbsorbWeights,
 )
@@ -1443,7 +1443,7 @@ class Glm5FullDsaAttnSegment:
         shared with the eager step); this binding passes the segment's static
         tables and buffers.
         """
-        from batchgen.attention.dsa.glm5_decode_selector import (
+        from batchgen.models.glm.glm5.glm5_decode_selector import (
             _run_all_short_fa3,
         )
 
@@ -1472,7 +1472,7 @@ class Glm5FullDsaAttnSegment:
         shared with the eager step); this binding passes the segment's static
         cache view and selection buffers.
         """
-        from batchgen.attention.dsa.glm5_decode_selector import (
+        from batchgen.models.glm.glm5.glm5_decode_selector import (
             _run_selected_fa3,
         )
 

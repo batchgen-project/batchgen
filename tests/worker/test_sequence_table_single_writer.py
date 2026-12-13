@@ -3,7 +3,7 @@
 The worker and the engines read the maps through read-only views
 (``seq_table.uuid_to_local`` and friends, or the worker's same-named
 properties). This test fails when any module other than
-``batchgen/worker/sequence_table.py`` reaches the table's private storage or
+``batchgen/worker/state/sequence_table.py`` reaches the table's private storage or
 mutates one of the views' names.
 """
 import ast
@@ -11,7 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "batchgen"
-OWNER = PACKAGE / "worker" / "sequence_table.py"
+OWNER = PACKAGE / "worker" / "state" / "sequence_table.py"
 
 PRIVATE_STORAGE = {
     "_local_to_uuid", "_uuid_to_local",

@@ -52,14 +52,14 @@ from .config import GLM5Config as Glm5Config, dsa_layer_skips_topk
 # the grouped-prefill side); there is no padded-layout fallback inside the
 # ragged path.
 
-from batchgen.moe.grouped_fp8_blockwise_moe import (
+from batchgen.ops.moe.grouped_fp8_blockwise_moe import (
     grouped_fp8_blockwise_fused_s1,
     grouped_fp8_blockwise_fused_s1_ptrs,
     grouped_fp8_blockwise_s3,
     grouped_fp8_blockwise_s3_ptrs,
     require_grouped_fp8_blockwise_ptr_kernels,
 )
-from batchgen.moe.dispatch_scatter_3d import reduce_weighted_scatter
+from batchgen.ops.moe.dispatch_scatter_3d import reduce_weighted_scatter
 
 from .moe_ragged import (
     gemm_tilem_avg_effective as _glm5_gemm_tilem_avg,
@@ -238,7 +238,7 @@ class Glm5RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        from batchgen.attention.fused_kernels import cuda_rmsnorm
+        from batchgen.ops.attention.fused_kernels import cuda_rmsnorm
         return cuda_rmsnorm(x, self.weight, self.eps)
 
 
@@ -343,7 +343,7 @@ def apply_rotary_pos_emb_split(
 # reason is kept and logged once when the dense H-matrix matmul form is
 # first used (_hadamard_transform).
 try:
-    from batchgen.other_kernels.hadamard_transform import hadamard_transform as _hadamard_cuda_fn
+    from batchgen.ops.attention.hadamard_transform import hadamard_transform as _hadamard_cuda_fn
     _HADAMARD_IMPORT_ERROR = None
 except (ImportError, OSError, RuntimeError) as _e:
     _hadamard_cuda_fn = None
@@ -351,7 +351,7 @@ except (ImportError, OSError, RuntimeError) as _e:
 
 # Fused RoPE+Hadamard kernel — validated: 99/99 tests passed, 16.5x speedup over separate ops.
 try:
-    from batchgen.other_kernels.hadamard_transform import fused_rope_hadamard as _fused_rope_hadamard_fn
+    from batchgen.ops.attention.hadamard_transform import fused_rope_hadamard as _fused_rope_hadamard_fn
     _FUSED_ROPE_HADAMARD_IMPORT_ERROR = None
 except Exception as _e:
     _fused_rope_hadamard_fn = None
@@ -533,7 +533,7 @@ class Glm5Indexer(nn.Module):
                        head_dim=128 (single MQA head)
         """
         if hasattr(self, 'wk_scale'):
-            from batchgen.attention.mla.fa3_backend import w8a16_gemm
+            from batchgen.ops.attention.mla.fa3_backend import w8a16_gemm
             k = w8a16_gemm(self.wk.weight.data, self.wk_scale, hidden_states)
         else:
             k = self.wk(hidden_states)   # [batch, seq_len, head_dim=128]
@@ -578,7 +578,7 @@ class Glm5Indexer(nn.Module):
 
         # Q from shared q_a intermediate: [batch, 1, q_lora_rank] -> [batch, n_heads, head_dim]
         if hasattr(self, 'wq_b_scale'):
-            from batchgen.attention.mla.fa3_backend import w8a16_gemm
+            from batchgen.ops.attention.mla.fa3_backend import w8a16_gemm
             q = w8a16_gemm(self.wq_b.weight.data, self.wq_b_scale, q_a)
         else:
             q = self.wq_b(q_a)  # [batch, 1, n_heads * head_dim]
@@ -670,7 +670,7 @@ class Glm5Indexer(nn.Module):
 
         # Q from shared q_a intermediate (same as score_and_select).
         if hasattr(self, 'wq_b_scale'):
-            from batchgen.attention.mla.fa3_backend import w8a16_gemm
+            from batchgen.ops.attention.mla.fa3_backend import w8a16_gemm
             q = w8a16_gemm(self.wq_b.weight.data, self.wq_b_scale, q_a)
         else:
             q = self.wq_b(q_a)
@@ -1099,7 +1099,7 @@ class Glm5Expert(nn.Module):
         and shared experts. w8a16_gemm quantizes BF16 activations to FP8,
         then runs fp8_gemm_nt against FP8 weights with block-wise scales.
         """
-        from batchgen.attention.mla.fa3_backend import (
+        from batchgen.ops.attention.mla.fa3_backend import (
             w8a16_gemm,
             w8a16_gemm_act_quant,
         )
@@ -1738,7 +1738,7 @@ class Glm5MoE(nn.Module):
     ) -> None:
         """Allocate and compile the fixed-window grouped prefill workspace."""
         if _glm5_prefill_grouped_gemm_backend() == "deepgemm":
-            from batchgen.moe.grouped_fp8_deepgemm_moe import deepgemm_m_alignment
+            from batchgen.ops.moe.grouped_fp8_deepgemm_moe import deepgemm_m_alignment
             deepgemm_m_alignment()
         else:
             require_grouped_fp8_blockwise_ptr_kernels()
@@ -1984,7 +1984,7 @@ class Glm5MoE(nn.Module):
         # WGMMA: build shared modules (once across all layers)
         if self.use_wgmma_fp8:
             if Glm5MoE._wgmma_modules is None:
-                from batchgen.moe.fp8_wgmma_pipeline import build_all_modules
+                from batchgen.ops.moe.fp8_wgmma_pipeline import build_all_modules
                 Glm5MoE._wgmma_modules = build_all_modules()
             self._wgmma_layer_id = Glm5MoE._wgmma_next_layer_id
             Glm5MoE._wgmma_next_layer_id += 1
@@ -2631,12 +2631,12 @@ class Glm5MoE(nn.Module):
         a fixed per-row accumulation order so valid rows do not drift when CUDA
         graph buckets include rank padding.
         """
-        from batchgen.moe.routing import gate_sigmoid_topk_cuda
+        from batchgen.ops.moe.routing import gate_sigmoid_topk_cuda
         if _glm5_moe_router_mode() == "custom":
             # Original fused kernel: one block per expert with a serial N-row
             # loop, so wall time scales with the global batch. Kept only for
             # CUDA-graph bucket-M-independence work.
-            from batchgen.moe.routing import glm5_router_gemm_cuda
+            from batchgen.ops.moe.routing import glm5_router_gemm_cuda
             router_logits = glm5_router_gemm_cuda(
                 x,
                 self.gate.weight,
@@ -2978,7 +2978,7 @@ class Glm5MoE(nn.Module):
         backend = _glm5_prefill_grouped_gemm_backend()
         act_backend = _glm5_prefill_s1_act_quant_backend(backend)
         if backend == "deepgemm":
-            from batchgen.moe.grouped_fp8_deepgemm_moe import (
+            from batchgen.ops.moe.grouped_fp8_deepgemm_moe import (
                 build_grouped_layout,
                 deepgemm_m_alignment,
                 dense_group_view,
@@ -3294,7 +3294,7 @@ class Glm5MoE(nn.Module):
 
     def _lazy_init_wgmma_bufs(self):
         """Lazy-init WGMMAMoEBuffers on first forward."""
-        from batchgen.moe.fp8_wgmma_pipeline import WGMMAMoEBuffers, DEFAULT_MTP
+        from batchgen.ops.moe.fp8_wgmma_pipeline import WGMMAMoEBuffers, DEFAULT_MTP
         wgmma_mod, fast_mod, dr_mod = Glm5MoE._wgmma_modules
         num_global_tokens = self.num_tokens_per_rank * self.world_size
         bufs = WGMMAMoEBuffers(
@@ -3315,9 +3315,9 @@ class Glm5MoE(nn.Module):
     def _grouped_dequant_moe_fp8(self, x, eids, expert_counts, expert_offsets,
                                   num_local_experts=None):
         """Grouped FP8 GEMM: gate+up+SiLU → down (Triton fallback path)."""
-        from batchgen.attention.mla.fa3_backend import act_quant
-        from batchgen.gemm.w8a8_grouped_gemm_stage_1 import fused_fp8_moe_stage_1_tma
-        from batchgen.moe.fused_grouped_dequant_gemm import fused_dequant_grouped_gemm_fp8_tma
+        from batchgen.ops.attention.mla.fa3_backend import act_quant
+        from batchgen.ops.gemm.w8a8_grouped_gemm_stage_1 import fused_fp8_moe_stage_1_tma
+        from batchgen.ops.moe.fused_grouped_dequant_gemm import fused_dequant_grouped_gemm_fp8_tma
         from mgn_kernel import compact_expert_data
 
         if num_local_experts is None:
@@ -3393,7 +3393,7 @@ class Glm5MLP(nn.Module):
 
     def _forward_slice(self, x: torch.Tensor) -> torch.Tensor:
         if hasattr(self, 'gate_scale'):
-            from batchgen.attention.mla.fa3_backend import (
+            from batchgen.ops.attention.mla.fa3_backend import (
                 w8a16_gemm,
                 w8a16_gemm_act_quant,
             )

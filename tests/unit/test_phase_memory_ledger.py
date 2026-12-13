@@ -38,12 +38,12 @@ from tests.worker.worker_fakes import attach_trajectory_state
 
 
 REPO = Path(__file__).resolve().parents[2]
-WORKER = REPO / "batchgen" / "batchgen_worker.py"
+WORKER = REPO / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 ENGINE = REPO / "batchgen" / "worker" / "step_observability_engine.py"
 PREFILL_ENGINE = REPO / "batchgen" / "worker" / "prefill_engine.py"
 # S3.5: the KDA pool read moved to TrajectoryStore.kda_stats (the engine's
 # ledger calls it), so the pins on that block follow the logic to its owner.
-STORE = REPO / "batchgen" / "worker" / "trajectory_store.py"
+STORE = REPO / "batchgen" / "worker" / "state" / "trajectory_store.py"
 
 
 @functools.lru_cache(maxsize=8)

@@ -12,7 +12,7 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
+WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 TREE = ast.parse(WORKER.read_text())
 ENGINE = Path(__file__).resolve().parents[2] / "batchgen" / "worker" / "decode_engine.py"
 ENGINE_TREE = ast.parse(ENGINE.read_text())

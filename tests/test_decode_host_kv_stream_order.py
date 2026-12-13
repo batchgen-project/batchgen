@@ -14,7 +14,7 @@ from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
 from batchgen.worker.kv_capacity_state import KVCapacityState
 
 ROOT = Path(__file__).resolve().parents[1]
-WORKER = ROOT / "batchgen" / "batchgen_worker.py"
+WORKER = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 ENGINE = ROOT / "batchgen" / "worker" / "decode_engine.py"
 HOST_VIEW = ROOT / "core" / "KV_Storage" / "host_paged_kv_worker_view.h"
 

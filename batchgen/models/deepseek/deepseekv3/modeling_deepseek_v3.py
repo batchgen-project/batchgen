@@ -131,7 +131,7 @@ def _get_unpad_data(attention_mask):
 # 		# logger.info(f"Weight dtype: {self.weight.dtype}")
 # 		return F.rms_norm(hidden_states, (self.dim,), self.weight, self.variance_epsilon)
 
-# from batchgen.other_kernels.fused_rmsnorm import fused_rmsnorm_func
+# from batchgen.ops.normalization.fused_rmsnorm import fused_rmsnorm_func
 from batchgen_kernels.common.mgn import fused_rmsnorm
 
 class DeepseekV3RMSNorm(nn.Module):
@@ -594,8 +594,8 @@ def apply_rotary_pos_emb(q, k, cos, sin, position_ids, unsqueeze_dim=1):
 	k_embed = (k * cos) + (rotate_half(k) * sin)
 	return q_embed, k_embed
 
-from ....moe.fused_dequant_gemm import fused_fp8_bf16_gemm
-from ....attention.mla.fa3_backend import w8a16_gemm, w8a16_gemm_act_quant
+from batchgen_kernels.triton.fused_dequant_gemm import fused_fp8_bf16_gemm
+from batchgen.ops.attention.mla.fa3_backend import w8a16_gemm, w8a16_gemm_act_quant
 
 class DeepseekV3MLP(nn.Module):
 	def __init__(self, config, hidden_size=None, intermediate_size=None):
@@ -1235,20 +1235,19 @@ class DeepseekV3MoE_Prefill(nn.Module):
 		)
 		return final_out
 
-from ....moe.fused_grouped_dequant_gemm import (
+from batchgen.ops.moe.fused_grouped_dequant_gemm import (
 	fused_dequant_grouped_gemm_bf16_fp8_triton,
 	fused_dequant_grouped_gemm_bf16_fp8_triton_v2,
 	fused_dequant_grouped_gemm_fp8_fp8_triton,
 	fused_dequant_grouped_gemm_fp8_tma
 )
-from ....moe.fused_dequant_moe import (
+from batchgen.ops.moe.fused_dequant_moe import (
 	fused_dequant_weighted_moe_stage_1, 
 	fused_fp8_moe_stage_1
 )
-from batchgen.gemm.w8a8_grouped_gemm_stage_1 import fused_fp8_moe_stage_1_optimized, fused_fp8_moe_stage_1_baseline_v2, fused_fp8_moe_stage_1_tma
-from batchgen.gemm.w8a8_grouped_gemm_stage_2 import fused_dequant_grouped_gemm_fp8_fp8_triton_optimized, fused_dequant_grouped_gemm_fp8_fp8_fp32_triton
-from ....attention.mla.fa3_backend import act_quant
-from batchgen.quantization.block_quantization import act_quant_transposed_scale
+from batchgen.ops.gemm.w8a8_grouped_gemm_stage_1 import fused_fp8_moe_stage_1_tma
+from batchgen.ops.gemm.w8a8_grouped_gemm_stage_2 import fused_dequant_grouped_gemm_fp8_fp8_fp32_triton
+from batchgen.ops.attention.mla.fa3_backend import act_quant
 class DeepseekV3MoE_Decoding(nn.Module):
 	def __init__(self, config):
 		super().__init__()
@@ -1403,10 +1402,9 @@ class DeepseekV3MoE_Decoding(nn.Module):
 		)
 		return res
 
-from batchgen.moe.token_permutation.token_permutation_launcher import FusedMoETokenPermutation
-# from batchgen.moe.expert_bincount.expert_bincount_launcher import FusedExpertBincount
+# from batchgen.ops.moe.expert_bincount.expert_bincount_launcher import FusedExpertBincount
 from batchgen_kernels.common.mgn import expert_bincount, fused_moe_token_dispatch, compact_expert_data
-from batchgen.moe.moe_weighted_sum import moe_weighted_sum_triton_v2, moe_weighted_sum_v3
+from batchgen_kernels.triton.moe_weighted_sum import moe_weighted_sum_triton_v2
 @triton.jit
 def scatter_weight_reduce_optimized_kernel(
 	# Input pointers

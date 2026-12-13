@@ -110,7 +110,7 @@ def run_glm5_layer_body(
     ``residual`` without ``defer_residual_add`` is a hard error rather than
     a silent fallback.
     """
-    from batchgen.attention.fused_kernels import cuda_add_rmsnorm
+    from batchgen.ops.attention.fused_kernels import cuda_add_rmsnorm
 
     if residual is not None and not defer_residual_add:
         raise ValueError(
@@ -141,7 +141,7 @@ def run_glm5_layer_body(
             # would be a second variant for ONE launch per step. That one
             # quantize stays standalone, which also keeps the attention
             # operator on a single contract: it always receives the FP8 pair.
-            from batchgen.attention.mla.fa3_backend import act_quant
+            from batchgen.ops.attention.mla.fa3_backend import act_quant
             attn_input_fp8, attn_input_scale = act_quant(
                 attn_input.view(batch_size, attn_input.shape[-1]),
                 num_valid_tokens=num_valid_tokens,

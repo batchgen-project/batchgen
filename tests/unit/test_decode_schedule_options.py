@@ -117,7 +117,7 @@ def test_prefill_and_initial_decode_share_exact_write_geometry(page_size, width,
 
 
 def _worker_constructors():
-    path = Path(__file__).resolve().parents[2] / "batchgen/batchgen_worker.py"
+    path = Path(__file__).resolve().parents[2] / "batchgen/worker/engine/batchgen_worker.py"
     tree = ast.parse(path.read_text())
     args_node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "BatchGenWorkerArgs")
     worker = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "BatchGenWorker")

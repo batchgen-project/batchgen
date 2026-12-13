@@ -37,7 +37,7 @@ import types
 import pytest
 import torch
 
-import batchgen.attention.fused_kernels as fused_kernels
+import batchgen.ops.attention.fused_kernels as fused_kernels
 import batchgen_kernels.attention.add_rmsnorm_fp8_quant as add_norm_fp8
 from batchgen.models.glm.glm5.criticality_probe import (
     DEBUG_KEY,
@@ -724,9 +724,9 @@ def _build_layer(monkeypatch, calls, *, fuse_attn, moe, fuse_moe):
         calls.append("act_quant")
         return x, x
 
-    fa3 = types.ModuleType("batchgen.attention.mla.fa3_backend")
+    fa3 = types.ModuleType("batchgen.ops.attention.mla.fa3_backend")
     fa3.act_quant = fake_act_quant
-    monkeypatch.setitem(sys.modules, "batchgen.attention.mla.fa3_backend", fa3)
+    monkeypatch.setitem(sys.modules, "batchgen.ops.attention.mla.fa3_backend", fa3)
     monkeypatch.setattr(fused_kernels, "cuda_add_rmsnorm", fake_add_rmsnorm)
     monkeypatch.setattr(add_norm_fp8, "cuda_add_rmsnorm_fp8_quant", fake_add_rmsnorm_fp8)
     monkeypatch.setattr(add_norm_fp8, "preload_add_rmsnorm_fp8_quant_kernel", lambda: None)

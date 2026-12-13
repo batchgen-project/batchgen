@@ -153,7 +153,7 @@ def test_build_hy4_pool_prefill_and_dense_causal_slots():
 @pytest.mark.parametrize("length,width", [(7, 128), (128, 128), (130, 256)])
 def test_short_pooled_topk_reaches_blackwell_and_preserves_host_selections(monkeypatch, length, width):
     from contextlib import contextmanager
-    from batchgen.attention.mla import sparse_dispatch
+    from batchgen.ops.attention.mla import sparse_dispatch
     from batchgen.models.hy.hy_v4 import serving_indexer
     from batchgen.worker.spec_tap_store import SpecHiddenTapStore
 

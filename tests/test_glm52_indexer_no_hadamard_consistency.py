@@ -42,13 +42,13 @@ import torch
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 _QUANT_SRC = ROOT / "batchgen_kernels" / "attention" / "dsa" / "indexer_k_quant.py"
-_WRITER_SRC = ROOT / "batchgen" / "attention" / "dsa" / "aux_indexer_k_writer.py"
+_WRITER_SRC = ROOT / "batchgen" / "ops" / "attention" / "dsa" / "aux_indexer_k_writer.py"
 _SEGMENTS_SRC = ROOT / "batchgen" / "models" / "glm" / "glm5" / "cuda_graph_segments.py"
-_SELECTOR_SRC = ROOT / "batchgen" / "attention" / "dsa" / "glm5_decode_selector.py"
+_SELECTOR_SRC = ROOT / "batchgen" / "models" / "glm" / "glm5" / "glm5_decode_selector.py"
 _MODEL_SRC = ROOT / "batchgen" / "models" / "glm" / "glm5" / "model.py"
 _WRAPPERS_SRC = ROOT / "batchgen" / "models" / "glm" / "glm5" / "wrappers.py"
 _PREFILL_SRC = ROOT / "batchgen" / "models" / "glm" / "glm5" / "sparse_prefill.py"
-# The only copy of the Q kernel: ``batchgen.other_kernels.hadamard_transform``
+# The only copy of the Q kernel: ``batchgen.ops.attention.hadamard_transform``
 # re-exports the AOT extension built from these sources.
 _HADAMARD_SRC_DIR = ROOT / "batchgen_kernels" / "src" / "attention" / "hadamard"
 _Q_KERNEL_SRC = _HADAMARD_SRC_DIR / "fused_rope_hadamard.cu"

@@ -246,8 +246,8 @@ _LAYER_SHAPES = [1, 2, 3, 4, 7, 64, 255, 256, 1024, 2048]
     ],
 )
 def test_cuda_fused_add_norm_quant_is_bitwise_identical(rows, gated, masked):
-    from batchgen.attention.fused_kernels import cuda_add_rmsnorm
-    from batchgen.attention.mla.fa3_backend import act_quant
+    from batchgen.ops.attention.fused_kernels import cuda_add_rmsnorm
+    from batchgen.ops.attention.mla.fa3_backend import act_quant
     from batchgen_kernels.attention.add_rmsnorm_fp8_quant import (
         cuda_add_rmsnorm_fp8_quant,
     )
@@ -292,8 +292,8 @@ def test_cuda_fused_add_norm_quant_is_bitwise_identical(rows, gated, masked):
 
 @pytest.mark.parametrize("valid", [0, 1, 3, 4, 63, 64, 65])
 def test_cuda_fused_add_norm_quant_num_valid_edges(valid):
-    from batchgen.attention.fused_kernels import cuda_add_rmsnorm
-    from batchgen.attention.mla.fa3_backend import act_quant
+    from batchgen.ops.attention.fused_kernels import cuda_add_rmsnorm
+    from batchgen.ops.attention.mla.fa3_backend import act_quant
     from batchgen_kernels.attention.add_rmsnorm_fp8_quant import (
         cuda_add_rmsnorm_fp8_quant,
     )
@@ -330,8 +330,8 @@ def test_cuda_fused_add_norm_quant_num_valid_edges(valid):
 
 def test_cuda_fused_contiguous_scale_layout_matches_too():
     """``scale_tma_aligned=False`` is the plain [M, blocks] contiguous form."""
-    from batchgen.attention.fused_kernels import cuda_add_rmsnorm
-    from batchgen.attention.mla.fa3_backend import act_quant
+    from batchgen.ops.attention.fused_kernels import cuda_add_rmsnorm
+    from batchgen.ops.attention.mla.fa3_backend import act_quant
     from batchgen_kernels.attention.add_rmsnorm_fp8_quant import (
         cuda_add_rmsnorm_fp8_quant,
     )
@@ -409,8 +409,8 @@ def test_cuda_fused_kernel_refuses_other_widths_instead_of_falling_back():
 def test_cuda_fused_kernel_handles_the_3d_layer_shape():
     """The layer segment hands it [batch, 1, 6144] tensors, not [batch, 6144];
     the FP8 output is the flat [batch, 6144] the GEMM consumes."""
-    from batchgen.attention.fused_kernels import cuda_add_rmsnorm
-    from batchgen.attention.mla.fa3_backend import act_quant
+    from batchgen.ops.attention.fused_kernels import cuda_add_rmsnorm
+    from batchgen.ops.attention.mla.fa3_backend import act_quant
     from batchgen_kernels.attention.add_rmsnorm_fp8_quant import (
         cuda_add_rmsnorm_fp8_quant,
     )

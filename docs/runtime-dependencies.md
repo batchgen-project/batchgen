@@ -90,7 +90,7 @@ preflight before importing the HTTP server. It checks:
 - the FlashAttention module the model declares (FA3 or FA2) and FlashMLA
   where required;
 - the `libucx` runtime loader and DeepGEMM API where required;
-- a `batchgen_kernels` version of at least 0.6.0;
+- a `batchgen_kernels` version of at least 0.7.1;
 - AOT `batchgen_kernels` extensions, plus the WGMMA decode kernel on H20; for
   the GLM-5 family (GLM-5, GLM-5.1, GLM-5.2, GLM-5.3) this includes the DSA
   indexer extensions (`_C_fast_hadamard_transform`, `_C_fused_rope_hadamard`,
@@ -115,7 +115,7 @@ WGMMA decode kernel that fails to load is an error, not a switch to FA3.
 | Message | Meaning | Correct action |
 | --- | --- | --- |
 | `Torch ... unsupported` or CUDA ABI mismatch | The environment contains a different Torch build | Create the matching environment, or explicitly use `--repair` |
-| `batchgen requires batchgen_kernels >= 0.6.0, found ...` | The kernel package was built for an earlier release | Rebuild `batchgen_kernels` non-editably from this checkout: re-run `install_deps.sh --all`, or `build_source_runtime.sh` for a worktree |
+| `batchgen requires batchgen_kernels >= 0.7.1, found ...` | The kernel package was built for an earlier release | Rebuild `batchgen_kernels` non-editably from this checkout: re-run `install_deps.sh --all`, or `build_source_runtime.sh` for a worktree |
 | `required runtime module 'batchgen_kernels...' failed to import` | The kernel build lacks an extension this model requires (for example a GLM-5 DSA or FP8 WGMMA MoE extension) | Rebuild `batchgen_kernels` from this checkout; do not enable a JIT fallback |
 | `... same install or worktree` | `batchgen`, kernels, and `core_engine` come from different roots | Rebuild one pyroot from one worktree, or reinstall |
 | `... outside site-packages` | A third-party native package is shadowed by a checkout | Run from a neutral directory; remove the shadowing path |

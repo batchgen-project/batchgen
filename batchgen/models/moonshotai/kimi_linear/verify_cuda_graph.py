@@ -6,14 +6,14 @@ from dataclasses import fields, is_dataclass
 
 import torch
 
-from batchgen.attention.mla import sparse_dispatch
+from batchgen.ops.attention.mla import sparse_dispatch
 from batchgen.contracts.spec_algorithm import CapturedHiddenStates
 from batchgen.cuda_graph.graph_manager import (
     BatchSizeBucketing,
     CUDAGraphManager,
 )
 from batchgen.eventlog import process as eventlog_process
-from batchgen.moe.fused_moe_mxfp4_resident import ResidentEPMXFP4MoELayer
+from batchgen.models.moonshotai.kimi_linear.k3.fused_moe_mxfp4_resident import ResidentEPMXFP4MoELayer
 
 from .cuda_graph_segments import GRAPH_SCRATCH_SEQ_ID, KimiLinearDecodeGraph
 from .dsa_decode import KimiDsaGraphStep
@@ -32,10 +32,10 @@ MODULE_CONTRACT = {
     "owned_mutable_state": ("KimiVerifyGraphRunner.graphs", "KimiVerifyGraphRunner.pool",
                             "KimiVerifyGraphRunner.segment"),
     "allowed_collaborators": (
-        "batchgen.attention.mla.sparse_dispatch",
+        "batchgen.ops.attention.mla.sparse_dispatch",
         "batchgen.contracts.spec_algorithm", "batchgen.cuda_graph.graph_manager",
         "batchgen.eventlog.process",
-        "batchgen.moe.fused_moe_mxfp4_resident",
+        "batchgen.models.moonshotai.kimi_linear.k3.fused_moe_mxfp4_resident",
         "batchgen.models.moonshotai.kimi_linear.cuda_graph_segments",
         "batchgen.models.moonshotai.kimi_linear.dsa_decode",
         "batchgen.models.moonshotai.kimi_linear.layer_body",

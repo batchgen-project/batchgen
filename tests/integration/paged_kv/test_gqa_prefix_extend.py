@@ -1,8 +1,8 @@
 import pytest
 import torch
 
-from batchgen.attention.gqa import gqa_extend_fa, gqa_prefill_fa
-from batchgen.attention.gqa import fa_extend, fa_prefill
+from batchgen.ops.attention.gqa import gqa_extend_fa, gqa_prefill_fa
+from batchgen.ops.attention.gqa import fa_extend, fa_prefill
 from batchgen.kv_cache.gpu_paged_kv_manager import (
     GPUPagedKVCacheManager,
     GPUPagedKVConfig,

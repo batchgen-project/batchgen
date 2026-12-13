@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-import batchgen.moe.marlin_grouped_moe as mgm
+import batchgen.ops.moe.marlin_grouped_moe as mgm
 
 
 def _module_with(*versions):

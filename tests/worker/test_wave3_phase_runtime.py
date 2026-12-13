@@ -24,7 +24,7 @@ def test_phase_runtime_and_decode_engine_declare_k15_contracts() -> None:
     assert de_contract["state_lifetime"] == "stateless"
     assert de_contract["owned_mutable_state"] == ()
     assert "batchgen.worker.sampling_residency" in de_contract["allowed_collaborators"]
-    assert "batchgen.batchgen_worker" not in de_contract["allowed_collaborators"]
+    assert "batchgen.worker.engine.batchgen_worker" not in de_contract["allowed_collaborators"]
     assert isinstance(de_contract["purpose"], str) and de_contract["purpose"].strip()
 
 
@@ -97,7 +97,7 @@ def test_worker_held_decode_phase_context_has_no_setter() -> None:
     import ast
     from pathlib import Path
 
-    worker_src = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
+    worker_src = Path(__file__).resolve().parents[2] / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
     tree = ast.parse(worker_src.read_text(encoding="utf-8"), filename=str(worker_src))
     cls = next(
         n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "BatchGenWorker"

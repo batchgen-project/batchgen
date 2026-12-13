@@ -168,7 +168,7 @@ def test_load_budget_is_physical_free_plus_exclusive_release_minus_extension():
 # ---------------------------------------------------------------- Part B
 
 def _functions() -> Dict[str, List[Tuple[str, ast.FunctionDef]]]:
-    files = [_ROOT / "batchgen" / "batchgen_worker.py"]
+    files = [_ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"]
     files += sorted((_ROOT / "batchgen" / "worker").glob("*_engine.py"))
     files.append(_ROOT / "batchgen" / "worker" / "completion.py")
     files.append(_ROOT / "batchgen" / "worker" / "admission" / "plan.py")

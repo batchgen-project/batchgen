@@ -28,7 +28,7 @@ ev = tu.import_eventlog()
 fr = tu.import_flight_recorder()
 
 NODE_DIR = Path(tu.RUN_DIR) / "node0"
-MAIN_LOOP = tu.REPO_ROOT / "batchgen" / "server_worker_main_loop.py"
+MAIN_LOOP = tu.REPO_ROOT / "batchgen" / "worker" / "engine" / "server_worker_main_loop.py"
 
 
 @pytest.fixture(autouse=True)

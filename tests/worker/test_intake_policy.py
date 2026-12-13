@@ -226,8 +226,8 @@ def test_admit_sequences_from_message_direct_owners_without_callbacks():
     from batchgen.worker.decode_state import DecodeRuntimeState
     from batchgen.worker.prefix_reuse_state import PrefixReuseState
     from batchgen.worker.rank_context import RankContext
-    from batchgen.worker.sequence_table import SequenceTable
-    from batchgen.worker.trajectory_store import TrajectoryStore
+    from batchgen.worker.state.sequence_table import SequenceTable
+    from batchgen.worker.state.trajectory_store import TrajectoryStore
 
     pool = SequenceBatch()
     book = _FakeTrajectoryBook()

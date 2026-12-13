@@ -17,7 +17,7 @@ MODULE_CONTRACT = {
         "batchgen.sequence",
         "batchgen.worker.admission.context",
         "batchgen.worker.bounded_collective",
-        "batchgen.worker.trajectory_store",
+        "batchgen.worker.state.trajectory_store",
         "batchgen.worker.admission.plan",
     ),
     "reads": (

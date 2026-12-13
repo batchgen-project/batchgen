@@ -4,7 +4,7 @@
 statically enforced module boundaries (`MODULE_CONTRACT`: `purpose`,
 `state_lifetime`, `owned_mutable_state`, `allowed_collaborators`).
 
-`BatchGenWorker` (`batchgen/batchgen_worker.py`) is the worker process facade:
+`BatchGenWorker` (`batchgen/worker/engine/batchgen_worker.py`) is the worker process facade:
 it bootstraps and wires single-owner state stores and stateless/phase/round
 engines, and orchestrates top-level prefill/decode loops. Domain logic, state
 mutation, and cross-rank collectives live in their single owning modules below.
@@ -21,6 +21,13 @@ state across module boundaries.
 | Composed speculative serving protocol adapter | `batchgen/worker/spec_serving_stepper.py` | `round` | Injected provider; exact retired counts drive host KV append |
 | Installed vanilla forward protocol adapter | `batchgen/worker/vanilla_stepper.py` | `round` | Constructed through the composition root; receives explicit forward arguments |
 | Asynchronous CPU completion and sparse logprob fan-in to rank zero | `batchgen/worker/completion_delivery.py` | `process` | Point 2 delivery precedes physical KV reclamation; dedicated CPU group |
+| Engine namespace | `batchgen/worker/engine/__init__.py` | `stateless` | No launch on import |
+| State namespace | `batchgen/worker/state/__init__.py` | `stateless` | No allocation on import |
+| Worker startup, phase orchestration and runtime assembly | `batchgen/worker/engine/batchgen_worker.py` | `process` | Coordinates rank-local engines and state owners |
+| Process entry, worker supervision and ordered shutdown | `batchgen/worker/engine/server_worker_main_loop.py` | `process` | Only worker module that constructs the facade |
+| Page-boundary scheduling, rank reports and adaptive chunk sizing | `batchgen/worker/engine/continuous_batching.py` | `batch` | Computes plans from supplied metadata |
+| CPU token pages and per-turn metadata | `batchgen/worker/state/query_book.py` | `process` | Manages fixed-budget storage in the node's trajectory pool |
+| Batch-local query entries | `batchgen/worker/state/query_slots.py` | `batch` | Owns the local entry mapping and delegates slot identity to SequenceTable |
 | Parent-death protection and termination signals | `batchgen/worker/process_lifecycle.py` | `process` | Installs worker signal handlers and arms Linux parent-death protection |
 | Node-local startup notification | `batchgen/worker/readiness.py` | `stateless` | Local rank zero sets the manager's readiness event |
 | Shutdown deadline, probe interface and drain outcome | `batchgen/worker/quiesce_types.py` | `stateless` | Shared by rank synchronization and DMA |
@@ -33,8 +40,8 @@ state across module boundaries.
 | Rank collectives, decode MoE rank counts, cohort shutdown probe | `batchgen/worker/rank_sync_engine.py` | `process` | No KV/DMA ownership (`RankSync <-> KV` cycle eliminated) |
 | Prefix-reuse sequence states, pool pseudo-sids, digest cache, credit latches and context-based metric helpers | `batchgen/worker/prefix_reuse_state.py` | `process` | Single writer of prefix sequence states |
 | Decode CUDA-graph state handles, capture-once guard, model-agnostic capture orchestration | `batchgen/worker/graph_runtime.py` | `process` | Model-specific capture/replay lives on `ModelCudaGraphAdapter` |
-| Active local sequence index table, slot mapping, monotonic row epoch | `batchgen/worker/sequence_table.py` | `batch` | Single writer of `_row_epoch` and local-to-UUID slot bindings |
-| Trajectory token buffers, slot allocation/release, decoded-token slices, frontier mirror | `batchgen/worker/trajectory_store.py` | `process` | Single writer of trajectory buffers and pass mirrors |
+| Active local sequence index table, slot mapping, monotonic row epoch | `batchgen/worker/state/sequence_table.py` | `batch` | Single writer of `_row_epoch` and local-to-UUID slot bindings |
+| Trajectory token buffers, slot allocation/release, decoded-token slices, frontier mirror | `batchgen/worker/state/trajectory_store.py` | `process` | Single writer of trajectory buffers and pass mirrors |
 | Completion detokenization, usage accounting, logprobs attachment, IPC result delivery | `batchgen/worker/completion.py` | `phase` | CPU-importable; `CompletionOutlet` owns result framing and delivery |
 | Opt-in per-sequence top-k token logprob readback history | `batchgen/worker/token_logprobs.py` | `batch` | Zero allocation when `logprobs` is not requested |
 | Phase-scoped decode context lifecycle & GPU-KV rebind / active-phase invariants | `batchgen/worker/phase_runtime.py` | `phase` | Single writer of `held_decode_phase_context`; refuses mid-phase GPU-KV rebind |
@@ -55,7 +62,7 @@ state across module boundaries.
 | Resident device sampling-parameter tensors & cast host decisions | `batchgen/worker/sampling_residency.py` | `round` | Rebuilds only on composition/row epoch change |
 | Depth-1 deferred sampled-token readback ring & CUDA events | `batchgen/worker/deferred_readback.py` | `round` | Overlaps decode step replay with host harvesting |
 | Admission transition API exports | `batchgen/worker/admission/__init__.py` | `stateless` | Re-exports transition types and their application API |
-| Request intake and prefix rank packing | `batchgen/worker/admission/intake.py` | `stateless` | Intake calls the decode DP group assignment callback. Placement branching lives in `batchgen/batchgen_worker.py`. |
+| Request intake and prefix rank packing | `batchgen/worker/admission/intake.py` | `stateless` | Intake calls the decode DP group assignment callback. Placement branching lives in `batchgen/worker/engine/batchgen_worker.py`. |
 | Prefill wave candidate selection under node host-KV budgets | `batchgen/worker/admission/prefill_selection.py` | `stateless` | Pure admission policy with AST-verified `MODULE_CONTRACT` |
 | Decode entry batch selection from live collective capacity | `batchgen/worker/admission/decode_entry.py` | `stateless` | Pure admission policy with AST-verified `MODULE_CONTRACT` |
 | Page-boundary completion, extension, eviction, ON_HOLD, and async load planning | `batchgen/worker/admission/boundary_planner.py` | `stateless` | Pure admission policy with AST-verified `MODULE_CONTRACT` |
@@ -94,8 +101,9 @@ options are rejected before startup; there is no synchronous scheduler toggle.
 
 ## Boundary Rules (Enforced Statically)
 
-1. **No imports from the worker facade:** No module under `batchgen/worker/` may import
-   `batchgen.batchgen_worker`.
+1. **Facade import direction.** Only the process entry point in
+   `engine/server_worker_main_loop.py` imports `engine/batchgen_worker.py`.
+   State owners and execution modules take explicit inputs.
 2. **Zero model-family imports in `batchgen_worker.py`:** Model-specific
    attention, sparse-index, dispatch-trace, and timing hooks belong in
    `batchgen/model_hooks.py` (`MODEL_HOOK_SIGNATURES`) and are verified at

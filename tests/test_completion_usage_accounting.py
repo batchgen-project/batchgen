@@ -5,12 +5,12 @@ from types import SimpleNamespace
 
 import torch
 
-from batchgen.query_book import release_query_book_slot
+from batchgen.worker.state.query_slots import release_query_book_slot
 from batchgen.sequence import SequenceEntry, SequenceStatus
 from batchgen.worker.completion import CompletionContext, CompletionOutlet
 from batchgen.worker.rank_context import RankContext
-from batchgen.worker.sequence_table import SequenceTable
-from batchgen.worker.trajectory_store import TrajectoryStore
+from batchgen.worker.state.sequence_table import SequenceTable
+from batchgen.worker.state.trajectory_store import TrajectoryStore
 
 
 class _CPUSlotReleaser:

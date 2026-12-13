@@ -38,13 +38,13 @@ MODULE_CONTRACT = {
         "batchgen.worker.prefix_reuse_state",
         "batchgen.worker.rank_context",
         "batchgen.worker.sampling_residency",
-        "batchgen.worker.sequence_table",
+        "batchgen.worker.state.sequence_table",
         "batchgen.worker.step_timing",
         "batchgen.worker.admission.plan",
         "batchgen.worker.kda_lifecycle",
         "batchgen.worker.protocols",
         "batchgen.worker.sync",
-        "batchgen.worker.trajectory_store",
+        "batchgen.worker.state.trajectory_store",
         "batchgen.contracts.decode_step",
         "batchgen.worker.bounded_collective",
         "batchgen.worker.completion_delivery",
@@ -347,7 +347,7 @@ if TYPE_CHECKING:
     from batchgen.worker.decode_state import DecodeRuntimeState
     from batchgen.worker.phase_runtime import PhaseRuntime
     from batchgen.worker.rank_context import RankContext
-    from batchgen.worker.sequence_table import SequenceTable
+    from batchgen.worker.state.sequence_table import SequenceTable
 
 from batchgen.worker import kda_lifecycle
 from batchgen.worker.admission.context import DecodePhaseContext

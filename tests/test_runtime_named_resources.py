@@ -20,7 +20,7 @@ import torch
 
 
 ROOT = Path(__file__).resolve().parents[1]
-WORKER = ROOT / "batchgen" / "batchgen_worker.py"
+WORKER = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 POSIX_SHM = ROOT / "core" / "Parameter_Server" / "posix_shm.cpp"
 PARAMETER_SERVER = ROOT / "core" / "Parameter_Server" / "Parameter_Server.cpp"
 

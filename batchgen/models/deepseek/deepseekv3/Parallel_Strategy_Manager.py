@@ -3,7 +3,7 @@ from .modeling_deepseek_v3 import (
 )
 from .wrappers import DeepSeekExpertWrapper, DeepSeekAttnWrapper as Attn_Wrapper
 import logging
-from batchgen.quantization.fp8e4m3 import deepseek_v3_dequantization
+from batchgen_kernels.triton.fp8_quantize import deepseek_v3_dequantization
 import types
 import torch.distributed as dist	
 import time
@@ -768,14 +768,17 @@ class DeepseekV3ParallelStrategyManager:
 						"DeepSeek-V3 attention on Blackwell is unsupported pending "
 						"sub-project work"
 					)
-				from ....attention.mla.fa3_backend import (
+				from batchgen.ops.attention.mla.fa3_backend import (
 					mla_prefill_flashattention3,
 					mla_prefill_flashattention3_w8a16_deepgemm,
 					mla_prefill_flashattention3_fused_dequant,
 					mla_prefill_flashattention3_prepacked,
 					mla_prefill_flashattention3_w8a16_deepgemm_prepacked,
 				)
-				from ....attention.mla.flashmla_backend import (
+				from batchgen.models.wrappers.attention import AttnWrapperBase as PhaseOwner
+				# Bind the live state object rather than a snapshot of the current lengths.
+				attn_module.batchgen_phase_state = PhaseOwner.current_phase_state()
+				from batchgen.ops.attention.mla.flashmla_backend import (
 					mla_decoding_flashmla,
 					mla_decoding_flashmla_v2,
 					fused_get_query_states_triton,
@@ -858,8 +861,8 @@ class DeepseekV3ParallelStrategyManager:
 					),
 				)
 			elif self.engine_config.Basic_Config.gpu_arch == "ampere":
-				from ....attention.mla.fa2_backend import mla_prefill_flashattention2, mla_chunked_prefill_flashattention2
-				from ....attention.mla.torch_backend import mla_decoding_torch, mla_chunked_prefill_torch
+				from batchgen.ops.attention.mla.fa2_backend import mla_chunked_prefill_flashattention2
+				from batchgen.ops.attention.mla.torch_backend import mla_decoding_torch
 				setattr(
 					attn_module,
 					"prefill_attn",

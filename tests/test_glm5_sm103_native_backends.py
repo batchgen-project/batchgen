@@ -9,7 +9,7 @@ from tests.triton_cpu_stub import install_triton_cpu_stub
 install_triton_cpu_stub()
 from batchgen_kernels.attention.dsa import indexer_projection as projection
 from batchgen.models.glm.glm5 import moe_backend
-from batchgen.moe import grouped_fp8_deepgemm_moe as grouped
+from batchgen.ops.moe import grouped_fp8_deepgemm_moe as grouped
 
 
 @pytest.fixture(autouse=True)
@@ -134,7 +134,7 @@ def test_grouped_layout_has_no_data_dependent_index_shape(monkeypatch):
 
 
 def test_blackwell_router_selects_fp32_native_path_without_probing_wgmma(monkeypatch):
-    from batchgen.moe.routing import cuda_routing as routing
+    from batchgen.ops.moe.routing import cuda_routing as routing
     monkeypatch.setattr(torch.cuda,'get_device_capability',lambda *a: (10,3))
     monkeypatch.setattr(routing,'_get_ext',lambda: object())
     def forbidden(): raise AssertionError('must not load a Hopper extension')
@@ -148,7 +148,7 @@ def test_blackwell_router_selects_fp32_native_path_without_probing_wgmma(monkeyp
 
 
 def test_hopper_missing_router_kernel_fails_at_initialization(monkeypatch):
-    from batchgen.moe.routing import cuda_routing as routing
+    from batchgen.ops.moe.routing import cuda_routing as routing
     monkeypatch.setattr(torch.cuda,'get_device_capability',lambda *a: (9,0))
     def missing(): raise ImportError('routing_wgmma missing')
     monkeypatch.setattr(routing,'_get_fused_gate_ext',missing)
@@ -165,7 +165,7 @@ def test_native_grouped_missing_alignment_fails_before_dispatch(monkeypatch):
 
 
 def test_blackwell_sparse_prefill_uses_cached_absorb_and_legacy_head_padding(monkeypatch):
-    from batchgen.attention.mla import sparse_dispatch
+    from batchgen.ops.attention.mla import sparse_dispatch
     from batchgen.models.glm.glm5 import sparse_prefill
 
     torch.manual_seed(17)
@@ -181,10 +181,10 @@ def test_blackwell_sparse_prefill_uses_cached_absorb_and_legacy_head_padding(mon
     }
     monkeypatch.setattr(sparse_prefill, "_fp8_linear_from_quantized",
                         lambda weight, *args: projections[weight])
-    monkeypatch.setitem(sys.modules, "batchgen.attention.mla.fa3_backend", NS(
+    monkeypatch.setitem(sys.modules, "batchgen.ops.attention.mla.fa3_backend", NS(
         act_quant=lambda x: (x, torch.ones(x.shape[0], 1)),
         w8a16_gemm=lambda w, s, x: x))
-    monkeypatch.setitem(sys.modules, "batchgen.attention.mla.rotary_embedding", NS(
+    monkeypatch.setitem(sys.modules, "batchgen.ops.attention.mla.rotary_embedding", NS(
         rotary_pos_emb_interleaved_native=lambda x, *args: x))
     monkeypatch.setattr(sparse_dispatch, "_BACKEND", "blackwell")
     calls = []

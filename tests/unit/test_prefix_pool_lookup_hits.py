@@ -15,7 +15,7 @@ from batchgen.worker.prefill_engine import PrefillEngine
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker.rank_context import RankContext
 
-WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
+WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 ENGINE = Path(__file__).resolve().parents[2] / "batchgen" / "worker" / "prefill_engine.py"
 
 

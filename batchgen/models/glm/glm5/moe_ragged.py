@@ -5,7 +5,7 @@ from __future__ import annotations
 import torch
 from batchgen_kernels.ue8m0 import uses_ue8m0
 
-from batchgen.moe.dispatch_scatter_3d import (
+from batchgen.ops.moe.dispatch_scatter_3d import (
     dispatch_scatter_ragged as _dispatch_scatter_ragged,
 )
 
@@ -179,7 +179,7 @@ _ops_module = None
 
 
 def _require_dispatch_module():
-    from batchgen.moe.dispatch_scatter_3d import (
+    from batchgen.ops.moe.dispatch_scatter_3d import (
         require_dispatch_scatter_3d_kernels,
     )
 

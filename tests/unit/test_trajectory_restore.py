@@ -444,7 +444,7 @@ def test_the_worker_lookup_is_guarded_by_that_one_flag():
     """
 
     root = pathlib.Path(__file__).resolve().parents[2]
-    worker_tree = ast.parse((root / "batchgen" / "batchgen_worker.py").read_text())
+    worker_tree = ast.parse((root / "batchgen" / "worker" / "engine" / "batchgen_worker.py").read_text())
     prefix_tree = ast.parse(
         (root / "batchgen" / "worker" / "prefix_reuse_state.py").read_text()
     )
@@ -1733,8 +1733,7 @@ def _worker_seam(harness, restorer, *, compute_cached, planned):
     )
     worker_source = (
         pathlib.Path(__file__).resolve().parents[2]
-        / "batchgen"
-        / "batchgen_worker.py"
+        / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
     )
     nodes = [
         node

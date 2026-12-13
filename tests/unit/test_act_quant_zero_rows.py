@@ -10,7 +10,7 @@ import pytest
 torch = pytest.importorskip("torch")
 pytest.importorskip("triton")
 
-from batchgen.quantization import act_quant as mod  # noqa: E402
+from batchgen.ops.quantization import act_quant as mod  # noqa: E402
 
 
 class _NoLaunch:

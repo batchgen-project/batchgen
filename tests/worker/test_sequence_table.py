@@ -12,9 +12,9 @@ from types import SimpleNamespace
 import pytest
 
 from batchgen.worker.rank_context import RankContext
-from batchgen.worker.sequence_table import SequenceSlotCollisionError, SequenceTable
+from batchgen.worker.state.sequence_table import SequenceSlotCollisionError, SequenceTable
 
-WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
+WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 
 
 def _ctx(rank, *, world_size=32, local_world_size=8, decode_group_size=1):
@@ -358,7 +358,7 @@ def test_kv_release_precedes_report_completion_at_every_ordering_fix_site(name):
     }
     if name in helper_by_site:
         engine_tree = ast.parse(
-            (WORKER.parent / "worker" / "decode_engine.py").read_text()
+            (WORKER.parents[1] / "decode_engine.py").read_text()
         )
         method = next(
             n for n in engine_tree.body
@@ -404,7 +404,7 @@ def test_report_completion_is_the_only_unbind_on_the_completion_path():
             and call.func.id == "release_query_book_slot"
         ]
 
-    completion_path = WORKER.parent / "worker" / "completion.py"
+    completion_path = WORKER.parents[1] / "completion.py"
     completion_tree = ast.parse(completion_path.read_text())
     outlet_cls = next(
         node for node in completion_tree.body
@@ -424,7 +424,7 @@ def test_report_completion_is_the_only_unbind_on_the_completion_path():
     assert _release_calls(outlet_report) == []
 
     kv_tree = ast.parse(
-        (WORKER.parent / "worker" / "kv_capacity_engine.py").read_text()
+        (WORKER.parents[1] / "kv_capacity_engine.py").read_text()
     )
     engine_cls = next(
         node for node in kv_tree.body
@@ -442,7 +442,7 @@ def test_report_completion_is_the_only_unbind_on_the_completion_path():
 
 
 def test_kv_release_precedes_report_completion_in_the_boundary_executor():
-    path = WORKER.parent / "worker" / "admission" / "boundary_executor.py"
+    path = WORKER.parents[1] / "admission" / "boundary_executor.py"
     apply = next(
         node for node in ast.walk(ast.parse(path.read_text()))
         if isinstance(node, ast.FunctionDef) and node.name == "apply"

@@ -39,7 +39,7 @@ import pytest
 import torch
 import torch.nn as nn
 
-from batchgen.attention.mla import paged_decode
+from batchgen.ops.attention.mla import paged_decode
 from batchgen.models.moonshotai.kimi_linear import cuda_graph_segments as cgs
 from batchgen.models.moonshotai.kimi_linear import serving_modules as sm
 

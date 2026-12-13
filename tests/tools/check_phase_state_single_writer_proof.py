@@ -70,9 +70,12 @@ DELETED_ATTRS = {
     "past_value_states",
 }
 
-# The files that carried write sites at the base revision.
+# The worker has moved since the phase-state migration. Resolve each side
+# against its own layout so a missing source fails the proof.
+BASE_WORKER = "batchgen/worker/engine/batchgen_worker.py"
+CURRENT_WORKER = "batchgen/worker/engine/batchgen_worker.py"
 FILES = [
-    "batchgen/batchgen_worker.py",
+    BASE_WORKER,
     "batchgen/worker/graph_runtime.py",
     "batchgen/models/glm/glm5/Parallel_Strategy_Manager.py",
     "batchgen/models/glm/glm5/whole_model_cuda_graph_segments.py",
@@ -419,9 +422,10 @@ def main() -> int:
     total_new_entries = 0
     failures = []
 
-    for rel in FILES:
+    for base_rel in FILES:
+        rel = CURRENT_WORKER if base_rel == BASE_WORKER else base_rel
         base_src = subprocess.run(
-            ["git", "-C", str(repo), "show", f"{args.base}:{rel}"],
+            ["git", "-C", str(repo), "show", f"{args.base}:{base_rel}"],
             capture_output=True,
             text=True,
             check=True,
@@ -431,7 +435,7 @@ def main() -> int:
         new_tree = ast.parse(new_src)
         base_names = known_names(base_tree)
         new_names = known_names(new_tree)
-        if rel == "batchgen/batchgen_worker.py":
+        if rel == CURRENT_WORKER:
             expand_bridge(repo, new_tree)
             new_names["wrapper_phase"] = "AttnWrapperBase"
         base_funcs = functions_with_writes(base_tree, base_names)

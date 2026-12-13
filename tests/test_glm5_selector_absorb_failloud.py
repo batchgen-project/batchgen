@@ -10,7 +10,7 @@ import torch
 
 
 def test_selector_has_no_per_step_dequant_fallback():
-    selector = pytest.importorskip("batchgen.attention.dsa.glm5_decode_selector")
+    selector = pytest.importorskip("batchgen.models.glm.glm5.glm5_decode_selector")
     src = inspect.getsource(selector)
     assert "deepseek_v3_dequantization" not in src
     assert "_cached_q_absorb" not in src
@@ -18,7 +18,7 @@ def test_selector_has_no_per_step_dequant_fallback():
 
 
 def test_initialize_decode_absorb_fails_loud_without_fp8_kernel(monkeypatch):
-    fb = pytest.importorskip("batchgen.attention.mla.flashmla_backend")
+    fb = pytest.importorskip("batchgen.ops.attention.mla.flashmla_backend")
     wrappers = pytest.importorskip("batchgen.models.glm.glm5.wrappers")
 
     num_heads, nope, kv_rank = 2, 3, 4

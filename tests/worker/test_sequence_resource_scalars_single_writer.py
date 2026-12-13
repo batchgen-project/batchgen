@@ -1,6 +1,6 @@
 """Source guard: per-sequence resource scalars are assigned only where pinned.
 
-``SequenceEntry`` (``batchgen/sequence.py``) carries the per-sequence
+``SequenceEntry`` (``batchgen/sequence/__init__.py``) carries the per-sequence
 resource scalars this guard protects: the page/capacity counters
 (``gpu_pages_allocated``, ``host_pages_allocated``, ``host_owned_pages``,
 ``host_token_capacity``), the length fields (``current_context_length``,
@@ -37,7 +37,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "batchgen"
-OWNER = PACKAGE / "sequence.py"
+OWNER = PACKAGE / "sequence" / "__init__.py"
 OWNER_CLASSES = {"SequenceEntry"}
 HOLDER_NAMES = {"seq", "sequence"}
 GUARDED_FIELDS = {
@@ -174,7 +174,7 @@ def test_guarded_fields_exist_on_the_owner():
             assert GUARDED_FIELDS <= _self_assigned_names(node)
             break
     else:
-        raise AssertionError("SequenceEntry not found in batchgen/sequence.py")
+        raise AssertionError("SequenceEntry not found in batchgen/sequence/__init__.py")
     # The lifespan event and QueryBook records use ``decoded_length`` and
     # the boundary metadata records declare ``current_context_length``,
     # ``host_token_capacity`` and ``host_pages_allocated``. The decode

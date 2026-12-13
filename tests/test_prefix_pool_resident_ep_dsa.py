@@ -23,7 +23,7 @@ from batchgen.worker.prefill_engine import (
 from batchgen.worker.prefill_state import PrefillRuntimeState
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker.rank_context import RankContext
-from batchgen.worker.sequence_table import SequenceTable
+from batchgen.worker.state.sequence_table import SequenceTable
 
 
 def setup_module():

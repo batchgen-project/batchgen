@@ -43,7 +43,7 @@ from batchgen.models.glm.glm5.cuda_graph_adapter import Glm5CudaGraphAdapter
 from tests.worker.worker_fakes import make_graph_state
 
 ROOT = Path(__file__).resolve().parents[2]
-WORKER = ROOT / "batchgen" / "batchgen_worker.py"
+WORKER = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 WORKER_TREE = ast.parse(WORKER.read_text())
 ENGINE = ROOT / "batchgen" / "worker" / "decode_engine.py"
 ENGINE_TREE = ast.parse(ENGINE.read_text())

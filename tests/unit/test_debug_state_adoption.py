@@ -27,8 +27,8 @@ from batchgen.config.model_registry import DEBUG_KEY_REGISTRY
 from batchgen.server_debug_state import DebugState, format_log_line
 
 ROOT = Path(__file__).resolve().parents[2]
-WORKER_SOURCE = ROOT / "batchgen" / "batchgen_worker.py"
-MAIN_LOOP_SOURCE = ROOT / "batchgen" / "server_worker_main_loop.py"
+WORKER_SOURCE = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
+MAIN_LOOP_SOURCE = ROOT / "batchgen" / "worker" / "engine" / "server_worker_main_loop.py"
 
 _TREE = ast.parse(WORKER_SOURCE.read_text())
 _CLASS = next(
@@ -237,8 +237,8 @@ def test_adoption_happens_at_exactly_the_two_phase_entries():
 
     for path in (
         WORKER_SOURCE,
-        WORKER_SOURCE.parent / "worker" / "decode_engine.py",
-        WORKER_SOURCE.parent / "worker" / "prefill_engine.py",
+        WORKER_SOURCE.parents[1] / "decode_engine.py",
+        WORKER_SOURCE.parents[1] / "prefill_engine.py",
     ):
         _Visitor(path.name).visit(ast.parse(path.read_text()))
     assert sorted(sites) == [
@@ -340,7 +340,7 @@ def test_no_worker_code_reads_debug_flags_from_a_sequence():
     assert "_active_batchgen_debug_for_sequences" not in source
     assert "seq.batchgen_debug" not in source
     assert "_any_sequence_batchgen_debug" not in source
-    sequence = (ROOT / "batchgen" / "sequence.py").read_text()
+    sequence = (ROOT / "batchgen" / "sequence" / "__init__.py").read_text()
     assert "batchgen_debug" not in sequence
 
 

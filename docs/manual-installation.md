@@ -132,12 +132,10 @@ pip install . --no-build-isolation
 cd ..
 ```
 
-This release needs `batchgen_kernels` 0.6.0 or newer, which also contains the
-GLM-5 DSA indexer and FP8 WGMMA MoE kernels as AOT extensions. If a build from
-an earlier release is installed, rebuild it from this checkout with the
-command above; the server refuses an older or incomplete build at startup and
-never compiles the missing kernels itself. Do not use an editable install
-(`pip install -e`).
+This release needs `batchgen_kernels` 0.7.1 or newer for the Triton modules
+used by `batchgen.ops` and the AOT CUDA extensions. Rebuild an older package
+from the matching checkout with the command above. Startup rejects older
+versions and missing extensions. Use a non-editable installation.
 
 ---
 

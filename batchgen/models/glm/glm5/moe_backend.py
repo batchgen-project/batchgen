@@ -4,7 +4,7 @@ from __future__ import annotations
 import torch
 from torch.nn import functional as F
 
-from batchgen.moe.grouped_fp8_deepgemm_moe import (
+from batchgen.ops.moe.grouped_fp8_deepgemm_moe import (
     build_grouped_layout, deepgemm_m_alignment, grouped_fp8_deepgemm_gemm,
 )
 from .moe_ragged import act_quant_ragged

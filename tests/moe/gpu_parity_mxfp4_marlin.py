@@ -122,9 +122,9 @@ from pathlib import Path
 
 import torch
 
-from batchgen.moe import marlin_grouped_moe as mgm
-from batchgen.moe import marlin_weight_prep as mwp
-from batchgen.moe import mxfp4_oracle_vector as oracle
+from batchgen.ops.moe import marlin_grouped_moe as mgm
+from batchgen.ops.moe import marlin_weight_prep as mwp
+from batchgen.ops.moe import mxfp4_oracle_vector as oracle
 
 DEV = "cuda"
 K3_K, K3_N = 3584, 3072          # w1/w3 branch: prob_k, prob_n

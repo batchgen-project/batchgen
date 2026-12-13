@@ -243,7 +243,7 @@ def pool_prefill_attention(
     (192 against 128 per head on Kimi-K3).
     """
 
-    from batchgen.attention.gqa import gqa_extend_fa
+    from batchgen.ops.attention.gqa import gqa_extend_fa
 
     k_cache, v_cache = pool.k[layer_idx], pool.v[layer_idx]
     # Batch-level ``prefix_pool_dump_kernel_args``: digest the row sources here

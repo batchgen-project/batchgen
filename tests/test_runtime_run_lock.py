@@ -18,7 +18,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKER_MANAGER = ROOT / "batchgen" / "server" / "worker_manager.py"
-WORKER_MAIN_LOOP = ROOT / "batchgen" / "server_worker_main_loop.py"
+WORKER_MAIN_LOOP = ROOT / "batchgen" / "worker" / "engine" / "server_worker_main_loop.py"
 
 # Holds the run lock shared, exactly as a live worker of that run does.
 _LOCK_HOLDER = """

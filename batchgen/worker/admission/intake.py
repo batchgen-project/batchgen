@@ -32,7 +32,7 @@ MODULE_CONTRACT = {
     "allowed_collaborators": (
         "batchgen.prefix_reuse.rank_packing",
         "batchgen.prefix_reuse.wave_plan",
-        "batchgen.query_book",
+        "batchgen.worker.state.query_slots",
         "batchgen.sequence",
         "batchgen.worker.token_logprobs",
     ),
@@ -156,7 +156,7 @@ class IntakePolicy:
         seq_table: Any,
     ) -> None:
         """Bind local QueryBook slots for every owned sequence in ``uuids``."""
-        from batchgen.query_book import bind_query_book_slot
+        from batchgen.worker.state.query_slots import bind_query_book_slot
 
         for uuid in uuids:
             seq = pool.get_sequence(uuid)
@@ -673,7 +673,7 @@ class IntakePolicy:
         from batchgen.prefix_reuse.wave_plan import assign_ranks_for_sharing
 
         if release_slot is None:
-            from batchgen.query_book import release_query_book_slot as release_slot
+            from batchgen.worker.state.query_slots import release_query_book_slot as release_slot
 
         resolved_pool = pool if pool is not None else ctx.pool
         resolved_rank = rank_ctx.rank if rank_ctx is not None else ctx.rank

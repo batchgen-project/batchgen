@@ -1,4 +1,4 @@
-"""Dispatch contract of batchgen.attention.mla.paged_decode (CPU-only).
+"""Dispatch contract of batchgen.ops.attention.mla.paged_decode (CPU-only).
 
 The kernels themselves are validated on GPU against an fp32 reference; this
 covers capability selection and the flash_mla legacy-kwarg adaptation.
@@ -11,7 +11,7 @@ import types
 
 import pytest
 
-from batchgen.attention.mla import paged_decode
+from batchgen.ops.attention.mla import paged_decode
 
 
 @pytest.fixture(autouse=True)
@@ -62,7 +62,7 @@ def test_flashmla_legacy_kwarg_only_when_supported(monkeypatch):
 
 import torch  # noqa: E402
 
-from batchgen.attention.mla import sparse_dispatch, trtllm_gen_mla  # noqa: E402
+from batchgen.ops.attention.mla import sparse_dispatch, trtllm_gen_mla  # noqa: E402
 
 H, LORA, ROPE, PAGE = 12, 512, 64, 64
 SCALE = 0.07

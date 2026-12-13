@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 def test_ragged_dispatch_uses_shared_extension_cache(monkeypatch):
     import batchgen_kernels
-    from batchgen.moe import dispatch_scatter_3d
+    from batchgen.ops.moe import dispatch_scatter_3d
     from batchgen.models.glm.glm5 import moe_ragged
 
     fake = SimpleNamespace(

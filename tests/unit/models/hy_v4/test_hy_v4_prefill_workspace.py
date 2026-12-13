@@ -35,7 +35,7 @@ from batchgen.models.hy.hy_v4.model import (
 from batchgen.parallel_declaration import UnsupportedLayoutError
 from batchgen.prefix_reuse.pool import pool_pages_from_budget
 
-_WORKER_PATH = Path(__file__).resolve().parents[4] / "batchgen/batchgen_worker.py"
+_WORKER_PATH = Path(__file__).resolve().parents[4] / "batchgen/worker/engine/batchgen_worker.py"
 
 
 def _load_worker_arg_types():

@@ -14,7 +14,7 @@ import torch
 
 WRAPPER_PATH = (
     Path(__file__).resolve().parents[1]
-    / "batchgen/moe/grouped_fp8_blockwise_moe.py"
+    / "batchgen/ops/moe/grouped_fp8_blockwise_moe.py"
 )
 
 

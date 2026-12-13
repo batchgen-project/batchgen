@@ -41,9 +41,7 @@ import torch
 
 _MODULE_PATH = (
     pathlib.Path(__file__).resolve().parents[1]
-    / "batchgen"
-    / "moe"
-    / "fused_moe_bf16_resident.py"
+    / "batchgen" / "ops" / "moe" / "fused_moe_bf16_resident.py"
 )
 
 H = 8          # hidden size

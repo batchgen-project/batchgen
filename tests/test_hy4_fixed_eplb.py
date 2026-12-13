@@ -756,12 +756,12 @@ def test_eager_decode_fallback_preserves_fixed_eplb_over_bucket_and_empty_dp(mon
         def forward(self, *_a, **_kw):
             raise AssertionError("canonical resident.forward must not run when fixed EPLB is active")
 
-    stub_res_mod = types.ModuleType("batchgen.moe.fused_moe_bf16_resident")
+    stub_res_mod = types.ModuleType("batchgen.ops.moe.fused_moe_bf16_resident")
     stub_res_mod.ResidentEPMoELayer = _StubResidentEPMoELayer
     stub_res_mod._MAX_GLOBAL_TOKENS = 4096
     stub_moe_mod = types.ModuleType("batchgen_kernels.triton.fused_moe_bf16")
     stub_moe_mod.fused_moe_bf16 = _mock_fused_moe
-    monkeypatch.setitem(sys.modules, "batchgen.moe.fused_moe_bf16_resident", stub_res_mod)
+    monkeypatch.setitem(sys.modules, "batchgen.ops.moe.fused_moe_bf16_resident", stub_res_mod)
     monkeypatch.setitem(sys.modules, "batchgen_kernels.triton.fused_moe_bf16", stub_moe_mod)
 
     # 1. Verify HyV4DecodeStepGraph._synced_bucket returns None when rows exceed max_bucket (129 > 128).
@@ -983,7 +983,7 @@ def test_fixed_eplb_distributed_nccl_e2e():
     from batchgen.models.hy.hy_v4.config import HyV4Config
     from batchgen.models.hy.hy_v4.model import HyV4MoEGate
     from batchgen.models.hy.hy_v4.Parallel_Strategy_Manager import _PhaseMoE
-    from batchgen.moe import fused_moe_bf16_resident as res_mod
+    from batchgen.ops.moe import fused_moe_bf16_resident as res_mod
     from batchgen.parallel_declaration import PHASE_DECODE
 
     created_pg = False

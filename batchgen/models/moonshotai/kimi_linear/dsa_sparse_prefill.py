@@ -21,7 +21,7 @@ indices. Kimi-K3.1's indexer weights are bf16, so the activations are
 quantized with ``act_quant`` instead of reusing FP8 weight scales.
 
 Attention runs through the same seam as Kimi-K3.1's sparse decode
-(``batchgen.attention.mla.sparse_dispatch``) with the absorbed query over this
+(``batchgen.ops.attention.mla.sparse_dispatch``) with the absorbed query over this
 chunk's latent rows, every query token its own row and its packed-global
 selection its token rows: FlashAttention-3 ``qv`` on Hopper (no head-count
 constraint; K3 runs 12 query heads per rank under TP8), flash_mla's sparse
@@ -52,7 +52,7 @@ from typing import Tuple
 import torch
 import torch.nn.functional as F
 
-from batchgen.attention.mla.sparse_dispatch import sparse_mla_prefill
+from batchgen.ops.attention.mla.sparse_dispatch import sparse_mla_prefill
 
 from .dsa_decode import _head_gates
 from .dsa_index_rotation import check_index_head_dim, index_q_rows
@@ -194,7 +194,7 @@ def _score_and_select_prefill(
         )
     import deep_gemm
 
-    from batchgen.quantization.act_quant import act_quant
+    from batchgen.ops.quantization.act_quant import act_quant
     from batchgen_kernels.attention.dsa.fast_topk_cuda import fast_topk_2048_out
 
     total = q_idx.shape[0]

@@ -189,7 +189,7 @@ def test_prefix_rank_launch_parameters_reach_the_worker(field):
     assert f"{field}=parsed.{field}," in server_args_source
     manager_source = (root / "server" / "worker_manager.py").read_text()
     assert f"{field}=self.args.{field}," in manager_source
-    worker_source = (root / "batchgen_worker.py").read_text()
+    worker_source = (root / "worker/engine/batchgen_worker.py").read_text()
     assert f"=self.args.{field}," in worker_source
 
 
@@ -220,7 +220,7 @@ def test_layout_group_flags_reach_the_worker_and_the_model_initializer(field):
     root = Path(server_args_module.__file__).resolve().parents[1]
     assert f"{field}=parsed.{field}," in Path(server_args_module.__file__).read_text()
     assert f"{field}=self.args.{field}," in (root / "server" / "worker_manager.py").read_text()
-    worker_source = (root / "batchgen_worker.py").read_text()
+    worker_source = (root / "worker/engine/batchgen_worker.py").read_text()
     assert f'"{field}": self.args.{field},' in worker_source
     declarations = [line.strip() for line in worker_source.splitlines()]
     assert declarations.count(f"{field}: Optional[int] = None") == 2

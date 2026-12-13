@@ -146,7 +146,7 @@ def test_worker_seam_objects_hold_no_transitive_worker_reference():
         spec.loader.exec_module(mod)
         return mod
 
-    traj_mod = _load("batchgen/worker/trajectory_store.py", "_p3_traj_store")
+    traj_mod = _load("batchgen/worker/state/trajectory_store.py", "_p3_traj_store")
     prof_mod = _load("batchgen/worker/decode_profile.py", "_p3_decode_profile")
 
     worker = _SentinelWorker()

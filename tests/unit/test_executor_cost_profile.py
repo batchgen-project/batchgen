@@ -22,7 +22,7 @@ from batchgen.prefix_reuse.executor_cost import (
 
 
 GIB = 1 << 30
-WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
+WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 
 
 def _gptoss():

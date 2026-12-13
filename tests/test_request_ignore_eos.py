@@ -11,7 +11,7 @@ from batchgen.server.batch_scheduler import BatchScheduler
 from batchgen.server.io_struct import ChatCompletionRequest, CompletionRequest
 from batchgen.worker.completion import CompletionContext, CompletionHandler
 
-WORKER = Path(__file__).resolve().parents[1] / "batchgen" / "batchgen_worker.py"
+WORKER = Path(__file__).resolve().parents[1] / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 
 
 def _chat(ignore_eos=None):

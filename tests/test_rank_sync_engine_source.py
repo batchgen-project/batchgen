@@ -17,7 +17,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT / "batchgen/worker/rank_sync_engine.py"
 ASYNC_DMA = ROOT / "batchgen/worker/async_dma_channel.py"
-WORKER = ROOT / "batchgen/batchgen_worker.py"
+WORKER = ROOT / "batchgen/worker/engine/batchgen_worker.py"
 
 
 def engine_method(name):

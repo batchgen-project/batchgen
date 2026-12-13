@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 import torch
 
-import batchgen.moe.grouped_fp8_deepgemm_moe as deepgemm_moe
+import batchgen.ops.moe.grouped_fp8_deepgemm_moe as deepgemm_moe
 
 # glm5/model.py imports triton at module level, so the selector is exec'd in
 # isolation with a stubbed debug dict instead of imported (the pattern the

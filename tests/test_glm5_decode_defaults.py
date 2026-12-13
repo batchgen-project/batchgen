@@ -3,7 +3,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 WRAPPERS = ROOT / "batchgen/models/glm/glm5/wrappers.py"
-FLASHMLA_BACKEND = ROOT / "batchgen/attention/mla/flashmla_backend.py"
+FLASHMLA_BACKEND = ROOT / "batchgen/ops/attention/mla/flashmla_backend.py"
 
 
 def test_glm5_dsa_v2_remains_opt_in():

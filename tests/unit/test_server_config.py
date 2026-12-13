@@ -118,7 +118,7 @@ def test_only_rendered_layout_tokens_are_slots():
 # -- publication: worker main loop -> scheduler -> WorkerManager -------------
 
 def test_main_loop_publishes_the_snapshot_with_the_capacity():
-    tree = ast.parse((ROOT / "batchgen/server_worker_main_loop.py").read_text())
+    tree = ast.parse((ROOT / "batchgen/worker/engine/server_worker_main_loop.py").read_text())
     (message,) = [
         node for node in ast.walk(tree) if isinstance(node, ast.Dict)
         and any(isinstance(v, ast.Constant) and v.value == "deployment_capacity"
@@ -205,7 +205,7 @@ def _graph_state(**overrides):
 
 
 def _load_snapshot_server_config():
-    worker_path = ROOT / "batchgen" / "batchgen_worker.py"
+    worker_path = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
     tree = ast.parse(worker_path.read_text())
     cls = next(
         node for node in tree.body

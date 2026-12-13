@@ -10,7 +10,7 @@ def _reimport_fa2_backend_without_flash_attn(monkeypatch):
         if name == "flash_attn" or name.startswith("flash_attn."):
             monkeypatch.delitem(sys.modules, name, raising=False)
     monkeypatch.delitem(
-        sys.modules, "batchgen.attention.mla.fa2_backend", raising=False
+        sys.modules, "batchgen.ops.attention.mla.fa2_backend", raising=False
     )
 
     real_import = builtins.__import__
@@ -21,7 +21,7 @@ def _reimport_fa2_backend_without_flash_attn(monkeypatch):
         return real_import(name, *args, **kwargs)
 
     monkeypatch.setattr(builtins, "__import__", _blocked_import)
-    return importlib.import_module("batchgen.attention.mla.fa2_backend")
+    return importlib.import_module("batchgen.ops.attention.mla.fa2_backend")
 
 
 def test_fa2_backend_imports_without_flash_attn(monkeypatch):

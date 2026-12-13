@@ -154,8 +154,8 @@ def test_blackwell_segment_matches_eager_and_reuses_pool(monkeypatch, cpu_backen
     layer = moe(rank=3)
     pool = SharedMoEBufferPool(8, 8, 8, 2, 2, 16, torch.device('cpu'), use_wgmma=False)
     # Constructing descriptors or the Hopper gate would make this test fail.
-    import batchgen.moe.routing as routing
-    import batchgen.moe.fused_wgmma_grouped as wgmma
+    import batchgen.ops.moe.routing as routing
+    import batchgen.ops.moe.fused_wgmma_grouped as wgmma
     monkeypatch.setattr(routing, 'FusedGateContext', lambda *a, **kw: pytest.fail('SM90 gate'))
     monkeypatch.setattr(wgmma, 'create_tma_descriptor', lambda *a: pytest.fail('SM90 descriptor'))
     pool.setup([2, 4])
@@ -179,7 +179,7 @@ def test_blackwell_segment_matches_eager_and_reuses_pool(monkeypatch, cpu_backen
 
 
 def test_sm103_never_selects_qkv_wgmma(monkeypatch):
-    from batchgen.attention.fused_kernels import qkv_wgmma
+    from batchgen.ops.attention.fused_kernels import qkv_wgmma
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
     monkeypatch.setattr(torch.cuda, 'current_device', lambda: 0)
     monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda *a: (10, 3))
@@ -193,7 +193,7 @@ def test_adapter_builds_blackwell_pool_and_both_graph_modes(cpu_backend, monkeyp
     from tests.models.test_gpt_oss_spec_seam import wrapper
     from batchgen.cuda_graph.graph_manager import BatchSizeBucketing
     from batchgen.models.openai.gpt_oss_120b.cuda_graph_adapter import GptOssCudaGraphAdapter
-    import batchgen.attention.fused_kernels as fused
+    import batchgen.ops.attention.fused_kernels as fused
     monkeypatch.setattr(fused, 'is_qkv_wgmma_available', lambda: False)
     mlp = moe()
     cfg = NS(hidden_size=8, num_hidden_layers=1, vocab_size=23, max_position_embeddings=128)

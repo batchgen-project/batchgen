@@ -10,7 +10,7 @@
 CAPTURE STRUCTURE (decision + why)
 ----------------------------------
 Every MoE layer's decode forward runs NCCL collectives (all_gather +
-all_reduce, `batchgen.moe.fused_moe_bf16_resident.ResidentEPMoELayer.forward`),
+all_reduce, `batchgen.ops.moe.fused_moe_bf16_resident.ResidentEPMoELayer.forward`),
 which must stay OUTSIDE a Phase-A graph. Kimi-Linear has 27 layers, 26 of them
 MoE (`first_k_dense_replace=1` => layer 0 is a dense KimiMLP), so the collective
 pattern forces 26 eager sections and therefore at most 27 graph spans per step.
@@ -39,7 +39,7 @@ In:   layer norms, all projections, 3x causal_conv1d_update + fla
       fused_recurrent_kda_fwd (KDA), paged-KV token write + dense MLA decode
       (MLA), the attention TP all-reduce, o_proj, residual adds, dense MLP of
       layer 0. The dense MLA decode is the capability-selected seam
-      (``batchgen.attention.mla.paged_decode``): flash_mla on Hopper,
+      (``batchgen.ops.attention.mla.paged_decode``): flash_mla on Hopper,
       flashinfer trtllm-gen on Blackwell; both capture.
 K3 resident-MXFP4 MoE layers additionally use a companion graph segment; it
       owns their EP/TP collectives, grouped Marlin path, and shared expert.
@@ -108,7 +108,7 @@ from typing import Dict, List, Optional
 
 import torch
 
-from batchgen.attention.mla.paged_decode import block_table_width
+from batchgen.ops.attention.mla.paged_decode import block_table_width
 from batchgen.cuda_graph.graph_manager import (
     BatchSizeBucketing,
     CUDAGraphManager,
@@ -967,7 +967,7 @@ class KimiLinearDecodeGraph:
         sequences and deadlock.  The worker publishes this boolean only when
         the decode rank-count vector changes; it is not recomputed per token.
         """
-        from batchgen.moe.fused_moe_mxfp4_resident import (
+        from batchgen.models.moonshotai.kimi_linear.k3.fused_moe_mxfp4_resident import (
             ResidentEPMXFP4MoELayer,
         )
 
@@ -989,7 +989,7 @@ class KimiLinearDecodeGraph:
             return False
         self._moe_build_attempted = True
 
-        from batchgen.moe.fused_moe_mxfp4_resident import (
+        from batchgen.models.moonshotai.kimi_linear.k3.fused_moe_mxfp4_resident import (
             ResidentEPMXFP4MoELayer,
         )
         from .moe_cuda_graph_segments import (
@@ -1130,7 +1130,7 @@ class KimiLinearDecodeGraph:
     def _moe_group_bucket_for_step(self) -> Optional[int]:
         if self.moe_bucketing is None:
             return None
-        from batchgen.moe.fused_moe_mxfp4_resident import (
+        from batchgen.models.moonshotai.kimi_linear.k3.fused_moe_mxfp4_resident import (
             ResidentEPMXFP4MoELayer,
         )
 

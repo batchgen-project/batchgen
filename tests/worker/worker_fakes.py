@@ -19,8 +19,8 @@ from typing import Iterable, Mapping, Optional, Union
 
 from batchgen.worker.graph_runtime import GraphRuntime
 from batchgen.worker.rank_context import RankContext
-from batchgen.worker.sequence_table import SequenceTable
-from batchgen.worker.trajectory_store import TrajectoryStore
+from batchgen.worker.state.sequence_table import SequenceTable
+from batchgen.worker.state.trajectory_store import TrajectoryStore
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 
 Bindings = Union[Mapping[str, int], Iterable[str], None]

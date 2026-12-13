@@ -63,7 +63,7 @@ def _quant_rows(x):
 
 @pytest.fixture(scope="module")
 def layer():
-    from batchgen.moe.grouped_fp8_blockwise_moe import (
+    from batchgen.ops.moe.grouped_fp8_blockwise_moe import (
         require_grouped_fp8_blockwise_ptr_kernels,
     )
 
@@ -90,7 +90,7 @@ def layer():
 
 
 def _contiguous_s1(L):
-    from batchgen.moe.grouped_fp8_blockwise_moe import (
+    from batchgen.ops.moe.grouped_fp8_blockwise_moe import (
         grouped_fp8_blockwise_fused_s1,
     )
 
@@ -106,7 +106,7 @@ def _contiguous_s1(L):
 
 
 def _fused_ptrs_s1(L):
-    from batchgen.moe.grouped_fp8_blockwise_moe import (
+    from batchgen.ops.moe.grouped_fp8_blockwise_moe import (
         grouped_fp8_blockwise_fused_s1_ptrs,
     )
 

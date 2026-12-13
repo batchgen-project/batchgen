@@ -83,7 +83,7 @@ def test_destroy_process_groups_uses_reverse_numeric_order_before_world(monkeypa
 
     monkeypatch.setitem(sys.modules, "torch.distributed.distributed_c10d", fake_c10d)
     fn = _load_top_level_func(
-        "batchgen/server_worker_main_loop.py",
+        "batchgen/worker/engine/server_worker_main_loop.py",
         "_destroy_process_groups_in_creation_order",
         {"dist": fake_dist, "sys": sys},
     )
@@ -92,7 +92,7 @@ def test_destroy_process_groups_uses_reverse_numeric_order_before_world(monkeypa
     assert destroyed == [dp12, dp11, dp5, tp2, tp1, None]
 
     # Signal-invoked helper must perform zero runtime imports (no import-lock deadlock).
-    tree = ast.parse((ROOT / "batchgen/server_worker_main_loop.py").read_text(encoding="utf-8"))
+    tree = ast.parse((ROOT / "batchgen/worker/engine/server_worker_main_loop.py").read_text(encoding="utf-8"))
     func_node = next(
         n for n in tree.body
         if isinstance(n, ast.FunctionDef) and n.name == "_destroy_process_groups_in_creation_order"
@@ -134,7 +134,7 @@ def test_prepare_deployment_measures_prefix_kv_budget_when_prefix_cache_enabled(
         ),
     }
     prepare_deployment = _load_class_method(
-        "batchgen/batchgen_worker.py",
+        "batchgen/worker/engine/batchgen_worker.py",
         "BatchGenWorker",
         "prepare_deployment",
         fake_ns,

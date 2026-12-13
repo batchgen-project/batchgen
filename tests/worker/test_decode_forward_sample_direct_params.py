@@ -17,7 +17,7 @@ from batchgen.worker.decode_state import DecodeRuntimeState
 from tests.worker.test_decode_round_deps import make_deps
 
 _WORKER_PATH = (
-    Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
+    Path(__file__).resolve().parents[2] / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 )
 
 
@@ -246,7 +246,7 @@ def test_adapter_graph_replay_stages_kv_and_returns_probe_tag():
 
 
 def test_execute_decode_step_forward_and_sample_called_inside_inference_mode():
-    engine_path = _WORKER_PATH.parent / "worker" / "decode_engine.py"
+    engine_path = _WORKER_PATH.parents[1] / "decode_engine.py"
     tree = ast.parse(engine_path.read_text())
     run_fn = next(
         (item for item in tree.body

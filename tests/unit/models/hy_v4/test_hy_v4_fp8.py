@@ -253,7 +253,7 @@ def test_fp8_dependencies_fail_closed(monkeypatch, missing):
                            fp8_m_grouped_gemm_nt_masked=lambda: None,
                            get_m_alignment_for_contiguous_layout=lambda: 128)
     monkeypatch.setitem(sys.modules, "deep_gemm", None if missing == "deep_gemm" else gemm)
-    monkeypatch.setitem(sys.modules, "batchgen.quantization.act_quant", SimpleNamespace(act_quant=None))
+    monkeypatch.setitem(sys.modules, "batchgen.ops.quantization.act_quant", SimpleNamespace(act_quant=None))
     with pytest.raises((ImportError, RuntimeError), match=missing):
         fp8_moe.require_kernels()
 
@@ -626,7 +626,7 @@ def test_resident_ep_uses_local_stack_and_reduces_gathered_rows(monkeypatch):
         monkeypatch.setitem(sys.modules, "batchgen_kernels.triton.fused_moe_bf16",
                             SimpleNamespace(fused_moe_bf16=None))
     from batchgen.models.hy.hy_v4 import fp8_resident
-    from batchgen.moe.fused_moe_bf16_resident import ResidentEPMoELayer
+    from batchgen.ops.moe.fused_moe_bf16_resident import ResidentEPMoELayer
 
     class Comm:
         def change_state(self, *, enable):

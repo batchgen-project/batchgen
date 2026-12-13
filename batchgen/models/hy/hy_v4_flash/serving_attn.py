@@ -5,7 +5,7 @@ from torch import nn
 from ..hy_v4.serving_attn import (
     absorb_q, finish_absorbed_with_sink, prefill_dense_varlen_mla, project_mla_2d,
 )
-from batchgen.attention.mla.sparse_dispatch import sparse_mla_decode, sparse_mla_prefill
+from batchgen.ops.attention.mla.sparse_dispatch import sparse_mla_decode, sparse_mla_prefill
 from .serving_swa import swa_rows
 
 _PREFILL_ATTN_TILE_ROWS = 32768
@@ -22,8 +22,8 @@ class BlockFP8Linear(nn.Module):
         self.register_buffer("scale_inv", scale_inv.float().contiguous())
 
     def forward(self, x):
-        from batchgen.quantization.act_quant import act_quant
-        from batchgen.gemm.w8a8_deepgemm import w8a8_deepgemm
+        from batchgen.ops.quantization.act_quant import act_quant
+        from batchgen.ops.gemm.w8a8_deepgemm import w8a8_deepgemm
         if x.dtype != torch.bfloat16 or x.shape[-1] != self.weight.shape[-1]:
             raise ValueError("Block-FP8 projection requires BF16 activations matching weight K")
         q, scales = act_quant(x.contiguous(), block_size=128, scale_tma_aligned=True)

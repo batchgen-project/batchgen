@@ -541,7 +541,7 @@ def derive_cross_node_owner_map(
     ``hierarchical_gdr`` has one source rank that streams the task and
     broadcasts it to the other group members.  This matches
     ``_acquires_from_host`` and ``cross_source`` in
-    ``batchgen/moe/streamed_sp8_mxfp4.py:121-126``.  The returned map therefore
+    ``batchgen/models/moonshotai/kimi_linear/k3/streamed_sp8_mxfp4.py:121-126``.  The returned map therefore
     assigns every record to ``group.source_root``.
     """
     if not isinstance(group, CrossNodeGroup):
@@ -584,7 +584,7 @@ def derive_intra_node_owner_map(
     if not isinstance(names, Sequence) or isinstance(names, (str, bytes)):
         raise ValueError("expert_task must contain routed-expert names")
 
-    # Match the contiguous block rule in batchgen/moe/streamed_sp8_mxfp4.py:125-126:
+    # Match the contiguous block rule in batchgen/models/moonshotai/kimi_linear/k3/streamed_sp8_mxfp4.py:125-126:
     # experts_per_rank = num_experts // tp_size; expert_start =
     # tp_rank * experts_per_rank.
     experts_per_rank = num_experts // local_world

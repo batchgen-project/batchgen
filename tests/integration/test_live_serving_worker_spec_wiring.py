@@ -61,7 +61,7 @@ from tests.worker.test_stage3_per_step_decode_loop import (
 )
 
 ROOT = Path(__file__).resolve().parents[2]
-SOURCE = ROOT / 'batchgen/batchgen_worker.py'
+SOURCE = ROOT / 'batchgen/worker/engine/batchgen_worker.py'
 TREE = ast.parse(SOURCE.read_text())
 WORKER = next(n for n in TREE.body if isinstance(n, ast.ClassDef) and n.name == 'BatchGenWorker')
 
@@ -1766,7 +1766,7 @@ def test_prefill_group_mirror_carries_host_taps(monkeypatch):
                   prefill_state=None, prefix_reuse=NS(install_state=Mock()), traj_store=None,
                   dist_module=NS(all_gather_object=gather))
     for rank, store in enumerate((leader, follower)):
-        rank_ctx = NS(rank=rank, world_size=2, local_world_size=2, owns_host_kv=lambda _: rank == 0)
+        rank_ctx = NS(rank=rank, world_size=2, local_world_size=2, owns_host_kv=lambda _, rank=rank: rank == 0)
         mirror_group_host_kv(**common, rank_ctx=rank_ctx, tap_store=store)
     assert torch.equal(follower.entries['a'].hidden_history[0], leader.entries['a'].hidden_history[0])
     assert follower.entries['a'].input_ids.device.type == 'cpu'
@@ -2256,7 +2256,7 @@ def run_worker_page_collectives(worker, clock, *, pending_load=None):
 
 def page_collective_case(monkeypatch, stall_at, shutdown):
     """Real dispatch/planner/KV stats with a peer that stops at one transport op."""
-    from batchgen.continuous_batching import FastBoundaryTimingStats
+    from batchgen.worker.engine.continuous_batching import FastBoundaryTimingStats
     from batchgen.worker import bounded_collective as bounded
     from batchgen.worker import decode_engine as engine
     from batchgen.worker.admission import boundary_executor

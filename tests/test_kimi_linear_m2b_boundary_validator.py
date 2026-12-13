@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import pytest
 
-from batchgen.continuous_batching import validate_boundary_payload_alignment
+from batchgen.worker.engine.continuous_batching import validate_boundary_payload_alignment
 
 
 def _pl(seq_state, candidate_state=None, *, total_pages=None, free_pages=100):

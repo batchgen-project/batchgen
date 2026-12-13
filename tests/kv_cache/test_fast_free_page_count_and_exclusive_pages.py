@@ -155,7 +155,7 @@ def test_exclusive_count_refuses_device_metadata_before_readback():
 
 @pytest.fixture
 def worker_source_class():
-    tree = ast.parse((ROOT / "batchgen" / "batchgen_worker.py").read_text())
+    tree = ast.parse((ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py").read_text())
     return next(
         node
         for node in tree.body

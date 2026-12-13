@@ -58,7 +58,7 @@ def k3_deepep_low_latency(*, sharded_latent: bool, enable_deepep: bool = False) 
     fails fast if the exchange cannot be constructed."""
     if not enable_deepep:
         return False
-    from batchgen.moe.deepep_ll import deepep_available
+    from batchgen.ops.moe.deepep_ll import deepep_available
     if not (sharded_latent and deepep_available()):
         raise RuntimeError(
             "--enable-deepep requires the TP-sharded latent (TP8 profile) and the "

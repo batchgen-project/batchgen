@@ -1,4 +1,4 @@
-"""Dispatch contract of batchgen.attention.mla.sparse_dispatch (CPU-only).
+"""Dispatch contract of batchgen.ops.attention.mla.sparse_dispatch (CPU-only).
 
 The kernels themselves are validated on GPU against an fp32 reference (node
 probe); this covers capability selection, the unchanged Hopper FA3 call, and
@@ -14,8 +14,8 @@ import types
 import pytest
 import torch
 
-from batchgen.attention.mla import sparse_dispatch as sd
-from batchgen.attention.mla import trtllm_gen_mla
+from batchgen.ops.attention.mla import sparse_dispatch as sd
+from batchgen.ops.attention.mla import trtllm_gen_mla
 
 H, LORA, ROPE, PAGE = 12, 512, 64, 64
 
@@ -220,11 +220,11 @@ def test_the_dsa_modules_have_no_capability_branch():
     kernel by capability."""
     from pathlib import Path
 
-    kimi = Path(sd.__file__).resolve().parents[2] / "models" / "moonshotai" / "kimi_linear"
+    kimi = Path(sd.__file__).resolve().parents[3] / "models" / "moonshotai" / "kimi_linear"
     for name in ("dsa_decode.py", "dsa_sparse_prefill.py"):
         source = (kimi / name).read_text()
         assert "get_device_capability" not in source, name
-        assert "from batchgen.attention.mla.sparse_dispatch import" in source, name
+        assert "from batchgen.ops.attention.mla.sparse_dispatch import" in source, name
 
 
 def test_each_phase_is_announced_once(monkeypatch, caplog):

@@ -14,7 +14,7 @@ from pathlib import Path
 from batchgen.worker.kv_capacity_engine import KVCapacityEngine
 
 
-_WORKER = Path(__file__).parents[2] / "batchgen" / "batchgen_worker.py"
+_WORKER = Path(__file__).parents[2] / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 _PREFILL_ENGINE = (
     Path(__file__).parents[2] / "batchgen" / "worker" / "prefill_engine.py"
 )

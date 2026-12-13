@@ -22,12 +22,12 @@ from typing import Optional
 import pytest
 import torch
 
-from batchgen.continuous_batching import validate_boundary_payload_alignment
+from batchgen.worker.engine.continuous_batching import validate_boundary_payload_alignment
 from batchgen.worker.phase_runtime import PhaseRuntime
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-WORKER_FILE = REPO_ROOT / "batchgen" / "batchgen_worker.py"
+WORKER_FILE = REPO_ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 HYV4_PSM_FILE = (
     REPO_ROOT / "batchgen" / "models" / "hy" / "hy_v4" / "Parallel_Strategy_Manager.py"
 )

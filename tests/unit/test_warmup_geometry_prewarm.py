@@ -29,9 +29,9 @@ from batchgen_kernels import post_readiness
 from tests.worker.worker_fakes import make_graph_state
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
-WORKER = REPO / "batchgen" / "batchgen_worker.py"
+WORKER = REPO / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 GLM5_PSM = REPO / "batchgen" / "models" / "glm" / "glm5" / "Parallel_Strategy_Manager.py"
-MAIN_LOOP = REPO / "batchgen" / "server_worker_main_loop.py"
+MAIN_LOOP = REPO / "batchgen" / "worker" / "engine" / "server_worker_main_loop.py"
 
 
 def load_class_methods(path, class_name, names, namespace):

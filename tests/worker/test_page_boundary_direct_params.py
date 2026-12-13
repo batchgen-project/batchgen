@@ -9,7 +9,7 @@ from unittest.mock import Mock, call
 
 import pytest
 
-from batchgen.continuous_batching import FastBoundaryTimingStats
+from batchgen.worker.engine.continuous_batching import FastBoundaryTimingStats
 from batchgen.sequence import SequenceStatus
 from batchgen.worker import decode_engine, kv_capacity_engine
 from batchgen.worker.admission import boundary_executor
@@ -26,7 +26,7 @@ from batchgen.worker.decode_engine import (
 from batchgen.worker.decode_state import DecodeRuntimeState
 from batchgen.worker.deferred_readback import DeferredTokenReadbackError
 from batchgen.worker.indexing import IndexLookupRequest, IndexManager
-from batchgen.worker.sequence_table import SequenceTable
+from batchgen.worker.state.sequence_table import SequenceTable
 
 
 @pytest.fixture

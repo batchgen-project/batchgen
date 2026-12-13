@@ -16,7 +16,7 @@ from batchgen.models.openai.gpt_oss_120b.Parallel_Strategy_Manager import GptOss
 from batchgen.models.openai.gpt_oss_120b.cuda_graph_segments import GroupedBF16MoESegment, SharedMoEBufferPool
 from batchgen.worker.decode_engine import resolve_decode_step_rank_batch_size
 from batchgen.worker.rank_sync_engine import RankSyncEngine
-from batchgen.attention.gqa.batchgen_gqa_decode_bf16 import batchgen_gqa_decode_bf16
+from batchgen.ops.attention.gqa.batchgen_gqa_decode_bf16 import batchgen_gqa_decode_bf16
 
 
 class CollectiveGroup:
@@ -159,7 +159,7 @@ def test_rank_local_attention_plan_retirement(monkeypatch, cpu_ops, flashinfer_m
     """
     from batchgen.models import attention_plans
     from batchgen.models.wrappers import phase_state
-    from batchgen.other_kernels import flashinfer_plan as fi
+    from batchgen.ops.attention import flashinfer_plan as fi
     from batchgen.models.openai.gpt_oss_120b import wrappers
 
     # cpu_ops substitutes the older decode kernel; restore the real dispatcher

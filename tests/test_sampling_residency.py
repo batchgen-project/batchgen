@@ -56,7 +56,7 @@ from batchgen.worker.sampling_residency import (
     sampling_params_present,
     select_tokens,
 )
-from batchgen.worker.sequence_table import SequenceTable
+from batchgen.worker.state.sequence_table import SequenceTable
 
 SEED = 20261018
 V = 32

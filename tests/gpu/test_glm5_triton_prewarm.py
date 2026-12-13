@@ -81,7 +81,7 @@ def _cache_files(root: Path) -> set:
                          ids=["page_split_fp8", "bf16_aos"])
 def test_random_serving_shapes_compile_nothing_after_prewarm(
         tmp_path, monkeypatch, aux_page_split):
-    from batchgen.attention.mla.fa3_backend import act_quant
+    from batchgen.ops.attention.mla.fa3_backend import act_quant
     from batchgen.models.glm.glm5 import triton_prewarm as tp
     from batchgen.models.glm.glm5.norm_quant_fuse_policy import (
         glm5_norm_quant_fuse_site_enabled,

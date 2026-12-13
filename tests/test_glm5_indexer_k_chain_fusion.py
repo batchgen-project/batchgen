@@ -35,7 +35,7 @@ import pytest
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 _GLM5 = _REPO_ROOT / "batchgen" / "models" / "glm" / "glm5"
 _SEGMENTS_SRC = _GLM5 / "cuda_graph_segments.py"
-_SELECTOR_SRC = _REPO_ROOT / "batchgen" / "attention" / "dsa" / "glm5_decode_selector.py"
+_SELECTOR_SRC = _REPO_ROOT / "batchgen" / "models" / "glm" / "glm5" / "glm5_decode_selector.py"
 _KERNEL_SRC = (
     _REPO_ROOT / "batchgen_kernels" / "src" / "attention"
     / "fused_indexer_k_norm_rope_write_fp8.cu"

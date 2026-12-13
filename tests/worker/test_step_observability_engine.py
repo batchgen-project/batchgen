@@ -18,7 +18,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 ENGINE = ROOT / "batchgen" / "worker" / "step_observability_engine.py"
-WORKER = ROOT / "batchgen" / "batchgen_worker.py"
+WORKER = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 
 # The engine-owned state (formerly worker attributes; single writer is the
 # engine since D2) and nothing else.

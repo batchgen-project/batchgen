@@ -43,7 +43,7 @@ from batchgen.worker.prefill_engine import (
     PrefillEngine,
 )
 from batchgen.worker.prefill_state import PrefillRuntimeState
-from batchgen.worker.trajectory_store import TrajectoryStore
+from batchgen.worker.state.trajectory_store import TrajectoryStore
 from tests.worker.worker_fakes import (
     attach_identity,
     attach_prefix_state,

@@ -297,7 +297,7 @@ def _fused_rope_hadamard_q(
     with, or the rotation does not cancel out of the indexer logit.
     """
 
-    from batchgen.other_kernels.hadamard_transform import fused_rope_hadamard
+    from batchgen.ops.attention.hadamard_transform import fused_rope_hadamard
 
     batch_size, num_heads, head_dim = q.shape
     positions_expanded = position_ids.reshape(batch_size).repeat_interleave(num_heads)
@@ -334,7 +334,7 @@ def _compute_indexer_kv_from_quantized_hidden(
         k = indexer.k_norm(k)
     with timed("indexer_rope_hadamard"):
         try:
-            from batchgen.other_kernels.hadamard_transform import fused_rope_hadamard
+            from batchgen.ops.attention.hadamard_transform import fused_rope_hadamard
         except (ImportError, RuntimeError) as exc:
             raise RuntimeError(
                 "GLM-5.2 sparse prefill requires the fused RoPE/Hadamard kernel"
@@ -374,7 +374,7 @@ def select_packed_glm52_topk(
 
     import deep_gemm
 
-    from batchgen.attention.mla.fa3_backend import act_quant, w8a16_gemm
+    from batchgen.ops.attention.mla.fa3_backend import act_quant
     from batchgen_kernels.attention.dsa.fast_topk_cuda import fast_topk_2048_out
 
     if not hasattr(deep_gemm, "fp8_mqa_logits"):
@@ -559,7 +559,7 @@ def validate_glm52_sparse_prefill_runtime() -> None:
     if not callable(flash_mla_sparse_fwd):
         raise RuntimeError("flash_mla.flash_mla_sparse_fwd is not callable")
     try:
-        from batchgen.other_kernels.hadamard_transform import fused_rope_hadamard
+        from batchgen.ops.attention.hadamard_transform import fused_rope_hadamard
         from batchgen_kernels.attention.dsa.fast_topk_cuda import _get_module
     except (ImportError, RuntimeError) as exc:
         raise RuntimeError(
@@ -709,7 +709,7 @@ def validate_glm52_sparse_prefill_runtime() -> None:
     kv = torch.zeros(32, 1, 576, dtype=torch.bfloat16, device=device)
     indices = torch.full((1, 1, 2048), -1, dtype=torch.int32, device=device)
     indices[0, 0, 0] = 0
-    from batchgen.attention.mla.sparse_dispatch import sparse_mla_prefill
+    from batchgen.ops.attention.mla.sparse_dispatch import sparse_mla_prefill
     output = sparse_mla_prefill(
         q[:, None, :, 512:], q[:, None, :, :512], kv.view(-1, 576),
         indices[:, 0], torch.ones(1, dtype=torch.int32, device=device), 256**-0.5,
@@ -753,10 +753,10 @@ def glm52_sparse_prefill_prepacked(
     cache decode reads back.
     """
 
-    from batchgen.attention.mla.sparse_dispatch import sparse_mla_prefill
+    from batchgen.ops.attention.mla.sparse_dispatch import sparse_mla_prefill
 
-    from batchgen.attention.mla.fa3_backend import act_quant, w8a16_gemm
-    from batchgen.attention.mla.rotary_embedding import (
+    from batchgen.ops.attention.mla.fa3_backend import act_quant, w8a16_gemm
+    from batchgen.ops.attention.mla.rotary_embedding import (
         rotary_pos_emb_interleaved_native,
     )
 

@@ -49,7 +49,7 @@ from batchgen.models.moonshotai.kimi_linear.Parallel_Strategy_Manager import (
 from batchgen.models.moonshotai.kimi_linear.wrappers import (
     KimiLinearKDAWrapper,
 )
-from batchgen.moe.fused_moe_mxfp4_resident import ResidentEPMXFP4MoELayer
+from batchgen.models.moonshotai.kimi_linear.k3.fused_moe_mxfp4_resident import ResidentEPMXFP4MoELayer
 
 
 ROOT = Path(__file__).resolve().parents[2]

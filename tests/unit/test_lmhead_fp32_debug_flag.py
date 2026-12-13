@@ -16,7 +16,7 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
+WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 SOURCE = WORKER.read_text()
 TREE = ast.parse(SOURCE)
 # S5b: prefill_prepacked's body moved verbatim to PrefillEngine; the flag key

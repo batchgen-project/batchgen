@@ -112,7 +112,7 @@ def test_template_line_error_with_traceback():
     record = _record(
         "batchgen.worker", logging.ERROR, "decode step failed",
         created=_at(14, 2, 12, 3),
-        pathname="/src/batchgen/worker/batchgen_worker.py", lineno=19021,
+        pathname="/src/batchgen/worker/engine/batchgen_worker.py", lineno=19021,
         exc_info=_gpu_failure_exc_info(),
         ctx={"batch_id": "batch_7f2a", "wave": 2, "step": 1841})
     lines = _render(RANK11, record).split("\n")

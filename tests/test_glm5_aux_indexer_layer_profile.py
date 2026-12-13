@@ -79,7 +79,7 @@ def test_aux_layers_with_slots_gating_logic():
     # Mirror of BatchGenWorker._aux_layers_with_slots without constructing a
     # worker: the gate drops appends for unmapped layers and passes mapped
     # ones through.
-    from batchgen.batchgen_worker import BatchGenWorker
+    from batchgen.worker.engine.batchgen_worker import BatchGenWorker
 
     worker = object.__new__(BatchGenWorker)
     worker.gpu_paged_kv_cache_manager = types.SimpleNamespace(

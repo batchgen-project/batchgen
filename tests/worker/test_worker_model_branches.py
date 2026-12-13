@@ -1,6 +1,6 @@
 """Source guard: model-specific branch spans in worker and engines may only shrink.
 
-Phase E2 removes model-family ``if`` branches from ``batchgen/batchgen_worker.py``
+Phase E2 removes model-family ``if`` branches from ``batchgen/worker/engine/batchgen_worker.py``
 and ``batchgen/worker/**/*.py``. This AST ratchet pins exact per-file branch-span
 line counts (matching ``design-phase-e2-model-branches.md``) so:
   - ``prefill_engine.py``, ``worker_lifecycle_engine.py``, ``step_observability_engine.py``,
@@ -29,7 +29,7 @@ KNOWN_MODEL_BRANCH_SPANS: dict[str, int] = {}
 
 
 def _measure_model_branch_spans() -> dict:
-    files = [REPO / "batchgen" / "batchgen_worker.py"] + sorted(
+    files = sorted(
         (REPO / "batchgen" / "worker").rglob("*.py")
     )
     by_file: dict[str, int] = {}
@@ -99,14 +99,14 @@ def test_worker_and_engine_have_no_model_named_definitions():
     """No function, method, or class in batchgen_worker.py or batchgen/worker/**
     may carry a model-family or DSA name; model-specific hooks belong in
     batchgen/models/** or behind a generic adapter/protocol seam."""
-    files = [REPO / "batchgen" / "batchgen_worker.py"] + sorted(
+    files = sorted(
         (REPO / "batchgen" / "worker").rglob("*.py")
     )
     offenders: dict[str, list[str]] = {}
     for path in files:
         rel = str(path.relative_to(REPO))
         tree = ast.parse(path.read_text(), filename=str(path))
-        pattern = WORKER_ARCH_DEF_RE if rel == "batchgen/batchgen_worker.py" else MODEL_DEF_RE
+        pattern = WORKER_ARCH_DEF_RE if rel == "batchgen/worker/engine/batchgen_worker.py" else MODEL_DEF_RE
         bad = [
             f"{node.name}@L{node.lineno}"
             for node in ast.walk(tree)
@@ -122,7 +122,7 @@ def test_worker_and_engine_have_no_model_named_definitions():
 
 def test_worker_and_engine_method_decorators_match_signature():
     """Guard against orphaned @staticmethod/@classmethod decorators after method moves."""
-    files = [REPO / "batchgen" / "batchgen_worker.py"] + sorted(
+    files = sorted(
         (REPO / "batchgen" / "worker").rglob("*.py")
     )
     bad: list[str] = []

@@ -34,13 +34,13 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from batchgen.attention.mla import sparse_dispatch  # noqa: E402
+from batchgen.ops.attention.mla import sparse_dispatch  # noqa: E402
 from batchgen.models.moonshotai.kimi_linear import dsa_runtime  # noqa: E402
 
 KERNELS = ROOT / "batchgen_kernels"
 DSA = KERNELS / "attention" / "dsa"
 KIMI = ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear"
-SEAM = ROOT / "batchgen" / "attention" / "mla" / "sparse_dispatch.py"
+SEAM = ROOT / "batchgen" / "ops" / "attention" / "mla" / "sparse_dispatch.py"
 
 
 def _tree(path: Path) -> ast.Module:
@@ -132,7 +132,7 @@ def test_the_dsa_modules_reach_sparse_attention_only_through_the_seam():
         source = (KIMI / name).read_text()
         assert "flash_attn_interface" not in source, name
         assert "fa3_backend" not in source, name
-        assert "from batchgen.attention.mla.sparse_dispatch import" in source, name
+        assert "from batchgen.ops.attention.mla.sparse_dispatch import" in source, name
 
 
 def test_the_retired_rotation_kernel_is_no_longer_declared():

@@ -1,4 +1,4 @@
-"""Unit tests for MXFP4 dequantization (``batchgen.quantization.mxfp4``).
+"""Unit tests for MXFP4 dequantization (``batchgen.ops.quantization.mxfp4``).
 
 Tests verify correctness against the OpenAI reference implementation. The
 reference-path cases are pure PyTorch and run on CPU; the Triton-vs-reference
@@ -10,12 +10,12 @@ import torch
 
 from tests.triton_cpu_stub import importorskip_real_triton, install_triton_cpu_stub
 
-# ``batchgen.quantization.mxfp4`` defines Triton kernels at import time; on a
+# ``batchgen.ops.quantization.mxfp4`` defines Triton kernels at import time; on a
 # CPU box without Triton the shared decorator-only stub stands in (it is never
 # installed when a real Triton is importable).
 install_triton_cpu_stub()
 
-from batchgen.quantization.mxfp4 import (  # noqa: E402
+from batchgen.ops.quantization.mxfp4 import (  # noqa: E402
     FP4_LOOKUP_TABLE,
     mxfp4_dequantize_reference,
     mxfp4_dequantize_triton,

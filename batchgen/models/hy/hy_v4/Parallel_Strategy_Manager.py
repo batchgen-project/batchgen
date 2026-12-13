@@ -212,7 +212,7 @@ class _PhaseMoE(nn.Module):
         ``HyV4DecodeStepGraph``, so decode graph fallback (e.g., batch > max_bucket)
         never bypasses fixed EPLB onto canonical shards.
         """
-        from batchgen.moe.fused_moe_bf16_resident import (
+        from batchgen.ops.moe.fused_moe_bf16_resident import (
             _MAX_GLOBAL_TOKENS,
             ResidentEPMoELayer,
         )
@@ -1052,7 +1052,7 @@ class HyV4ParallelStrategyManager(HyV4WorkerDiagnostics):
         return True
 
     def set_num_tokens_per_rank(self, num_tokens_per_rank: int) -> None:
-        from batchgen.moe.fused_moe_bf16_resident import ResidentEPMoELayer
+        from batchgen.ops.moe.fused_moe_bf16_resident import ResidentEPMoELayer
 
         ResidentEPMoELayer.set_num_tokens_per_rank(num_tokens_per_rank)
         # Worker calls this before set_rank_token_counts at each boundary.
@@ -1444,7 +1444,7 @@ class HyV4ParallelStrategyManager(HyV4WorkerDiagnostics):
                 "--decode-eplb-mode fixed requires resident EP decode"
             )
         if use_resident_ep:
-            from batchgen.moe.fused_moe_bf16_resident import (
+            from batchgen.ops.moe.fused_moe_bf16_resident import (
                 ResidentEPMoELayer,
                 build_layer_shard,
             )

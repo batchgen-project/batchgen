@@ -28,8 +28,8 @@ from typing import Callable, Optional, Tuple
 import torch
 import torch.nn.functional as F
 
-from batchgen.attention.mla.paged_decode import DecodeSchedule, mla_paged_decode
-from batchgen.attention.mla.sparse_dispatch import sparse_mla_decode, sparse_mla_prefill
+from batchgen.ops.attention.mla.paged_decode import DecodeSchedule, mla_paged_decode
+from batchgen.ops.attention.mla.sparse_dispatch import sparse_mla_decode, sparse_mla_prefill
 from batchgen.models.hy.hy_v4.rotary import apply_rope_interleaved
 
 from .fp8_moe import native_linear
@@ -623,7 +623,7 @@ def prefill_dense_varlen_mla(
         dim=-1,
     ).contiguous()
     v = v.contiguous()
-    from batchgen.attention.gqa.flashinfer_gqa import is_blackwell, ragged_attention
+    from batchgen.ops.attention.gqa.flashinfer_gqa import is_blackwell, ragged_attention
     if is_blackwell():
         out, lse = ragged_attention(
             q, k, v, flashinfer_plan=flashinfer_plan,

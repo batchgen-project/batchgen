@@ -1,4 +1,4 @@
-"""Import batchgen.moe MXFP4/marlin modules for CPU tests.
+"""Import batchgen.ops.moe MXFP4/marlin modules for CPU tests.
 
 On GPU machines with the full package installed, a plain import works. On
 CPU-only dev machines, executing batchgen/__init__.py fails (it imports the
@@ -19,17 +19,17 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 def load_moe_modules():
     """Return (mxfp4_oracle_vector, marlin_weight_prep) modules."""
     try:
-        oracle = importlib.import_module("batchgen.moe.mxfp4_oracle_vector")
-        mwp = importlib.import_module("batchgen.moe.marlin_weight_prep")
+        oracle = importlib.import_module("batchgen.ops.moe.mxfp4_oracle_vector")
+        mwp = importlib.import_module("batchgen.ops.moe.marlin_weight_prep")
         return oracle, mwp
     except Exception:
         pass
 
-    for pkg, rel in (("batchgen", "batchgen"), ("batchgen.moe", "batchgen/moe")):
+    for pkg, rel in (("batchgen", "batchgen"), ("batchgen.ops.moe", "batchgen/ops/moe")):
         if pkg not in sys.modules:
             mod = types.ModuleType(pkg)
             mod.__path__ = [str(REPO_ROOT / rel)]
             sys.modules[pkg] = mod
-    oracle = importlib.import_module("batchgen.moe.mxfp4_oracle_vector")
-    mwp = importlib.import_module("batchgen.moe.marlin_weight_prep")
+    oracle = importlib.import_module("batchgen.ops.moe.mxfp4_oracle_vector")
+    mwp = importlib.import_module("batchgen.ops.moe.marlin_weight_prep")
     return oracle, mwp

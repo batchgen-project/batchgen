@@ -19,7 +19,7 @@ from fractions import Fraction
 
 import pytest
 
-from batchgen.continuous_batching import (
+from batchgen.worker.engine.continuous_batching import (
     EvictionStrategy,
     plan_host_kv_growth_evictions,
     select_sequences_for_eviction,

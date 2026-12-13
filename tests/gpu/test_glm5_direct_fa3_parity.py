@@ -66,11 +66,11 @@ def _make_case(seed=0):
 
 def _reference_gather_flashmla(blocked_k, page_table, cache_seqlens, topk_indices, slots,
                                absorbed_q, q_rope):
-    from batchgen.attention.dsa.sparse_decode_mla import (
+    from batchgen.ops.attention.dsa.sparse_decode_mla import (
         prepare_sparse_flash_mla_decode_inputs,
         run_prepared_sparse_flash_mla_decode,
     )
-    from batchgen.attention.dsa.unified_selector import select_mla_kv_for_flashmla_bf16
+    from batchgen.ops.attention.dsa.unified_selector import select_mla_kv_for_flashmla_bf16
 
     selected_kv, selected_lengths, _, _ = select_mla_kv_for_flashmla_bf16(
         blocked_k,

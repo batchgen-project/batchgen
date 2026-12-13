@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from batchgen.moe.grouped_fp8_deepgemm_moe import (
+from batchgen.ops.moe.grouped_fp8_deepgemm_moe import (
     build_grouped_layout,
     dense_group_view,
 )

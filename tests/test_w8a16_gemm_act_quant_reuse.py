@@ -98,16 +98,22 @@ def _import_fa3_backend() -> types.ModuleType:
         return module
 
     def _fused_dequant_gemm() -> types.ModuleType:
-        module = types.ModuleType("batchgen.moe.fused_dequant_gemm")
+        module = types.ModuleType("batchgen_kernels.triton.fused_dequant_gemm")
         module.fused_fp8_bf16_gemm = lambda *a, **k: None
         return module
 
+    def _act_quant_2d() -> types.ModuleType:
+        module = types.ModuleType("batchgen_kernels.triton.act_quant_2d")
+        module.act_quant_kernel_2d = object()
+        return module
+
+    inserted += _stub_missing("batchgen_kernels.triton.act_quant_2d", _act_quant_2d)
     inserted += _stub_missing("triton", _triton)
     inserted += _stub_missing("flash_attn_interface", _flash_attn)
     inserted += _stub_missing("deep_gemm", _deep_gemm)
-    inserted += _stub_missing("batchgen.moe.fused_dequant_gemm", _fused_dequant_gemm)
+    inserted += _stub_missing("batchgen_kernels.triton.fused_dequant_gemm", _fused_dequant_gemm)
     try:
-        return importlib.import_module("batchgen.attention.mla.fa3_backend")
+        return importlib.import_module("batchgen.ops.attention.mla.fa3_backend")
     finally:
         for name in inserted:
             sys.modules.pop(name, None)

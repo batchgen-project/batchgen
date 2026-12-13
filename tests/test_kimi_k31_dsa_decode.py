@@ -208,7 +208,7 @@ def _install_flash_mla(monkeypatch):
     monkeypatch.setitem(sys.modules, "flash_mla", module)
     # The dense seam resolves its backend from the device; pin the Hopper
     # flash_mla backend (this stub has no use_legacy parameter).
-    from batchgen.attention.mla import paged_decode
+    from batchgen.ops.attention.mla import paged_decode
 
     monkeypatch.setattr(paged_decode, "_BACKEND", "flashmla")
     monkeypatch.setattr(paged_decode, "_FLASHMLA_DENSE_KWARGS", None)

@@ -25,7 +25,9 @@ guard), writes through a differently named alias, and ``setattr`` with a
 computed name. None of those exists in the tree today; if one appears, the
 check to extend is this file, with the reason.
 
-The list below was measured on ``8ef48633``: 68 attribute names across 9 files.
+The process entry point and batch-local slot owner now share the worker
+package with the engines. Their existing lifecycle writes are pinned to
+exact functions and attributes, separately from the zero engine budget.
 """
 import ast
 from pathlib import Path
@@ -86,10 +88,22 @@ def _writes(path: Path) -> dict:
 
 def _measured() -> dict:
     out = {}
+    lifecycle = {
+        "engine/server_worker_main_loop.py": {
+            "_runtime_shutdown_complete": ["_shutdown_worker_runtime"],
+        },
+        "state/query_slots.py": {"query_book": ["ensure_query_book", "reset_query_book"]},
+    }
     for path in sorted(ENGINES.rglob("*.py")):
         writes = _writes(path)
-        if writes:
+        owner = lifecycle.pop(path.relative_to(ENGINES).as_posix(), None)
+        if owner is not None:
+            assert {
+                attr: [name for name, _ in sites] for attr, sites in writes.items()
+            } == owner, path
+        elif writes:
             out[str(path.relative_to(ROOT))] = writes
+    assert not lifecycle, f"Missing worker state owners: {sorted(lifecycle)}"
     return out
 
 

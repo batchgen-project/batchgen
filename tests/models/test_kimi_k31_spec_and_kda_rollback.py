@@ -858,7 +858,7 @@ def test_host_sync_ast_and_storage_dependency_direction():
         graph = ast.parse((code / name).read_text())
         trees.extend(n for n in ast.walk(graph) if isinstance(n, ast.FunctionDef)
                      and n.name in ('forward', '_graph_attention', '_mla_decode_graph_safe'))
-    varlen = ast.parse((root / 'batchgen/attention/varlen_dispatch.py').read_text())
+    varlen = ast.parse((root / 'batchgen/ops/attention/varlen_dispatch.py').read_text())
     trees.extend(n for n in ast.walk(varlen) if isinstance(n, ast.FunctionDef)
                  and n.name in ('_flashinfer_varlen_prefill', 'varlen_attention_func'))
     for tree in trees:

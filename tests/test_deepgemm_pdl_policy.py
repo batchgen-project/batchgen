@@ -5,8 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from batchgen.gemm import deepgemm_pdl_policy
-from batchgen.gemm.deepgemm_pdl_policy import (
+from batchgen.ops.gemm import deepgemm_pdl_policy
+from batchgen.ops.gemm.deepgemm_pdl_policy import (
 	DeepGemmPdlStateError,
 	DeepGemmPdlUnsupportedError,
 	apply_deepgemm_pdl,
@@ -74,7 +74,7 @@ def test_ineffective_set_pdl_fails_loud(monkeypatch):
 
 def test_worker_wires_pdl_before_any_model_work():
 	"""apply_deepgemm_pdl() must run in worker __init__ right after set_device."""
-	src = (REPO_ROOT / "batchgen" / "batchgen_worker.py").read_text()
+	src = (REPO_ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py").read_text()
 	tree = ast.parse(src)
 	call_lines = [
 		node.lineno

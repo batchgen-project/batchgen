@@ -17,7 +17,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 BACKEND = ROOT / "core" / "KV_Storage" / "host_paged_kv_backend.cpp"
 BACKEND_HEADER = ROOT / "core" / "KV_Storage" / "host_paged_kv_backend.h"
-WORKER = ROOT / "batchgen" / "batchgen_worker.py"
+WORKER = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 WORKER_MANAGER = ROOT / "batchgen" / "server" / "worker_manager.py"
 COORDINATOR = ROOT / "batchgen" / "kv_cache" / "dual_host_kv_coordinator.py"
 

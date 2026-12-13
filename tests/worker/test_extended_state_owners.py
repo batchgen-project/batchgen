@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from batchgen.worker.phase_runtime import PhaseRuntime
 from batchgen.worker.graph_runtime import GraphRuntime
-from batchgen.worker.trajectory_store import TrajectoryStore
+from batchgen.worker.state.trajectory_store import TrajectoryStore
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 
 

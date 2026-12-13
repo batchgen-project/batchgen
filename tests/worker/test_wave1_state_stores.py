@@ -17,11 +17,12 @@ import pytest
 import torch
 
 from batchgen.sequence import SequenceEntry, SequenceStatus
-from batchgen.worker import completion, sequence_table, trajectory_store
+from batchgen.worker import completion
+from batchgen.worker.state import sequence_table, trajectory_store
 from batchgen.worker.completion import CompletionContext, CompletionOutlet
 from batchgen.worker.rank_context import RankContext
-from batchgen.worker.sequence_table import SequenceTable
-from batchgen.worker.trajectory_store import TrajectoryStore
+from batchgen.worker.state.sequence_table import SequenceTable
+from batchgen.worker.state.trajectory_store import TrajectoryStore
 
 
 @pytest.mark.parametrize("mod", [sequence_table, trajectory_store, completion])
@@ -51,7 +52,7 @@ def test_worker_row_epoch_delegates_to_public_seq_table():
     import ast
     from pathlib import Path
 
-    worker_path = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
+    worker_path = Path(__file__).resolve().parents[2] / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
     source = worker_path.read_text()
     tree = ast.parse(source)
     cls = next(

@@ -35,7 +35,7 @@ _FRESH_MODULES = (
     f"{_DSA}.indexer_k_quant",
     f"{_DSA}.fast_topk_cuda",
     f"{_DSA}.fused_indexer_kv_proj_cuda",
-    "batchgen.other_kernels.hadamard_transform",
+    "batchgen.ops.attention.hadamard_transform",
 )
 
 
@@ -183,7 +183,7 @@ def test_build_module_rejects_other_pipeline_depths(recorder, num_stages):
 
 def test_other_kernels_reexports_the_same_functions(recorder):
     indexer = _import(f"{_DSA}.indexer")
-    legacy = _import("batchgen.other_kernels.hadamard_transform")
+    legacy = _import("batchgen.ops.attention.hadamard_transform")
     assert legacy.hadamard_transform is indexer.hadamard_transform
     assert legacy.fused_rope_hadamard is indexer.fused_rope_hadamard
     # Imported eagerly, so the model's import-time availability check holds.
@@ -194,4 +194,4 @@ def test_other_kernels_reexports_the_same_functions(recorder):
 def test_other_kernels_import_fails_when_an_extension_is_missing(recorder, missing):
     recorder.missing.add(missing)
     with pytest.raises(ImportError, match=missing.rsplit(".", 1)[-1]):
-        _import("batchgen.other_kernels.hadamard_transform")
+        _import("batchgen.ops.attention.hadamard_transform")

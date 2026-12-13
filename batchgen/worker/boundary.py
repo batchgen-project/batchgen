@@ -15,7 +15,7 @@ MODULE_CONTRACT = {
     "state_lifetime": 'stateless',
     "owned_mutable_state": (),
     "allowed_collaborators": (
-        'batchgen.continuous_batching',
+        'batchgen.worker.engine.continuous_batching',
         'batchgen.decode_dp_group',
         'batchgen.worker.decode',
     ),
@@ -25,7 +25,7 @@ import logging
 from dataclasses import dataclass
 from typing import Dict, List, Mapping, Optional, Tuple
 
-from batchgen.continuous_batching import (
+from batchgen.worker.engine.continuous_batching import (
     BoundaryDecisions,
     EvictionStrategy,
     LoadingStrategy,

@@ -28,14 +28,14 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from batchgen.query_book import QueryBook
+from batchgen.worker.state.query_book import QueryBook
 from batchgen.sequence import SequenceBatch
 from batchgen.worker.admission.intake import IntakePolicy
 from batchgen.worker.decode_state import DecodeRuntimeState
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker.rank_context import RankContext
-from batchgen.worker.sequence_table import SequenceTable
-from batchgen.worker.trajectory_store import TrajectoryStore
+from batchgen.worker.state.sequence_table import SequenceTable
+from batchgen.worker.state.trajectory_store import TrajectoryStore
 
 SERVER = Path(__file__).resolve().parents[1] / "batchgen" / "server"
 

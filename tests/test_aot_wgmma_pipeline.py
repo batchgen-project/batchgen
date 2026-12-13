@@ -15,11 +15,11 @@ import types
 import pytest
 
 import batchgen_kernels
-from batchgen.moe import dispatch_scatter_3d
-from batchgen.moe import fp8_wgmma_pipeline as pipeline
+from batchgen.ops.moe import dispatch_scatter_3d
+from batchgen.ops.moe import fp8_wgmma_pipeline as pipeline
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-_PIPELINE = ROOT / "batchgen" / "moe" / "fp8_wgmma_pipeline.py"
+_PIPELINE = ROOT / "batchgen" / "ops" / "moe" / "fp8_wgmma_pipeline.py"
 _MOE_SRC = ROOT / "batchgen_kernels" / "src" / "moe"
 
 GROUPED_GEMM = "batchgen_kernels.moe._C_fp8_wgmma_grouped_gemm"

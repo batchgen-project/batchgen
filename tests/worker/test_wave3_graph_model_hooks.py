@@ -22,11 +22,11 @@ def test_graph_runtime_declares_k15_contract() -> None:
     assert "GraphRuntime.cuda_graph_manager" in contract["owned_mutable_state"]
     assert "GraphRuntime.decode_graph_captures" in contract["owned_mutable_state"]
     assert "batchgen.cuda_graph" in contract["allowed_collaborators"]
-    assert "batchgen.batchgen_worker" not in contract["allowed_collaborators"]
+    assert "batchgen.worker.engine.batchgen_worker" not in contract["allowed_collaborators"]
 
 
 def test_batchgen_worker_has_no_model_family_wrapper_imports() -> None:
-    worker_src = (REPO / "batchgen" / "batchgen_worker.py").read_text(encoding="utf-8")
+    worker_src = (REPO / "batchgen" / "worker" / "engine" / "batchgen_worker.py").read_text(encoding="utf-8")
     tree = ast.parse(worker_src)
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module:

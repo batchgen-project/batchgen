@@ -47,7 +47,7 @@ from batchgen.prefix_reuse.offload_check import (
 )
 
 REPO = Path(__file__).resolve().parents[2]
-WORKER = REPO / "batchgen" / "batchgen_worker.py"
+WORKER = REPO / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 KIMI_WRAPPERS = (
     REPO / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "wrappers.py"
 )

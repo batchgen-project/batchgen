@@ -218,7 +218,7 @@ class _StubReplayAdapter(ModelCudaGraphAdapter):
         return self._debug_opts
 
 
-def _run_forward_and_sample(adapter, *, graph_required=True, manager=None):
+def _run_forward_and_sample(adapter, *, graph_required=True, manager=None, monkeypatch):
     graph_state = GraphRuntime()
     graph_state.cuda_graph_adapter = adapter
     graph_state.cuda_graph_manager = manager
@@ -228,12 +228,12 @@ def _run_forward_and_sample(adapter, *, graph_required=True, manager=None):
     events = []
     logits = torch.tensor([[[0.1, 2.5, 0.2]]])
     ps = AttnWrapperBase.current_phase_state()
-    ps.batchgen_debug = None
-    ps.max_seqlen = 16
-    ps.cache_seqlens = torch.tensor([16], dtype=torch.int32)
-    ps.position_ids = torch.tensor([[16]], dtype=torch.int64)
-    ps.attention_mask = None
-    ps.cur_batch = [101]
+    monkeypatch.setattr(ps, "batchgen_debug", None)
+    monkeypatch.setattr(ps, "max_seqlen", 16)
+    monkeypatch.setattr(ps, "cache_seqlens", torch.tensor([16], dtype=torch.int32))
+    monkeypatch.setattr(ps, "position_ids", torch.tensor([[16]], dtype=torch.int64))
+    monkeypatch.setattr(ps, "attention_mask", None)
+    monkeypatch.setattr(ps, "cur_batch", [101])
 
     deps = make_deps(
         rank_ctx=SimpleNamespace(rank=0, owns_host_kv=lambda seq: True),
@@ -271,7 +271,7 @@ def _run_forward_and_sample(adapter, *, graph_required=True, manager=None):
     return out.new_tokens, events
 
 
-def test_decode_engine_unified_replay_and_post_graph_kv_staging():
+def test_decode_engine_unified_replay_and_post_graph_kv_staging(monkeypatch):
     replayed = []
     manager = SimpleNamespace(
         replay=lambda seg_name, bucket_size, **kw: (
@@ -282,14 +282,14 @@ def test_decode_engine_unified_replay_and_post_graph_kv_staging():
     adapter = _StubReplayAdapter(
         GraphDecision(mode=GraphMode.WHOLE_MODEL, bucket=2, reason="captured")
     )
-    tokens, events = _run_forward_and_sample(adapter, graph_required=True, manager=manager)
+    tokens, events = _run_forward_and_sample(adapter, manager=manager, monkeypatch=monkeypatch)
     assert tokens.reshape(-1).tolist() == [1]
     assert replayed == [("stub_whole_model", 2)]
     assert adapter.staged == [(2, 1)]
     assert "eager_forward" not in events
 
 
-def test_decode_engine_unified_span_exceeded_warns_and_runs_eager():
+def test_decode_engine_unified_span_exceeded_warns_and_runs_eager(monkeypatch):
     manager = SimpleNamespace(replay=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("no replay")))
     adapter = _StubReplayAdapter(
         GraphDecision(
@@ -300,13 +300,13 @@ def test_decode_engine_unified_span_exceeded_warns_and_runs_eager():
             span_exceeded=(9000, 8192),
         )
     )
-    tokens, events = _run_forward_and_sample(adapter, graph_required=True, manager=manager)
+    tokens, events = _run_forward_and_sample(adapter, manager=manager, monkeypatch=monkeypatch)
     assert tokens.reshape(-1).tolist() == [1]
     assert ("span_warn", 9000, 8192) in events
     assert "eager_forward" in events
 
 
-def test_decode_engine_unified_fail_on_eager_raises_loud():
+def test_decode_engine_unified_fail_on_eager_raises_loud(monkeypatch):
     manager = SimpleNamespace(replay=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("no replay")))
     adapter = _StubReplayAdapter(
         GraphDecision(
@@ -317,4 +317,4 @@ def test_decode_engine_unified_fail_on_eager_raises_loud():
         )
     )
     with pytest.raises(RuntimeError, match="bucket_not_captured"):
-        _run_forward_and_sample(adapter, graph_required=True, manager=manager)
+        _run_forward_and_sample(adapter, manager=manager, monkeypatch=monkeypatch)

@@ -67,14 +67,13 @@ MXFP4 models (Kimi-K3) do.
 ## 4. Startup refuses the kernel package after an upgrade
 
 **Symptom:** The server exits before it serves, with
-`batchgen requires batchgen_kernels >= 0.6.0, found <version>`, or, for a GLM-5 family
+`batchgen requires batchgen_kernels >= 0.7.1, found <version>`, or, for a GLM-5 family
 model, `required runtime module 'batchgen_kernels.attention._C_dsa_fast_topk' failed to
 import` (or another `_C_*` extension name).
 
-**Cause:** The installed `batchgen_kernels` was built for an earlier release. This release
-builds the GLM-5 DSA indexer kernels and the FP8 WGMMA MoE kernels ahead of time inside
-`batchgen_kernels` 0.6.0 instead of compiling them at run time, so an older build lacks
-them. The server does not fall back to compiling them.
+**Cause:** An earlier `batchgen_kernels` wheel can lack the Triton modules
+that `batchgen.ops` imports starting with version 0.7.1. An incomplete build
+can also lack AOT extensions such as the GLM-5 DSA indexer or FP8 WGMMA MoE kernels.
 
 **Fix:** Rebuild `batchgen_kernels` from the new checkout: re-run
 `./scripts/install_deps.sh --all`, or, for a source worktree,

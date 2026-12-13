@@ -12,7 +12,7 @@ through the owner's named methods (``mark_resident`` / ``drop`` /
 * the owner is created exactly once, in the worker's ``__init__`` — since the
   Wave 2 convergence the one sanctioned worker construction is the
   ``gpu_residency_set=GpuResidencySet()`` keyword of the ``KVCapacityState``
-  bound to ``self._kv_state`` in ``batchgen/batchgen_worker.py`` (the state
+  bound to ``self._kv_state`` in ``batchgen/worker/engine/batchgen_worker.py`` (the state
   owner keeps one standalone default for a worker-less ``KVCapacityState``);
 * no module other than the owner's reaches the private storage
   (``_gpu_resident_uuids``) by attribute or bare name.
@@ -179,13 +179,13 @@ def test_the_worker_creates_the_owner_exactly_once():
         if _is_owner_construction(node)
     ]
     assert [path.relative_to(ROOT) for path in constructions] == [
-        Path("batchgen/batchgen_worker.py"),
+        Path("batchgen/worker/engine/batchgen_worker.py"),
         Path("batchgen/worker/kv_capacity_state.py"),
     ]
 
     worker_tree = next(
         tree for path, tree in _package_trees()
-        if path.relative_to(ROOT) == Path("batchgen/batchgen_worker.py")
+        if path.relative_to(ROOT) == Path("batchgen/worker/engine/batchgen_worker.py")
     )
     worker_bindings = [
         node

@@ -41,7 +41,7 @@ from batchgen_kernels.attention.dsa.bf16_absorb import (
     absorb_out_out,
     absorb_q_out,
 )
-from batchgen.attention.mla.fa3_backend import act_quant
+from batchgen.ops.attention.mla.fa3_backend import act_quant
 from batchgen.models.glm.glm5.cuda_graph_segments import (
     Glm5FullDsaAttnSegment,
     _Glm5FullDsaSegmentBuffers,

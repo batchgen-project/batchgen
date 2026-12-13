@@ -123,8 +123,8 @@ scaffolding change should be split out).
 
 | Type | May touch — and nothing else | Notable off-limits |
 |------|------------------------------|--------------------|
-| `model`  | `batchgen/models/**`; the **registration seam** `batchgen/get_initializer.py`, `batchgen/get_parallel_strategy_manager.py`, `batchgen/models/__init__.py`; model-specific kernels under `batchgen_kernels/**`; `configurations/**`; `tests/**`; `docs/**` | the scaffolding layer (§2.6); **shared** in-tree kernels (`batchgen/moe/`, `batchgen/attention/`, …) — split into a `kernel` PR |
-| `kernel` | `batchgen_kernels/**`; in-tree kernel dirs `batchgen/moe/`, `batchgen/attention/`, `batchgen/gemm/`, `batchgen/quantization/`, `batchgen/triton_kernels/`, `batchgen/other_kernels/`; `op_builder/`, `batchgen/op_builder/`; `tests/**`; `docs/**` | the scaffolding layer (§2.6); `batchgen/models/**` forward logic — split into a `model` PR |
+| `model`  | `batchgen/models/**`; the **registration seam** `batchgen/get_initializer.py`, `batchgen/get_parallel_strategy_manager.py`, `batchgen/models/__init__.py`; model-specific kernels under `batchgen_kernels/**`; `configurations/**`; `tests/**`; `docs/**` | the scaffolding layer (§2.6); **shared** in-tree kernels (`batchgen/ops/moe/`, `batchgen/ops/attention/`, …) — split into a `kernel` PR |
+| `kernel` | `batchgen_kernels/**`; shared operator packages `batchgen/ops/**`; `op_builder/`, `batchgen/op_builder/`; `tests/**`; `docs/**` | the scaffolding layer (§2.6); `batchgen/models/**` forward logic — split into a `model` PR |
 | `core`   | the scaffolding layer (§2.6) and whatever it requires — **the only type that may** | still bound by §1 hygiene and §3 single-concern |
 | `fix`    | the files implicated by the bug **plus a regression test** under `tests/**` | unrelated subsystems; a fix that rewrites scaffolding is a `core` PR |
 | `infra`  | `.github/**`, `scripts/**`, `docker/**`, `Makefile`, `setup.py`, `setup.cfg`, `pyproject.toml`, `MANIFEST.in` | application code under `batchgen/**`, `batchgen_kernels/**` |
@@ -135,16 +135,15 @@ scaffolding change should be split out).
 The **scaffolding layer** is the scheduling / serving / runtime core. **Only a `core` PR may
 modify it.** A `model` or `kernel` PR that touches any of it fails (§7).
 
-- Top-level `batchgen/*.py` runtime modules: `batchgen_worker.py`, `server_worker_main_loop.py`,
-  `continuous_batching.py`, `scheduler.py`, `task_scheduler.py`, `decode.py`, `decode_task.py`,
-  `prefill.py`, `prefill_task.py`, `sampling.py`, `sequence.py`, `migration.py`,
-  `pd_orchestrator.py`, `query_book.py`, `query_manager.py`, `parameter_server.py`,
+- Top-level `batchgen/*.py` runtime modules: `scheduler.py`, `task_scheduler.py`, `decode.py`, `decode_task.py`,
+  `prefill.py`, `prefill_task.py`, `sampling.py`, `migration.py`,
+  `pd_orchestrator.py`, `query_manager.py`, `parameter_server.py`,
   `parameter_server_client.py`, `node_manager.py`, `inference_runtime.py`, `batch_inference.py`,
   `batch_order.py`, `batchgen_client.py`,
   `client_optimized.py`, `launch_server.py`, `launch_http_server.py`, `entrypoint.py`,
   `lifespan.py`, `generate.py`, `model_instance.py`.
 - Subpackages: `batchgen/scheduler/`, `batchgen/server/`, `batchgen/kv_cache/`,
-  `batchgen/worker/`, `batchgen/sequence_manager/`, `batchgen/distributed/`,
+  `batchgen/worker/`, `batchgen/sequence/`, `batchgen/sequence_manager/`, `batchgen/distributed/`,
   `batchgen/planner/`, `batchgen/cuda_graph/`, `batchgen/core/`.
 
 The **registration seam** (`batchgen/get_initializer.py`, `batchgen/get_parallel_strategy_manager.py`,
@@ -324,7 +323,7 @@ under an active charter. They are never eligible for automated merge.
 
 - Every `core` PR and any edit to §2.6 scaffolding.
 - Any cross-model edit, any shared kernel edit affecting released models (including
-  `batchgen/moe/` and `batchgen/attention/`), or any change to target CUDA architecture
+  `batchgen/ops/moe/` and `batchgen/ops/attention/`), or any change to target CUDA architecture
   allowlists, including `tests/contracts/test_kernel_arch_policy.py`.
 - Every `infra` PR, including `.github/**`, `setup.py`, CUDA architecture packaging or
   allowlists, `docker/**`, and any new `BATCHGEN_*` environment variable under §1.3.

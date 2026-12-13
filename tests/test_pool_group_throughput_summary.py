@@ -21,7 +21,7 @@ import torch
 from batchgen.sequence import SequenceBatch, SequenceEntry
 from tests.worker.worker_fakes import attach_prefix_state
 
-WORKER = Path(__file__).resolve().parents[1] / "batchgen" / "batchgen_worker.py"
+WORKER = Path(__file__).resolve().parents[1] / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 TREE = ast.parse(WORKER.read_text())
 
 

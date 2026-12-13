@@ -72,8 +72,8 @@ from batchgen.worker.admission.plan import (  # noqa: E402
 )
 from batchgen.worker.gpu_residency import GpuResidencySet  # noqa: E402
 from batchgen.worker.rank_context import RankContext  # noqa: E402
-from batchgen.worker.sequence_table import SequenceTable  # noqa: E402
-from batchgen.worker.trajectory_store import TrajectoryStore  # noqa: E402
+from batchgen.worker.state.sequence_table import SequenceTable  # noqa: E402
+from batchgen.worker.state.trajectory_store import TrajectoryStore  # noqa: E402
 
 _ROOT = pathlib.Path(__file__).resolve().parents[2]
 PAGE = SequenceEntry.PAGE_SIZE
@@ -439,7 +439,7 @@ def test_select_runs_from_the_context_and_the_worker_only_wires_it():
     ), "the selection is stateless and holds no worker"
 
     prepare = _class_method(
-        _ROOT / "batchgen" / "batchgen_worker.py",
+        _ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py",
         "BatchGenWorker",
         "_select_decode_wave_entry_batch",
     )

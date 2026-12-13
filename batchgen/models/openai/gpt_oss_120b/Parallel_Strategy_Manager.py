@@ -1113,7 +1113,7 @@ class GptOssParallelStrategyManager:
             weight_format: "mxfp4" or "bf16"
         """
         from .model import GptOssMoEDecode, _HAS_WGMMA_GROUPED
-        from batchgen.moe.mxfp4_grouped_gemm import setup_expert_weight_pointers
+        from batchgen.ops.moe.mxfp4_grouped_gemm import setup_expert_weight_pointers
 
         device = self.engine_config.Basic_Config.device_torch
 
@@ -1225,7 +1225,7 @@ class GptOssParallelStrategyManager:
                 # Blackwell (SM10x): SM90 WGMMA MXFP4 is unavailable; dequantize
                 # persistent local experts once via CuTe into stacked [E, K, N] BF16
                 # tensors for zero-sync torch._grouped_mm decode.
-                from batchgen.moe.cute_mxfp4_dequant import mxfp4_dequant_single_expert_cute
+                from batchgen.ops.moe.cute_mxfp4_dequant import mxfp4_dequant_single_expert_cute
 
                 h_dim = self.model_config.hidden_size
                 i_dim = self.model_config.intermediate_size
@@ -1332,7 +1332,7 @@ class GptOssParallelStrategyManager:
         # Set up grouped WGMMA pointer arrays for persistent experts
         if _HAS_WGMMA_GROUPED:
             # Import only where the kernels exist: the module imports triton.
-            from batchgen.moe.mxfp4_grouped_gemm import setup_expert_weight_pointers
+            from batchgen.ops.moe.mxfp4_grouped_gemm import setup_expert_weight_pointers
 
             prefill_moe.gate_ptrs, prefill_moe.gate_scale_ptrs = setup_expert_weight_pointers(
                 gate_weights, gate_scales)
@@ -1984,7 +1984,7 @@ class GptOssParallelStrategyManager:
         - BF16 per expert: ~142 MB (gate + up + down in BF16)
         - Total increase per rank: ~4.3 GB (acceptable with 4+ GPUs)
         """
-        from batchgen.quantization.mxfp4 import mxfp4_dequantize
+        from batchgen.ops.quantization.mxfp4 import mxfp4_dequantize
 
         device = self.engine_config.Basic_Config.device_torch
         dequant_count = 0

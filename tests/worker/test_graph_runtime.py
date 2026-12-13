@@ -38,7 +38,7 @@ from batchgen.worker.phase_runtime import PhaseRuntime
 from batchgen.worker.worker_lifecycle_engine import release_decode_graph_state
 
 _ROOT = Path(__file__).resolve().parents[2]
-_WORKER_SRC = _ROOT / "batchgen" / "batchgen_worker.py"
+_WORKER_SRC = _ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 
 
 # The fields the worker never assigned in ``__init__``: every read of
@@ -693,7 +693,7 @@ def test_the_adapter_ref_is_dropped_before_the_manager_and_the_segment():
 
 
 def test_the_ordered_shutdown_calls_the_runtime_instead_of_five_setattrs():
-    loop = (_ROOT / "batchgen" / "server_worker_main_loop.py").read_text()
+    loop = (_ROOT / "batchgen" / "worker" / "engine" / "server_worker_main_loop.py").read_text()
     lifecycle = (
         _ROOT / "batchgen" / "worker" / "worker_lifecycle_engine.py"
     ).read_text()

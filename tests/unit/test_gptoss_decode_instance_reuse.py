@@ -42,7 +42,7 @@ from batchgen.worker.worker_lifecycle_engine import release_decode_graph_state
 from tests.worker.worker_fakes import attach_graph_state
 
 ROOT = Path(__file__).resolve().parents[2]
-WORKER = ROOT / "batchgen" / "batchgen_worker.py"
+WORKER = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 
 NUM_LAYERS = 2
 NUM_EXPERTS = 8

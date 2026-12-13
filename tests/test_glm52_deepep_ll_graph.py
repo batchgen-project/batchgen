@@ -37,7 +37,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-import batchgen.moe.deepep_ll as deepep_ll
+import batchgen.ops.moe.deepep_ll as deepep_ll
 import batchgen.models.glm.glm5.moe_cuda_graph_segments as glm5_moe_graph
 import batchgen.models.glm.glm5.moe_deepgemm_masked as dg_masked
 import torch.distributed as dist
