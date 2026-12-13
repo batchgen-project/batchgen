@@ -38,6 +38,8 @@ MODULE_CONTRACT = {
         "GraphRuntime.whole_model_bucketing",
         "GraphRuntime.whole_model_segment_name",
         "GraphRuntime.decode_graph_captures",
+        "GraphRuntime._captured_owners",
+        "GraphRuntime._captured_fields",
         "GraphRuntime.decode_graph_span_warn_monotonic",
         "GraphRuntime.criticality_probe",
         "GraphRuntime.criticality_probe_recapture",
@@ -75,6 +77,8 @@ MODULE_CONTRACT = {
 
 import gc
 import logging
+from dataclasses import dataclass
+from functools import partial
 from typing import Any, Callable, Dict, Iterable, Optional, Tuple
 
 import torch
@@ -90,6 +94,23 @@ from batchgen.phase_lifecycle import ExitMode, PhaseKey
 from batchgen.worker.decode_state import DecodeRuntimeState
 
 _UNSET: Any = object()
+
+
+@dataclass(frozen=True)
+class CapturedGraphOwner:
+    """A live graph probe and teardown bound only to its provider."""
+
+    name: str
+    is_alive: Callable[[], bool]
+    release: Callable[[], None]
+
+    @classmethod
+    def verify(cls, name: str, provider: Any) -> CapturedGraphOwner:
+        return cls(
+            name=name,
+            is_alive=partial(getattr, provider, "has_captured_verify_graphs"),
+            release=provider.release_verify_graphs,
+        )
 
 
 class GraphRuntime:
@@ -111,6 +132,8 @@ class GraphRuntime:
         "whole_model_segment",
         "whole_model_segment_name",
         "decode_graph_captures",
+        "_captured_owners",
+        "_captured_fields",
         "decode_graph_span_warn_monotonic",
         "criticality_probe",
         "criticality_probe_recapture",
@@ -128,6 +151,8 @@ class GraphRuntime:
         self.whole_model_bucketing = None
         self.whole_model_segment = None
         self.whole_model_segment_name = None
+        self._captured_owners: dict[str, CapturedGraphOwner] = {}
+        self._captured_fields: set[str] = set()
         self.decode_graph_captures = 0
         self.decode_graph_span_warn_monotonic = None
         self.criticality_probe = None
@@ -207,20 +232,40 @@ class GraphRuntime:
             or self.whole_model_segment is not None
         )
 
+    def _live_fields(self) -> tuple[str, ...]:
+        return tuple(name for name in ("cuda_graph_manager", "whole_model_segment")
+                     if getattr(self, name) is not None)
+
     def state_present(self) -> bool:
-        """Whether any captured decode graph state is currently held."""
+        """Every captured component must survive a suspend."""
+        fields = self._live_fields()
         return (
-            self.cuda_graph_manager is not None
-            or self.whole_model_segment is not None
+            bool(fields or self._captured_owners)
+            and self._captured_fields.issubset(fields)
+            and all(owner.is_alive() for owner in self._captured_owners.values())
         )
+
+    def live_graph_owners(self) -> tuple[str, ...]:
+        return self._live_fields() + tuple(
+            owner.name for owner in self._captured_owners.values() if owner.is_alive()
+        )
+
+    def assert_no_live_graphs(self, context: str, *, rank: Any) -> None:
+        live = self.live_graph_owners()
+        if live:
+            raise RuntimeError(
+                f"Rank {rank}: {context} switch left decode-only GPU state mapped: {', '.join(live)}"
+            )
 
     def assert_state_kept(self, context: str = "phase", *, rank: Any) -> None:
         """A reused instance's captured graphs outlive every phase switch."""
         if self.decode_graph_captures > 0 and not self.state_present():
+            missing = self._captured_fields.union(self._captured_owners).difference(self.live_graph_owners())
             raise RuntimeError(
                 f"Rank {rank}: {context} switch tore down the captured "
                 "decode graph state of a reused instance; it is captured once "
                 "per process and must survive every phase switch"
+                f" (missing: {', '.join(sorted(missing)) or 'worker graph'})"
             )
 
     def assert_capture_allowed(self, *, rank: Any, persistent_phase: bool) -> None:
@@ -236,11 +281,18 @@ class GraphRuntime:
                 "process and their state must survive every phase switch"
             )
 
-    def record_capture(self) -> int:
+    def record_capture(self, owner: CapturedGraphOwner | None = None) -> int:
         """Count one completed decode graph capture for the live decode owner."""
         from batchgen_kernels import post_readiness
 
-        self.decode_graph_captures = self.decode_graph_captures + 1
+        if owner is not None:
+            if owner.name in self._captured_owners:
+                raise RuntimeError(f"duplicate captured graph owner: {owner.name}")
+            if not owner.is_alive():
+                raise RuntimeError(f"{owner.name} reported capture without a live graph")
+            self._captured_owners[owner.name] = owner
+        self._captured_fields.update(self._live_fields())
+        self.decode_graph_captures += 1
         post_readiness.record(
             post_readiness.GRAPH_CAPTURE,
             f"decode graph capture #{self.decode_graph_captures}",
@@ -281,8 +333,19 @@ class GraphRuntime:
     # teardown
     # ------------------------------------------------------------------ #
 
+    def _release_owners(self) -> None:
+        for owner in self._captured_owners.values():
+            owner.release()
+        # Check before discarding the only probes that can detect a leak.
+        live = [owner.name for owner in self._captured_owners.values() if owner.is_alive()]
+        if live:
+            raise RuntimeError(f"graph owners still live after release: {', '.join(live)}")
+        self._captured_owners.clear()
+        self._captured_fields.clear()
+
     def drop_refs_for_shutdown(self) -> None:
         """Drop the graph refs that retain model / segment / KV memory."""
+        self._release_owners()
         self.cuda_graph_adapter = None
         self.cuda_graph_manager = None
         self.whole_model_segment = None
@@ -466,6 +529,7 @@ class GraphRuntime:
         self.criticality_probe = None
 
     def release_decode_instance(self) -> None:
+        self._release_owners()
         self._clear_captured_graphs()
         if self.cuda_graph_adapter is not None:
             # The adapter context retains the segment and static KV buffers.

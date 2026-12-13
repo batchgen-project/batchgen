@@ -51,10 +51,10 @@ from batchgen.cuda_graph import BatchSizeBucketing
 from batchgen.cuda_graph.buckets import check_decode_width_within_buckets
 from batchgen.eventlog import process as eventlog_process
 from batchgen.models.wrappers import AttnWrapperBase
-from batchgen.phase_lifecycle import ExitMode, PhaseKey
+from batchgen.phase_lifecycle import ExitMode, PhaseEnterContext, PhaseKey
 from batchgen.worker import startup_transient as st
 from batchgen.worker.decode_state import DecodeRuntimeState
-from batchgen.worker.graph_runtime import GraphRuntime
+from batchgen.worker.graph_runtime import CapturedGraphOwner, GraphRuntime
 from batchgen.worker.phase_runtime import PhaseRuntime
 from batchgen.worker.prefill_state import PrefillRuntimeState
 from tests.unit.test_startup_transient import FakeCuda
@@ -81,7 +81,10 @@ _METHOD_NAMES = [
     "_prewarm_startup_decode_jit",
     "_prewarm_decode_jit",
     "_prewarm_startup_spec_graphs",
-    "_manager_verify_graphs_persist",
+    "_transition_phase",
+    "_require_resumable_instance",
+    "_load_decode_model",
+    "_assert_phase_switch_clean",
 ]
 
 
@@ -111,6 +114,8 @@ def _load(cuda=None, dist=None, dual_type=type("Dual", (), {})):
         "dist": dist or SimpleNamespace(is_initialized=lambda: False),
         "_startup_transient": st,
         "ExitMode": ExitMode,
+        "PhaseEnterContext": PhaseEnterContext,
+        "CapturedGraphOwner": CapturedGraphOwner,
         "PhaseKey": PhaseKey,
         "wrapper_phase": get_wrapper_phase_bridge(),
         "any_cuda_graph_requested": any_cuda_graph_requested,
@@ -318,7 +323,7 @@ def _worker(model_name, *, retains_decode, graphs, cuda=None, dist=None,
             GptOssCudaGraphAdapter,
         )
         graph_state.cuda_graph_adapter = GptOssCudaGraphAdapter(
-            model_config=SimpleNamespace(),
+            model_config=SimpleNamespace(num_hidden_layers=36),
             engine_config=SimpleNamespace(Basic_Config=SimpleNamespace(enable_cuda_graphs=graphs)),
             world_size=1,
             rank=0,
@@ -669,23 +674,34 @@ def test_speculative_startup_captures_through_runtime_and_counts_it():
     class Dual:
         primary, auxiliary = object(), object()
     method = _load(dual_type=Dual)["_prewarm_startup_spec_graphs"]
-    runtime = SimpleNamespace(prewarm_verify_graphs=lambda **kw: events.append(("capture", kw)) or True)
+    runtime = SimpleNamespace(
+        prewarm_verify_graphs=lambda **kw: events.append(("capture", kw)) or True,
+        has_captured_verify_graphs=True, release_verify_graphs=lambda: None,
+    )
     worker = SimpleNamespace(
         _ensure_spec_runtime=lambda: events.append("ensure"), _spec_runtime=runtime,
         parallel_manager=SimpleNamespace(),
         _kv_state=SimpleNamespace(gpu_paged_kv_cache_manager=Dual()), model_context_length=128,
         _bind_decode_graph_config_metadata=lambda rows: events.append(("bind", rows)),
-        _graph=SimpleNamespace(record_capture=lambda: events.append("record")))
+        _graph=SimpleNamespace(record_capture=lambda owner: events.append(owner.name)))
     method(worker)
     assert events == ["ensure", ("bind", []), ("capture", dict(
-        primary=Dual.primary, auxiliary=Dual.auxiliary, max_seqlen=128)), "record"]
+        primary=Dual.primary, auxiliary=Dual.auxiliary, max_seqlen=128)), "spec_runtime.verify"]
 
 
 def test_speculative_lifecycle_selects_only_verify_startup_capture():
-    method = _load()["_startup_decode_graph_capture"]
-    verify = lambda: None
-    worker = SimpleNamespace(_spec_settings=object(), _prewarm_startup_spec_graphs=verify)
-    assert method(worker, PhaseKey("prefill", "streamed", ())) is verify
+    worker = _worker(K3, retains_decode=True, graphs=False)
+    worker._spec_settings = object()
+    worker._load_decode_model(comm=worker._rank_sync_engine.comm)
+    assert worker._startup_decode_graph_capture(worker._desired_phase_key("prefill")) == worker._prewarm_startup_spec_graphs
+
+
+def test_speculative_startup_refuses_retire_before_prewarm():
+    worker = _worker(K3, retains_decode=False, graphs=False)
+    worker._spec_settings = object()
+    with pytest.raises(RuntimeError, match="resumable decode instance"):
+        worker.prepare_deployment()
+    assert "jit_prewarm" not in worker.events
 
 
 def test_speculative_startup_captures_manager_verify_ladder_when_runtime_declines():
@@ -694,8 +710,8 @@ def test_speculative_startup_captures_manager_verify_ladder_when_runtime_decline
         primary, auxiliary = object(), object()
     methods = _load(dual_type=Dual)
     runtime = SimpleNamespace(prewarm_verify_graphs=lambda **kw: events.append(("runtime", kw)) or None)
-    adapter = SimpleNamespace(verify_enabled=True)
-    pm = SimpleNamespace(decode_graphs_persist_across_suspend=True, decode_step_graph=lambda: adapter)
+    pm = SimpleNamespace(verify_graphs_requested=True, has_captured_verify_graphs=True,
+                         release_verify_graphs=lambda: None)
     worker = SimpleNamespace(
         _ensure_spec_runtime=lambda: events.append("ensure"),
         _spec_runtime=runtime,
@@ -704,28 +720,30 @@ def test_speculative_startup_captures_manager_verify_ladder_when_runtime_decline
         parallel_manager=pm,
         _bind_decode_graph_config_metadata=lambda rows: events.append(("bind", rows)),
         _prewarm_startup_decode_jit=lambda: events.append("manager_prewarm"),
-        _graph=SimpleNamespace(record_capture=lambda: events.append("record")),
+        _graph=SimpleNamespace(record_capture=lambda owner: events.append(owner.name)),
     )
-    worker._manager_verify_graphs_persist = lambda: methods["_manager_verify_graphs_persist"](worker)
     methods["_prewarm_startup_spec_graphs"](worker)
     assert events == [
         "ensure",
         ("bind", []),
         ("runtime", dict(primary=Dual.primary, auxiliary=Dual.auxiliary, max_seqlen=128)),
         "manager_prewarm",
-        "record",
+        "parallel_manager.verify",
     ]
 
 
-@pytest.mark.parametrize("runtime_graphs,manager_graphs", [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize("runtime_graphs,manager_graphs", [(False, False), (True, False), (False, True), (True, True)])
 def test_speculative_geometry_prewarm_completes_before_readiness(runtime_graphs, manager_graphs):
     worker = _worker(GLM5, retains_decode=True, graphs=False)
     worker._spec_settings = object()
     worker.parallel_manager.decode_prewarm_compiles_kernels = True
     worker._ensure_spec_runtime = lambda: None
-    worker._manager_verify_graphs_persist = lambda: manager_graphs
+    worker.parallel_manager.verify_graphs_requested = manager_graphs
+    worker.parallel_manager.has_captured_verify_graphs = manager_graphs
+    worker.parallel_manager.release_verify_graphs = lambda: None
     worker._spec_runtime = SimpleNamespace(
         prewarm_verify_graphs=lambda **kw: worker.events.append("verify_prewarm") or runtime_graphs,
+        has_captured_verify_graphs=runtime_graphs, release_verify_graphs=lambda: None,
     )
     # Use the same geometry hook as vanilla, including the manager invocation.
     worker._prewarm_decode_jit = type(worker)._prewarm_decode_jit.__get__(worker)
@@ -736,7 +754,7 @@ def test_speculative_geometry_prewarm_completes_before_readiness(runtime_graphs,
     geometry = [event for event in worker.events if isinstance(event, tuple) and event[0] == "geometry_prewarm"]
     assert geometry == [("geometry_prewarm", worker._kv_capacity_engine.gpu_manager, {"decode_buckets": None}, 1)]
     assert worker.events.index(geometry[0]) < worker.events.index("verify_prewarm") < worker.events.index("ready")
-    assert worker._graph.decode_graph_captures == int(runtime_graphs or manager_graphs)
+    assert worker._graph.decode_graph_captures == int(runtime_graphs) + int(manager_graphs)
 
 
 @pytest.mark.parametrize("result", [False, 0.0, None, True])
@@ -1138,3 +1156,108 @@ def test_cold_loggers_do_not_block_capture_or_gloo_gather(monkeypatch, caplog):
     assert uninstrumented == "uninstrumented capture"
     assert rank.startswith("[STARTUP_TRANSIENT] rank=0 ")
     assert deployment.startswith("[STARTUP_TRANSIENT] deployment ")
+
+
+@pytest.mark.parametrize("provider", ["kimi", "hy4"])
+def test_verify_owner_survives_real_phase_transitions(monkeypatch, provider):
+    """Run the worker's deployment, phase switch and resume checks on CPU."""
+    from batchgen.models.hy.hy_v4.Parallel_Strategy_Manager import HyV4ParallelStrategyManager
+    from batchgen.speculative.serving import ServingSpecRuntime
+
+    worker = _worker(K3 if provider == "kimi" else "HY4", retains_decode=True, graphs=False)
+    del worker._transition_phase, worker._load_decode_model
+    worker._spec_settings = object()
+    worker._ensure_spec_runtime = lambda: None
+    worker._require_server_prefill_moe_mode = lambda key: None
+    worker._request_phase_instance_reuse = lambda: True
+    worker._prepare_phase_exit = lambda live, desired: None
+    worker.init_nvshmem = lambda: None
+    worker._prefill_engine = SimpleNamespace(bind_runtime=lambda **kw: None)
+    worker._cross_transport = SimpleNamespace(set_weight_copy_task=lambda task: None)
+    worker._install_decode_weight_copy_queue = lambda: None
+    worker._assert_decode_attention_weights_registered = lambda: None
+    worker._step_observability_engine._log_phase_memory_ledger = lambda *a, **kw: None
+    worker._step_observability_engine._log_decode_parameter_residency = lambda *a, **kw: None
+    worker._destroy_gpu_paged_kv_cache = lambda: None
+    kv = worker._kv_capacity_engine
+    kv._release_suspended_decode_kv_pool = lambda **kw: worker.events.append("suspend")
+    kv._remap_reused_kv_pool = lambda **kw: worker.events.append("resume")
+    kv._assert_kv_region_released = lambda *a, **kw: worker.events.append("released")
+    kv._assert_kv_region_mapped = lambda *a, **kw: worker.events.append("mapped")
+
+    class Manager:
+        decode_experts_resident = False
+        held = set()
+
+        def holds_instance(self, phase):
+            return phase in self.held
+
+        def phase_enter(self, key, context):
+            self.held.add(key.phase)
+            self.decode_experts_resident = key.phase == "decode"
+            return object(), {}
+
+        def phase_exit(self, key, mode):
+            assert mode is ExitMode.SUSPEND
+            self.decode_experts_resident = False
+
+    if provider == "kimi":
+        import torch
+        from tests.models.test_kimi_verify_graph import capture_graph, graph_fixture
+
+        f = graph_fixture(monkeypatch)
+        runtime = ServingSpecRuntime.__new__(ServingSpecRuntime)
+        runtime.interface = f.interface
+
+        def prewarm(**kwargs):
+            with torch.no_grad():
+                capture_graph(f.runner)
+            f.interface.verify_graph = f.runner
+            return True
+
+        runtime.prewarm_verify_graphs = prewarm
+        worker._spec_runtime = runtime
+        worker.parallel_manager = Manager()
+        release = runtime.release_verify_graphs
+        name = "spec_runtime.verify"
+    else:
+        class HyManager(Manager):
+            verify_graphs_requested = HyV4ParallelStrategyManager.verify_graphs_requested
+            has_captured_verify_graphs = HyV4ParallelStrategyManager.has_captured_verify_graphs
+            release_verify_graphs = HyV4ParallelStrategyManager.release_verify_graphs
+
+        from batchgen.models.hy.hy_v4.decode_cuda_graph import HyV4DecodeStepGraph
+
+        ladder = HyV4DecodeStepGraph.__new__(HyV4DecodeStepGraph)
+        ladder.device = SimpleNamespace(type="cpu")
+        ladder.verify_enabled = True
+        ladder._ladder_captured = False
+        ladder._graph_manager = None
+        ladder._statics, ladder._row_maps = {}, {}
+        ladder._primary_k_caches, ladder._aux_k_caches = {}, {}
+        worker.parallel_manager = HyManager()
+        worker.parallel_manager._decode_graph = ladder
+        worker._spec_runtime = SimpleNamespace(prewarm_verify_graphs=lambda **kw: False)
+        worker._prewarm_decode_jit = lambda: setattr(ladder, "_ladder_captured", True)
+        release = ladder.release
+        name = "parallel_manager.verify"
+
+    worker.prepare_deployment()
+    prefill = worker._desired_phase_key("prefill")
+    assert worker._phase_runtime.live_phase_key == prefill
+    worker._load_decode_model()
+    worker._transition_phase(prefill)
+    worker._load_decode_model()
+    assert worker.events.count("mapped") == worker.events.count("released") == 2
+    assert worker._graph.decode_graph_captures == 1
+    assert worker._graph.live_graph_owners() == (name,)
+    release()
+    if provider == "hy4":
+        assert ladder.verify_enabled and not ladder.ladder_captured
+    assert not worker._graph.state_present()
+    with pytest.raises(RuntimeError, match=f"decode->prefill.*{name}"):
+        worker._transition_phase(prefill)
+    worker._graph.release_decode_instance()
+    worker._graph.assert_no_live_graphs("retire", rank=0)
+    if provider == "hy4":
+        assert worker.parallel_manager._decode_graph is None

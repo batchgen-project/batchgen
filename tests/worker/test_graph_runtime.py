@@ -33,7 +33,7 @@ import inspect
 from batchgen.cuda_graph.adapter import GraphMode, ModelCudaGraphAdapter
 from batchgen.cuda_graph.buckets import generate_bucket_sizes
 from batchgen.phase_lifecycle import PHASES
-from batchgen.worker.graph_runtime import GraphRuntime
+from batchgen.worker.graph_runtime import CapturedGraphOwner, GraphRuntime
 from batchgen.worker.phase_runtime import PhaseRuntime
 from batchgen.worker.worker_lifecycle_engine import release_decode_graph_state
 
@@ -730,7 +730,7 @@ def test_graph_runtime_never_names_worker():
                 assert isinstance(node.ctx, ast.Load), node.lineno
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
             if node.value.id == "self":
-                assert node.attr in set(INITIAL) | methods, (node.lineno, node.attr)
+                assert node.attr in set(GraphRuntime.__slots__) | methods, (node.lineno, node.attr)
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             assert "batchgen_worker" not in ast.unparse(node), node.lineno
 
@@ -773,3 +773,60 @@ def test_stale_graph_release_preserves_instance_guard_and_drops_buckets():
     assert graph.decode_graph_captures == 1
     assert graph.criticality_probe is None
     assert not graph.state_present()
+
+
+def test_keep_requires_every_owner_and_retire_detects_any_survivor():
+    graph = GraphRuntime()
+    graph.cuda_graph_manager = object()
+    graph.whole_model_segment = object()
+    graph.record_capture()
+    first, second = [1], [2]
+    for name, state in (("first", first), ("second", second)):
+        graph.record_capture(CapturedGraphOwner(name, state.__len__, state.clear))
+    graph.assert_state_kept(rank=0)
+    graph.whole_model_segment = None
+    with pytest.raises(RuntimeError, match="whole_model_segment"):
+        graph.assert_state_kept(rank=0)
+    graph.whole_model_segment = object()
+    first.clear()
+    assert not graph.state_present()
+    with pytest.raises(RuntimeError, match="first"):
+        graph.assert_state_kept(rank=0)
+    with pytest.raises(RuntimeError, match="second"):
+        graph.assert_no_live_graphs("retire", rank=0)
+    graph.release_decode_instance()
+    assert not second
+    graph.assert_no_live_graphs("retire", rank=0)
+
+
+@pytest.mark.parametrize("shutdown", [False, True])
+def test_release_cannot_hide_a_live_owner(shutdown):
+    graph = GraphRuntime()
+    graph.record_capture(CapturedGraphOwner("stuck", lambda: True, lambda: None))
+    with pytest.raises(RuntimeError, match="stuck"):
+        if shutdown:
+            graph.drop_refs_for_shutdown()
+        else:
+            graph.release_decode_instance()
+    assert graph.decode_graph_captures == 1
+    assert graph.live_graph_owners() == ("stuck",)
+
+
+def test_deep_free_releases_verify_before_model_deletion():
+    worker = _deep_free_worker(held=False)
+    released = []
+    runtime = SimpleNamespace(sequences={}, has_captured_verify_graphs=True,
+                              on_sequences_evicted=lambda ids: None)
+
+    def release():
+        released.append(worker.model)
+        runtime.has_captured_verify_graphs = False
+
+    runtime.release_verify_graphs = release
+    worker._spec_runtime = runtime
+    worker._graph.record_capture(CapturedGraphOwner.verify("verify", runtime))
+    model = worker.model
+    worker._deep_free()
+    assert released == [model]
+    assert worker.model is None
+    worker._graph.assert_no_live_graphs("retire", rank=0)

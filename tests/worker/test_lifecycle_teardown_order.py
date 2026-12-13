@@ -46,9 +46,17 @@ def test_worker_lifecycle_engine_declares_k15_four_element_contract() -> None:
 def test_teardown_runtime_resources_enforces_exact_order() -> None:
     events: list[str] = []
     engine = SimpleNamespace(terminate=lambda: events.append("core_engine.terminate"))
-    graph = SimpleNamespace(
-        drop_refs_for_shutdown=lambda: events.append("graph.drop_refs_for_shutdown")
-    )
+    from batchgen.worker.graph_runtime import CapturedGraphOwner, GraphRuntime
+
+    graph = GraphRuntime()
+    runtime = SimpleNamespace(has_captured_verify_graphs=True)
+
+    def release():
+        events.append("release_verify_graphs")
+        runtime.has_captured_verify_graphs = False
+
+    runtime.release_verify_graphs = release
+    graph.record_capture(CapturedGraphOwner.verify("verify", runtime))
 
     elapsed = teardown_runtime_resources(
         RuntimeTeardownTargets(
@@ -65,8 +73,8 @@ def test_teardown_runtime_resources_enforces_exact_order() -> None:
     assert elapsed >= 0.0
     assert events == [
         "core_engine.terminate",
+        "release_verify_graphs",
         "drop_model_and_kv",
-        "graph.drop_refs_for_shutdown",
         "drop_buffers_and_state",
         "drop_engine_refs",
         "gc.collect",
