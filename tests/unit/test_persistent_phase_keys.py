@@ -161,6 +161,9 @@ def _worker(events):
     )
     worker._destroy_gpu_paged_kv_cache = lambda **kw: events.append("destroy_kv")
     worker._persistent_phase_enabled = lambda: True
+    worker._assert_phase_switch_clean = lambda direction, *, reused: events.append(
+        ("check", direction, reused)
+    )
     worker.deep_free_model_memory = lambda: events.append("deep_free")
     worker.init_nvshmem = lambda: None
     worker.comm = None
@@ -195,6 +198,7 @@ def test_decode_first_startup_suspends_on_the_switch_to_prefill():
     )
     worker._transition_phase(PhaseKey("prefill", "streamed"))
     assert ("exit", "decode", ExitMode.SUSPEND) in events
+    assert ("check", "decode_to_prefill", True) in events
     assert "deep_free" not in events
 
 
@@ -226,6 +230,7 @@ def test_retire_retires_every_kept_instance_before_the_deep_free():
     deep_free = events.index("deep_free")
     assert retire_decode < deep_free
     assert retire_prefill < deep_free
+    assert deep_free < events.index(("check", "decode_to_prefill", False))
     # The decode hold did not survive the retirement; only the re-entered
     # live prefill instance is held, under its own (new) key.
     assert worker.parallel_manager.held["decode"] is False

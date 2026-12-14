@@ -156,6 +156,9 @@ def _worker(manager, events):
         ("destroy_kv", kwargs)
     )
     worker._persistent_phase_enabled = lambda: worker.args.persistent_phase_instances
+    worker._assert_phase_switch_clean = lambda direction, *, reused: events.append(
+        ("check", direction, reused)
+    )
     worker.deep_free_model_memory = lambda: events.append("deep_free")
     worker.init_nvshmem = lambda: events.append("init_nvshmem")
     worker.model = None
@@ -376,10 +379,10 @@ def test_unheld_outgoing_instance_uses_retire_mechanics():
     worker._transition_phase(PhaseKey("prefill", "streamed"))
 
     exit_index = events.index(("exit", "decode", ExitMode.RETIRE))
-    assert events.index(("destroy_kv", {})) < exit_index
-    assert exit_index < events.index("deep_free") < events.index(
-        ("enter", "prefill", None, None)
-    )
+    destroy = events.index(("destroy_kv", {}))
+    check = events.index(("check", "decode_to_prefill", False))
+    assert exit_index < events.index("deep_free") < destroy
+    assert destroy < check < events.index(("enter", "prefill", None, None))
     assert "release_kv_pool" not in events
 
 
@@ -393,6 +396,8 @@ def test_suspended_decode_releases_pool_pages_before_manager_exit():
 
     exit_index = events.index(("exit", "decode", ExitMode.SUSPEND))
     assert events.index("release_kv_pool") < exit_index
+    check = events.index(("check", "decode_to_prefill", True))
+    assert exit_index < check < events.index(("enter", "prefill", None, None))
     assert "deep_free" not in events
     assert not [e for e in events if isinstance(e, tuple) and e[0] == "destroy_kv"]
 
@@ -408,6 +413,8 @@ def test_persistent_suspended_decode_keeps_kv_buffers():
 
     exit_index = events.index(("exit", "decode", ExitMode.SUSPEND))
     assert events.index(("destroy_kv", {"keep_buffers": True})) < exit_index
+    check = events.index(("check", "decode_to_prefill", True))
+    assert exit_index < check < events.index(("enter", "prefill", None, None))
     assert "release_kv_pool" not in events
     assert "deep_free" not in events
 

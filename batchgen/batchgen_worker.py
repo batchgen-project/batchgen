@@ -135,6 +135,7 @@ MODULE_CONTRACT = {
     ),
 }
 
+import functools
 import gc
 import json
 import logging
@@ -264,7 +265,7 @@ from batchgen.worker.decode_engine import (
 )
 from batchgen.worker.decode_state import DecodeRuntimeState
 from batchgen.worker.gpu_residency import GpuResidencySet
-from batchgen.worker.graph_runtime import GraphRuntime
+from batchgen.worker.graph_runtime import CapturedGraphOwner, GraphRuntime
 from batchgen.worker.indexing import IndexLookupRequest, IndexManager
 from batchgen.worker.kv_capacity_engine import KVCapacityEngine
 from batchgen.worker.kv_capacity_state import KVCapacityState
@@ -1732,13 +1733,14 @@ class BatchGenWorker:
         if direction == "decode_to_prefill":
             if reused:
                 self._graph.assert_state_kept("decode->prefill", rank=self.rank)
-                self._kv_capacity_engine._assert_kv_region_released("decode->prefill", rank=self.rank)
+                if self._persistent_phase_enabled():
+                    self._kv_capacity_engine._assert_kv_region_mapped("decode->prefill", rank=self.rank)
+                else:
+                    self._kv_capacity_engine._assert_kv_region_released("decode->prefill", rank=self.rank)
                 if getattr(self.parallel_manager, "decode_experts_resident", False):
                     raise RuntimeError(f"Rank {self.rank}: decode->prefill switch left the decode routed experts mapped; prefill needs that memory back")
                 return
-            leftovers = [n for n in ("cuda_graph_manager", "whole_model_segment") if getattr(self._graph, n, None) is not None]
-            if leftovers:
-                raise RuntimeError(f"Rank {self.rank}: decode->prefill switch left decode-only GPU state mapped: {', '.join(leftovers)}")
+            self._graph.assert_no_live_graphs("decode->prefill", rank=self.rank)
             return
         raise ValueError(f"unknown phase-switch direction {direction!r}")
 
@@ -1838,10 +1840,8 @@ class BatchGenWorker:
         if live is not None:
             exit_mode = self._phase_exit_mode(live, desired)
             self._prepare_phase_exit(live, desired)
-            if live.phase == "decode":
-                if exit_mode is ExitMode.RETIRE:
-                    self._destroy_gpu_paged_kv_cache()
-                elif self._persistent_phase_enabled():
+            if live.phase == "decode" and exit_mode is ExitMode.SUSPEND:
+                if self._persistent_phase_enabled():
                     self._destroy_gpu_paged_kv_cache(keep_buffers=True)
                 else:
                     self._kv_capacity_engine._release_suspended_decode_kv_pool(
@@ -1851,9 +1851,10 @@ class BatchGenWorker:
             manager.phase_exit(live, exit_mode)
             if exit_mode is ExitMode.RETIRE:
                 self._retire_kept_phase_instances(live)
-                if live.phase != "decode":
-                    self._destroy_gpu_paged_kv_cache()
                 self.deep_free_model_memory()
+                self._destroy_gpu_paged_kv_cache()
+            if live.phase == "decode":
+                self._assert_phase_switch_clean("decode_to_prefill", reused=exit_mode is ExitMode.SUSPEND)
             self._phase_runtime.update_phase_state(live_phase_key=None)
         self._require_resumable_instance(desired)
         resumed = desired.phase == "decode" and manager.holds_instance("decode")
@@ -1993,7 +1994,7 @@ class BatchGenWorker:
         compiles = bool(getattr(self.parallel_manager, "decode_prewarm_compiles_kernels", False))
         startup_work = self._capture_startup_decode_graphs if capture else (self._prewarm_startup_decode_jit if compiles else None)
         if self._spec_settings is not None:
-            startup_work = self._prewarm_startup_spec_graphs
+            startup_work = self._startup_decode_graph_capture(prefill_key)
         self._probe_startup_transient(seam=_startup_transient.SEAM_PERSISTENT_BUILD, capture=startup_work)
         self._transition_phase(prefill_key)
         self.set_phase("prefill")
@@ -2002,7 +2003,12 @@ class BatchGenWorker:
 
     def _startup_decode_graph_capture(self, next_key: PhaseKey) -> Optional[Callable[[], None]]:
         if self._spec_settings is not None:
-            return self._prewarm_startup_spec_graphs
+            live = self._phase_runtime.live_phase_key
+            can_suspend = (
+                live is not None and live.phase == "decode"
+                and self._phase_exit_mode(live, next_key) is ExitMode.SUSPEND
+            )
+            return functools.partial(self._prewarm_startup_spec_graphs, can_suspend=can_suspend)
         return self._graph.startup_decode_graph_capture(
             whole_model=self._whole_model_decode_graphs_requested(), parallel_manager=self.parallel_manager,
             live=self._phase_runtime.live_phase_key, next_key=next_key, phase_exit_mode=self._phase_exit_mode,
@@ -2044,6 +2050,11 @@ class BatchGenWorker:
         if result is False and getattr(self.parallel_manager, "decode_prewarm_compiles_kernels", False):
             raise RuntimeError(f"Rank {self.rank}: startup decode JIT prewarm reported incomplete/failure")
 
+    def _prewarm_decode_wave_jit(self) -> None:
+        if self._spec_settings is not None and not getattr(self.parallel_manager, "verify_graphs_requested", False):
+            return
+        self._prewarm_decode_jit()
+
     def _warmup_cuda_graphs(self) -> None:
         self._graph.warmup_cuda_graphs(
             model_name=self.model_name, args=self.args, torch_device=self.torch_device,
@@ -2065,6 +2076,8 @@ class BatchGenWorker:
         )
 
     def _decode_graph_capture_needed_at_configure(self, has_queueing: bool) -> bool:
+        if self._spec_settings is not None:
+            return False
         return self._graph.decode_graph_capture_needed_at_configure(
             has_queueing, should_warmup_decode_graphs_before_decode=should_warmup_decode_graphs_before_decode,
             whole_req=self._whole_model_decode_graphs_requested(), args=self.args, model_name=self.model_name,
@@ -2556,7 +2569,7 @@ class BatchGenWorker:
                         assign_decode_dp_groups=self._assign_decode_dp_groups,
                         adopt_debug_state=self._adopt_debug_state, debug_values=self._debug_values,
                         bind_decode_attention_metadata_for_graph_config=self._bind_decode_graph_config_metadata,
-                        prewarm_decode_jit=self._prewarm_decode_jit,
+                        prewarm_decode_jit=self._prewarm_decode_wave_jit,
                         decode_graph_capture_needed_at_configure=self._decode_graph_capture_needed_at_configure,
                         warmup_cuda_graphs=self._warmup_cuda_graphs,
                     )
@@ -2654,20 +2667,17 @@ class BatchGenWorker:
         self._commit_spec_prefill_tokens(batch)
         return result
 
-    def _manager_verify_graphs_persist(self) -> bool:
-        """Whether the strategy manager owns a persistent speculative verify
-        CUDA-graph ladder (e.g. HY4 DFly) that captures via ``prewarm_decode_graphs``.
-        """
-        if not getattr(self.parallel_manager, "decode_graphs_persist_across_suspend", False):
-            return False
-        get_step_graph = getattr(self.parallel_manager, "decode_step_graph", None)
-        step_graph = get_step_graph() if callable(get_step_graph) else None
-        return bool(getattr(step_graph, "verify_enabled", False))
-
-    def _prewarm_startup_spec_graphs(self) -> None:
+    def _prewarm_startup_spec_graphs(self, *, can_suspend: bool = True) -> None:
         """Prewarm decode geometry and verification after pool binding, before readiness."""
         self._ensure_spec_runtime()
         prewarmed = getattr(self.parallel_manager, "decode_prewarm_compiles_kernels", False)
+        manager_verify_requested = bool(getattr(self.parallel_manager, "verify_graphs_requested", False))
+        requirement = (
+            "speculative verify graphs require a resumable decode instance "
+            "to preserve graphs across decode->prefill before readiness"
+        )
+        if manager_verify_requested and not can_suspend:
+            raise RuntimeError(f"Rank {self.rank}: {requirement}")
         if prewarmed:
             if self._kv_capacity_engine._get_cuda_graph_gpu_manager(core_engine=self.core_engine) is None:
                 raise RuntimeError(
@@ -2681,14 +2691,18 @@ class BatchGenWorker:
             primary, auxiliary = manager, None
         if not prewarmed:
             self._bind_decode_graph_config_metadata([])
-        if self._spec_runtime.prewarm_verify_graphs(
+        spec_captured = self._spec_runtime.prewarm_verify_graphs(
             primary=primary, auxiliary=auxiliary, max_seqlen=self.model_context_length,
-        ):
-            self._graph.record_capture()
-        elif self._manager_verify_graphs_persist():
+        )
+        if spec_captured:
+            if not can_suspend:
+                self._spec_runtime.release_verify_graphs()
+                raise RuntimeError(f"Rank {self.rank}: {requirement}")
+            self._graph.record_capture(CapturedGraphOwner.verify("spec_runtime.verify", self._spec_runtime))
+        if manager_verify_requested:
             if not prewarmed:
                 self._prewarm_startup_decode_jit()
-            self._graph.record_capture()
+            self._graph.record_capture(CapturedGraphOwner.verify("parallel_manager.verify", self.parallel_manager))
 
     def _lookup_owned_logprob_history(self, seq_uuid):
         histories = self._decode_state.batch_logprobs
@@ -2721,8 +2735,9 @@ class BatchGenWorker:
             process_group=getattr(boundary_transport, "process_group", None),
             stream=boundary_transport.stream, require_wait_hooks=True,
             tp_size=self._phase_runtime.server_layout.decode.attention.group_size, max_draft_k=self.max_step_tokens - 1,
-            bind_counts=lambda **kwargs: bind_serving_spec_counts(**kwargs,
-                manager=self.parallel_manager, device=self.torch_device),
+            bind_counts=functools.partial(
+                bind_serving_spec_counts, manager=self.parallel_manager, device=self.torch_device,
+            ),
             begin_forward=self._weight_passes.begin, end_forward=self._weight_passes.end,
         )
         if isinstance(gpu_manager, DualKVCacheCoordinator):
@@ -2756,14 +2771,17 @@ class BatchGenWorker:
 
     def _capture_spec_prefill(self, rows, input_ids):
         from batchgen.composition_root import capture_prefill_hidden
+        manager = self.parallel_manager
+        algorithm = self._spec_settings.algorithm
+
         def capture(model, request):
             return capture_prefill_hidden(
                 model, request,
-                gather_hidden=getattr(self.parallel_manager, "gather_prefill_hidden_rows", None),
-                streamed_sp8=(hasattr(self.parallel_manager, "prefill_uses_streamed_sp8")
-                    and self.parallel_manager.prefill_uses_streamed_sp8()),
-                collapse_ihc=not (self._spec_settings.algorithm == "dfly"
-                    and self.model.config.dfly_config.get("dfly_enable_ihc", False)),
+                gather_hidden=getattr(manager, "gather_prefill_hidden_rows", None),
+                streamed_sp8=(hasattr(manager, "prefill_uses_streamed_sp8")
+                    and manager.prefill_uses_streamed_sp8()),
+                collapse_ihc=not (algorithm == "dfly"
+                    and model.config.dfly_config.get("dfly_enable_ihc", False)),
                 num_input_rows=input_ids.numel(),
             )
 
@@ -2933,6 +2951,7 @@ class BatchGenWorker:
         elif torch.cuda.is_available():
             torch.cuda.synchronize(self.torch_device)
         t1 = time.perf_counter()
+        release_decode_graph_state(graph=self._graph)
         if self.parallel_manager is not None:
             self.parallel_manager.release_class_level_buffers()
         if self._spec_runtime is not None:
@@ -2946,7 +2965,6 @@ class BatchGenWorker:
         del self.model
         self.model = None
         self._prefill_engine.bind_runtime(model=None)
-        release_decode_graph_state(graph=self._graph)
         t2 = time.perf_counter()
         if self.parallel_manager is not None:
             pm = self.parallel_manager
