@@ -533,7 +533,7 @@ def test_admission_restores_host_prefix_before_decode(worker_manager, monkeypatc
 
 
 def test_materialized_parent_restores_only_from_current_wave(monkeypatch):
-    from batchgen.models.wrappers import phase_state
+    from batchgen.contracts import phase_state
     pool = object()
     wave = SimpleNamespace(pool=pool, segment_host_pages={1: {0: [7, 0]}, 9: {0: [4]}})
     owner = SimpleNamespace(_prefill_pool_wave=wave)
