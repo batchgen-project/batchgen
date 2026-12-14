@@ -742,3 +742,66 @@ def test_prefill_excludes_mtp_layer_from_weight_copy_tasks_and_wrappers(model_ns
             assert param.numel() == 0
     psm.loaded_model_config.phase = "decode"
     assert len(psm._active_weight_layers()) == 79
+
+
+def _selection_contexts():
+    from batchgen.models.spec_verify_contexts import ServingVerifyContexts
+
+    return ServingVerifyContexts(
+        model=NS(config=NS(index_topk=8), mtp_head=object()), model_name="test",
+        primary=None, auxiliary=None, capture=None, max_seqlen=32,
+    )
+
+
+def test_mtp_selection_replay_synthesizes_only_requested_causal_rows(monkeypatch):
+    ctx = _selection_contexts()
+    keys = torch.arange(8, dtype=torch.int32)[None, :]
+    causal = torch.where(keys <= torch.arange(8)[:, None], keys, -1)
+    captured = torch.arange(40, dtype=torch.int32).reshape(5, 8)
+    entries = [NS(selections={}), NS(selections={77: captured})]
+    shapes = []
+    original_where = torch.where
+
+    def record_where(*args, **kwargs):
+        result = original_where(*args, **kwargs)
+        shapes.append(result.shape)
+        return result
+
+    monkeypatch.setattr(torch, "where", record_where)
+    ctx.bind_rows(entries, [8, 5], "cpu")
+    assert shapes == [(8,)]
+    assert ctx.selection_history[77][1] is captured
+    assert torch.equal(ctx.committed_topk[77], torch.stack([causal[-1], captured[-1]]))
+    for start in (0, 1, 5, 8, 11):
+        first = max(start - 1, 0)
+        expected = torch.full((2, 3, 8), -1, dtype=torch.int32)
+        for row, history in enumerate((causal, captured)):
+            tile = history[first:first + 3]
+            expected[row, :len(tile)] = tile
+        actual = ctx.selected(NS(prefill_start=start), torch.empty(2, 3), 77)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    assert all(rows <= 3 and cols == 8 for rows, cols in shapes[1:])
+
+
+def test_selection_rebind_discards_history_and_keeps_only_committed_rows():
+    ctx = _selection_contexts()
+    ctx.bind_rows([], [], "cpu")
+    assert ctx.selected(NS(prefill_start=1), torch.empty(0, 3), 77).shape == (0, 3, 8)
+    anchor = torch.arange(8, dtype=torch.int32).flip(0)[None, :]
+    history = torch.arange(40, dtype=torch.int32).reshape(5, 8)
+    entries = [NS(selections={}), NS(selections={77: anchor}), NS(selections={77: history})]
+    ctx.bind_rows(entries, [3, 12, 4], "cpu", retain_selection_history=False)
+    assert not ctx.selection_history
+    expected = torch.stack([torch.tensor([0, 1, 2, -1, -1, -1, -1, -1], dtype=torch.int32),
+                            anchor[0], history[3]])
+    torch.testing.assert_close(ctx.selected(NS(), torch.empty(3, 2), 77),
+                               expected[:, None].expand(3, 2, 8))
+    with pytest.raises(RuntimeError, match="prefill selection replay requires retain_selection_history"):
+        ctx.selected(NS(prefill_start=1), torch.empty(3, 2), 77)
+
+
+@pytest.mark.parametrize("retain", [True, False])
+def test_long_sparse_rows_require_captured_selection(retain):
+    with pytest.raises(ValueError, match="omitted native draft index selection"):
+        _selection_contexts().bind_rows([NS(selections={})], [9], "cpu",
+                                        retain_selection_history=retain)

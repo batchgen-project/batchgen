@@ -12,6 +12,7 @@ from dataclasses import replace
 import json
 from pathlib import Path
 from types import SimpleNamespace as NS
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -70,6 +71,42 @@ def _phase_model(cfg, published, monkeypatch, tp_size):
     model, _ = manager.phase_enter(PhaseKey("decode", "streamed"),
                                  PhaseEnterContext(max_num_seq=1, comm=NS()))
     return model
+
+
+def _check_anchor_binding(runtime, monkeypatch):
+    from tests.worker.test_stage3_per_step_decode_loop import sequence
+
+    store = runtime.store
+    assert not store.retain_hidden_history and not store.retain_selection_history
+    seq = sequence()
+    taps = torch.randn(7, runtime.algorithm.cfg.hidden_size, dtype=torch.bfloat16)
+    store.capture(seq.uuid, {77: taps}, torch.arange(7), 7)
+    restore = Mock(side_effect=AssertionError("anchor-only binding restored history"))
+    prefill = Mock(wraps=runtime.algorithm.on_prefill)
+    control = Mock()
+    contexts = NS(bind_rows=Mock(), committed_topk={}, metadata=Mock())
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "restore", restore)
+        patch.setattr(runtime.algorithm, "on_prefill", prefill)
+        patch.setattr(runtime, "control", control)
+        patch.setattr(runtime, "contexts", contexts)
+        patch.setattr(runtime, "offload", NS(positions={}, retire=Mock()), raising=False)
+        for epoch in (1, 2):
+            runtime.bind_rows([seq], batch_key=(0,), row_epochs=(epoch,), model_context_length=128)
+            contexts.bind_rows.assert_called_once_with(
+                [store.entries[seq.uuid]], [7], runtime.device, retain_selection_history=False)
+            control.bind_rows.assert_called_once_with(1, deadline_check=None, shutdown_probe=None)
+            contexts.bind_rows.reset_mock()
+            control.bind_rows.reset_mock()
+        torch.testing.assert_close(runtime.algorithm._rows[0][1][77], taps[-1])
+        runtime.bind_rows([], batch_key=(), row_epochs=(), model_context_length=128)
+        control.bind_rows.assert_called_once_with(0, deadline_check=None, shutdown_probe=None)
+        control.history_width.assert_not_called()
+        restore.assert_not_called()
+        prefill.assert_called_once()
+        view = prefill.call_args.args[0]
+        assert view.anchor_only_taps and view.history_width == 7 and view.prefill_rows == 1
+        assert not hasattr(view, "host_hidden_taps")
 
 
 def _round(runtime, monkeypatch, *, fake):
@@ -204,6 +241,8 @@ def test_published_dfly_startup_draft_and_verify(monkeypatch, released, tp_size,
             assert parameter.device == source.device
             if not released:
                 torch.testing.assert_close(parameter, source, rtol=0, atol=0)
+        if not released:
+            _check_anchor_binding(runtime, monkeypatch)
         _round(runtime, monkeypatch, fake=released)
     assert torch.nn.Linear(3, 4).weight.shape == (1,)
 

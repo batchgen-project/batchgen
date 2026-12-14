@@ -1059,3 +1059,50 @@ def test_dfly_missing_native_references_fail_at_load():
         create_spec_algorithm("dfly", cfg=algorithm.cfg).load(
             engine, cfg={"state_dict": algorithm.head.state_dict()}
         )
+
+
+def test_prefill_history_capability_contract():
+    from batchgen.contracts.spec_algorithm import SpecCapability
+
+    assert SpecCapability(1).prefill_history_mode == "hidden_and_token_history"
+    with pytest.raises(ValueError, match="prefill_history_mode"):
+        SpecCapability(1, prefill_history_mode="unknown")
+    with pytest.raises(ValueError, match="draft KV"):
+        SpecCapability(1, has_draft_kv=True, draft_kv_layers=1, prefill_history_mode="anchor_only")
+    for name, mode in (("dfly", "anchor_only"), ("dflash", "hidden_history"),
+                       ("eagle3", "hidden_and_token_history"), ("mtp", "hidden_and_token_history")):
+        cap = create_spec_algorithm(name, cfg=config_for(name)).capability
+        assert cap.prefill_history_mode == mode
+        assert cap.retains_hidden_history == cap.retains_selection_history == (name != "dfly")
+        assert cap.retains_token_history == (name in ("eagle3", "mtp"))
+    native = create_spec_algorithm("mtp", cfg=config_for("mtp", has_draft_kv=False, draft_kv_layers=0))
+    assert native.capability.retains_selection_history and native.capability.retains_token_history
+
+
+def test_prime_distinguishes_logical_width_from_supplied_tap_width():
+    alg, _ = build("eagle3")
+    state = make_state(alg.cfg, b=1, ctx=3)
+    taps = state.hidden_taps
+    anchors = {layer: value[:, -1:] for layer, value in taps.items()}
+    view = SimpleNamespace(state=state, history_width=3, anchor_only_taps=True)
+    with pytest.raises(ValueError, match="one tap"):
+        alg._prime(view, taps)
+    view.history_width = 2
+    with pytest.raises(RuntimeError, match="complete context"):
+        alg._prime(view, anchors)
+    view.history_width = 3
+    state.cache_seqlens.zero_()
+    with pytest.raises(RuntimeError, match="complete context"):
+        alg._prime(view, anchors)
+    state.cache_seqlens.fill_(3)
+    alg._prime(view, anchors)
+    for layer in taps:
+        torch.testing.assert_close(alg._rows[0][1][layer], taps[layer][0, -1])
+
+    alg, _ = build("eagle3")
+    view = SimpleNamespace(state=state, history_width=9, host_hidden_taps=taps, anchor_only_taps=False)
+    with pytest.raises(RuntimeError, match="complete context"):
+        alg._prime(view, anchors)
+    alg._prime(view, taps)
+    for layer in taps:
+        torch.testing.assert_close(alg._rows[0][1][layer], taps[layer][0, -1])

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 
 import torch
 
@@ -25,7 +26,11 @@ def current_gpt_verify_context():
 MODULE_CONTRACT = {
     "purpose": "Bind synchronized verify counts and bounded primary and auxiliary paged KV writes.",
     "state_lifetime": "phase",
-    "owned_mutable_state": ("ServingVerifyContexts.last_topk",),
+    "owned_mutable_state": (
+        "ServingVerifyContexts.last_topk",
+        "ServingVerifyContexts.selection_history",
+        "ServingVerifyContexts.committed_topk",
+    ),
     "allowed_collaborators": (
         "batchgen.models.glm.glm5.releases",
         "batchgen.models.openai.gpt_oss_120b.verify_context",
@@ -103,6 +108,18 @@ class BoundedVerifyWriter:
         self.capture(self.view, layer=layer, k=k, v=v, scales=scales, auxiliary=auxiliary)
 
 
+@dataclass(frozen=True)
+class _CausalSelectionHistory:
+    length: int
+    topk_width: int
+
+    def slice(self, first: int, width: int) -> torch.Tensor:
+        valid_rows = max(0, min(width, self.length - first))
+        row_pos = torch.arange(first, first + valid_rows, dtype=torch.int32)[:, None]
+        keys = torch.arange(self.topk_width, dtype=torch.int32)[None, :]
+        return torch.where(keys <= row_pos, keys, -1)
+
+
 class ServingVerifyContexts:
     def __init__(self, *, model, model_name, primary, auxiliary, capture, max_seqlen,
                  native_resources=None, interface=None, collapse_ihc=True):
@@ -125,7 +142,7 @@ class ServingVerifyContexts:
         self._target_kv_tables = {}
         self._target_kv_buffers = {}
 
-    def bind_rows(self, entries, lengths, device):
+    def bind_rows(self, entries, lengths, device, *, retain_selection_history=True):
         self.last_topk.clear()
         self.selection_history.clear()
         self.committed_topk.clear()
@@ -145,26 +162,36 @@ class ServingVerifyContexts:
                 if selection is None:
                     if length > topk_width:
                         raise ValueError("sparse target prefill omitted native draft index selection")
-                    keys = torch.arange(topk_width, dtype=torch.int32)[None, :]
-                    selection = torch.where(keys <= torch.arange(length)[:, None], keys, -1)
-                histories.append(selection)
-                last.append(selection[-1] if selection.shape[0] == 1 else selection[length - 1])
-            # Full history remains host authoritative. Only the final selection
-            # and bounded prefill tiles are copied to the device.
-            self.selection_history[layer] = tuple(histories)
+                    keys = torch.arange(topk_width, dtype=torch.int32)
+                    last.append(torch.where(keys < length, keys, -1))
+                    if retain_selection_history:
+                        histories.append(_CausalSelectionHistory(length, topk_width))
+                else:
+                    last.append(selection[-1] if selection.shape[0] == 1 else selection[length - 1])
+                    if retain_selection_history:
+                        histories.append(selection)
+            if retain_selection_history:
+                self.selection_history[layer] = tuple(histories)
             self.committed_topk[layer] = (torch.stack(last).to(device) if last else
                 torch.empty((0, topk_width), dtype=torch.int32, device=device))
 
     def selected(self, view, positions, layer):
         batch, width = positions.shape
-        recent = self.committed_topk[layer]
         if hasattr(view, "prefill_start"):
+            if layer not in self.selection_history:
+                raise RuntimeError("prefill selection replay requires retain_selection_history")
             first = max(0, view.prefill_start - 1)
-            rows = [torch.nn.functional.pad(value[first:first + width],
-                    (0, 0, 0, width - value[first:first + width].shape[0]), value=-1)
-                    for value in self.selection_history[layer]]
-            return (torch.stack(rows).to(positions.device) if rows else
-                    recent[:, None].expand(0, width, recent.shape[-1]))
+            rows = []
+            for history in self.selection_history[layer]:
+                tile = (history.slice(first, width) if isinstance(history, _CausalSelectionHistory)
+                        else history[first:first + width])
+                if tile.shape[0] < width:
+                    tile = torch.nn.functional.pad(tile, (0, 0, 0, width - tile.shape[0]), value=-1)
+                rows.append(tile)
+            if rows:
+                return torch.stack(rows).to(positions.device)
+            return self.committed_topk[layer][:, None].expand(0, width, -1)
+        recent = self.committed_topk[layer]
         result = recent[:, None].expand(batch, width, recent.shape[-1])
         key = "target" if layer == 77 and "target" in self.last_topk else layer
         if key in self.last_topk:

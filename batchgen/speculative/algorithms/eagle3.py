@@ -214,6 +214,7 @@ class Eagle3Algorithm(AutoregressiveAlgorithm):
     def capability(self):
         cfg = self.cfg
         return SpecCapability(
+            prefill_history_mode="hidden_and_token_history",
             max_draft_k=cfg.max_draft_k,
             requires_hidden_states=True,
             hidden_state_layers=cfg.hidden_state_layers,

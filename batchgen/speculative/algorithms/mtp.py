@@ -154,6 +154,7 @@ class NativeMtpAlgorithm(AutoregressiveAlgorithm):
     def capability(self):
         cfg = self.cfg
         return SpecCapability(
+            prefill_history_mode="hidden_and_token_history",
             max_draft_k=cfg.max_draft_k,
             requires_hidden_states=True,
             hidden_state_layers=cfg.hidden_state_layers,
@@ -539,11 +540,16 @@ class HyV4DflyAlgorithm(AlgorithmBase):
 
     @property
     def capability(self):
+        return self.capture_capability(self.cfg.dfly_block_size - 1, self.cfg.hidden_state_layers)
+
+    @staticmethod
+    def capture_capability(max_draft_k, layers):
         # Query-block KV is ephemeral; the provider owns authoritative target KV.
         return SpecCapability(
-            max_draft_k=self.cfg.dfly_block_size - 1,
+            prefill_history_mode="anchor_only",
+            max_draft_k=max_draft_k,
             requires_hidden_states=True,
-            hidden_state_layers=self.cfg.hidden_state_layers,
+            hidden_state_layers=layers,
             uses_target_embedded_weights=True,
             requires_target_embed_ref=True,
             requires_target_lm_head_ref=True,

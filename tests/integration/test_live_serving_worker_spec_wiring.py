@@ -149,6 +149,8 @@ def test_actual_startup_accepts_supported_provider(monkeypatch, tmp_path, name, 
     worker = startup(monkeypatch, algorithm=name, model=model, path=path)
     assert worker._spec_settings.algorithm == name
     assert worker.spec_tap_store.capture_layer_indices
+    assert worker.spec_tap_store.retain_hidden_history == (name != 'dfly')
+    assert worker.spec_tap_store.retain_selection_history == (name != 'dfly')
     assert worker._spec_runtime is None  # Loads with target decode weights, before pool sizing.
 
 

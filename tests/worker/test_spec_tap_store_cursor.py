@@ -358,3 +358,113 @@ def test_full_selection_history_retains_cpu_committed_prefix():
     store.retire(("row",), staged, [[4, 5, 6, 7]], [2], raw_counts=[4])
     assert store.entries["row"].selections[77].shape == (5, 8)
     torch.testing.assert_close(store.entries["row"].selections[77][-2:], selections[0, :2])
+
+
+def test_anchor_capture_continuation_prefix_eligibility_and_retention_lock():
+    store = SpecHiddenTapStore((7,))
+    policy = dict(retain_hidden_history=False, retain_selection_history=False)
+    store.configure_retention(**policy)
+    features = torch.arange(24).reshape(3, 4, 2)
+    with pytest.raises(ValueError, match="matching nonempty"):
+        store.capture("a", {7: features[-1:]}, torch.arange(3), 3)
+    with pytest.raises(ValueError, match="matching nonempty"):
+        store.capture("a", {7: features[:0]}, torch.arange(0), 0)
+    store.capture("a", {7: features}, torch.arange(3), 3)
+    anchor = store.entries["a"].hidden_history[7]
+    assert torch.equal(anchor, features[-1:])
+    assert anchor.untyped_storage().nbytes() == anchor.numel() * anchor.element_size()
+    store.configure_retention(**policy)
+    with pytest.raises(RuntimeError, match="cannot change retention"):
+        store.configure_retention(retain_hidden_history=True, retain_selection_history=False)
+    with pytest.raises(RuntimeError, match="anchor taps only"):
+        store.restore(["a"], device="cpu")
+    with pytest.raises(ValueError, match="gap"):
+        store.capture("a", {7: features}, torch.arange(3), 3, start=4)
+    store.capture("a", {7: features[:2]}, torch.tensor([5, 6]), 7, start=2)
+    assert store.entries["a"].input_ids.tolist() == [0, 1, 5, 6]
+    assert torch.equal(store.entries["a"].hidden_history[7], features[1:2])
+    assert not store.seed_prefix("short", [0, 1, 5])
+    assert "short" not in store.entries
+    store.on_sequences_finished(["a"])
+    with pytest.raises(RuntimeError, match="cannot change retention"):
+        store.configure_retention(retain_hidden_history=False, retain_selection_history=True)
+    assert not store.seed_prefix("diverged", [0, 1, 5, 9])
+    assert store.seed_prefix("hit", [0, 1, 5, 6, 7]) == 4
+    assert torch.equal(store.entries["hit"].hidden_history[7], features[1:2])
+    store.adopt_mirror({"full": SpecTapEntry({7: features}, torch.arange(3), 3)})
+    assert store.seed_prefix("partial", [0, 1]) == 2
+    assert torch.equal(store.entries["partial"].hidden_history[7], features[1:2])
+
+
+@pytest.mark.parametrize("retain", [True, False])
+def test_mirrored_entry_requires_valid_tap_and_id_lengths(retain):
+    store = SpecHiddenTapStore((7,), retain_hidden_history=retain)
+    for ids in (torch.arange(0), torch.arange(3)[None]):
+        with pytest.raises(ValueError, match="nonempty vector"):
+            store.adopt_mirror({"row": SpecTapEntry({7: torch.ones(3, 2)}, ids, 0)})
+    shapes = [(), (3,), (0, 2), (2, 2), (4, 2)]
+    if retain:
+        shapes.append((1, 2))
+    for shape in shapes:
+        with pytest.raises(ValueError, match="stored hidden"):
+            store.adopt_mirror({"row": SpecTapEntry({7: torch.ones(shape)}, torch.arange(3), 3)})
+    assert not store.entries
+
+
+@pytest.mark.parametrize("count", [0, 2, 4])
+@pytest.mark.parametrize("initial_rows", [1, 3])
+def test_anchor_retire_uses_committed_count_and_owns_its_storage(count, initial_rows):
+    store = SpecHiddenTapStore((7,), retain_hidden_history=False, retain_selection_history=False)
+    original = torch.zeros(initial_rows, 2)
+    entry = SpecTapEntry({7: original}, torch.arange(3), 3, {77: torch.ones(1, 4)})
+    store.adopt_mirror({"row": entry})
+    store.reserve_staging(max_rows=1, max_width=4, tap_shapes={7: ((2,), torch.float32)},
+                          selection_widths={77: 4}, pin_memory=False)
+    features = torch.arange(8, dtype=torch.float32).reshape(1, 4, 2)
+    staged = store.stage({7: features}, torch.arange(3, 7)[None], {77: torch.zeros(1, 1, 4, dtype=torch.int32)})
+    store.retire(["row"], staged, [[4, 5, 6, 7]], [count], raw_counts=[4])
+    staged[0][7].fill_(-1)
+    assert entry.input_ids.tolist() == list(range(3 + count))
+    assert entry.last_token == 3 + count
+    assert bool(entry.selections) == (count == 4)
+    assert (entry.hidden_history[7] is original) == (initial_rows == 1 or count == 0)
+    expected = features[0, count - 1:count] if count else torch.zeros_like(original)
+    assert torch.equal(entry.hidden_history[7], expected)
+
+
+@pytest.mark.parametrize("include_ids", [True, False])
+def test_restore_zero_pads_strided_bfloat16_and_skips_unused_ids(monkeypatch, include_ids):
+    from batchgen.worker import spec_tap_store
+
+    store = SpecHiddenTapStore((7,))
+    features = torch.arange(48).reshape(4, 3, 4).to(torch.bfloat16)[..., ::2]
+    ids = torch.arange(8)[::2]
+    store.adopt_mirror({str(n): SpecTapEntry({7: features[:n]}, ids[:n], n) for n in (2, 4)})
+    empty = torch.empty
+    copy_bytes = spec_tap_store._copy_host_bytes
+    copies = []
+
+    def poison(*args, **kwargs):
+        if not include_ids:
+            assert kwargs.get("dtype") != torch.int64
+        return empty(*args, **kwargs).fill_(-1)
+
+    def record_copy(dst, src):
+        copies.append(src.dtype)
+        copy_bytes(dst, src)
+
+    with monkeypatch.context() as m:
+        m.setattr(torch, "empty", poison)
+        m.setattr(torch, "zeros", lambda *a, **kw: pytest.fail("whole buffer zeroed"))
+        m.setattr(spec_tap_store, "_copy_host_bytes", record_copy)
+        taps, restored_ids = store.restore(["2", "4"], device="cpu", include_ids=include_ids)
+    assert copies.count(torch.bfloat16) == 2
+    assert copies.count(torch.int64) == (2 if include_ids else 0)
+    assert torch.equal(taps[7][1], features)
+    assert torch.equal(taps[7][0, :2], features[:2])
+    assert torch.all(taps[7][0, 2:] == 0)
+    if include_ids:
+        assert restored_ids.tolist() == [[0, 2, 0, 0], [0, 2, 4, 6]]
+    else:
+        assert restored_ids is None
+        assert store.restore([], device="cpu", include_ids=False) == ({}, None)
