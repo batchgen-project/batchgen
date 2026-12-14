@@ -89,7 +89,10 @@ _METHOD_NAMES = [
 ]
 
 
-def _load(cuda=None, dist=None, dual_type=type("Dual", (), {})):
+_DEFAULT_DUAL_TYPE = type("Dual", (), {})
+
+
+def _load(cuda=None, dist=None, dual_type=_DEFAULT_DUAL_TYPE):
     torch = SimpleNamespace(cuda=cuda if cuda is not None else SimpleNamespace())
     torch.cuda.is_available = lambda: cuda is not None
     tree = ast.parse(_WORKER_SRC.read_text())
