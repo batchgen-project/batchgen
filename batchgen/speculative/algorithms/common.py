@@ -736,13 +736,17 @@ class AlgorithmBase:
         if any(seq in self._rows for seq in ids):
             raise ValueError("sequence already primed; evict before resume")
         taps = self._taps(hidden_taps, len(ids))
-        width = getattr(view, "history_width", next(iter(taps.values())).shape[1])
+        tap_width = next(iter(taps.values())).shape[1]
+        anchor_only = getattr(view, "anchor_only_taps", False)
+        if anchor_only and ids and tap_width != 1:
+            raise ValueError("anchor_only_taps requires exactly one tap per row")
+        width = getattr(view, "history_width", tap_width) if anchor_only else tap_width
         counts = view.state.cache_seqlens.to(torch.int64)
         torch._assert_async(
             ((counts > 0) & (counts <= width)).all(),
             "prefill requires complete context taps",
         )
-        self._save_taps(view, taps, torch.ones_like(counts) if hasattr(view, "host_hidden_taps") else counts, initial=True)
+        self._save_taps(view, taps, torch.ones_like(counts) if anchor_only else counts, initial=True)
         if self.capability.has_draft_kv:
             self.cache.allocate(
                 ids,

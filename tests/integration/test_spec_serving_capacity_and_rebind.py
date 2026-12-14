@@ -130,11 +130,13 @@ def test_native_empty_admission_clears_table_and_preserves_collective_schedule(m
     control = SpecServingControl(world_size=2, rank=0, tp_size=1, process_group=object(),
         max_draft_k=3, bind_counts=lambda **kw: counts.append(kw["counts"]),
         begin_forward=Mock(), end_forward=Mock())
-    gathers = iter(([0, 2], [0, 1150], [1, 2], [0, 2]))
-    monkeypatch.setattr(control, "_gather", lambda value, **kw: list(next(gathers)))
+    # Sampling mode, new rows, history width, tile rows, full batch.
+    gather = Mock(side_effect=[[0, 0], [0, 2], [0, 1150], [1, 2], [0, 2]])
+    monkeypatch.setattr(control, "_gather", gather)
     runtime.control = control
     runtime.bind_rows([], batch_key=(), row_epochs=(), model_context_length=32768)
     clear.assert_called_once()
+    assert [call.args[0] for call in gather.call_args_list] == [0, 0, 0, 1, 0]
     assert len(calls) == 5  # Same 256-token native tiles as the nonempty peer.
     assert all(shape[0] == 0 for shape in calls)
     assert counts == [(0, 512)] * 4 + [(0, 250)]
@@ -186,11 +188,21 @@ def test_page_extension_rebind_preserves_draft_history_and_primes_only_resumed(t
         for got, expected in zip((record.k, record.v, record.lengths), before[sid]):
             torch.testing.assert_close(got, expected)
         assert runtime.algorithm._rows[sid][0] == runtime.executor.state.row_epochs[runtime.executor.state.batch_key.index(sid)]
+    bind = Mock(wraps=runtime.contexts.bind_rows)
+    monkeypatch.setattr(runtime.contexts, "bind_rows", bind)
     runtime.on_sequences_evicted((seqs[0].global_idx,))
     scheduler.bind(seqs, model_context_length=128)
     assert prefill.call_count == 1
     assert prefill.call_args.args[0].state.batch_key == (seqs[0].global_idx,)
     assert restore.call_args.args[0] == (seqs[0].uuid,)
+    assert restore.call_args.kwargs == dict(device="cpu", include_ids=algorithm == "eagle3")
+    view = prefill.call_args.args[0]
+    assert [call.args[0] for call in bind.call_args_list] == [
+        [store.entries[seqs[0].uuid]], [store.entries[seq.uuid] for seq in seqs],
+    ]
+    assert all(call.kwargs["retain_selection_history"] for call in bind.call_args_list)
+    assert view.anchor_only_taps and view.history_width == store.entries[seqs[0].uuid].input_ids.numel()
+    assert (view.input_ids is None) == (algorithm == "dflash")
     runtime.on_sequences_resumed((seqs[1].global_idx,))
     scheduler.bind(seqs, model_context_length=128)
     assert prefill.call_count == 2
@@ -222,9 +234,10 @@ def test_dense_draft_growth_copies_existing_kv_without_priming():
     cache.allocate((1,), 1, 1, 2, torch.float32, "cpu")
     values = torch.arange(126).reshape(1, 63, 1, 2).float()
     cache.append((1,), 0, values, values)
-    lengths = cache._records[1].lengths
+    lengths = cache._records[1].lengths.clone()
     cache.prepare_rows({1: 128, 2: 64}, token_budget=256)
-    assert cache._records[1].lengths is lengths
+    torch.testing.assert_close(cache._records[1].lengths, lengths)
+    assert cache.lengths((1,)).tolist() == [63]
     torch.testing.assert_close(cache._records[1].k[0, :63], values[0])
     assert cache._records[1].k[:, 63:].count_nonzero() == 0
     with pytest.raises(ValueError, match="token budget"):
@@ -260,7 +273,9 @@ def test_native_runtime_rebind_skips_history_and_new_subset_uses_its_slot(glm_mo
     # MoE, draft cursors and admission are the real implementations.
     monkeypatch.setattr(runtime.native_resources.manager, "update_layer_decode_tokens", Mock())
     runtime.bind_rows(seqs[:2], batch_key=(0, 1), row_epochs=(1, 1), model_context_length=32768)
-    lengths = dict(runtime.native_resources._lengths)
+    lengths = runtime.native_resources._lengths
+    slots = dict(runtime.native_resources._rows)
+    assert store.retain_selection_history and 77 in runtime.contexts.selection_history
     prefill = Mock(wraps=runtime.algorithm.on_prefill)
     monkeypatch.setattr(runtime.algorithm, "on_prefill", prefill)
     for seq in seqs:
@@ -268,7 +283,8 @@ def test_native_runtime_rebind_skips_history_and_new_subset_uses_its_slot(glm_mo
     runtime.bind_rows(seqs[1::-1], batch_key=(1, 0), row_epochs=(2, 2), model_context_length=32768)
     prefill.assert_not_called()
     assert runtime.algorithm.cache.lengths((1, 0)).tolist() == [6, 6]
-    assert all(runtime.native_resources._lengths[sid] is value for sid, value in lengths.items())
+    assert runtime.native_resources._lengths is lengths
+    assert runtime.native_resources._rows == slots
     runtime.bind_rows([seqs[1], seqs[2], seqs[0]], batch_key=(1, 2, 0),
                       row_epochs=(3, 3, 3), model_context_length=32768)
     assert prefill.call_count == 1

@@ -110,6 +110,19 @@ class SpecCapability:
     draft_kv_layers: int = 0
     capture_spec: CaptureSpec | None = None
     requires_draft_parallel_layout: bool = False
+    prefill_history_mode: str = "hidden_and_token_history"
+
+    @property
+    def retains_hidden_history(self) -> bool:
+        return self.prefill_history_mode != "anchor_only"
+
+    @property
+    def retains_token_history(self) -> bool:
+        return self.prefill_history_mode == "hidden_and_token_history"
+
+    @property
+    def retains_selection_history(self) -> bool:
+        return self.prefill_history_mode != "anchor_only"
 
     def __post_init__(self) -> None:
         for name in ("max_draft_k", "draft_kv_layers"):
@@ -129,6 +142,10 @@ class SpecCapability:
             raise ValueError(
                 "hidden-state requirement and layer ids must agree"
             )
+        if self.prefill_history_mode not in ("anchor_only", "hidden_history", "hidden_and_token_history"):
+            raise ValueError("invalid prefill_history_mode")
+        if self.has_draft_kv and self.prefill_history_mode == "anchor_only":
+            raise ValueError("draft KV requires prefill history for resume")
         if self.has_draft_kv != (self.draft_kv_layers > 0):
             raise ValueError("draft KV ownership and layer count must agree")
         if self.capture_spec is None:

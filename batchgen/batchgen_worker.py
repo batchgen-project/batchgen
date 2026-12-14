@@ -722,7 +722,9 @@ class BatchGenWorker:
         from batchgen.worker.spec_tap_store import SpecHiddenTapStore
         self.spec_tap_store = SpecHiddenTapStore(
             () if self._spec_settings is None else self._spec_settings.capture_layer_indices,
-            capture_spec=None if self._spec_settings is None else self._spec_settings.capture_spec)
+            capture_spec=None if self._spec_settings is None else self._spec_settings.capture_spec,
+            **({} if self._spec_settings is None else self._spec_settings.tap_retention),
+        )
         self._spec_runtime = None
         self.draft_allocation_bytes = 0
         self.resident_draft_allocation_bytes = 0
@@ -2771,20 +2773,16 @@ class BatchGenWorker:
 
     def _capture_spec_prefill(self, rows, input_ids):
         from batchgen.composition_root import capture_prefill_hidden
-        manager = self.parallel_manager
-        algorithm = self._spec_settings.algorithm
 
-        def capture(model, request):
-            return capture_prefill_hidden(
-                model, request,
-                gather_hidden=getattr(manager, "gather_prefill_hidden_rows", None),
-                streamed_sp8=(hasattr(manager, "prefill_uses_streamed_sp8")
-                    and manager.prefill_uses_streamed_sp8()),
-                collapse_ihc=not (algorithm == "dfly"
-                    and model.config.dfly_config.get("dfly_enable_ihc", False)),
-                num_input_rows=input_ids.numel(),
-            )
-
+        capture = functools.partial(
+            capture_prefill_hidden,
+            gather_hidden=getattr(self.parallel_manager, "gather_prefill_hidden_rows", None),
+            streamed_sp8=(hasattr(self.parallel_manager, "prefill_uses_streamed_sp8")
+                and self.parallel_manager.prefill_uses_streamed_sp8()),
+            collapse_ihc=not (self._spec_settings.algorithm == "dfly"
+                and self.model.config.dfly_config.get("dfly_enable_ihc", False)),
+            num_input_rows=input_ids.numel(),
+        )
         return self.spec_tap_store.prefill_capture(self.model, capture, rows, input_ids)
 
     def _commit_spec_prefill_tokens(self, batch):
