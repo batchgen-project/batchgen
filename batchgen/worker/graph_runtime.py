@@ -521,6 +521,7 @@ class GraphRuntime:
 
     def _clear_captured_graphs(self) -> None:
         """Drop the handles and their probe, preserving the instance capture count."""
+        self._captured_fields.clear()
         self.cuda_graph_manager = None
         self.whole_model_segment = None
         self.whole_model_bucketing = None

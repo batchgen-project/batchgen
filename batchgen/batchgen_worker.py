@@ -2004,12 +2004,11 @@ class BatchGenWorker:
     def _startup_decode_graph_capture(self, next_key: PhaseKey) -> Optional[Callable[[], None]]:
         if self._spec_settings is not None:
             live = self._phase_runtime.live_phase_key
-            if live is None or live.phase != "decode" or self._phase_exit_mode(live, next_key) is not ExitMode.SUSPEND:
-                raise RuntimeError(
-                    f"Rank {self.rank}: speculative startup requires a resumable decode instance "
-                    "to preserve verify graphs across decode->prefill before readiness"
-                )
-            return self._prewarm_startup_spec_graphs
+            can_suspend = (
+                live is not None and live.phase == "decode"
+                and self._phase_exit_mode(live, next_key) is ExitMode.SUSPEND
+            )
+            return functools.partial(self._prewarm_startup_spec_graphs, can_suspend=can_suspend)
         return self._graph.startup_decode_graph_capture(
             whole_model=self._whole_model_decode_graphs_requested(), parallel_manager=self.parallel_manager,
             live=self._phase_runtime.live_phase_key, next_key=next_key, phase_exit_mode=self._phase_exit_mode,
@@ -2051,6 +2050,11 @@ class BatchGenWorker:
         if result is False and getattr(self.parallel_manager, "decode_prewarm_compiles_kernels", False):
             raise RuntimeError(f"Rank {self.rank}: startup decode JIT prewarm reported incomplete/failure")
 
+    def _prewarm_decode_wave_jit(self) -> None:
+        if self._spec_settings is not None and not getattr(self.parallel_manager, "verify_graphs_requested", False):
+            return
+        self._prewarm_decode_jit()
+
     def _warmup_cuda_graphs(self) -> None:
         self._graph.warmup_cuda_graphs(
             model_name=self.model_name, args=self.args, torch_device=self.torch_device,
@@ -2072,6 +2076,8 @@ class BatchGenWorker:
         )
 
     def _decode_graph_capture_needed_at_configure(self, has_queueing: bool) -> bool:
+        if self._spec_settings is not None:
+            return False
         return self._graph.decode_graph_capture_needed_at_configure(
             has_queueing, should_warmup_decode_graphs_before_decode=should_warmup_decode_graphs_before_decode,
             whole_req=self._whole_model_decode_graphs_requested(), args=self.args, model_name=self.model_name,
@@ -2563,7 +2569,7 @@ class BatchGenWorker:
                         assign_decode_dp_groups=self._assign_decode_dp_groups,
                         adopt_debug_state=self._adopt_debug_state, debug_values=self._debug_values,
                         bind_decode_attention_metadata_for_graph_config=self._bind_decode_graph_config_metadata,
-                        prewarm_decode_jit=self._prewarm_decode_jit,
+                        prewarm_decode_jit=self._prewarm_decode_wave_jit,
                         decode_graph_capture_needed_at_configure=self._decode_graph_capture_needed_at_configure,
                         warmup_cuda_graphs=self._warmup_cuda_graphs,
                     )
@@ -2661,10 +2667,17 @@ class BatchGenWorker:
         self._commit_spec_prefill_tokens(batch)
         return result
 
-    def _prewarm_startup_spec_graphs(self) -> None:
+    def _prewarm_startup_spec_graphs(self, *, can_suspend: bool = True) -> None:
         """Prewarm decode geometry and verification after pool binding, before readiness."""
         self._ensure_spec_runtime()
         prewarmed = getattr(self.parallel_manager, "decode_prewarm_compiles_kernels", False)
+        manager_verify_requested = bool(getattr(self.parallel_manager, "verify_graphs_requested", False))
+        requirement = (
+            "speculative verify graphs require a resumable decode instance "
+            "to preserve graphs across decode->prefill before readiness"
+        )
+        if manager_verify_requested and not can_suspend:
+            raise RuntimeError(f"Rank {self.rank}: {requirement}")
         if prewarmed:
             if self._kv_capacity_engine._get_cuda_graph_gpu_manager(core_engine=self.core_engine) is None:
                 raise RuntimeError(
@@ -2678,11 +2691,15 @@ class BatchGenWorker:
             primary, auxiliary = manager, None
         if not prewarmed:
             self._bind_decode_graph_config_metadata([])
-        if self._spec_runtime.prewarm_verify_graphs(
+        spec_captured = self._spec_runtime.prewarm_verify_graphs(
             primary=primary, auxiliary=auxiliary, max_seqlen=self.model_context_length,
-        ):
+        )
+        if spec_captured:
+            if not can_suspend:
+                self._spec_runtime.release_verify_graphs()
+                raise RuntimeError(f"Rank {self.rank}: {requirement}")
             self._graph.record_capture(CapturedGraphOwner.verify("spec_runtime.verify", self._spec_runtime))
-        if getattr(self.parallel_manager, "verify_graphs_requested", False):
+        if manager_verify_requested:
             if not prewarmed:
                 self._prewarm_startup_decode_jit()
             self._graph.record_capture(CapturedGraphOwner.verify("parallel_manager.verify", self.parallel_manager))

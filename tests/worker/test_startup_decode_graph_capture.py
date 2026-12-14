@@ -80,6 +80,7 @@ _METHOD_NAMES = [
     "_whole_model_decode_graphs_requested",
     "_prewarm_startup_decode_jit",
     "_prewarm_decode_jit",
+    "_prewarm_decode_wave_jit",
     "_prewarm_startup_spec_graphs",
     "_transition_phase",
     "_require_resumable_instance",
@@ -693,15 +694,65 @@ def test_speculative_lifecycle_selects_only_verify_startup_capture():
     worker = _worker(K3, retains_decode=True, graphs=False)
     worker._spec_settings = object()
     worker._load_decode_model(comm=worker._rank_sync_engine.comm)
-    assert worker._startup_decode_graph_capture(worker._desired_phase_key("prefill")) == worker._prewarm_startup_spec_graphs
+    capture = worker._startup_decode_graph_capture(worker._desired_phase_key("prefill"))
+    assert capture.func == worker._prewarm_startup_spec_graphs
+    assert capture.keywords == {"can_suspend": True}
 
 
-def test_speculative_startup_refuses_retire_before_prewarm():
+@pytest.mark.parametrize("captured", [None, False])
+def test_speculative_eager_verify_allows_retire_after_startup_jit(captured):
+    worker = _worker(K3, retains_decode=False, graphs=True)
+    worker._spec_settings = object()
+    worker._ensure_spec_runtime = lambda: worker.events.append("ensure")
+    worker.parallel_manager.decode_prewarm_compiles_kernels = True
+    worker.parallel_manager.verify_graphs_requested = False
+    worker._spec_runtime = SimpleNamespace(
+        prewarm_verify_graphs=lambda **kw: worker.events.append("verify") or captured,
+    )
+    worker.prepare_deployment()
+    assert worker.events.index("ensure") < worker.events.index("jit_prewarm") < worker.events.index("verify")
+    assert worker.events[-1] == ("to_prefill", ExitMode.RETIRE)
+    assert worker._graph.decode_graph_captures == 0
+
+
+@pytest.mark.parametrize("manager_requested", [True, False])
+def test_speculative_verify_graphs_refuse_retire_before_readiness(manager_requested):
     worker = _worker(K3, retains_decode=False, graphs=False)
     worker._spec_settings = object()
-    with pytest.raises(RuntimeError, match="resumable decode instance"):
+    worker._ensure_spec_runtime = lambda: None
+    worker.parallel_manager.verify_graphs_requested = manager_requested
+    worker.parallel_manager.decode_prewarm_compiles_kernels = manager_requested
+    worker._prewarm_startup_decode_jit = lambda: pytest.fail("unexpected startup JIT prewarm")
+    events = []
+    worker._spec_runtime = SimpleNamespace(
+        prewarm_verify_graphs=lambda **kw: events.append("capture") or True,
+        release_verify_graphs=lambda: events.append("release"),
+    )
+    with pytest.raises(RuntimeError, match="speculative verify graphs require a resumable decode instance"):
         worker.prepare_deployment()
+    assert events == ([] if manager_requested else ["capture", "release"])
     assert "jit_prewarm" not in worker.events
+    assert worker._graph.decode_graph_captures == 0
+
+
+@pytest.mark.parametrize("manager_requested", [False, True])
+def test_speculative_decode_wave_skips_vanilla_graphs(manager_requested):
+    worker = _worker(K3, retains_decode=True, graphs=True)
+    worker._spec_settings = object()
+    worker.parallel_manager.verify_graphs_requested = manager_requested
+    del worker._prewarm_decode_jit
+    worker.parallel_manager.prewarm_decode_graphs = lambda *a, **kw: worker.events.append("prewarm")
+    # Exercise the callback wired into wave configuration, including its choice of helper.
+    configure, = (
+        node for node in ast.walk(ast.parse(_WORKER_SRC.read_text()))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+        and node.func.id == "configure_decode_wave_local_rows_and_graphs"
+    )
+    callback = next(kw.value for kw in configure.keywords if kw.arg == "prewarm_decode_jit")
+    getattr(worker, callback.attr)()
+    assert worker.events == (["prewarm"] if manager_requested else [])
+    for has_queueing in (False, True):
+        assert not worker._decode_graph_capture_needed_at_configure(has_queueing)
 
 
 def test_speculative_startup_captures_manager_verify_ladder_when_runtime_declines():

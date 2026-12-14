@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import functools
 import importlib
 import importlib.util
 import sys
@@ -49,7 +50,7 @@ def _isolated_worker_method(name):
         type_ignores=[],
     )
     # Names the extracted method resolves at call time.
-    namespace = {"PhaseKey": PhaseKey, "ExitMode": ExitMode}
+    namespace = {"PhaseKey": PhaseKey, "ExitMode": ExitMode, "functools": functools}
     exec(compile(ast.fix_missing_locations(module), str(WORKER), "exec"), namespace)
     return getattr(namespace["Worker"], name)
 
@@ -297,20 +298,40 @@ def test_persistent_startup_capture_follows_cuda_graph_enablement(
 
 
 @pytest.mark.parametrize("retained", [False, True])
-def test_persistent_spec_startup_requires_resumable_decode(retained):
-    build, worker, calls = _persistent_build(False, True)
+def test_persistent_spec_startup_requires_resumable_decode_only_for_verify_graphs(retained):
+    build, worker, calls = _persistent_build(False, False)
     worker._spec_settings = object()
-    worker._prewarm_startup_spec_graphs = object()
     worker.parallel_manager.holds_instance = lambda phase: phase == "decode" and retained
-    for name in ("_startup_decode_graph_capture", "_phase_exit_mode"):
+    for name in ("_startup_decode_graph_capture", "_phase_exit_mode", "_prewarm_startup_spec_graphs"):
         setattr(worker, name, _isolated_worker_method(name).__get__(worker))
-    if retained:
-        build(worker)
-        assert ("probe", "persistent_build", worker._prewarm_startup_spec_graphs) in calls
-    else:
-        with pytest.raises(RuntimeError, match="requires a resumable decode instance"):
-            build(worker)
-        assert not any(event[0] == "probe" for event in calls)
+    worker._prewarm_startup_spec_graphs.__globals__["DualKVCacheCoordinator"] = type("Dual", (), {})
+    worker._ensure_spec_runtime = lambda: None
+    worker._kv_state = SimpleNamespace(gpu_paged_kv_cache_manager=object())
+    worker.model_context_length = 128
+    worker._bind_decode_graph_config_metadata = lambda rows: None
+    worker._spec_runtime = SimpleNamespace(
+        prewarm_verify_graphs=lambda **kw: calls.append("verify"),
+        release_verify_graphs=lambda: calls.append("release"),
+    )
+
+    build(worker)
+    capture, = (event[2] for event in calls if event[:2] == ("probe", "persistent_build"))
+    assert capture.func == worker._prewarm_startup_spec_graphs
+    assert capture.keywords == {"can_suspend": retained}
+    capture()
+    assert calls[-1] == "verify"
+
+    if not retained:
+        worker.parallel_manager.verify_graphs_requested = True
+        with pytest.raises(RuntimeError, match="require a resumable decode instance"):
+            capture()
+        assert calls.count("verify") == 1
+
+        worker.parallel_manager.verify_graphs_requested = False
+        worker._spec_runtime.prewarm_verify_graphs = lambda **kw: True
+        with pytest.raises(RuntimeError, match="require a resumable decode instance"):
+            capture()
+        assert calls[-1] == "release"
 
 
 def test_worker_only_calls_worker_methods_that_exist():

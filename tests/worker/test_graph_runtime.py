@@ -767,8 +767,10 @@ def test_stale_graph_release_preserves_instance_guard_and_drops_buckets():
         bucketing=SimpleNamespace(bucket_sizes=[1, 4]), drop_bucket=dropped.append,
     )
     graph.criticality_probe = object()
-    graph.decode_graph_captures = 1
+    graph.record_capture()
+    assert graph._captured_fields == {"cuda_graph_manager"}
     graph.release_stale_whole_model_graph_state(torch_device="cpu")
+    assert not graph._captured_fields
     assert dropped == [1, 4]
     assert graph.decode_graph_captures == 1
     assert graph.criticality_probe is None

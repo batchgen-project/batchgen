@@ -179,8 +179,8 @@ def _drop_worker_engine_refs(clear_attributes_fn, worker) -> None:
 def _shutdown_worker_runtime(worker) -> None:
 	"""Release the engine before the worker-owned weight mapping.
 
-	Delegates the ordered teardown protocol (native engine -> model/KV ->
-	graph -> buffer pools -> engine refs + GC -> weights_storage + GC) to
+	Delegates the ordered teardown protocol (native engine -> graph ->
+	model/KV -> buffer pools -> engine refs + GC -> weights_storage + GC) to
 	``worker_lifecycle_engine.teardown_runtime_resources`` while preserving
 	idempotency and keeping server-owned resources intact across cohort restart.
 	"""
