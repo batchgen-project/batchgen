@@ -1,5 +1,8 @@
+from __future__ import annotations
+
 import ast
 import copy
+import functools
 import importlib
 import importlib.util
 import sys
@@ -11,7 +14,9 @@ from tests.worker.worker_fakes import attach_trajectory_state
 import pytest
 import torch
 
-from batchgen.phase_lifecycle import PhaseKey
+from batchgen.phase_lifecycle import ExitMode, PhaseKey
+from batchgen.worker.phase_runtime import PhaseRuntime
+from batchgen.worker.step_observability_engine import StepObservabilityEngine
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,10 +49,8 @@ def _isolated_worker_method(name):
         ],
         type_ignores=[],
     )
-    from batchgen.phase_lifecycle import PhaseKey
-
     # Names the extracted method resolves at call time.
-    namespace = {"PhaseKey": PhaseKey}
+    namespace = {"PhaseKey": PhaseKey, "ExitMode": ExitMode, "functools": functools}
     exec(compile(ast.fix_missing_locations(module), str(WORKER), "exec"), namespace)
     return getattr(namespace["Worker"], name)
 
@@ -204,13 +207,7 @@ def test_persistent_phase_worker_gate_rejects_invalid_flag_on_modes():
     assert worker.parallel_manager.persistent_phase_instances is True
 
 
-
-@pytest.mark.parametrize("graph_requested, compiles_kernels", [
-    (True, True), (True, False), (False, True), (False, False),
-])
-def test_persistent_startup_capture_follows_cuda_graph_enablement(
-    graph_requested, compiles_kernels,
-):
+def _persistent_build(graph_requested, compiles_kernels):
     build = _isolated_worker_method("_build_persistent_phase_instances")
     build.__globals__["time"] = SimpleNamespace(perf_counter=lambda: 0.0)
     build.__globals__["logging"] = SimpleNamespace(info=lambda *args: None)
@@ -219,8 +216,19 @@ def test_persistent_startup_capture_follows_cuda_graph_enablement(
     )
 
     calls = []
+    phase = PhaseRuntime()
+
+    def transition(key, **kw):
+        calls.append(("transition", key.phase, kw))
+        phase.update_phase_state(live_phase_key=key)
+        return True, False
+
+    build.__globals__["check_decode_width_within_buckets"] = (
+        lambda width, buckets: calls.append(("check_width", width, buckets))
+    )
     manager = SimpleNamespace(
         decode_instance=None,
+        decode_prewarm_compiles_kernels=compiles_kernels,
         set_comm=lambda comm: calls.append(("set_comm", comm)),
         share_skeleton_on_device=lambda: calls.append("share_skeleton"),
     )
@@ -229,11 +237,10 @@ def test_persistent_startup_capture_follows_cuda_graph_enablement(
     worker = SimpleNamespace(
         _spec_settings=None,
         rank=0,
-        comm="comm",
+        _rank_sync_engine=SimpleNamespace(comm="comm"),
+        _phase_runtime=phase,
         parallel_manager=manager,
-        _transition_phase=lambda key, **kw: (
-            calls.append(("transition", key.phase, kw)) or (True, False)
-        ),
+        _transition_phase=transition,
         set_phase=lambda phase: calls.append(("set_phase", phase)),
         _install_prefill_weight_copy_pipeline=lambda profile: calls.append(
             ("install_prefill", profile)
@@ -242,9 +249,7 @@ def test_persistent_startup_capture_follows_cuda_graph_enablement(
         # GLM-5 declares no prefill MoE modes: the server mode is None.
         _server_prefill_moe_mode=lambda: None,
         _max_decode_rank_bsz=lambda: 128,
-        _check_decode_width_within_graph_buckets=lambda width: calls.append(
-            ("check_width", width)
-        ),
+        _decode_graph_bucket_sizes=lambda: [64, 128],
         _assert_phase_switch_clean=lambda label, reused: None,
         _install_decode_weight_copy_queue=lambda: calls.append("install_decode"),
         _init_gpu_kv_with_actual_size=lambda: calls.append("init_gpu_kv"),
@@ -255,14 +260,24 @@ def test_persistent_startup_capture_follows_cuda_graph_enablement(
             ("probe", seam, capture)
         ),
         _capture_startup_decode_graphs=capture_fn,
-        _manager_decode_prewarm_compiles_kernels=lambda: compiles_kernels,
         _prewarm_startup_decode_jit=prewarm_fn,
     )
 
+    return build, worker, calls
+
+
+@pytest.mark.parametrize("graph_requested, compiles_kernels", [
+    (True, True), (True, False), (False, True), (False, False),
+])
+def test_persistent_startup_capture_follows_cuda_graph_enablement(
+    graph_requested, compiles_kernels,
+):
+    build, worker, calls = _persistent_build(graph_requested, compiles_kernels)
     build(worker)
 
     # The decode width is checked and plumbed through the transition.
-    assert ("check_width", 128) in calls
+    checks = [event for event in calls if event[0] == "check_width"]
+    assert checks == ([("check_width", 128, [64, 128])] if graph_requested else [])
     assert any(
         entry[0] == "transition"
         and entry[1] == "decode"
@@ -274,10 +289,49 @@ def test_persistent_startup_capture_follows_cuda_graph_enablement(
     # gets that prewarm before readiness.
     probe = next(entry for entry in calls if entry[0] == "probe")
     assert probe[1] == "persistent_build"
-    expected = capture_fn if graph_requested else (prewarm_fn if compiles_kernels else None)
+    expected = worker._capture_startup_decode_graphs if graph_requested else (
+        worker._prewarm_startup_decode_jit if compiles_kernels else None
+    )
     assert probe[2] is expected
     # The build ends back in prefill.
     assert calls[-1][0] == "install_prefill"
+
+
+@pytest.mark.parametrize("retained", [False, True])
+def test_persistent_spec_startup_requires_resumable_decode_only_for_verify_graphs(retained):
+    build, worker, calls = _persistent_build(False, False)
+    worker._spec_settings = object()
+    worker.parallel_manager.holds_instance = lambda phase: phase == "decode" and retained
+    for name in ("_startup_decode_graph_capture", "_phase_exit_mode", "_prewarm_startup_spec_graphs"):
+        setattr(worker, name, _isolated_worker_method(name).__get__(worker))
+    worker._prewarm_startup_spec_graphs.__globals__["DualKVCacheCoordinator"] = type("Dual", (), {})
+    worker._ensure_spec_runtime = lambda: None
+    worker._kv_state = SimpleNamespace(gpu_paged_kv_cache_manager=object())
+    worker.model_context_length = 128
+    worker._bind_decode_graph_config_metadata = lambda rows: None
+    worker._spec_runtime = SimpleNamespace(
+        prewarm_verify_graphs=lambda **kw: calls.append("verify"),
+        release_verify_graphs=lambda: calls.append("release"),
+    )
+
+    build(worker)
+    capture, = (event[2] for event in calls if event[:2] == ("probe", "persistent_build"))
+    assert capture.func == worker._prewarm_startup_spec_graphs
+    assert capture.keywords == {"can_suspend": retained}
+    capture()
+    assert calls[-1] == "verify"
+
+    if not retained:
+        worker.parallel_manager.verify_graphs_requested = True
+        with pytest.raises(RuntimeError, match="require a resumable decode instance"):
+            capture()
+        assert calls.count("verify") == 1
+
+        worker.parallel_manager.verify_graphs_requested = False
+        worker._spec_runtime.prewarm_verify_graphs = lambda **kw: True
+        with pytest.raises(RuntimeError, match="require a resumable decode instance"):
+            capture()
+        assert calls[-1] == "release"
 
 
 def test_worker_only_calls_worker_methods_that_exist():
@@ -317,51 +371,42 @@ def test_worker_only_calls_worker_methods_that_exist():
 
 
 def test_prefill_nsys_profile_is_inert_under_an_empty_debug_state():
-    begin = _isolated_worker_method("_nsys_prefill_profile_begin")
-    end = _isolated_worker_method("_nsys_prefill_profile_end")
-    worker = SimpleNamespace(
-        _spec_settings=None,
-        _debug_flag_enabled=lambda value: False,
-        _debug_values=lambda: None,
-        # D2: the delegator freezes the context before the engine's gate; an
-        # inert window must not touch the device either way.
-        _decode_phase_context=lambda: None,
+    engine = StepObservabilityEngine()
+    active = engine._nsys_prefill_profile_begin(
+        None, local_bsz=42, global_bsz=336, profile_enabled=False,
     )
-
-    active = begin(worker, local_bsz=42, global_bsz=336)
-    end(worker, active)
-
+    engine._nsys_prefill_profile_end(None, active)
     assert active is False
 
 
-def test_prefill_nsys_profile_reads_the_server_debug_state():
-    # The capture window opens from the server's debug state as the worker
-    # adopted it, the same for a pool-served wave and any other. D2: the
-    # delegator resolves the flag and passes the frozen context — the engine
-    # never receives the worker.
-    begin = _isolated_worker_method("_nsys_prefill_profile_begin")
+@pytest.mark.parametrize("debug, enabled", [(None, False), ({"glm5_prefill_nsys_profile": True}, True)])
+def test_prefill_nsys_profile_reads_the_server_debug_state(debug, enabled):
+    # The flag resolution and engine call now live directly in generate().
+    tree = ast.parse(WORKER.read_text())
+    flag = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                and node.name == "_debug_flag_enabled")
+    call = next(node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute) and node.func.attr == "_nsys_prefill_profile_begin")
     seen = {}
 
-    class _Engine:
-        def _nsys_prefill_profile_begin(self, ctx, **kwargs):
-            seen["ctx"] = ctx
-            seen.update(kwargs)
-            return True
+    def begin(ctx, **kwargs):
+        seen["ctx"] = ctx
+        seen.update(kwargs)
 
-    worker = SimpleNamespace(
-        _spec_settings=None,
-        _step_observability_engine=_Engine(),
-        _debug_values=lambda: {"glm5_prefill_nsys_profile": True},
-        _debug_flag_enabled=lambda value: bool(value),
-        _decode_phase_context=lambda: "frozen-ctx",
+    scope = dict(
+        self=SimpleNamespace(
+            _debug_state_values=debug,
+            _step_observability_engine=SimpleNamespace(_nsys_prefill_profile_begin=begin),
+        ),
+        decode_ctx="frozen-ctx", local_prefill_indices=range(3), prefill_uuids=range(24),
     )
-
-    assert begin(worker, local_bsz=3, global_bsz=24) is True
+    module = ast.Module(body=[flag, ast.Expr(value=call)], type_ignores=[])
+    exec(compile(ast.fix_missing_locations(module), str(WORKER), "exec"), scope)
     assert seen == {
         "ctx": "frozen-ctx",
         "local_bsz": 3,
         "global_bsz": 24,
-        "profile_enabled": True,
+        "profile_enabled": enabled,
     }
 
 
@@ -370,9 +415,9 @@ def test_prefill_nsys_window_wraps_the_only_prefill_dispatch():
     # prefill_prepacked dispatches to) are entered from one place; the window
     # must bracket it, and no second caller may bypass the bracket.
     source = (ROOT / "batchgen" / "batchgen_worker.py").read_text()
-    begin = source.index("self._nsys_prefill_profile_begin(")
+    begin = source.index("self._step_observability_engine._nsys_prefill_profile_begin(")
     dispatch = source.index("self.prefill_prepacked(local_prefill_indices)")
-    end = source.index("self._nsys_prefill_profile_end(_prefill_profile_active)")
+    end = source.index("self._step_observability_engine._nsys_prefill_profile_end(decode_ctx, prefill_profile_active)")
     assert begin < dispatch < end
     assert source.count("self.prefill_prepacked(") == 1
     assert source.count("self.prefill(local_prefill_indices)") == 1

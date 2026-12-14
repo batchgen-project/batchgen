@@ -57,7 +57,7 @@ MODULE_CONTRACT = {
     "orderings": (
         "the decode watchdog is installed disabled and is enabled only around decode iterations; enabling feeds it once so its timer starts fresh.",
         "the decode-graph release drops the captured graphs' bookkeeping before the adapter's release_context, and a later decode instance captures its own graphs (counter reset last).",
-        "runtime teardown terminates core_engine first (propagating failure without unmapping weights), then drops model/KV refs, graph refs, buffer pools, initializer/engine refs + GC, and drops weights_storage last + GC.",
+        "runtime teardown terminates core_engine first (propagating failure without unmapping weights), then drops graph refs, model/KV refs, buffer pools, initializer/engine refs + GC, and drops weights_storage last + GC.",
     ),
 }
 
@@ -228,12 +228,11 @@ def teardown_runtime_resources(targets: RuntimeTeardownTargets) -> float:
             )
             raise
 
-    drop_model_and_kv()
-
     if graph is not None:
         graph.drop_refs_for_shutdown()
         graph = None
 
+    drop_model_and_kv()
     drop_buffers_and_state()
     drop_engine_refs()
     engine = None
