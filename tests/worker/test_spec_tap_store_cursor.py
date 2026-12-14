@@ -468,3 +468,48 @@ def test_restore_zero_pads_strided_bfloat16_and_skips_unused_ids(monkeypatch, in
     else:
         assert restored_ids is None
         assert store.restore([], device="cpu", include_ids=False) == ({}, None)
+
+
+def test_full_history_validate_entry_rejects_short_and_malformed_selections():
+    store = SpecHiddenTapStore(
+        (7,),
+        retain_hidden_history=True,
+        retain_selection_history=True,
+    )
+    anchor_only_mirror = SpecTapEntry(
+        hidden_history={7: torch.ones((6, 4), dtype=torch.bfloat16)},
+        input_ids=torch.arange(6, dtype=torch.int64),
+        last_token=5,
+        selections={77: torch.arange(8, dtype=torch.int32).unsqueeze(0)},
+    )
+    with pytest.raises(ValueError, match="selection history length disagrees"):
+        store.adopt_mirror({"s1": anchor_only_mirror})
+
+    bad_ndim = SpecTapEntry(
+        hidden_history={7: torch.ones((6, 4), dtype=torch.bfloat16)},
+        input_ids=torch.arange(6, dtype=torch.int64),
+        last_token=5,
+        selections={77: torch.arange(8, dtype=torch.int32)},
+    )
+    with pytest.raises(ValueError, match="nonempty 2D"):
+        store.adopt_mirror({"s2": bad_ndim})
+
+
+def test_configure_retention_locks_after_staging_reservation():
+    store = SpecHiddenTapStore(
+        (7,),
+        retain_hidden_history=False,
+        retain_selection_history=False,
+    )
+    store.reserve_staging(
+        max_rows=2,
+        max_width=4,
+        tap_shapes={7: ((4,), torch.bfloat16)},
+        selection_widths={77: 8},
+        pin_memory=False,
+    )
+    with pytest.raises(RuntimeError, match="reserved staging"):
+        store.configure_retention(
+            retain_hidden_history=True,
+            retain_selection_history=True,
+        )

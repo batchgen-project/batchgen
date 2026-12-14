@@ -805,3 +805,16 @@ def test_long_sparse_rows_require_captured_selection(retain):
     with pytest.raises(ValueError, match="omitted native draft index selection"):
         _selection_contexts().bind_rows([NS(selections={})], [9], "cpu",
                                         retain_selection_history=retain)
+
+
+def test_selection_bind_rows_rejects_short_and_malformed_selections():
+    ctx = _selection_contexts()
+    anchor = torch.arange(8, dtype=torch.int32).unsqueeze(0)
+    with pytest.raises(ValueError, match="selection history is shorter than sequence length"):
+        ctx.bind_rows([NS(selections={77: anchor})], [6], "cpu", retain_selection_history=True)
+    partial = torch.arange(16, dtype=torch.int32).reshape(2, 8)
+    with pytest.raises(ValueError, match="selection is shorter than sequence length"):
+        ctx.bind_rows([NS(selections={77: partial})], [6], "cpu", retain_selection_history=False)
+    with pytest.raises(ValueError, match="nonempty 2D"):
+        ctx.bind_rows([NS(selections={77: torch.arange(8, dtype=torch.int32)})], [6], "cpu",
+                      retain_selection_history=True)

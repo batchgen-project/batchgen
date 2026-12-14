@@ -167,9 +167,17 @@ class ServingVerifyContexts:
                     if retain_selection_history:
                         histories.append(_CausalSelectionHistory(length, topk_width))
                 else:
-                    last.append(selection[-1] if selection.shape[0] == 1 else selection[length - 1])
+                    if selection.ndim != 2 or not selection.shape[0] or not selection.shape[1]:
+                        raise ValueError("sparse target selection must be a nonempty 2D tensor")
                     if retain_selection_history:
-                        histories.append(selection)
+                        if selection.shape[0] < length:
+                            raise ValueError("sparse target selection history is shorter than sequence length")
+                        last.append(selection[length - 1])
+                        histories.append(selection if selection.shape[0] == length else selection[:length])
+                    else:
+                        if selection.shape[0] != 1 and selection.shape[0] < length:
+                            raise ValueError("sparse target selection is shorter than sequence length")
+                        last.append(selection[-1] if selection.shape[0] == 1 else selection[length - 1])
             if retain_selection_history:
                 self.selection_history[layer] = tuple(histories)
             self.committed_topk[layer] = (torch.stack(last).to(device) if last else

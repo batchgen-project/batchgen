@@ -115,8 +115,8 @@ class SpecHiddenTapStore:
         if (self.retain_hidden_history == retain_hidden_history
                 and self.retain_selection_history == retain_selection_history):
             return
-        if self.entries or self.prefixes:
-            raise RuntimeError("cannot change retention with stored entries or prefixes")
+        if self.entries or self.prefixes or self.staging is not None or self._staging_signature is not None:
+            raise RuntimeError("cannot change retention with stored entries, prefixes, or reserved staging")
         self.retain_hidden_history = retain_hidden_history
         self.retain_selection_history = retain_selection_history
 
@@ -149,6 +149,11 @@ class SpecHiddenTapStore:
                 raise ValueError("stored hidden history length disagrees with tokens and retention policy")
         if self.capture_spec.hidden_width is not None and any(t.shape[-1] != self.capture_spec.hidden_width for t in entry.hidden_history.values()):
             raise ValueError("stored hidden width differs from capture spec")
+        for sel in entry.selections.values():
+            if sel.ndim != 2 or not sel.shape[0] or not sel.shape[1]:
+                raise ValueError("stored selections require nonempty 2D token-by-topk shape")
+            if sel.shape[0] != length and (self.retain_selection_history or sel.shape[0] != 1):
+                raise ValueError("stored selection history length disagrees with tokens and retention policy")
 
     def remember_prefix(self, seq_uuid):
         entry = self.entries[seq_uuid]

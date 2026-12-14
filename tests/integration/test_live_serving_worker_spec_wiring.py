@@ -1768,7 +1768,7 @@ def test_prefill_group_mirror_carries_host_taps(monkeypatch):
                   prefill_state=None, prefix_reuse=NS(install_state=Mock()), traj_store=None,
                   dist_module=NS(all_gather_object=gather))
     for rank, store in enumerate((leader, follower)):
-        rank_ctx = NS(rank=rank, world_size=2, local_world_size=2, owns_host_kv=lambda _: rank == 0)
+        rank_ctx = NS(rank=rank, world_size=2, local_world_size=2, owns_host_kv=lambda _, r=rank: r == 0)
         mirror_group_host_kv(**common, rank_ctx=rank_ctx, tap_store=store)
     assert torch.equal(follower.entries['a'].hidden_history[0], leader.entries['a'].hidden_history[0])
     assert follower.entries['a'].input_ids.device.type == 'cpu'
