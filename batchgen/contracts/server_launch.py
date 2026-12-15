@@ -44,6 +44,7 @@ class ModelLaunchCapabilities:
     shared_runtime_refusal_message: str = (
         "shared mode is not qualified for this model"
     )
+    requires_converted_ckpt: bool = True
 
 
 @dataclass(frozen=True)

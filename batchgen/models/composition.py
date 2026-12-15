@@ -136,6 +136,11 @@ def _is_hy_v4_registered_model(model_name: Optional[str]) -> bool:
 
 def get_model_launch_capabilities(model_name: Optional[str]) -> ModelLaunchCapabilities:
     """Resolve model-specific launch capabilities without leaking model rules into L1."""
+    from batchgen.models.model_identifiers import is_deepseek_v41_flash
+
+    if is_deepseek_v41_flash(model_name or ""):
+        return ModelLaunchCapabilities(requires_converted_ckpt=False)
+
     is_k3 = _is_kimi_k3_registered_model(model_name)
     is_hy4 = _is_hy_v4_registered_model(model_name)
     supports_dist = is_k3 or is_hy4
