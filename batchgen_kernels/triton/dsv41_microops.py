@@ -1,0 +1,271 @@
+"""Fused V4.1 normalization, interleaved RoPE and KV encoding."""
+
+import math
+
+import torch
+import triton
+import triton.language as tl
+
+from .ue8m0 import ue8m0_scale
+
+MODULE_CONTRACT = {
+    "purpose": "Normalize, rotate and quantize V4.1 activation rows.",
+    "state_lifetime": "process",
+    "owned_mutable_state": ("_INV_FREQ_CACHE",),
+    "allowed_collaborators": ("batchgen_kernels.triton.ue8m0",),
+}
+
+_INV_FREQ_CACHE = {}
+_REAL = (torch.bfloat16, torch.float16, torch.float32)
+
+
+@triton.jit
+def dsv41_rms_norm_kernel(X, W, Y, eps, D: tl.constexpr, BLOCK: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64) * D
+    lane = tl.arange(0, BLOCK)
+    if D <= BLOCK:
+        x = tl.load(X + row + lane, lane < D, 0.).to(tl.float32)
+        inv = tl.rsqrt(tl.sum(x * x, 0) / D + eps)
+        w = tl.load(W + lane, lane < D, 0.).to(tl.float32)
+        tl.store(Y + row + lane, x * inv * w, lane < D)
+    else:
+        sq = tl.zeros((BLOCK,), tl.float32)
+        for start in range(0, D, BLOCK):
+            i = start + lane
+            x = tl.load(X + row + i, i < D, 0.).to(tl.float32)
+            sq += x * x
+        inv = tl.rsqrt(tl.sum(sq, 0) / D + eps)
+        for start in range(0, D, BLOCK):
+            i = start + lane
+            x = tl.load(X + row + i, i < D, 0.).to(tl.float32)
+            w = tl.load(W + i, i < D, 0.).to(tl.float32)
+            tl.store(Y + row + i, x * inv * w, i < D)
+
+
+@triton.jit
+def dsv41_rotary_kernel(
+    X, Pos, Freq, Y, stride_b, stride_q, Q: tl.constexpr, H: tl.constexpr,
+    D: tl.constexpr, R: tl.constexpr, INVERSE: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    token = row // H
+    pos = tl.load(Pos + token // Q * stride_b + token % Q * stride_q).to(tl.float32)
+    base = row * D
+    for start in range(0, D - R, 512):
+        i = start + tl.arange(0, 512)
+        prefix = tl.load(X + base + i, i < D - R, 0)
+        tl.store(Y + base + i, prefix, i < D - R)
+    for start in range(0, R // 2, 64):
+        pair = start + tl.arange(0, 64)
+        angle = pos * tl.load(Freq + pair, pair < R // 2, 0.)
+        c = tl.cos(angle)
+        s = tl.sin(angle)
+        if INVERSE:
+            s = -s
+        j = start * 2 + tl.arange(0, 128)
+        offset = base + (D - R) + j
+        values = tl.load(X + offset, j < R, 0.).to(tl.float32)
+        even, odd = tl.split(tl.reshape(values, (64, 2)))
+        result = tl.join(even * c - odd * s, even * s + odd * c)
+        tl.store(Y + offset, tl.reshape(result, (128,)), j < R)
+
+
+@triton.jit
+def _fp8(x):
+    scale = ue8m0_scale(tl.where(tl.abs(x) < 1e-4, 1e-4, x), 1)
+    q = tl.clamp(tl.div_rn(x, scale[:, None]), -448., 448.).to(tl.float8e4nv)
+    return q, scale
+
+
+@triton.jit
+def dsv41_fp8_kernel(X, Y, D: tl.constexpr, PACK: tl.constexpr):
+    pid = tl.program_id(0).to(tl.int64)
+    row = pid // tl.cdiv(D, 256)
+    g = pid % tl.cdiv(D, 256) * 8 + tl.arange(0, 8)
+    i = g[:, None] * 32 + tl.arange(0, 32)[None, :]
+    x = tl.load(X + row * D + i, i < D, 0.).to(tl.float32)
+    q, scale = _fp8(x)
+    if PACK:
+        dst = Y + row * (D + tl.cdiv(D, 32))
+        tl.store(dst + i, q.to(tl.uint8, bitcast=True), i < D)
+        exponent = (scale.to(tl.uint32, bitcast=True) >> 23).to(tl.uint8)
+        tl.store(dst + D + g, exponent, g * 32 < D)
+    else:
+        tl.store(Y + row * D + i, q.to(tl.float32) * scale[:, None], i < D)
+
+
+@triton.jit
+def _e2m1(v):
+    a = tl.abs(v)
+    code = (a > 0.25).to(tl.uint8)
+    code += (a >= 0.75).to(tl.uint8) + (a >= 1.75).to(tl.uint8) + (a >= 3.5).to(tl.uint8)
+    code += (a > 1.25).to(tl.uint8) + (a > 2.5).to(tl.uint8) + (a > 5.).to(tl.uint8)
+    sign = (v.to(tl.uint32, bitcast=True) >> 31).to(tl.uint8)
+    return (code | (sign << 3)).to(tl.uint8)
+
+
+@triton.jit
+def dsv41_quantize_fp4_pack_kernel(X, Y, D: tl.constexpr, GROUP: tl.constexpr):
+    pid = tl.program_id(0).to(tl.int64)
+    row = pid // tl.cdiv(D, GROUP * 8)
+    g = pid % tl.cdiv(D, GROUP * 8) * 8 + tl.arange(0, 8)
+    i = g[:, None] * GROUP + tl.arange(0, GROUP)[None, :]
+    x = tl.load(X + row * D + i, i < D, 0.).to(tl.float32)
+    a = tl.abs(x)
+    amax = tl.max(tl.where(a < float("inf"), a, float("inf")), 1)
+    amax = tl.inline_asm_elementwise(
+        "{ .reg .pred ok; setp.lt.f32 ok, $1, 0f7F800000; @!ok trap; mov.b32 $0, $1; }",
+        constraints="=f,f", args=[amax], dtype=tl.float32, is_pure=False, pack=1,
+    )
+    if GROUP == 16:
+        f8 = tl.div_rn(tl.maximum(amax, 6. * 2. ** -9), 6.).to(tl.float8e4nv)
+        scale = f8.to(tl.float32)
+        byte = f8.to(tl.uint8, bitcast=True)
+    else:
+        raw = tl.div_rn(tl.maximum(amax, 6. * 2. ** -126), 6.)
+        bits = tl.maximum(raw.to(tl.uint32, bitcast=True), 0x00800000)
+        scale = ((bits + 0x007fffff) & 0x7f800000).to(tl.float32, bitcast=True)
+        byte = (scale.to(tl.uint32, bitcast=True) >> 23).to(tl.uint8)
+    code = _e2m1(tl.div_rn(x, scale[:, None]))
+    lo, hi = tl.split(tl.reshape(code, (8, GROUP // 2, 2)))
+    j = g[:, None] * (GROUP // 2) + tl.arange(0, GROUP // 2)[None, :]
+    dst = Y + row * (D // 2 + tl.cdiv(D, GROUP))
+    tl.store(dst + j, lo | (hi << 4), j < D // 2)
+    tl.store(dst + D // 2 + g, byte, g * GROUP < D)
+
+
+def _width(x):
+    if (not isinstance(x, torch.Tensor) or not x.ndim or not x.size(-1)
+            or x.dtype not in _REAL or not x.is_contiguous()):
+        raise ValueError("expected contiguous floating x with positive width")
+    return x.size(-1)
+
+
+def _check(t, name, device, shape, types):
+    if (not isinstance(t, torch.Tensor) or t.device != device
+            or t.shape != shape or t.dtype not in types):
+        raise ValueError(f"expected {name} {shape} on {device} with dtype in {types}")
+
+
+def _output(x, out, width, dtype):
+    shape = (*x.shape[:-1], width)
+    if out is not None:
+        _check(out, "out", x.device, shape, (dtype,))
+        if not out.is_contiguous():
+            raise ValueError("expected contiguous out")
+    if not x.is_cuda:
+        raise ValueError("expected CUDA x")
+    return torch.empty(shape, device=x.device, dtype=dtype) if out is None else out
+
+
+def dsv41_rms_norm(
+    x: torch.Tensor, weight: torch.Tensor, eps: float = 1e-20,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    d = _width(x)
+    _check(weight, "weight", x.device, (d,), _REAL)
+    if not weight.is_contiguous():
+        raise ValueError("expected contiguous weight")
+    out = _output(x, out, d, x.dtype)
+    rows = x.numel() // d
+    if rows:
+        block = triton.next_power_of_2(d) if d <= 8192 else 1024
+        with torch.cuda.device(x.device):
+            dsv41_rms_norm_kernel[(rows,)](
+                x, weight, out, eps, d, block, num_warps=8 if block >= 4096 else 4,
+            )
+    return out
+
+
+def _inv_freq(device, compressed, base, length, factor, fast, slow, d):
+    key = (device.type, device.index, bool(compressed), float(base), int(length),
+           float(factor), float(fast), float(slow), int(d))
+    cached = _INV_FREQ_CACHE.get(key)
+    if cached is not None:
+        freq, ready = cached
+        if not torch.cuda.is_current_stream_capturing():
+            ready.wait()
+        return freq
+
+    # Match eager CUDA pow and reciprocal rounding even at long positions.
+    channels = torch.linspace(0, d - 2, d // 2, device=device, dtype=torch.float32)
+    freq = 1.0 / (base ** (channels / d))
+    if compressed and length > 0:
+        def boundary(beta):
+            return d * math.log(length / (beta * 2 * math.pi)) / (2 * math.log(base))
+
+        lo = max(0, math.floor(boundary(fast)))
+        hi = min(d - 1, math.ceil(boundary(slow)))
+        ramp = (channels * 0.5 - lo) / max(hi - lo, 1e-3)
+        smooth = 1 - ramp.clamp(0, 1)
+        freq = freq / factor * (1 - smooth) + freq * smooth
+    # A cold capture owns its allocations. Never publish them to other graphs.
+    if not torch.cuda.is_current_stream_capturing():
+        ready = torch.cuda.Event()
+        ready.record()
+        _INV_FREQ_CACHE[key] = freq, ready
+    return freq
+
+
+def dsv41_rotary(
+    x: torch.Tensor, positions: torch.Tensor, *, compressed: bool,
+    base: float | None = None, original_seq_len: int = 65536, rope_factor: float = 16.0,
+    beta_fast: float = 32.0, beta_slow: float = 1.0, inverse: bool = False,
+    rotary_dim: int = 64, out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Warm each configuration before capture for a single-launch replay."""
+    d = _width(x)
+    if x.ndim not in (3, 4):
+        raise ValueError("expected [B,Q,D] or [B,Q,H,D]")
+    if not 0 < rotary_dim <= d or rotary_dim % 2:
+        raise ValueError("expected positive even rotary_dim no larger than D")
+    _check(positions, "positions", x.device, x.shape[:2], (torch.int32, torch.int64))
+    out = _output(x, out, d, x.dtype)
+    rows = x.numel() // d
+    if not rows:
+        return out
+    if base is None:
+        base = 160000.0 if compressed else 10000.0
+    with torch.cuda.device(x.device):
+        freq = _inv_freq(x.device, compressed, base, original_seq_len, rope_factor,
+                         beta_fast, beta_slow, rotary_dim)
+        heads = x.size(2) if x.ndim == 4 else 1
+        dsv41_rotary_kernel[(rows,)](
+            x, positions, freq, out, *positions.stride(), x.size(1), heads, d,
+            rotary_dim, inverse, num_warps=4,
+        )
+    return out
+
+
+def _run_fp8(x, out, pack):
+    d = _width(x)
+    width = d + triton.cdiv(d, 32) if pack else d
+    out = _output(x, out, width, torch.uint8 if pack else x.dtype)
+    if x.numel():
+        grid = (x.numel() // d * triton.cdiv(d, 256),)
+        with torch.cuda.device(x.device):
+            dsv41_fp8_kernel[grid](x, out, d, pack, num_warps=4)
+    return out
+
+
+def dsv41_round_fp8_groups(x: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
+    return _run_fp8(x, out, False)
+
+
+def dsv41_quantize_window_pack(x: torch.Tensor, out: torch.Tensor | None = None) -> torch.Tensor:
+    return _run_fp8(x, out, True)
+
+
+def dsv41_quantize_fp4_pack(
+    x: torch.Tensor, *, compressed: bool, out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    d = _width(x)
+    if d % 2:
+        raise ValueError("packed FP4 requires an even head width")
+    group = 16 if compressed else 32
+    out = _output(x, out, d // 2 + triton.cdiv(d, group), torch.uint8)
+    if x.numel():
+        grid = (x.numel() // d * triton.cdiv(d, group * 8),)
+        with torch.cuda.device(x.device):
+            dsv41_quantize_fp4_pack_kernel[grid](x, out, d, group, num_warps=4)
+    return out
