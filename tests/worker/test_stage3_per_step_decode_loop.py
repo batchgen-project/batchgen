@@ -159,8 +159,13 @@ def test_eos_step_three_delivers_by_step_four_before_offload_reclamation(batch, 
     scheduler.bind(seqs, model_context_length=10000)
     worker.decode_state.step_scheduler = scheduler
     queue = SimpleQueue()
+    from batchgen.worker.rank_context import RankContext
+
     outlet = CompletionOutlet(
-        decode_ctx=SimpleNamespace(sched=SimpleNamespace(trajectories=worker.traj_store, prefix=SimpleNamespace(prefix_sequence_states={}))),
+        decode_ctx=SimpleNamespace(
+            facts=SimpleNamespace(rank_ctx=RankContext(rank=0, local_rank=0, world_size=1, local_world_size=1, decode_group_size=1)),
+            sched=SimpleNamespace(trajectories=worker.traj_store, prefix=SimpleNamespace(prefix_sequence_states={})),
+        ),
         completion_ctx=CompletionContext(frozenset({2}), 10000, 0),
         query_book={}, tokenizer=SimpleNamespace(decode=lambda ids, **kw: str(ids)),
         pad_token_id=0, detokenization_include_special_tokens=False,
@@ -419,3 +424,54 @@ def test_tp_vote_does_not_propose_compaction_from_rank_local_fence_timing():
     seq.eos_reached = True
     vote = scheduler.vote(1, scheduler.flags(sequences=[seq]))
     assert vote.action_flags and not vote.compact_flag
+
+
+@pytest.mark.parametrize("tp_size,group_idx,prefill_assigned_rank", [
+    (2, 0, 5),
+    (2, 3, 1),
+    (4, 1, 0),
+    (8, 0, 7),
+])
+def test_tp_deliver_completion_uses_group_leader_not_prefill_assigned_rank(
+    tp_size, group_idx, prefill_assigned_rank,
+):
+    from batchgen.worker.rank_context import RankContext
+
+    group_ranks = list(range(group_idx * tp_size, (group_idx + 1) * tp_size))
+    delivered_by = []
+    for rank in group_ranks:
+        seq = sequence(0)
+        seq.assigned_rank = prefill_assigned_rank
+        seq.decode_dp_group = group_idx
+        seq.eos_reached = True
+        queue = SimpleQueue()
+        outlet = CompletionOutlet(
+            decode_ctx=SimpleNamespace(
+                facts=SimpleNamespace(
+                    rank_ctx=RankContext(
+                        rank=rank, local_rank=rank, world_size=8, local_world_size=8, decode_group_size=tp_size,
+                    )
+                ),
+                sched=SimpleNamespace(
+                    trajectories=SimpleNamespace(
+                        decoded_tokens_for_sequence=lambda _u: torch.tensor([11, 2])
+                    ),
+                    prefix=SimpleNamespace(prefix_sequence_states={}),
+                ),
+            ),
+            completion_ctx=CompletionContext(frozenset({2}), 10000, rank),
+            query_book={},
+            tokenizer=SimpleNamespace(decode=lambda ids, **kw: str(ids)),
+            pad_token_id=0,
+            detokenization_include_special_tokens=False,
+            response_queue=queue,
+            kv_capacity_engine=None,
+            step_observability_engine=None,
+        )
+        outlet.deliver_completion(seq)
+        assert seq.completion_delivered is True
+        if not queue.empty():
+            delivered_by.append((rank, queue.get_nowait()["request_id"]))
+            assert queue.empty()
+    assert delivered_by == [(group_idx * tp_size, "row-0")]
+
