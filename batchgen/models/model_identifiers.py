@@ -77,7 +77,12 @@ HY4_MODEL_TYPES = {
     "hy4-a49b": "hy_v4_vl",
     "hy_v4_vl": "hy_v4_vl",
 }
-MODEL_NAME_PATTERNS = {**_MODEL_SUBSTRINGS, **HY4_MODEL_TYPES}
+DEEPSEEK_V41_MODEL_TYPES = MappingProxyType({
+    "DeepSeek-V4.1-Flash-1214": "deepseek_v41",
+    "DeepSeek-V4.1-Flash": "deepseek_v41",
+    "deepseek_v41": "deepseek_v41",
+})
+MODEL_NAME_PATTERNS = {**_MODEL_SUBSTRINGS, **HY4_MODEL_TYPES, **DEEPSEEK_V41_MODEL_TYPES}
 _HY4_CHECKPOINT_NAMES = MappingProxyType({
     Path(alias).name.lower().removeprefix("tencent-"): model_type
     for alias, model_type in HY4_MODEL_TYPES.items()
@@ -157,7 +162,7 @@ def _warn_if_unlisted_glm5_variant(model_identifier: str, matched_pattern: str) 
 def is_deepseek_v41_flash(identifier: str) -> bool:
     """Keep the V4.1 release out of the broad legacy V4 dispatch."""
     name = Path(identifier.strip()).name.lower()
-    if name in ("deepseek_v41", "deepseek-v4.1-flash", "deepseek-v4.1-flash-1214"):
+    if any(name == alias.lower() for alias in DEEPSEEK_V41_MODEL_TYPES):
         return True
     if name.startswith(("deepseek-v4.1", "deepseek_v41")):
         raise ValueError(f"Unsupported DeepSeek V4.1 release {identifier!r}")

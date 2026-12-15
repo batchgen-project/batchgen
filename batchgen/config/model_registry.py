@@ -209,7 +209,7 @@ def _import_model_configs():
     except ImportError as exc:
         logger.error("Model config module for gpt_oss unavailable: %s", exc)
 
-    from batchgen.models.deepseek.deepseekv41_flash.set_basic_config import (
+    from batchgen.models.deepseek.deepseekv41_flash.config import (
         DeepSeekV41FlashConfig,
     )
     register_config("deepseek_v41")(DeepSeekV41FlashConfig)

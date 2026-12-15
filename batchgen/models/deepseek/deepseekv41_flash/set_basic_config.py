@@ -1,94 +1,22 @@
 """Released V4.1 Flash geometry and engine precision policy."""
 
-import json
-from pathlib import Path
-
 import torch
 
 from batchgen.config.config import BasicConfig
-from batchgen.config.model_config import BaseModelConfig
 
+from .config import DeepSeekV41FlashConfig as DeepSeekV41FlashConfig
 from .tensor_contract import BackboneConfig
 
 MODULE_CONTRACT = {
-    "purpose": "Validate V4.1 Flash release geometry and select native storage dtypes.",
+    "purpose": "Describe V4.1 checkpoint shapes and select native storage dtypes.",
     "state_lifetime": "stateless",
     "owned_mutable_state": (),
     "allowed_collaborators": (
         "batchgen.config.config",
-        "batchgen.config.model_config",
+        "batchgen.models.deepseek.deepseekv41_flash.config",
         "batchgen.models.deepseek.deepseekv41_flash.tensor_contract",
     ),
 }
-
-
-class DeepSeekV41FlashConfig(BaseModelConfig):
-    def __init__(self):
-        c = BackboneConfig()
-        super().__init__(
-            model_type="deepseek_v41",
-            architectures=["DeepseekV41ForCausalLM"],
-            attention_type="mla",
-            topk_method="noaux_tc",
-            scoring_func="sqrtsoftplus",
-            norm_topk_prob=True,
-            use_attention_sink=True,
-            num_key_value_heads=1,
-            compressed_kv_dim=c.head_dim,
-            intermediate_size=c.moe_intermediate_size,
-            num_local_experts=c.n_routed_experts,
-            sliding_window_size=c.sliding_window,
-            rope_scaling=dict(
-                rope_type="yarn",
-                factor=c.rope_factor,
-                beta_fast=c.beta_fast,
-                beta_slow=c.beta_slow,
-                original_max_position_embeddings=c.original_seq_len,
-            ),
-            quantization="fp8",
-            quantization_config=dict(
-                quant_method="fp8",
-                activation_scheme="dynamic",
-                weight_block_size=[32, 32],
-                scale_fmt="ue8m0",
-                expert_dtype="fp4",
-            ),
-            bos_token_id=0,
-            eos_token_id=1,
-            pad_token_id=2,
-        )
-        vars(self).update(vars(c))
-        self.image_token_id = 129264
-
-    @classmethod
-    def from_dir(cls, model_dir):
-        raw = json.loads((Path(model_dir) / "config.json").read_text())
-        config = cls()
-        for key, expected in (
-            ("model_type", config.model_type),
-            ("dtype", "bfloat16"),
-            ("quantization_config", config.quantization_config),
-        ):
-            if raw.get(key) != expected:
-                raise ValueError(
-                    f"deepseek_v41 unsupported {key}={raw.get(key)!r}"
-                )
-        text = raw["text_config"]
-        for name in (
-            "num_key_value_heads",
-            "topk_method",
-            "scoring_func",
-            "norm_topk_prob",
-        ):
-            if text.get(name) != getattr(config, name):
-                raise ValueError(
-                    f"deepseek_v41 unsupported {name}={text.get(name)!r}"
-                )
-        actual = BackboneConfig.from_config(raw)
-        for name, value in vars(actual).items():
-            if value != getattr(config, name):
-                raise ValueError(f"deepseek_v41 unsupported {name}={value!r}")
-        return config
 
 
 class DeepSeekV41FlashBasicConfig(BasicConfig):

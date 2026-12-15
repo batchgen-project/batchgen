@@ -1,5 +1,6 @@
 """DeepSeek V4.1 Flash eager CPU target, conditional memory and vision."""
 
+from .config import DeepSeekV41FlashConfig
 from .csa2 import (
     DeepSeekV41Compressor,
     DeepSeekV41CSA2Attention,
@@ -48,6 +49,7 @@ MODULE_CONTRACT = {
     "state_lifetime": "process",
     "owned_mutable_state": (),
     "allowed_collaborators": (
+        "batchgen.models.deepseek.deepseekv41_flash.config",
         "batchgen.models.deepseek.deepseekv41_flash.csa2",
         "batchgen.models.deepseek.deepseekv41_flash.model",
         "batchgen.models.deepseek.deepseekv41_flash.tensor_contract",
@@ -64,6 +66,7 @@ __all__ = [
     "DeepSeekV41Compressor",
     "DeepSeekV41EngramModule",
     "DeepSeekV41EngramTokenizerMap",
+    "DeepSeekV41FlashConfig",
     "DeepSeekV41FlashForCausalLM",
     "DeepSeekV41Gate",
     "DeepSeekV41Indexer",
