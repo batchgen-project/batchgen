@@ -361,7 +361,6 @@ _PAGE_SPLIT_DSA_CONTRACTS = {
     "glm_moe_dsa_5_2": "_GLM5_DSA_EXTENSIONS",
     "glm_moe_dsa_5_3": "_GLM5_DSA_EXTENSIONS",
     "kimi_k31": "_DSA_PAGE_SPLIT_INDEXER_EXTENSIONS",
-    "hy_v4_vl": "_DSA_PAGE_SPLIT_INDEXER_EXTENSIONS",
 }
 
 

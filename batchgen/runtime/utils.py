@@ -3,7 +3,6 @@
 import gc
 import torch
 # import pynvml
-import logging
 import functools
 from contextlib import contextmanager
 from contextvars import ContextVar

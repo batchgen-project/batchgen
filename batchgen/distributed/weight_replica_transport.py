@@ -18,7 +18,6 @@ from .weight_replica_group import (
     compute_cross_node_groups,
     derive_frame_plan,
     derive_intra_node_owner_map,
-    derive_owner_map,
     install_cross_record_kinds,
 )
 

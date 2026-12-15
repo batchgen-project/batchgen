@@ -10,7 +10,6 @@ import time
 import torch 
 import gc
 import os
-from batchgen.runtime.utils import torch_gpu_mem_usage
 from batchgen.contracts.phase_lifecycle import (
 	AdmitContext,
 	ExitMode,

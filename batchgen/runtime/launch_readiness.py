@@ -891,12 +891,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     report = probe_launch_readiness(target, read_deadline_s=args.read_deadline_s)
     if args.json:
-        print(json.dumps(report.to_json(), indent=2))  # noqa: hygiene - CLI output
+        sys.stdout.write(json.dumps(report.to_json(), indent=2) + "\n")
     else:
         for check in report.checks:
-            print(str(check))  # noqa: hygiene - CLI output
+            sys.stdout.write(f"{check}\n")
         if not report.ok:
-            print(report.message(), file=sys.stderr)  # noqa: hygiene - CLI output
+            sys.stderr.write(f"{report.message()}\n")
     return 0 if report.ok else 1
 
 

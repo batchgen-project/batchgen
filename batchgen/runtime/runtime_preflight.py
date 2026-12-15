@@ -806,13 +806,16 @@ def main(argv: list[str] | None = None) -> int:
     try:
         model_type = run_runtime_preflight(args)
     except RuntimePreflightError as exc:
-        print(f"PREFLIGHT FAIL: {exc}", file=sys.stderr)  # noqa: hygiene - CLI output
+        sys.stderr.write(f"PREFLIGHT FAIL: {exc}\n")
         return 1
-    print(json.dumps(  # noqa: hygiene - CLI output
-        {"model_type": model_type, "root": str(_batchgen_root()), "modules": _manifest},
-        indent=2,
-        sort_keys=True,
-    ))
+    sys.stdout.write(
+        json.dumps(
+            {"model_type": model_type, "root": str(_batchgen_root()), "modules": _manifest},
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n"
+    )
     return 0
 
 
