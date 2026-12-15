@@ -55,8 +55,8 @@ from batchgen.worker.prefill import PrefillCandidate
 from batchgen.worker.prefill_state import PrefillRuntimeState
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker.rank_context import RankContext
-from batchgen.worker.sequence_table import SequenceTable
-from batchgen.worker.trajectory_store import TrajectoryStore
+from batchgen.worker.state.sequence_table import SequenceTable
+from batchgen.worker.state.trajectory_store import TrajectoryStore
 
 _ROOT = pathlib.Path(__file__).resolve().parents[2]
 PAGE = SequenceEntry.PAGE_SIZE
@@ -527,7 +527,7 @@ def _class_method(path, class_name, method_name):
 
 def test_moved_helpers_take_the_context_and_the_worker_only_wires_them():
     module = _ROOT / "batchgen" / "worker" / "admission" / "prefill_selection.py"
-    worker = _ROOT / "batchgen" / "batchgen_worker.py"
+    worker = _ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
     for name in MOVED:
         helper = _module_function(module, name)
         assert helper.args.args[0].arg == "ctx", name
@@ -606,7 +606,7 @@ def test_selection_resolves_segments_before_credit_and_candidate_walk():
 def test_selection_request_resolves_shared_segments_directly_from_owners():
     import torch
 
-    from batchgen.query_book import QueryBook
+    from batchgen.worker.state.query_book import QueryBook
 
     pool = SequenceBatch()
     _add_seq(pool, "s0", 0, prompt_length=2 * PAGE, prefill_order=0)

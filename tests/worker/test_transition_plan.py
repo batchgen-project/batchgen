@@ -26,7 +26,7 @@ from batchgen.worker.admission.plan import (
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "batchgen"
-SEQUENCE = PACKAGE / "sequence.py"
+SEQUENCE = PACKAGE / "sequence" / "__init__.py"
 
 
 def _batch(**statuses):
@@ -91,9 +91,9 @@ def test_the_admission_package_does_not_import_the_worker():
         tree = ast.parse(path.read_text())
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom):
-                assert node.module != "batchgen.batchgen_worker", path
+                assert node.module != "batchgen.worker.engine.batchgen_worker", path
             elif isinstance(node, ast.Import):
-                assert all(a.name != "batchgen.batchgen_worker" for a in node.names), path
+                assert all(a.name != "batchgen.worker.engine.batchgen_worker" for a in node.names), path
 
 
 # --------------------------------------------------------------------------- #

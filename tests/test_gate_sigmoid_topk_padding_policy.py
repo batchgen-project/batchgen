@@ -19,8 +19,8 @@ CUDA-side abort in the middle of a graph capture.
 import pytest
 import torch
 
-import batchgen.moe.routing.cuda_routing as cuda_routing
-from batchgen.moe.routing import (
+import batchgen.ops.moe.routing.cuda_routing as cuda_routing
+from batchgen.ops.moe.routing import (
     GATE_SIGMOID_TOPK_WARP_MAX_EXPERTS,
     gate_sigmoid_topk_cuda,
     gate_sigmoid_topk_warp_cuda,

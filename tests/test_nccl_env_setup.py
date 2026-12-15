@@ -9,7 +9,7 @@ from pathlib import Path
 
 
 _WORKER_LOOP_PATH = (
-    Path(__file__).resolve().parents[1] / "batchgen" / "server_worker_main_loop.py"
+    Path(__file__).resolve().parents[1] / "batchgen" / "worker" / "engine" / "server_worker_main_loop.py"
 )
 
 

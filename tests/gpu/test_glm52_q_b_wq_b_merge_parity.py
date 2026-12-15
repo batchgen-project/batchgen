@@ -76,8 +76,8 @@ def operands():
 @pytest.mark.parametrize("masked", (True, False), ids=("masked", "dense"))
 @pytest.mark.parametrize("bucket", _BUCKETS)
 def test_merged_deepgemm_is_bitwise_the_two_separate_gemms(operands, bucket, masked):
-    from batchgen.attention.mla.fa3_backend import act_quant
-    from batchgen.gemm.w8a8_deepgemm import w8a8_deepgemm
+    from batchgen.ops.attention.mla.fa3_backend import act_quant
+    from batchgen.ops.gemm.w8a8_deepgemm import w8a8_deepgemm
 
     q_b, q_b_s, wq_b, wq_b_s, merged = operands
     gen = torch.Generator(device="cuda").manual_seed(bucket)
@@ -132,8 +132,8 @@ def test_strided_rope_entry_is_bitwise_the_contiguous_entry(bucket, apply_hadama
 @pytest.mark.parametrize("bucket", (1, 8, 64))
 def test_merged_wq_b_vs_custom_wgmma_tolerance_report(operands, bucket):
     """Reported, and bounded by the FP8 calc_diff rule -- NOT bitwise."""
-    from batchgen.attention.mla.fa3_backend import act_quant
-    from batchgen.gemm.w8a8_deepgemm import w8a8_deepgemm
+    from batchgen.ops.attention.mla.fa3_backend import act_quant
+    from batchgen.ops.gemm.w8a8_deepgemm import w8a8_deepgemm
     from batchgen.models.glm.glm5.wrappers import glm5_fp8_dequantization
     from batchgen_kernels.attention.dsa.fused_indexer_kv_proj_cuda import build_module
     from batchgen_kernels.attention.dsa.fused_indexer_score import (

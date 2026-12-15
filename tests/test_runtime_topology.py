@@ -28,7 +28,7 @@ from batchgen.models.openai.gpt_oss_120b.converted_ckpt_plan import (
 
 
 ROOT = Path(__file__).resolve().parents[1]
-WORKER = ROOT / "batchgen" / "batchgen_worker.py"
+WORKER = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 WORKER_MANAGER = ROOT / "batchgen" / "server" / "worker_manager.py"
 HTTP_SERVER = ROOT / "batchgen" / "server" / "http_server.py"
 GPT_OSS_PARAMETER_SERVER = (
@@ -487,7 +487,7 @@ def test_pynccl_search_never_leaves_assigned_range():
 
 def test_worker_rank_math_uses_configured_local_world_size():
     main_loop = (
-        ROOT / "batchgen" / "server_worker_main_loop.py"
+        ROOT / "batchgen" / "worker" / "engine" / "server_worker_main_loop.py"
     ).read_text()
     worker_source = WORKER.read_text()
 
@@ -497,7 +497,7 @@ def test_worker_rank_math_uses_configured_local_world_size():
 
 def test_worker_runtime_shutdown_orders_engine_before_weights_storage():
     shutdown = _top_level_function(
-        ROOT / "batchgen" / "server_worker_main_loop.py",
+        ROOT / "batchgen" / "worker" / "engine" / "server_worker_main_loop.py",
         "_shutdown_worker_runtime",
         {"gc": gc, "logging": logging, "time": time},
     )

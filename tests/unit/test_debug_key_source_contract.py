@@ -46,7 +46,8 @@ STRINGS = _string_constants()
 
 def test_the_declaration_files_exist_and_are_the_registry():
     assert all(path.is_file() for path in DECLARATIONS)
-    assert len(DEBUG_KEY_REGISTRY.keys) == 36
+    assert len(DEBUG_KEY_REGISTRY.keys) == 37
+    assert "prefix_cache_debug_stats" in DEBUG_KEY_REGISTRY.keys
 
 
 @pytest.mark.parametrize("name", sorted(DEBUG_KEY_REGISTRY.keys))

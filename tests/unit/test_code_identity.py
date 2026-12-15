@@ -233,7 +233,7 @@ def test_round_trip_and_refusals():
 # -- publication: worker main loop -> scheduler -> WorkerManager -------------
 
 def test_main_loop_computes_before_the_model_build_and_publishes_with_the_capacity():
-    tree = ast.parse((ROOT / "batchgen/server_worker_main_loop.py").read_text())
+    tree = ast.parse((ROOT / "batchgen/worker/engine/server_worker_main_loop.py").read_text())
     impl = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
                 and node.name == "_server_worker_main_impl")
     (compute,) = [node for node in ast.walk(impl) if isinstance(node, ast.Call)

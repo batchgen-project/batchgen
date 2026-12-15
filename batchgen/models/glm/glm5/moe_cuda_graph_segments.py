@@ -33,12 +33,12 @@ from typing import Dict, List
 import torch
 
 from batchgen.cuda_graph.graph_manager import TensorSpec
-from batchgen.moe.dispatch_scatter_3d import reduce_weighted_scatter
-from batchgen.moe.grouped_fp8_blockwise_moe import (
+from batchgen.ops.moe.dispatch_scatter_3d import reduce_weighted_scatter
+from batchgen.ops.moe.grouped_fp8_blockwise_moe import (
     grouped_fp8_blockwise_fused_s1,
     grouped_fp8_blockwise_s3,
 )
-from batchgen.moe.routing import (
+from batchgen.ops.moe.routing import (
     GATE_SIGMOID_TOPK_WARP_MAX_EXPERTS,
     FusedGateContext,
     gate_sigmoid_topk_cuda,
@@ -527,7 +527,7 @@ class Glm5MoEGraphBufferPool:
         returns this rank's rows, replacing reduce_weighted_scatter +
         reduce_scatter).
         """
-        from batchgen.moe.deepep_ll import get_low_latency_exchange
+        from batchgen.ops.moe.deepep_ll import get_low_latency_exchange
 
         max_tokens_per_rank, num_experts_global = self._deepep_request
         e = self.num_local_experts
@@ -984,7 +984,7 @@ class Glm5MoEGraphSegment:
     def _validate_deepep_graph_safe(self) -> None:
         """Fail loudly before capture for every assumption the DeepEP decode
         path makes. No silent NCCL fallback: --enable-deepep is explicit."""
-        from batchgen.moe.deepep_ll import deepep_unavailable_reason
+        from batchgen.ops.moe.deepep_ll import deepep_unavailable_reason
 
         moe = self.moe
         num_experts_global = self.world_size * self.num_local_experts

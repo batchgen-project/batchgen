@@ -136,7 +136,7 @@ def test_planners_schedulers_and_initializers_never_write_attn_mode():
 
 
 def test_worker_reads_mode_only_once_at_decode_entry():
-    tree = ast.parse((ROOT / "batchgen/batchgen_worker.py").read_text())
+    tree = ast.parse((ROOT / "batchgen/worker/engine/batchgen_worker.py").read_text())
     methods = {
         node.name: node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
     }

@@ -181,12 +181,12 @@ class _Arena:
 @pytest.fixture
 def owner_psm(monkeypatch):
     events = []
-    fake_module = types.ModuleType("batchgen.moe.fused_moe_mxfp4_resident")
+    fake_module = types.ModuleType("batchgen.models.moonshotai.kimi_linear.k3.fused_moe_mxfp4_resident")
     fake_module.ResidentEPMXFP4MoELayer = SimpleNamespace(
         release_prefill_output=lambda: events.append("prefill_output")
     )
     monkeypatch.setitem(
-        sys.modules, "batchgen.moe.fused_moe_mxfp4_resident", fake_module
+        sys.modules, "batchgen.models.moonshotai.kimi_linear.k3.fused_moe_mxfp4_resident", fake_module
     )
     import time
 

@@ -43,7 +43,7 @@ from batchgen.models.glm.glm5.cuda_graph_adapter import Glm5CudaGraphAdapter
 from tests.worker.worker_fakes import make_graph_state
 
 ROOT = Path(__file__).resolve().parents[2]
-WORKER = ROOT / "batchgen" / "batchgen_worker.py"
+WORKER = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 WORKER_TREE = ast.parse(WORKER.read_text())
 ENGINE = ROOT / "batchgen" / "worker" / "decode_engine.py"
 ENGINE_TREE = ast.parse(ENGINE.read_text())
@@ -421,7 +421,7 @@ def test_every_decode_graph_capture_is_guarded_then_counted():
             assert guards[0] < capture < records[0]
     assert "record_decode_graph_capture" not in _warmup_setup_call()
     counter = ast.unparse(_graph_runtime_method("record_capture"))
-    assert "self.decode_graph_captures = " in counter
+    assert "self.decode_graph_captures += 1" in counter
 
 
 def _find_all(text, needle):

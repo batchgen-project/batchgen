@@ -6,12 +6,12 @@ from types import SimpleNamespace
 
 import torch
 
-from batchgen.query_book import QueryBook
+from batchgen.worker.state.query_book import QueryBook
 from batchgen.sequence import SequenceBatch, SequenceEntry
 from batchgen.worker import kda_lifecycle
 from batchgen.worker.rank_context import RankContext
-from batchgen.worker.sequence_table import SequenceTable
-from batchgen.worker.trajectory_store import TrajectoryStore
+from batchgen.worker.state.sequence_table import SequenceTable
+from batchgen.worker.state.trajectory_store import TrajectoryStore
 
 
 def test_trajectory_store_frontier_eviction_hook_returns_committer_hook():

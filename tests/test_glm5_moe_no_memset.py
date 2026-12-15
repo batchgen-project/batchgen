@@ -31,11 +31,11 @@ def _require_cuda():
 def chain_mods():
     _require_cuda()
     try:
-        from batchgen.moe.dispatch_scatter_3d import (
+        from batchgen.ops.moe.dispatch_scatter_3d import (
             dispatch_scatter_3d,
             reduce_weighted_scatter,
         )
-        from batchgen.moe.grouped_fp8_blockwise_moe import (
+        from batchgen.ops.moe.grouped_fp8_blockwise_moe import (
             grouped_fp8_blockwise_fused_s1,
             grouped_fp8_blockwise_s3,
         )
@@ -52,7 +52,7 @@ def chain_mods():
     # The chain also needs the dispatch/reduce and grouped GEMM extensions;
     # exercise their loaders so a missing build skips instead of failing.
     try:
-        from batchgen.moe.dispatch_scatter_3d import require_dispatch_scatter_3d_kernels
+        from batchgen.ops.moe.dispatch_scatter_3d import require_dispatch_scatter_3d_kernels
         require_dispatch_scatter_3d_kernels()
     except Exception as exc:  # noqa: BLE001
         pytest.skip(f"dispatch_scatter_3d extension unavailable: {exc}")

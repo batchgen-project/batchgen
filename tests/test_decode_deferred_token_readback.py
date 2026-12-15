@@ -38,7 +38,7 @@ from batchgen.worker.step_timing import (
     accumulate_decode_step_split,
     new_decode_step_split,
 )
-from batchgen.worker.trajectory_store import TrajectoryStore
+from batchgen.worker.state.trajectory_store import TrajectoryStore
 from tests.worker.test_decode_round_deps import make_deps
 
 ROOT = Path(__file__).resolve().parents[1]

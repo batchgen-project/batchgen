@@ -375,7 +375,7 @@ fi
 divider
 if [[ -n "$WHEEL_DIR" && -d "$WHEEL_DIR" && $SKIP_DEPS -eq 0 ]]; then
     step "Phase 4: Verifying pre-built batchgen_kernels wheel"
-    python -c "import batchgen_kernels"
+    python -P -c "import batchgen_kernels"
     ok "batchgen_kernels pre-built wheel imports"
 else
     step "Phase 4: Installing batchgen_kernels (AOT compilation)"
@@ -399,9 +399,14 @@ fi
 # Importing the namespace alone can pass for a source-only or partial wheel.
 # Verify the extensions that are loaded lazily by the GPT-OSS runtime before
 # declaring the environment usable.
-if ! python - <<'PY'
+if ! python -P - "$BATCHGEN_DIR" <<'PY'
 import importlib
+from pathlib import Path
+import runpy
+import sys
 
+compat = Path(sys.argv[1]) / "batchgen" / "kernel_compat.py"
+runpy.run_path(str(compat))["check_kernels_version"]()
 for module_name in (
     "batchgen_kernels.attention._C_fused_ops",
     "batchgen_kernels.attention._C_gqa_mha_decode_bf16",
@@ -415,7 +420,7 @@ fi
 ok "batchgen_kernels AOT runtime contract verified"
 
 # Verify it's in site-packages (not editable)
-KERNELS_LOC=$(python -c "import batchgen_kernels; print(batchgen_kernels.__file__)")
+KERNELS_LOC=$(python -P -c "import batchgen_kernels; print(batchgen_kernels.__file__)")
 if [[ "$KERNELS_LOC" == *"site-packages"* ]]; then
     ok "batchgen_kernels location: $KERNELS_LOC (site-packages)"
 else
@@ -433,11 +438,12 @@ cd "$BATCHGEN_DIR"
 pip install . --no-build-isolation --no-deps --force-reinstall 2>&1 | tail -10
 
 # Verify it's in site-packages
-BG_LOC=$(python -c "import batchgen; print(batchgen.__file__)")
+BG_LOC=$(python -P -c "import batchgen; print(batchgen.__file__)")
 if [[ "$BG_LOC" == *"site-packages"* ]]; then
     ok "batchgen location: $BG_LOC (site-packages)"
 else
-    warn "batchgen location: $BG_LOC (NOT in site-packages)"
+    fail "batchgen location: $BG_LOC (editable/source shadow)"
+    exit 1
 fi
 
 # The production server is AOT-only.  Check this outside the checkout so a
@@ -472,7 +478,8 @@ step "Phase 6: Running import smoke tests"
 export TORCH_EXTENSIONS_DIR="/tmp/batchgen_test_torch_ext_$$"
 mkdir -p "$TORCH_EXTENSIONS_DIR"
 
-python -c "
+# Keep the checkout out of sys.path while testing the installed modules.
+python -P -c "
 import sys
 
 # ── Test 1: batchgen_kernels base ──
@@ -529,15 +536,17 @@ except Exception as e:
     print(f'MGN wrapper: FAILED ({e})')
     failed.append('mgn_wrapper')
 
-# ── Test 5: Backward-compat re-exports ──
+# ── Test 5: Operator and kernel packages ──
 try:
-    from batchgen.other_kernels.triton_rmsnorm import fused_rmsnorm
-    from batchgen.moe.moe_weighted_sum import moe_weighted_sum_triton
+    from batchgen.ops.quantization.act_quant import act_quant
+    from batchgen_kernels.triton.w8a8_gemm_split_k import w8a8_gemm_dispatch
+    from batchgen_kernels.triton.marlin_prefill import _dequant_marlin_kernel
+    from batchgen_kernels.triton.flashmla_ops import quantize_and_scatter_kernel
     from batchgen.kv_cache.gpu_kv_kernels import run_paged_kv_token_update
-    print('Backward-compat re-exports: OK')
+    print('Operator and kernel packages: OK')
 except Exception as e:
-    print(f'Backward-compat re-exports: FAILED ({e})')
-    failed.append('backward_compat')
+    print(f'Operator and kernel packages: FAILED ({e})')
+    failed.append('operator_packages')
 
 # ── Summary ──
 print()

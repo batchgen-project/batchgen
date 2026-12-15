@@ -2,7 +2,7 @@
 import torch
 from torch.distributed import ReduceOp
 
-from batchgen.moe.fused_moe_bf16_resident import ResidentEPMoELayer
+from batchgen.ops.moe.fused_moe_bf16_resident import ResidentEPMoELayer
 
 from .fp8_moe import grouped_moe
 

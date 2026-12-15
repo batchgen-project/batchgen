@@ -187,7 +187,7 @@ class ckpt_converter:
 			# GPU transform: H2D → kernel → D2H
 			packed_gpu = packed.to(device)
 			scale_gpu = scale.to(device=device, dtype=torch.bfloat16)
-			from batchgen.moe.marlin_transform import raw_to_marlin_fused_gpu
+			from batchgen.ops.moe.marlin_transform import raw_to_marlin_fused_gpu
 			marlin_qw, marlin_s = raw_to_marlin_fused_gpu(packed_gpu, scale_gpu, K, N)
 			torch.cuda.synchronize()
 

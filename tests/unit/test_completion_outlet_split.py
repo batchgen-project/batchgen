@@ -1,22 +1,14 @@
-"""Completion split: duties of `_report_completion` stay in their layer.
+"""CompletionOutlet owns text, notifications and output ordering.
 
-The split keeps the original statement order but routes each duty to its
-owner: the worker reads the fallback text and sends the result (the
-`_completion_outlet_read` / `_completion_outlet_send` pair), the KV capacity
-engine frees the trajectory slot and the local slot/index, and the two
-worker-side statements that talk to the response queue or observability
-(`_publish_trajectory_pool_capacity`, `_maybe_emit_prefix_drain_metric`)
-remain worker calls at their original positions.
-
-Both checks are source-level (AST), derived from the real files, so they fail
-when the real code regresses rather than pinning a copy.
+KVCapacityEngine owns trajectory and local slot/index release. Check the
+real methods to keep queue and tokenizer access out of the engine.
 """
 
 import ast
 import pathlib
 
 _ROOT = pathlib.Path(__file__).resolve().parents[2]
-_WORKER = _ROOT / "batchgen" / "batchgen_worker.py"
+_WORKER = _ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 _COMPLETION = _ROOT / "batchgen" / "worker" / "completion.py"
 _ENGINE = _ROOT / "batchgen" / "worker" / "kv_capacity_engine.py"
 
@@ -46,7 +38,7 @@ def test_engine_release_methods_never_touch_the_output_path():
     """The output path (queue, tokenizer) must not leak into the engine.
 
     The engine owns pure resource release; reading tokens, decoding text and
-    putting the result belong to the worker outlet pair. Checked over the
+    putting the result belong to the completion outlet. Checked over the
     engine methods this split introduced: no reference to `_response_queue`,
     `tokenizer`, `_decode_tokens_to_string`, and no `.put(...)` call.
     """
@@ -63,21 +55,15 @@ def test_engine_release_methods_never_touch_the_output_path():
 
 
 def test_report_completion_runs_its_duties_in_the_original_order():
-    """read -> trajectory slot release -> capacity publish -> slot/index
+    """read -> notify tap store -> trajectory slot release -> capacity publish -> slot/index
     release -> prefix drain metric -> send, derived from the real source."""
-    worker_method = _class_method(_WORKER, "BatchGenWorker", "_report_completion")
-    worker_attrs = [
-        node.func.attr
-        for node in sorted(
-            (
-                node
-                for node in ast.walk(worker_method)
-                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-            ),
-            key=lambda node: (node.lineno, node.col_offset),
-        )
+    factory = _class_method(_WORKER, "BatchGenWorker", "_completion_outlet")
+    (outlet,) = [
+        node for node in ast.walk(factory)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "CompletionOutlet"
     ]
-    assert worker_attrs == ["report_completion", "_completion_outlet", "on_sequences_finished"]
+    (tap_store,) = [kw.value for kw in outlet.keywords if kw.arg == "tap_store"]
+    assert ast.unparse(tap_store) == "self.spec_tap_store if self._spec_settings is not None else None"
 
     method = _class_method(_COMPLETION, "CompletionOutlet", "report_completion")
     ordered_calls = [
@@ -92,6 +78,7 @@ def test_report_completion_runs_its_duties_in_the_original_order():
         )
         if node.func.attr in {
             "get_sequence",
+            "on_sequences_finished",
             "_release_completed_trajectory_slot",
             "publish_pool_capacity",
             "_release_completed_slot_index",
@@ -101,6 +88,7 @@ def test_report_completion_runs_its_duties_in_the_original_order():
     ]
     assert ordered_calls == [
         "get_sequence",
+        "on_sequences_finished",
         "_release_completed_trajectory_slot",
         "publish_pool_capacity",
         "_release_completed_slot_index",

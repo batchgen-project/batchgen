@@ -41,7 +41,7 @@ from batchgen.worker.kv_capacity_state import KVCapacityState
 from batchgen.worker.prefill_mirror import mirror_group_host_kv
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker.rank_context import RankContext
-from batchgen.worker.trajectory_store import TrajectoryStore
+from batchgen.worker.state.trajectory_store import TrajectoryStore
 
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -475,21 +475,10 @@ def _mirror_rank(
             rank_ctx=rank_ctx,
             global_batch=pool,
             host_views={0: _FakeView({})},
-            wave=None,
-            prefix_state_owner=prefix,
+            prefill_state=None,
+            prefix_reuse=prefix,
             traj_store=traj,
             dist_module=fake_dist,
-            recurrent_record_mirror_payload=lambda u: traj.kda_mirror_payload(
-                u, global_batch=pool
-            ),
-            adopt_recurrent_record_mirror=lambda payload: traj.adopt_kda_mirror(
-                payload, rank_ctx=rank_ctx
-            ),
-            finalize_trajectory_frontiers=(
-                (lambda: traj.finalize_frontiers(rank_ctx=rank_ctx))
-                if trajectory
-                else None
-            ),
             reserve_trajectory_arenas=(lambda _u: {}) if trajectory else None,
             adopt_mirrored_trajectory_arenas=(
                 (lambda _a: None) if trajectory else None
@@ -660,8 +649,7 @@ def test_the_fold_runs_before_the_leaders_early_return():
         node.lineno
         for node in ast.walk(mirror)
         if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "fold_trajectory_session_groups"
+        and ast.unparse(node.func) == "traj_store.fold_session_groups"
     )
     leader_return_line = next(
         node.lineno

@@ -5,7 +5,7 @@ Pins:
    orchestrator hook.
 2. Absorbed worker callbacks mutate the real single-writer owners in place.
 3. decode_engine keeps ZERO runtime imports of its import-cycle sibling
-   engines and of batchgen.continuous_batching — those collaborators arrive
+   engines and of batchgen.worker.engine.continuous_batching — those collaborators arrive
    as injected deps fields.
 """
 
@@ -277,7 +277,7 @@ def test_driver_uses_deps_without_forwarding_shells():
 
 
 _SIBLING_FORBIDDEN_IMPORTS = {
-    "batchgen.continuous_batching",
+    "batchgen.worker.engine.continuous_batching",
     "batchgen.worker.rank_sync_engine",
     "batchgen.worker.async_dma_channel",
     "batchgen.worker.kv_capacity_engine",

@@ -23,7 +23,7 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture(autouse=True)
 def _require_marlin_extension():
-    from batchgen.moe.marlin_grouped_moe import is_marlin_available
+    from batchgen.ops.moe.marlin_grouped_moe import is_marlin_available
 
     if not is_marlin_available():
         pytest.skip("batchgen_kernels.moe._C_marlin_grouped_gemm is not built")
@@ -80,8 +80,8 @@ def test_gs32_repack():
     device = "cuda"
     print(f"\n=== Test gs=32 Direct Repack: E={E} M={M} K={K} N={N} ===\n")
 
-    from batchgen.moe.marlin_weight_prep import repack_int4_to_marlin_gs32
-    from batchgen.moe.marlin_grouped_moe import _load_module
+    from batchgen.ops.moe.marlin_weight_prep import repack_int4_to_marlin_gs32
+    from batchgen.ops.moe.marlin_grouped_moe import _load_module
 
     mod = _load_module()
 
@@ -198,8 +198,8 @@ def test_gs32_3d_inplace():
     print(f"\n=== Test gs=32 3D Inplace: E={E} mtp={mtp} K={K} N={N} ===")
     print(f"    expert_counts={expert_counts.tolist()}\n")
 
-    from batchgen.moe.marlin_weight_prep import repack_int4_to_marlin_gs32
-    from batchgen.moe.marlin_grouped_moe import marlin_grouped_stage1_3d_inplace
+    from batchgen.ops.moe.marlin_weight_prep import repack_int4_to_marlin_gs32
+    from batchgen.ops.moe.marlin_grouped_moe import marlin_grouped_stage1_3d_inplace
 
     # Create weights and repack
     gate_packed, gate_scales, gate_refs = [], [], []
@@ -294,8 +294,8 @@ def test_m16_sweep():
 
     print(f"\n=== Test M16 Sweep: E={E} K={K} N={N} ===\n")
 
-    from batchgen.moe.marlin_weight_prep import repack_int4_to_marlin_gs32
-    from batchgen.moe.marlin_grouped_moe import _load_module
+    from batchgen.ops.moe.marlin_weight_prep import repack_int4_to_marlin_gs32
+    from batchgen.ops.moe.marlin_grouped_moe import _load_module
 
     mod = _load_module()
 
@@ -398,8 +398,8 @@ def test_m16_variable_experts():
     print(f"    max_m={max_m} max_m_tiles={max_m_tiles} compact_stride={compact_stride}")
     print(f"    expert_counts={expert_counts.tolist()}\n")
 
-    from batchgen.moe.marlin_weight_prep import repack_int4_to_marlin_gs32
-    from batchgen.moe.marlin_grouped_moe import _load_module
+    from batchgen.ops.moe.marlin_weight_prep import repack_int4_to_marlin_gs32
+    from batchgen.ops.moe.marlin_grouped_moe import _load_module
 
     mod = _load_module()
 
@@ -498,8 +498,8 @@ def test_m16_edge_cases():
     print(f"\n=== Test M16 Edge Cases: E={E} K={K} N={N} ===")
     print(f"    expert_counts={expert_counts.tolist()}\n")
 
-    from batchgen.moe.marlin_weight_prep import repack_int4_to_marlin_gs32
-    from batchgen.moe.marlin_grouped_moe import _load_module
+    from batchgen.ops.moe.marlin_weight_prep import repack_int4_to_marlin_gs32
+    from batchgen.ops.moe.marlin_grouped_moe import _load_module
 
     mod = _load_module()
 
@@ -595,8 +595,8 @@ def test_m16_s1_fused():
     print(f"    max_m={max_m} max_m_tiles={max_m_tiles} mtp={mtp}")
     print(f"    expert_counts={expert_counts.tolist()}\n")
 
-    from batchgen.moe.marlin_weight_prep import repack_int4_to_marlin_gs32
-    from batchgen.moe.marlin_grouped_moe import _load_module
+    from batchgen.ops.moe.marlin_weight_prep import repack_int4_to_marlin_gs32
+    from batchgen.ops.moe.marlin_grouped_moe import _load_module
 
     mod = _load_module()
 
@@ -692,8 +692,8 @@ def test_s3_down_projection():
 
     print(f"\n=== Test S3 Down Projection: E={E} K_in={K_in} N_out={N_out} ===\n")
 
-    from batchgen.moe.marlin_weight_prep import repack_int4_to_marlin_gs32
-    from batchgen.moe.marlin_grouped_moe import _load_module
+    from batchgen.ops.moe.marlin_weight_prep import repack_int4_to_marlin_gs32
+    from batchgen.ops.moe.marlin_grouped_moe import _load_module
 
     mod = _load_module()
     n_tiles = N_out // 256  # 28
@@ -766,8 +766,8 @@ def test_3stage_e2e():
 
     print(f"\n=== Test 3-Stage E2E: E={E} M={M} K={K} N={N} ===\n")
 
-    from batchgen.moe.marlin_weight_prep import repack_int4_to_marlin_gs32
-    from batchgen.moe.marlin_grouped_moe import _load_module
+    from batchgen.ops.moe.marlin_weight_prep import repack_int4_to_marlin_gs32
+    from batchgen.ops.moe.marlin_grouped_moe import _load_module
 
     mod = _load_module()
 

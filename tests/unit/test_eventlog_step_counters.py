@@ -197,7 +197,7 @@ def test_record_round_trips_through_the_jsonl_file(tmp_path):
     ev.configure("rank", node=0, rank=3, local_rank=3, run_id=tu.RUN_ID,
                  run_started_at=tu.RUN_STARTED_AT, log_dir=tmp_path,
                  console=False)
-    counters = StepCounters(ev.get_logger("batchgen.batchgen_worker"), 0.0)
+    counters = StepCounters(ev.get_logger("batchgen.worker.engine.batchgen_worker"), 0.0)
     counters.begin_round(0.0)
     counters.add_step(5.0, 12)
     counters.add_step(30.0, 10)
@@ -207,7 +207,7 @@ def test_record_round_trips_through_the_jsonl_file(tmp_path):
     assert len(recs) == 1
     rec = recs[0]
     assert (rec["level"], rec["proc"], rec["rank"], rec["logger"]) == (
-        "INFO", "rank", 3, "batchgen.batchgen_worker")
+        "INFO", "rank", 3, "batchgen.worker.engine.batchgen_worker")
     assert rec["data"] == {
         "steps": 2, "row_steps": 22, "batch_min": 10, "batch_max": 12,
         "decode_wall_s": 30.0, "window_s": 30.0, "total_steps": 2,

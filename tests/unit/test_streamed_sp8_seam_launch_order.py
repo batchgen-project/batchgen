@@ -5,7 +5,7 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from batchgen.moe.streamed_sp8_mxfp4 import StreamedSP8LayerBuffer
+from batchgen.models.moonshotai.kimi_linear.k3.streamed_sp8_mxfp4 import StreamedSP8LayerBuffer
 
 
 class _Broadcaster:

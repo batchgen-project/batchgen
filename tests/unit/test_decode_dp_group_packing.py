@@ -38,7 +38,7 @@ from batchgen.worker.prefill_engine import (
     PrefillEngine,
 )
 
-WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
+WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 
 B = 16  # block tokens
 CHUNK = 131_072
@@ -481,12 +481,12 @@ def _completion_cleanup_loops():
     loops = []
     # Exercise the cleanup on prefill completion, decode entry and the page boundary.
     decode_engine_tree = ast.parse(
-        (WORKER.parent / "worker" / "decode_engine.py").read_text()
+        (WORKER.parents[1] / "decode_engine.py").read_text()
     )
     executor = ast.parse(
-        (WORKER.parent / "worker" / "admission" / "boundary_executor.py").read_text()
+        (WORKER.parents[1] / "admission" / "boundary_executor.py").read_text()
     )
-    completion = ast.parse((WORKER.parent / "worker" / "completion.py").read_text())
+    completion = ast.parse((WORKER.parents[1] / "completion.py").read_text())
     for node in [*ast.walk(completion), *ast.walk(decode_engine_tree), *ast.walk(executor)]:
         if (
             isinstance(node, ast.For)

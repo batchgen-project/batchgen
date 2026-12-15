@@ -140,7 +140,7 @@ def test_startup_probe_blackwell_prepare_gqa_uses_active_page_table(monkeypatch,
     """Blackwell model-entry prepare_gqa must work against _SyntheticPagedKV."""
     from types import SimpleNamespace as NS
     from batchgen.models import attention_plans as ap
-    from batchgen.other_kernels import flashinfer_plan as fi
+    from batchgen.ops.attention import flashinfer_plan as fi
 
     manager, _, _, layer, _, state, saved = _build_probe_manager(monkeypatch, k)
     layer.self_attn = NS(

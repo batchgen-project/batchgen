@@ -39,7 +39,7 @@ from batchgen.worker.worker_lifecycle_engine import (
 )
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-WORKER_SRC = ROOT / "batchgen" / "batchgen_worker.py"
+WORKER_SRC = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 ENGINE_SRC = ROOT / "batchgen" / "worker" / "worker_lifecycle_engine.py"
 
 

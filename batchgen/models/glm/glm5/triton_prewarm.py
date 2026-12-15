@@ -672,7 +672,7 @@ def _valid_count(rows: int, device):
 def _run_act_quant(combo: QuantCombo, device, rows_list=ROW_WITNESSES,
                    fn: Optional[Callable] = None, *, use_ue8m0=None) -> None:
     if fn is None:
-        from batchgen.attention.mla.fa3_backend import act_quant as fn
+        from batchgen.ops.attention.mla.fa3_backend import act_quant as fn
     for rows in rows_list:
         x = _zeros((rows, combo.dim), torch.bfloat16, device)
         kwargs = {} if use_ue8m0 is None else {"use_ue8m0": use_ue8m0}
@@ -710,7 +710,7 @@ def _run_weight_dequant(rows: int, cols: int, dtype, device,
     """The packed sparse prefill's per-layer kv_b dequant, at the live
     weight's shape and dtype."""
     if fn is None:
-        from batchgen.attention.mla.flashmla_backend import (
+        from batchgen.ops.attention.mla.flashmla_backend import (
             deepseek_v3_dequantization as fn,
         )
     weight = _zeros((rows, cols), dtype, device)
@@ -759,7 +759,7 @@ def _run_rope_eager(shapes: Glm5PrewarmShapes, weight, eps: float, device,
     """``glm5_decode_selector``'s RMSNorm+RoPE: a dense GEMM output, the
     contiguous q_pe, and no mask, split source or cache store."""
     if fn is None:
-        from batchgen.attention.mla.fused_rmsnorm_rope import (
+        from batchgen_kernels.triton.fused_rmsnorm_rope import (
             fused_rmsnorm_rope_with_q_native as fn,
         )
     cos, sin = _rope_tables(shapes, device)
@@ -782,7 +782,7 @@ def _run_rope_graph(shapes: Glm5PrewarmShapes, weight, eps: float,
     source (a column slice of the q_b output, row stride ``q_row_width``)
     and the folded primary-cache store into a one-page scratch cache."""
     if fn is None:
-        from batchgen.attention.mla.fused_rmsnorm_rope import (
+        from batchgen_kernels.triton.fused_rmsnorm_rope import (
             fused_rmsnorm_rope_with_q_native as fn,
         )
     cos, sin = _rope_tables(shapes, device)

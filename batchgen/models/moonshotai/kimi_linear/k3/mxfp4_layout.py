@@ -56,7 +56,7 @@ class K3QuantContractError(RuntimeError):
 # --------------------------------------------------------------------------- #
 
 #: The fused GEMM hardcodes ``num_k_blocks = K // 32``
-#: (``batchgen/moe/mxfp4_grouped_gemm.py:578``); any other group size is a
+#: (``batchgen/ops/moe/mxfp4_grouped_gemm.py:578``); any other group size is a
 #: different kernel.
 MXFP4_GROUP_SIZE = 32
 #: Two E2M1 codes per uint8.
@@ -130,8 +130,8 @@ _EXPECTED_QUANT_IGNORE_BY_MODEL_TYPE = {
 # Which nibble of a packed byte holds the LOWER K index.  UNVERIFIED — this is
 # an ASSUMPTION carried in code so it is reviewable, not a measured constant.
 # "lo_first" is what every existing BatchGen consumer assumes
-# (``batchgen/quantization/mxfp4.py:61`` and
-# ``batchgen/moe/mxfp4_grouped_gemm.py:591``).  A wrong value swaps adjacent K
+# (``batchgen/ops/quantization/mxfp4.py:61`` and
+# ``batchgen/ops/moe/mxfp4_grouped_gemm.py:591``).  A wrong value swaps adjacent K
 # pairs in every expert weight in the model: plausible weights, a different
 # model, invisible to every per-group statistic AND to the packed-expert HF
 # oracle (which shares this decode by construction, PREFILL_PLAN.md:263).

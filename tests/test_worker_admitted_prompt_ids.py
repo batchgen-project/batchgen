@@ -19,11 +19,11 @@ import numpy as np
 import pytest
 import torch
 
-from batchgen.query_book import QueryBook
+from batchgen.worker.state.query_book import QueryBook
 from batchgen.sequence import SequenceEntry
 from batchgen.worker.admission.intake import IntakePolicy, admitted_prompt_ids
 from batchgen.worker.rank_context import RankContext
-from batchgen.worker.trajectory_store import TrajectoryStore
+from batchgen.worker.state.trajectory_store import TrajectoryStore
 
 INTAKE_SOURCE = (
     Path(__file__).resolve().parents[1]

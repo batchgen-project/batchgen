@@ -22,7 +22,7 @@ from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker.rank_context import RankContext
 
 _ROOT = Path(__file__).resolve().parents[2]
-WORKER_SOURCE = _ROOT / "batchgen" / "batchgen_worker.py"
+WORKER_SOURCE = _ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 _PREFILL_ENGINE_SOURCE = _ROOT / "batchgen" / "worker" / "prefill_engine.py"
 
 

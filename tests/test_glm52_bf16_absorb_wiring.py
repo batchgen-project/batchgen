@@ -25,7 +25,7 @@ import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 GLM5 = ROOT / "batchgen/models/glm/glm5"
-ATTN = ROOT / "batchgen/attention"
+ATTN = ROOT / "batchgen/ops/attention"
 KERNELS = ROOT / "batchgen_kernels/attention/dsa"
 
 
@@ -45,7 +45,7 @@ ABSORB_SITES = [
     GLM5 / "cuda_graph_segments.py",
     GLM5 / "reuse_topk_segment.py",
     GLM5 / "wrappers.py",
-    ATTN / "dsa/glm5_decode_selector.py",
+    GLM5 / "glm5_decode_selector.py",
     ATTN / "mla/flashmla_backend.py",
 ]
 
@@ -105,7 +105,7 @@ def test_triton_kernel_and_fp8_container_still_exist():
 
 def test_core_scaffolding_attribute_name_is_preserved():
     """Renaming the attribute would make this a core-class change."""
-    for path in (GLM5 / "wrappers.py", ATTN / "dsa/glm5_decode_selector.py",
+    for path in (GLM5 / "wrappers.py", GLM5 / "glm5_decode_selector.py",
                  ATTN / "mla/flashmla_backend.py"):
         assert "_fp8_absorb_weights" in path.read_text(), (
             f"{path.name} must keep the historical attribute name that "

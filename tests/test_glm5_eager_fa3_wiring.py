@@ -2,7 +2,7 @@
 
 The eager selector cannot be imported on a CPU dev box (it pulls FA3, Triton
 and DeepGEMM at module scope), so these tests parse
-``batchgen/attention/dsa/glm5_decode_selector.py`` and
+``batchgen/models/glm/glm5/glm5_decode_selector.py`` and
 ``batchgen/models/glm/glm5/wrappers.py`` instead. They pin:
 
 * the gather + FlashMLA tail is gone (no ``select_mla_kv_for_flashmla_bf16``,
@@ -27,10 +27,10 @@ import pytest
 
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
-_SELECTOR_SRC = _REPO_ROOT / "batchgen/attention/dsa/glm5_decode_selector.py"
+_SELECTOR_SRC = _REPO_ROOT / "batchgen/models/glm/glm5/glm5_decode_selector.py"
 _WRAPPERS_SRC = _REPO_ROOT / "batchgen/models/glm/glm5/wrappers.py"
-_SPARSE_MLA_SRC = _REPO_ROOT / "batchgen/attention/dsa/sparse_decode_mla.py"
-_UNIFIED_SELECTOR_SRC = _REPO_ROOT / "batchgen/attention/dsa/unified_selector.py"
+_SPARSE_MLA_SRC = _REPO_ROOT / "batchgen/ops/attention/dsa/sparse_decode_mla.py"
+_UNIFIED_SELECTOR_SRC = _REPO_ROOT / "batchgen/ops/attention/dsa/unified_selector.py"
 
 # Names that only existed to serve the retired gather + FlashMLA tail.
 _GATHER_ERA_NAMES = (
@@ -134,8 +134,8 @@ def test_selector_no_longer_calls_gather_era_names(name: str) -> None:
 
 def test_selector_no_longer_imports_gather_modules() -> None:
     mods = _imported_modules(_selector())
-    assert "batchgen.attention.dsa.unified_selector" not in mods
-    assert "batchgen.attention.dsa.sparse_decode_mla" not in mods
+    assert "batchgen.ops.attention.dsa.unified_selector" not in mods
+    assert "batchgen.ops.attention.dsa.sparse_decode_mla" not in mods
 
 
 def test_builder_has_no_sparse_gather_stage() -> None:
@@ -271,7 +271,7 @@ def test_whole_model_graph_segment_delegates_to_the_one_fa3_spelling() -> None:
             sub
             for sub in ast.walk(seg)
             if isinstance(sub, ast.ImportFrom)
-            and sub.module == "batchgen.attention.dsa.glm5_decode_selector"
+            and sub.module == "batchgen.models.glm.glm5.glm5_decode_selector"
             and [alias.name for alias in sub.names] == [runner]
         ]
         assert len(imports) == 1
@@ -412,7 +412,7 @@ def test_eager_consumer_no_longer_runs_flashmla() -> None:
     fn = _eager_consumer()
     assert "run_prepared_sparse_flash_mla_decode" not in _imported_names(fn)
     assert not _calls_to(fn, "run_prepared_sparse_flash_mla_decode")
-    assert "batchgen.attention.dsa.sparse_decode_mla" not in _imported_modules(fn)
+    assert "batchgen.ops.attention.dsa.sparse_decode_mla" not in _imported_modules(fn)
     src = ast.unparse(fn)
     assert "attn_out = selector_inputs.attn_out" in src
     assert ".flashmla" not in src

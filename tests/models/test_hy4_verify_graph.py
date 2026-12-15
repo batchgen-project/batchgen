@@ -484,7 +484,7 @@ def test_manager_derives_verify_ladder_without_changing_vanilla(monkeypatch, dfl
         assert args["capture_collapse_ihc"] == (not native.dfly_enable_ihc)
     assert args["buckets"] == (graphs.verify_graph_buckets(32, 7, 8) if dfly else None)
     assert model._decode_step_graph is manager._decode_graph
-    stub_module(monkeypatch, "batchgen.moe.fused_moe_bf16_resident",
+    stub_module(monkeypatch, "batchgen.ops.moe.fused_moe_bf16_resident",
                 ResidentEPMoELayer=NS(set_num_tokens_per_rank=Mock()))
     manager.set_num_tokens_per_rank(28)
     assert manager._decode_graph.verify_group_tokens == 224
@@ -531,7 +531,7 @@ def test_synced_bucket_reuses_resident_rank_count(monkeypatch, local_bsz, ntp, e
     graph.dp_size = 2
     graph.dp_gloo_group = object()
     graph.bucketing = graphs.BatchSizeBucketing((8, 16, 24, 32))
-    stub_module(monkeypatch, "batchgen.moe.fused_moe_bf16_resident",
+    stub_module(monkeypatch, "batchgen.ops.moe.fused_moe_bf16_resident",
                 ResidentEPMoELayer=NS(num_tokens_per_rank=ntp))
     all_reduce = Mock(side_effect=AssertionError("redundant per-step Gloo all_reduce"))
     monkeypatch.setattr(graphs.dist, "all_reduce", all_reduce)
@@ -546,7 +546,7 @@ def test_synced_bucket_refuses_unbound_multi_dp_without_gloo(monkeypatch, ntp):
     graph.tp_size = 8
     graph.dp_gloo_group = object()
     graph.bucketing = graphs.BatchSizeBucketing((8, 16, 24, 32))
-    stub_module(monkeypatch, "batchgen.moe.fused_moe_bf16_resident",
+    stub_module(monkeypatch, "batchgen.ops.moe.fused_moe_bf16_resident",
                 ResidentEPMoELayer=NS(num_tokens_per_rank=ntp))
 
     all_reduce = Mock(side_effect=AssertionError("unexpected per-step Gloo collective"))
@@ -592,7 +592,7 @@ def decode_step_case(monkeypatch):
                cache_seqlens=torch.full((3,), 2, dtype=torch.int32))
     monkeypatch.setattr(graphs.AttnWrapperBase, "current_phase_state", lambda: phase)
     resident = NS(num_tokens_per_rank=0)
-    stub_module(monkeypatch, "batchgen.moe.fused_moe_bf16_resident", ResidentEPMoELayer=resident)
+    stub_module(monkeypatch, "batchgen.ops.moe.fused_moe_bf16_resident", ResidentEPMoELayer=resident)
     all_reduce = Mock(side_effect=AssertionError("unexpected per-step Gloo collective"))
     monkeypatch.setattr(graphs.dist, "all_reduce", all_reduce)
     yield graph, phase, resident

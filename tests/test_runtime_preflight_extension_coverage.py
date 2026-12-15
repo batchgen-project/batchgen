@@ -100,7 +100,7 @@ _SHARED_MODEL_MODULES = (
 # server and converter are shared by all models.
 _NOT_FOLLOWED = (
     "batchgen_kernels._jit_registry",
-    "batchgen.batchgen_worker",
+    "batchgen.worker.engine.batchgen_worker",
     "batchgen.server",
     "batchgen.launch_http_server",
     "batchgen.ckpt_converter",

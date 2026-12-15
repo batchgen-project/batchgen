@@ -20,7 +20,7 @@ Invariants pinned here:
   instead of silently moving the capture back to the first decode configure.
 
 The worker module cannot be imported on a CPU-only machine, so its kept
-startup and graph-decision methods are compiled from ``batchgen/batchgen_worker.py``.
+startup and graph-decision methods are compiled from ``batchgen/worker/engine/batchgen_worker.py``.
 """
 
 from __future__ import annotations
@@ -59,7 +59,7 @@ from batchgen.worker.phase_runtime import PhaseRuntime
 from batchgen.worker.prefill_state import PrefillRuntimeState
 from tests.unit.test_startup_transient import FakeCuda
 
-_WORKER_SRC = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
+_WORKER_SRC = Path(__file__).resolve().parents[2] / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 
 MiB = 1024 * 1024
 GLM5 = "zai-org/GLM-5.3-FP8"
@@ -950,7 +950,7 @@ def test_multirank_probe_forward_failure_propagates_before_capture(monkeypatch, 
 
 @pytest.mark.parametrize("refused", [False, True])
 def test_probe_publishes_before_paused_root_handler(monkeypatch, caplog, refused):
-    from batchgen.attention.mla import sparse_dispatch
+    from batchgen.ops.attention.mla import sparse_dispatch
     from tests.models.test_kimi_verify_graph import graph_fixture
     from tests.unit.test_glm5_startup_probe import glm_moe_first_gather
 

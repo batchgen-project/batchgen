@@ -13,7 +13,7 @@ MODULE_CONTRACT = {
         'WorkerManager.debug_state',
     ),
     "allowed_collaborators": (
-        'batchgen.batchgen_worker',
+        'batchgen.worker.engine.batchgen_worker',
         'batchgen.composition_root',
         'batchgen.kv_cache.dual_host_kv_coordinator',
         'batchgen.kv_cache.host_kv_mananger_config',
@@ -27,7 +27,7 @@ MODULE_CONTRACT = {
         'batchgen.server.runtime_locks',
         'batchgen.server.server_args',
         'batchgen.server.weight_store_staging',
-        'batchgen.server_worker_main_loop',
+        'batchgen.worker.engine.server_worker_main_loop',
         'batchgen.worker.code_identity',
         'batchgen.worker.server_config',
         'batchgen.worker.startup_phases',
@@ -50,7 +50,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import torch
 import torch.multiprocessing as mp
 
-from batchgen.batchgen_worker import BatchGenWorkerArgs
+from batchgen.worker.engine.batchgen_worker import BatchGenWorkerArgs
 from batchgen.server_debug_state import DebugState
 from batchgen.kv_cache.host_kv_mananger_config import build_host_kv_config
 from batchgen.native_loader import core_engine as bg_lib
@@ -2023,7 +2023,7 @@ class WorkerManager:
             # same number on every node, failed restarts included.
             log_cohort=self._spawning_epoch,
         )
-        from batchgen.server_worker_main_loop import server_worker_main
+        from batchgen.worker.engine.server_worker_main_loop import server_worker_main
         # Each worker arms PR_SET_PDEATHSIG, which the kernel delivers when the
         # THREAD that created it exits -- not when this process exits.  Spawning
         # from a helper thread would therefore kill every worker as soon as that

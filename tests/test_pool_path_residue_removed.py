@@ -26,7 +26,7 @@ from batchgen.worker.phase_runtime import PhaseRuntime
 
 
 ROOT = Path(__file__).resolve().parents[1]
-WORKER = ROOT / "batchgen" / "batchgen_worker.py"
+WORKER = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 CLIENT = ROOT / "batchgen" / "batchgen_client.py"
 PACKAGE_INIT = ROOT / "batchgen" / "__init__.py"
 

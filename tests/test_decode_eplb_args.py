@@ -18,7 +18,7 @@ from batchgen.config.max_model_len import resolve_max_model_len
 from tests.test_server_args import server_args_module
 
 ROOT = Path(__file__).resolve().parents[1]
-WORKER = ROOT / "batchgen/batchgen_worker.py"
+WORKER = ROOT / "batchgen/worker/engine/batchgen_worker.py"
 MANAGER = ROOT / "batchgen/server/worker_manager.py"
 
 

@@ -1,7 +1,7 @@
 """Sanity check: compare FA3+sink_correction vs OpenAI reference sdpa.
 
 This test validates that the FlashAttention + sigmoid post-correction approach
-(``batchgen.attention.gqa.sink_correction.apply_sink_correction``) produces
+(``batchgen.ops.attention.gqa.sink_correction.apply_sink_correction``) produces
 numerically equivalent results to the reference OpenAI implementation that
 uses inline softmax with sink concatenation. Pure PyTorch: runs on CPU, and on
 CUDA when available.
@@ -23,7 +23,7 @@ import math
 
 import torch
 
-from batchgen.attention.gqa.sink_correction import apply_sink_correction
+from batchgen.ops.attention.gqa.sink_correction import apply_sink_correction
 
 
 def reference_sdpa_with_sinks(

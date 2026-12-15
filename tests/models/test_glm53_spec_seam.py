@@ -79,7 +79,7 @@ class TinyMoE(nn.Module):
 
 @pytest.fixture
 def model_ns(monkeypatch):
-    install(monkeypatch, "batchgen.attention.fused_kernels", cuda_rmsnorm=rms,
+    install(monkeypatch, "batchgen.ops.attention.fused_kernels", cuda_rmsnorm=rms,
             cuda_add_rmsnorm=lambda a, b, w, eps, **kw: (rms(a + b, w, eps), a + b))
     ns = dict(torch=torch, nn=nn, Glm5Config=GLM53Config, Glm5MoE=TinyMoE,
               Glm5MLP=lambda c: nn.Identity(), Glm5Indexer=TinyIndexer,
@@ -397,13 +397,13 @@ def test_sparse_verify_causal_rows_and_shared_carry(model_ns, monkeypatch, batch
     attn = model_ns["Glm5MLA"](config, 0)
     attn.rotary_emb = lambda *a, **kw: (None, None)
     ns["absorb_out"] = lambda x, weights: x
-    install(monkeypatch, "batchgen.attention.dsa.glm5_decode_selector",
+    install(monkeypatch, "batchgen.models.glm.glm5.glm5_decode_selector",
             _q_b_wq_b_merged_operand=lambda wrapper: None,
             _absorb_q_nope=lambda wrapper, q: torch.zeros(q.shape[0], 2, 3))
-    install(monkeypatch, "batchgen.attention.mla.fa3_backend", act_quant=lambda x: (x, None))
-    install(monkeypatch, "batchgen.gemm.w8a8_deepgemm",
+    install(monkeypatch, "batchgen.ops.attention.mla.fa3_backend", act_quant=lambda x: (x, None))
+    install(monkeypatch, "batchgen.ops.gemm.w8a8_deepgemm",
             w8a8_deepgemm=lambda x, xs, w, ws: torch.nn.functional.linear(x, w))
-    install(monkeypatch, "batchgen.attention.mla.fused_rmsnorm_rope",
+    install(monkeypatch, "batchgen_kernels.triton.fused_rmsnorm_rope",
             fused_rmsnorm_rope_with_q_native=lambda compressed, *a, **kw: compressed)
     quant_tree = ast.parse((ROOT / "batchgen_kernels/attention/dsa/indexer_k_quant.py").read_text())
     predicate = next(n for n in quant_tree.body
@@ -478,7 +478,7 @@ def test_sparse_verify_causal_rows_and_shared_carry(model_ns, monkeypatch, batch
     def write_aux(**kw):
         aux_writes.append(kw)
         return kw["indexer_k"].to(torch.float8_e4m3fn), torch.ones(rows, dtype=torch.float32)
-    install(monkeypatch, "batchgen.attention.dsa.aux_indexer_k_writer", write_aux_indexer_k=write_aux)
+    install(monkeypatch, "batchgen.ops.attention.dsa.aux_indexer_k_writer", write_aux_indexer_k=write_aux)
     def sparse(q_pe, q_latent, blocked_k, token_rows, lengths, scale):
         sparse_calls.append((token_rows.clone(), lengths.clone()))
         assert q_pe.shape == (rows, 1, 2, 2)
@@ -492,7 +492,7 @@ def test_sparse_verify_causal_rows_and_shared_carry(model_ns, monkeypatch, batch
             assert len(torch.unique(logical)) == n
             assert torch.all(token_rows[row, n:] == -1)
         return torch.zeros_like(q_latent)
-    install(monkeypatch, "batchgen.attention.mla.sparse_dispatch", sparse_mla_decode=sparse)
+    install(monkeypatch, "batchgen.ops.attention.mla.sparse_dispatch", sparse_mla_decode=sparse)
     wrapper = ns["GLM5AttnWrapper"]()
     wrapper.module, wrapper.layer_idx, wrapper.persistent = attn, 0, True
     wrapper._indexer_cuda_weights = wrapper._indexer_cuda_module = wrapper._fp8_absorb_weights = object()
@@ -542,15 +542,15 @@ def test_sparse_verify_masks_sentinel_and_future_carried_topk_and_fails_on_unmap
     attn.indexer = None
     attn.rotary_emb = lambda *a, **kw: (None, None)
     ns["absorb_out"] = lambda x, weights: x
-    install(monkeypatch, "batchgen.attention.dsa.glm5_decode_selector",
+    install(monkeypatch, "batchgen.models.glm.glm5.glm5_decode_selector",
             _q_b_wq_b_merged_operand=lambda wrapper: None,
             _absorb_q_nope=lambda wrapper, q: torch.zeros(q.shape[0], 2, 3))
-    install(monkeypatch, "batchgen.attention.mla.fa3_backend", act_quant=lambda x: (x, None))
-    install(monkeypatch, "batchgen.gemm.w8a8_deepgemm",
+    install(monkeypatch, "batchgen.ops.attention.mla.fa3_backend", act_quant=lambda x: (x, None))
+    install(monkeypatch, "batchgen.ops.gemm.w8a8_deepgemm",
             w8a8_deepgemm=lambda x, xs, w, ws: torch.nn.functional.linear(x, w))
-    install(monkeypatch, "batchgen.attention.mla.fused_rmsnorm_rope",
+    install(monkeypatch, "batchgen_kernels.triton.fused_rmsnorm_rope",
             fused_rmsnorm_rope_with_q_native=lambda compressed, *a, **kw: compressed)
-    install(monkeypatch, "batchgen.attention.dsa.aux_indexer_k_writer",
+    install(monkeypatch, "batchgen.ops.attention.dsa.aux_indexer_k_writer",
             write_aux_indexer_k=lambda **kw: None)
 
     class Manager:
@@ -572,7 +572,7 @@ def test_sparse_verify_masks_sentinel_and_future_carried_topk_and_fails_on_unmap
         observed.append((token_rows.clone(), lengths.clone()))
         return torch.zeros_like(q_latent)
 
-    install(monkeypatch, "batchgen.attention.mla.sparse_dispatch", sparse_mla_decode=sparse)
+    install(monkeypatch, "batchgen.ops.attention.mla.sparse_dispatch", sparse_mla_decode=sparse)
     wrapper = ns["GLM5AttnWrapper"]()
     wrapper.module, wrapper.layer_idx, wrapper.persistent = attn, 78, True
     wrapper._indexer_cuda_weights = wrapper._indexer_cuda_module = wrapper._fp8_absorb_weights = object()

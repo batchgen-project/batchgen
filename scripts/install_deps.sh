@@ -483,6 +483,7 @@ batchgen_kernels_contract_ok() {
 import ast
 import importlib
 import os
+import runpy
 import site
 import sys
 import sysconfig
@@ -502,6 +503,11 @@ if not module_path or not any(
         "batchgen_kernels resolves outside site-packages "
         f"({module_path!r}); refusing an editable/source shadow"
     )
+
+# An older wheel may provide all the native extensions but lack the Triton
+# modules used by this checkout. BatchGen itself is installed in the next step.
+compat = os.path.join(sys.argv[1], "batchgen", "kernel_compat.py")
+runpy.run_path(compat)["check_kernels_version"]()
 
 # The extension names come from the runtime contract file in the checked-out
 # tree, read with ast so nothing in batchgen has to be importable yet. A
@@ -536,7 +542,7 @@ install_batchgen_kernels() {
         return 0
     fi
 
-    print_warning "batchgen_kernels is missing or its AOT runtime contract is incomplete; rebuilding"
+    print_warning "batchgen_kernels is missing, outdated, or incomplete. Rebuilding from this checkout."
 
     print_step "Installing batchgen_kernels (AOT-compiled CUDA kernel extensions)..."
 

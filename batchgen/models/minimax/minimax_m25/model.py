@@ -53,16 +53,16 @@ from .config import MiniMaxM25Config
 
 # CUDA routing kernels
 try:
-    from batchgen.moe.routing import gate_topk_sigmoid_cuda
+    from batchgen.ops.moe.routing import gate_topk_sigmoid_cuda
     _HAS_CUDA_ROUTING = True
 except ImportError:
     _HAS_CUDA_ROUTING = False
 
 # FP8 grouped GEMM kernels (TMA-based, same as DeepSeek-V3)
 try:
-    from batchgen.gemm.w8a8_grouped_gemm_stage_1 import fused_fp8_moe_stage_1_tma
-    from batchgen.moe.fused_grouped_dequant_gemm import fused_dequant_grouped_gemm_fp8_tma
-    from batchgen.attention.mla.fa3_backend import (
+    from batchgen.ops.gemm.w8a8_grouped_gemm_stage_1 import fused_fp8_moe_stage_1_tma
+    from batchgen.ops.moe.fused_grouped_dequant_gemm import fused_dequant_grouped_gemm_fp8_tma
+    from batchgen.ops.attention.mla.fa3_backend import (
         act_quant,
         w8a16_gemm,
         w8a16_gemm_act_quant,
@@ -74,7 +74,7 @@ except ImportError:
 
 # FP8 blockwise grouped GEMM (CuTe persistent kernel)
 try:
-    from batchgen.moe.grouped_fp8_blockwise_moe import (
+    from batchgen.ops.moe.grouped_fp8_blockwise_moe import (
         grouped_fp8_blockwise_gemm,
         grouped_fp8_blockwise_s1_silu,
         grouped_fp8_blockwise_fused_s1,
@@ -94,7 +94,7 @@ except ImportError:
 
 # 3D dispatch scatter + CUDA reduce (K2.5 pattern)
 try:
-    from batchgen.moe.dispatch_scatter_3d import dispatch_scatter_3d, reduce_weighted_scatter
+    from batchgen.ops.moe.dispatch_scatter_3d import dispatch_scatter_3d, reduce_weighted_scatter
     _HAS_DISPATCH_3D = True
 except ImportError:
     _HAS_DISPATCH_3D = False
@@ -370,7 +370,7 @@ class MiniMaxM25RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        from batchgen.attention.fused_kernels import cuda_rmsnorm
+        from batchgen.ops.attention.fused_kernels import cuda_rmsnorm
         return cuda_rmsnorm(x, self.weight, self.eps)
 
 
@@ -1563,7 +1563,7 @@ class MiniMaxM25DecoderLayer(nn.Module):
         )
 
         # Fused residual add + post-attention layernorm
-        from batchgen.attention.fused_kernels import cuda_add_rmsnorm
+        from batchgen.ops.attention.fused_kernels import cuda_add_rmsnorm
         hidden_states, residual = cuda_add_rmsnorm(
             residual, hidden_states,
             self.post_attention_layernorm.weight,

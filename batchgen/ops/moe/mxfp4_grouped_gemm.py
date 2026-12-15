@@ -1,0 +1,1053 @@
+"""MXFP4 utilities + DEAD Triton grouped-GEMM kernels (gpt-oss lineage).
+
+============================================================================
+!! WARNING — THE GROUPED TRITON KERNELS IN THIS MODULE ARE DEAD CODE !!
+
+The grouped MXFP4 GEMM surface here (fused_mxfp4_grouped_gemm,
+grouped_mxfp4_gemm_3d[_tunable], grouped_mxfp4_moe_forward[_3d,_cuda_routing])
+has ZERO production callers, was NEVER gated by a numerics test, and carries
+12 confirmed defects — including an unconditional scale-group-aliasing bug
+that produces finite, plausible, WRONG numbers on the first K3-shaped call.
+See batchgen_design/model_support/kimi_k3/KERNEL_WORKUNIT.md.
+
+Per the 2026-08-04 POIS decision (task #34): Kimi-K3 MXFP4 MoE numerics run
+on the PRODUCTION-PROVEN Marlin machinery instead —
+  - repack:  batchgen/ops/moe/marlin_weight_prep.py::repack_mxfp4_to_marlin_gs32
+  - kernels: batchgen_kernels/src/moe/marlin_grouped_gemm.cu
+             (grouped_marlin_gemm_m16_mxfp4, ..._m16_s1_mxfp4_situ)
+  - wrappers: batchgen/ops/moe/marlin_grouped_moe.py (hard-fail contracts)
+Do NOT wire K3 (or any new model) through the grouped kernels below; they
+raise NotImplementedError to keep this path loudly closed (this repo has been
+bitten by dead-but-inviting kernels before).
+
+Still LIVE (gpt-oss-120b + int4_grouped_gemm) and NOT covered by the warning:
+  moe_token_dispatch, reshape_to_3d_expert_layout, gather_from_3d_expert_layout,
+  setup_expert_weight_pointers, fused_mxfp4_single_gemm, mxfp4_linear.
+============================================================================
+
+MXFP4 Format:
+- 32 FP4 values packed in 16 bytes (2 values per uint8)
+- FP4 lookup table: [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
+                     -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0]
+- Scale block size: 32 elements
+- Scale exponent: scale_uint8 - 127
+"""
+
+import logging
+from typing import List, Tuple
+
+import torch
+import triton
+
+from batchgen_kernels.triton.mxfp4_grouped_gemm import (
+    fused_mxfp4_grouped_gemm_kernel,
+    fused_mxfp4_grouped_gemm_kernel_3d,
+    fused_mxfp4_single_gemm_kernel_optimized as fused_mxfp4_single_gemm_kernel_optimized,
+)
+
+# Try to import triton_kernels for optimized MXFP4 GEMM
+# triton_kernels is part of Triton 3.4+ or installed separately from Triton source
+try:
+    from triton_kernels.matmul import matmul as triton_kernels_matmul, PrecisionConfig
+    from triton_kernels.tensor import wrap_torch_tensor
+    HAS_TRITON_KERNELS = True
+    logging.info("triton_kernels available - using optimized MXFP4 GEMM")
+except ImportError:
+    HAS_TRITON_KERNELS = False
+    logging.warning("triton_kernels not available - using unfused MXFP4 path (slower)")
+
+
+# MXFP4 configuration
+MXFP4_BLOCK_SIZE = 32  # FP4 values per scale
+MXFP4_PACKED_BLOCK_SIZE = 16  # Bytes per scale (32 values / 2 per byte)
+
+
+def _refuse_dead_triton_grouped(entry: str):
+    """Hard tombstone for the never-validated Triton grouped MXFP4 kernels.
+
+    See the module docstring: 12 confirmed defects, zero callers, no gate ever
+    existed. The supported MXFP4 grouped path is the Marlin machinery
+    (batchgen/ops/moe/marlin_grouped_moe.py + marlin_grouped_gemm.cu).
+    """
+    raise NotImplementedError(
+        f"{entry} is dead, unvalidated code (12 confirmed defects incl. "
+        f"unconditional scale-group aliasing — see "
+        f"batchgen_design/model_support/kimi_k3/KERNEL_WORKUNIT.md). "
+        f"Use the Marlin MXFP4 path: batchgen.ops.moe.marlin_grouped_moe "
+        f"(grouped_marlin_gemm_m16_s1_mxfp4_situ / grouped_marlin_gemm_m16_mxfp4) "
+        f"with batchgen.ops.moe.marlin_weight_prep.repack_mxfp4_to_marlin_gs32.")
+
+
+# =============================================================================
+# Single-Expert Fused MXFP4 GEMM Kernel (DISABLED)
+# =============================================================================
+# NOTE: This kernel is disabled because Triton doesn't support Python slice syntax
+# like [:, 0::2] for strided indexing. The error:
+#   "unsupported tensor index: <triton.language.core.slice object>"
+#
+# Instead, we use triton_kernels.matmul_ogs from OpenAI's library which has
+# production-ready MXFP4 support with proper Hopper optimizations.
+# =============================================================================
+
+# @triton.jit
+# def fused_mxfp4_single_gemm_kernel(...):
+#     # Disabled - see note above
+#     pass
+
+
+@torch.inference_mode()
+def fused_mxfp4_single_gemm(
+    lhs: torch.Tensor,
+    rhs_packed: torch.Tensor,
+    rhs_scales: torch.Tensor,
+    bias: torch.Tensor = None,
+) -> torch.Tensor:
+    """Fused MXFP4 dequantization and GEMM for single expert.
+
+    Uses triton_kernels.matmul when available (optimized for Hopper architecture).
+    Falls back to unfused dequant + matmul when triton_kernels is not installed.
+
+    Computes: output = lhs @ dequant(rhs).T + bias
+
+    Args:
+        lhs: Input activations [M, K] in BF16
+        rhs_packed: Packed FP4 weights [N, K//2] or [N, K//32, 16] in uint8
+        rhs_scales: Scales [N, K//32] in uint8
+        bias: Optional bias [N] in BF16
+
+    Returns:
+        Output tensor [M, N] in BF16
+    """
+    assert lhs.dtype == torch.bfloat16, f"lhs must be BF16, got {lhs.dtype}"
+    assert rhs_packed.dtype == torch.uint8, f"rhs_packed must be uint8, got {rhs_packed.dtype}"
+    assert rhs_scales.dtype == torch.uint8, f"rhs_scales must be uint8, got {rhs_scales.dtype}"
+
+    if HAS_TRITON_KERNELS:
+        # Handle 3D block format: [N, K//32, 16] -> [N, K//2]
+        if rhs_packed.dim() == 3:
+            N, G, B = rhs_packed.shape
+            rhs_packed = rhs_packed.view(N, G * B)
+
+        N = rhs_packed.shape[0]
+
+        # triton_kernels expects column-major weights with shape [K//2, N]
+        # IMPORTANT: Do NOT call .contiguous() - transpose creates column-major view
+        # which is required by triton_kernels (stride(-2) == 1)
+        weight_T = rhs_packed.T  # [K//2, N] uint8, column-major (strides: 1, K//2)
+
+        # Transpose scales: [N, K//32] -> [K//32, N]
+        # IMPORTANT: Use .contiguous() to make scales row-major (stride[-1] == 1)
+        # This enables TMA (Tensor Memory Accelerator) in triton_kernels
+        # Without TMA, large tensors fail with ~33% error
+        scales_T = rhs_scales.T.contiguous()  # [K//32, N] uint8, row-major (strides: N, 1)
+
+        # Wrap scales as triton_kernels Tensor
+        scales_tensor = wrap_torch_tensor(scales_T)
+
+        # Configure MXFP4 scales
+        # b_mx_scale tells triton_kernels to treat weight as MXFP4 and apply scales
+        pc = PrecisionConfig(b_mx_scale=scales_tensor)
+
+        # Call triton_kernels.matmul
+        # NOTE: Don't pass bias to matmul - triton_kernels has a type mismatch bug when
+        # bias is BF16 but accumulator is FP32 (the else branch creates FP32 zeros)
+        output = triton_kernels_matmul(lhs, weight_T, None, precision_config=pc)
+
+        # Add bias manually (workaround for triton_kernels type mismatch bug)
+        # Ensure proper dtype handling: output may be FP32 (accumulator), bias is BF16
+        if bias is not None:
+            if output.dtype != lhs.dtype:
+                output = output.to(lhs.dtype)
+            output = output + bias
+    else:
+        # Fallback: unfused path (slower, creates BF16 intermediate)
+        from batchgen.ops.quantization.mxfp4 import mxfp4_dequantize
+
+        # Handle 3D block format: [N, K//32, 16] → [N, K//2]
+        if rhs_packed.dim() == 3:
+            N, G, B = rhs_packed.shape
+            rhs_packed = rhs_packed.view(N, G * B)
+
+        # Dequantize to BF16
+        weight_bf16 = mxfp4_dequantize(rhs_packed, rhs_scales, dtype=torch.bfloat16)
+
+        # Standard matmul
+        output = torch.mm(lhs, weight_bf16.T)
+
+        if bias is not None:
+            output = output + bias
+
+    return output
+
+
+@torch.inference_mode()
+def fused_mxfp4_grouped_gemm(
+    lhs: torch.Tensor,
+    rhs_packed_list: List[torch.Tensor],
+    rhs_scales_list: List[torch.Tensor],
+    group_sizes: List[Tuple[int, int]],
+    gemm_block_size: Tuple[int, int, int] = (64, 64, 64),
+) -> torch.Tensor:
+    """Fused MXFP4 dequantization and grouped GEMM.
+
+    Args:
+        lhs: Activations [M, K] in BF16
+        rhs_packed_list: List of packed FP4 weights [N, K//2] in uint8
+        rhs_scales_list: List of scales [N, K//32] in uint8
+        group_sizes: List of (group_idx, size) tuples
+        gemm_block_size: (BLOCK_M, BLOCK_N, BLOCK_K) for tiling
+
+    Returns:
+        Output tensor [M, N] in BF16
+    """
+    _refuse_dead_triton_grouped("fused_mxfp4_grouped_gemm")
+    assert lhs.dtype == torch.bfloat16, "lhs must be BF16"
+    assert all(r.dtype == torch.uint8 for r in rhs_packed_list), "packed weights must be uint8"
+    assert all(s.dtype == torch.uint8 for s in rhs_scales_list), "scales must be uint8"
+
+    device = lhs.device
+    M, K = lhs.shape
+    N = rhs_packed_list[0].shape[0]  # [N, K//2]
+    num_groups = len(group_sizes)
+
+    # Create pointer arrays
+    rhs_packed_ptrs = torch.tensor([r.data_ptr() for r in rhs_packed_list],
+                                    dtype=torch.int64, device=device)
+    rhs_scales_ptrs = torch.tensor([s.data_ptr() for s in rhs_scales_list],
+                                    dtype=torch.int64, device=device)
+
+    # Group metadata
+    group_idx = torch.tensor([idx for idx, _ in group_sizes], dtype=torch.int32, device=device)
+    group_size = torch.tensor([size for _, size in group_sizes], dtype=torch.int32, device=device)
+    group_start_indices = torch.roll(torch.cumsum(group_size, dim=0), 1)
+    group_start_indices[0] = 0
+
+    # Output
+    output = torch.empty((M, N), dtype=torch.bfloat16, device=device)
+
+    # Launch kernel
+    grid = lambda META: (
+        triton.cdiv(16, META['GEMM_BLOCK_SIZE_M']) * triton.cdiv(N, META['GEMM_BLOCK_SIZE_N']),
+    )
+
+    fused_mxfp4_grouped_gemm_kernel[grid](
+        lhs, rhs_packed_ptrs, rhs_scales_ptrs,
+        group_idx, group_size, group_start_indices,
+        output,
+        N, K, num_groups,
+        lhs.stride(0), lhs.stride(1),
+        rhs_packed_list[0].stride(0), rhs_packed_list[0].stride(1),
+        rhs_scales_list[0].stride(0), rhs_scales_list[0].stride(1),
+        output.stride(0), output.stride(1),
+        group_idx.stride(0), group_size.stride(0), group_start_indices.stride(0),
+        rhs_packed_ptrs.stride(0), rhs_scales_ptrs.stride(0),
+        GEMM_BLOCK_SIZE_M=gemm_block_size[0],
+        GEMM_BLOCK_SIZE_N=gemm_block_size[1],
+        GEMM_BLOCK_SIZE_K=gemm_block_size[2],
+        num_warps=8,
+    )
+
+    return output
+
+
+# =============================================================================
+# Grouped MXFP4 MoE Forward (Single Kernel Launch Per Stage)
+# =============================================================================
+
+def moe_token_dispatch(
+    hidden_states: torch.Tensor,      # [batch*seq, hidden]
+    topk_indices: torch.Tensor,       # [batch*seq, num_experts_per_tok]
+    topk_weights: torch.Tensor,       # [batch*seq, num_experts_per_tok]
+    num_experts: int,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Dispatch tokens to experts and create batched layout.
+
+    Instead of 3D layout, we create sorted token lists per expert for efficient
+    batched processing with triton_kernels.
+
+    Returns:
+        sorted_hidden: [total_tokens_routed, hidden] - tokens sorted by expert
+        expert_offsets: [num_experts + 1] - start offset for each expert
+        original_indices: [total_tokens_routed] - maps back to original token position
+        original_k_indices: [total_tokens_routed] - which topk slot (0 to k-1)
+        routing_weights: [total_tokens_routed] - routing weight for each entry
+    """
+    num_tokens, hidden = hidden_states.shape
+    num_experts_per_tok = topk_indices.shape[1]
+    device = hidden_states.device
+
+    # Flatten topk_indices to get all (token, expert) pairs
+    flat_indices = topk_indices.view(-1)  # [num_tokens * k]
+    flat_weights = topk_weights.view(-1)  # [num_tokens * k]
+
+    # Create token indices for each flattened entry
+    token_indices = torch.arange(num_tokens, device=device).unsqueeze(1).expand(-1, num_experts_per_tok).reshape(-1)
+    k_indices = torch.arange(num_experts_per_tok, device=device).unsqueeze(0).expand(num_tokens, -1).reshape(-1)
+
+    # Sort by expert index to group tokens by expert
+    sorted_expert_indices, sort_order = flat_indices.sort()
+
+    # Reorder everything by expert
+    sorted_token_indices = token_indices[sort_order]
+    sorted_k_indices = k_indices[sort_order]
+    sorted_weights = flat_weights[sort_order]
+
+    # Gather hidden states in sorted order
+    sorted_hidden = hidden_states[sorted_token_indices]
+
+    # Compute expert offsets using bincount (requires int64)
+    expert_counts = torch.bincount(
+        sorted_expert_indices.to(torch.int64) if sorted_expert_indices.dtype != torch.int64 else sorted_expert_indices,
+        minlength=num_experts,
+    )
+    expert_offsets = torch.zeros(num_experts + 1, dtype=torch.int64, device=device)
+    expert_offsets[1:] = expert_counts.cumsum(0)
+
+    return sorted_hidden, expert_offsets, sorted_token_indices, sorted_k_indices, sorted_weights
+
+
+def reshape_to_3d_expert_layout(
+    sorted_hidden: torch.Tensor,      # [total_tokens, hidden]
+    expert_counts: torch.Tensor,      # [num_experts] int32/int64
+    num_experts: int,
+) -> Tuple[torch.Tensor, int]:
+    """Reshape sorted tokens to 3D layout [E, M_max, K] for grouped GEMM.
+
+    Args:
+        sorted_hidden: Tokens sorted by expert [total_tokens_routed, hidden]
+        expert_counts: Number of tokens per expert [num_experts]
+        num_experts: Total number of experts
+
+    Returns:
+        hidden_3d: [num_experts, max_tokens_per_expert, hidden] - zero-padded
+        max_tokens: Maximum tokens assigned to any single expert
+    """
+    # Single CPU-GPU sync: read all expert counts at once
+    counts_list = expert_counts.tolist()
+    max_tokens = max(counts_list) if counts_list else 0
+    if max_tokens == 0:
+        # No tokens routed to any expert (edge case)
+        hidden_size = sorted_hidden.shape[-1]
+        return torch.zeros(num_experts, 1, hidden_size, dtype=sorted_hidden.dtype, device=sorted_hidden.device), 1
+
+    hidden_size = sorted_hidden.shape[-1]
+    device = sorted_hidden.device
+    dtype = sorted_hidden.dtype
+
+    # Allocate 3D tensor (padded with zeros for empty slots)
+    hidden_3d = torch.zeros(num_experts, max_tokens, hidden_size, dtype=dtype, device=device)
+
+    # Copy tokens to their expert slots
+    # This can be optimized with a Triton scatter kernel later
+    offset = 0
+    for e in range(num_experts):
+        count = counts_list[e]
+        if count > 0:
+            hidden_3d[e, :count] = sorted_hidden[offset:offset+count]
+            offset += count
+
+    return hidden_3d, max_tokens
+
+
+def gather_from_3d_expert_layout(
+    output_3d: torch.Tensor,          # [E, M_max, hidden]
+    expert_counts: torch.Tensor,      # [num_experts] int32/int64
+    total_tokens: int,
+) -> torch.Tensor:
+    """Gather outputs from 3D layout back to sorted 1D layout.
+
+    Args:
+        output_3d: Expert outputs [num_experts, M_max, hidden]
+        expert_counts: Number of tokens per expert
+        total_tokens: Total number of tokens to gather
+
+    Returns:
+        sorted_output: [total_tokens, hidden]
+    """
+    num_experts = output_3d.shape[0]
+    hidden_size = output_3d.shape[-1]
+    device = output_3d.device
+    dtype = output_3d.dtype
+
+    sorted_output = torch.zeros(total_tokens, hidden_size, dtype=dtype, device=device)
+
+    # Single CPU-GPU sync: read all expert counts at once
+    counts_list = expert_counts.tolist()
+    offset = 0
+    for e in range(num_experts):
+        count = counts_list[e]
+        if count > 0:
+            sorted_output[offset:offset+count] = output_3d[e, :count]
+            offset += count
+
+    return sorted_output
+
+
+def setup_expert_weight_pointers(
+    weight_list: List[torch.Tensor],  # [num_experts] of [N, K//2] uint8 or similar
+    scale_list: List[torch.Tensor],   # [num_experts] of [N, K//32] uint8
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Create pointer arrays for expert weights (one-time setup at model init).
+
+    Args:
+        weight_list: List of weight tensors, one per expert
+        scale_list: List of scale tensors, one per expert
+
+    Returns:
+        weight_ptrs: [num_experts] int64 - data pointers to each weight tensor
+        scale_ptrs: [num_experts] int64 - data pointers to each scale tensor
+    """
+    device = weight_list[0].device
+
+    weight_ptrs = torch.tensor(
+        [w.data_ptr() for w in weight_list],
+        dtype=torch.int64, device=device
+    )
+    scale_ptrs = torch.tensor(
+        [s.data_ptr() for s in scale_list],
+        dtype=torch.int64, device=device
+    )
+
+    return weight_ptrs, scale_ptrs
+
+
+def grouped_mxfp4_gemm_3d(
+    hidden_3d: torch.Tensor,          # [E, M_max, K] BF16
+    weight_ptrs: torch.Tensor,        # [num_experts] int64
+    scale_ptrs: torch.Tensor,         # [num_experts] int64
+    expert_counts: torch.Tensor,      # [num_experts] int32
+    N: int,                           # Output dimension
+    weight_ref: torch.Tensor,         # Reference weight for strides [N, K//2]
+    scale_ref: torch.Tensor,          # Reference scale for strides [N, K//32]
+    BLOCK_M: int = 64,
+    BLOCK_N: int = 64,
+    BLOCK_K: int = 32,  # Fixed at 32 to match MXFP4 scale granularity (ignored by kernel)
+) -> torch.Tensor:
+    """Launch grouped MXFP4 GEMM kernel with 3D layout.
+
+    Note: The kernel internally uses 32-wide K blocks to match MXFP4 scale granularity.
+    The BLOCK_K parameter is kept for API compatibility but is ignored.
+
+    Args:
+        hidden_3d: Input tensor [E, M_max, K] in BF16
+        weight_ptrs: Pointer array [num_experts] to weight tensors
+        scale_ptrs: Pointer array [num_experts] to scale tensors
+        expert_counts: Token counts per expert [num_experts]
+        N: Output dimension (number of output features)
+        weight_ref: Reference weight tensor for computing strides
+        scale_ref: Reference scale tensor for computing strides
+
+    Returns:
+        output_3d: [E, M_max, N] in BF16
+    """
+    _refuse_dead_triton_grouped("grouped_mxfp4_gemm_3d")
+    num_experts = hidden_3d.shape[0]
+    M_max = hidden_3d.shape[1]
+    K = hidden_3d.shape[2]
+    device = hidden_3d.device
+
+    # Ensure expert_counts is int32 for kernel
+    if expert_counts.dtype != torch.int32:
+        expert_counts = expert_counts.to(torch.int32)
+
+    # Allocate output
+    output_3d = torch.empty(num_experts, M_max, N, dtype=torch.bfloat16, device=device)
+
+    # Grid: (num_experts, cdiv(N, BLOCK_N))
+    grid = (num_experts, triton.cdiv(N, BLOCK_N))
+
+    fused_mxfp4_grouped_gemm_kernel_3d[grid](
+        hidden_3d,
+        weight_ptrs, scale_ptrs,
+        expert_counts,
+        output_3d,
+        M_max, N, K,
+        hidden_3d.stride(0), hidden_3d.stride(1), hidden_3d.stride(2),
+        weight_ref.stride(0), weight_ref.stride(1),
+        scale_ref.stride(0), scale_ref.stride(1),
+        output_3d.stride(0), output_3d.stride(1), output_3d.stride(2),
+        1,  # stride_ptrs (contiguous pointer array)
+        BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K,
+        num_warps=8,
+    )
+
+    return output_3d
+
+
+def grouped_mxfp4_gemm_3d_tunable(
+    hidden_3d: torch.Tensor,          # [E, M_max, K] BF16
+    weight_ptrs: torch.Tensor,        # [num_experts] int64
+    scale_ptrs: torch.Tensor,         # [num_experts] int64
+    expert_counts: torch.Tensor,      # [num_experts] int32
+    N: int,                           # Output dimension
+    weight_ref: torch.Tensor,         # Reference weight for strides [N, K//2]
+    scale_ref: torch.Tensor,          # Reference scale for strides [N, K//32]
+    BLOCK_M: int = 64,
+    BLOCK_N: int = 64,
+    BLOCK_K: int = 32,  # Fixed at 32 to match MXFP4 scale granularity (ignored by kernel)
+    num_warps: int = 8,
+    num_stages: int = 1,
+) -> torch.Tensor:
+    """Tunable variant of grouped MXFP4 GEMM for hyperparameter search.
+
+    Same as grouped_mxfp4_gemm_3d but with configurable num_warps and num_stages.
+    Note: BLOCK_K is ignored - the kernel always uses 32-wide K blocks.
+
+    Args:
+        hidden_3d: Input tensor [E, M_max, K] in BF16
+        weight_ptrs: Pointer array [num_experts] to weight tensors
+        scale_ptrs: Pointer array [num_experts] to scale tensors
+        expert_counts: Token counts per expert [num_experts]
+        N: Output dimension (number of output features)
+        weight_ref: Reference weight tensor for computing strides
+        scale_ref: Reference scale tensor for computing strides
+        BLOCK_M: Tile size for M dimension (default 64)
+        BLOCK_N: Tile size for N dimension (default 64)
+        BLOCK_K: Ignored - kernel uses 32-wide K blocks to match MXFP4 scales
+        num_warps: Number of warps per block (default 8)
+        num_stages: Number of pipeline stages (default 1)
+
+    Returns:
+        output_3d: [E, M_max, N] in BF16
+    """
+    _refuse_dead_triton_grouped("grouped_mxfp4_gemm_3d_tunable")
+    num_experts = hidden_3d.shape[0]
+    M_max = hidden_3d.shape[1]
+    K = hidden_3d.shape[2]
+    device = hidden_3d.device
+
+    # Ensure expert_counts is int32 for kernel
+    if expert_counts.dtype != torch.int32:
+        expert_counts = expert_counts.to(torch.int32)
+
+    # Allocate output
+    output_3d = torch.empty(num_experts, M_max, N, dtype=torch.bfloat16, device=device)
+
+    # Grid: (num_experts, cdiv(N, BLOCK_N))
+    grid = (num_experts, triton.cdiv(N, BLOCK_N))
+
+    fused_mxfp4_grouped_gemm_kernel_3d[grid](
+        hidden_3d,
+        weight_ptrs, scale_ptrs,
+        expert_counts,
+        output_3d,
+        M_max, N, K,
+        hidden_3d.stride(0), hidden_3d.stride(1), hidden_3d.stride(2),
+        weight_ref.stride(0), weight_ref.stride(1),
+        scale_ref.stride(0), scale_ref.stride(1),
+        output_3d.stride(0), output_3d.stride(1), output_3d.stride(2),
+        1,  # stride_ptrs (contiguous pointer array)
+        BLOCK_M=BLOCK_M, BLOCK_N=BLOCK_N, BLOCK_K=BLOCK_K,
+        num_warps=num_warps,
+        num_stages=num_stages,
+    )
+
+    return output_3d
+
+
+def grouped_mxfp4_moe_forward_3d(
+    hidden_states: torch.Tensor,          # [batch*seq, hidden]
+    topk_indices: torch.Tensor,           # [batch*seq, num_experts_per_tok]
+    topk_weights: torch.Tensor,           # [batch*seq, num_experts_per_tok]
+    # Pre-computed pointer arrays (from setup_expert_weight_pointers)
+    gate_ptrs: torch.Tensor,              # [num_experts] int64
+    gate_scale_ptrs: torch.Tensor,
+    up_ptrs: torch.Tensor,
+    up_scale_ptrs: torch.Tensor,
+    down_ptrs: torch.Tensor,
+    down_scale_ptrs: torch.Tensor,
+    # Reference weights for strides (any expert's weight works)
+    gate_weight_ref: torch.Tensor,        # [N_inter, hidden//2]
+    gate_scale_ref: torch.Tensor,         # [N_inter, hidden//32]
+    up_weight_ref: torch.Tensor,
+    up_scale_ref: torch.Tensor,
+    down_weight_ref: torch.Tensor,        # [hidden, N_inter//2]
+    down_scale_ref: torch.Tensor,         # [hidden, N_inter//32]
+    # Biases (optional, stacked as [num_experts, N])
+    gate_biases: torch.Tensor = None,     # [num_experts, N_inter] or None
+    up_biases: torch.Tensor = None,
+    down_biases: torch.Tensor = None,
+    num_experts: int = 128,
+    swiglu_alpha: float = 1.702,
+    swiglu_limit: float = 7.0,
+) -> torch.Tensor:
+    """True grouped MXFP4 MoE forward with 3D layout (DeepSeek-V3 pattern).
+
+    This implementation uses a single kernel launch per projection stage,
+    processing all experts in parallel instead of looping over them.
+
+    Kernel launches per MoE layer:
+    - Before: 128 experts × 3 projections = 384 launches
+    - After: 3 launches (gate, up, down)
+
+    Args:
+        hidden_states: Input [batch*seq, hidden] in BF16
+        topk_indices: Expert indices [batch*seq, num_experts_per_tok]
+        topk_weights: Routing weights [batch*seq, num_experts_per_tok]
+        gate_ptrs, gate_scale_ptrs: Pointer arrays for gate projection
+        up_ptrs, up_scale_ptrs: Pointer arrays for up projection
+        down_ptrs, down_scale_ptrs: Pointer arrays for down projection
+        gate_weight_ref, etc.: Reference tensors for computing strides
+        gate_biases, up_biases, down_biases: Optional stacked biases [E, N]
+        num_experts: Number of experts (default 128)
+        swiglu_alpha: SwiGLU alpha (default 1.702)
+        swiglu_limit: Clamping limit (default 7.0)
+
+    Returns:
+        Output [batch*seq, hidden] in BF16
+    """
+    _refuse_dead_triton_grouped("grouped_mxfp4_moe_forward_3d")
+    num_tokens, hidden_size = hidden_states.shape
+    device = hidden_states.device
+
+    # Dimensions from reference weights
+    N_intermediate = gate_weight_ref.shape[0]  # Intermediate size (e.g., 5760)
+
+    # Step 1: Dispatch tokens to experts (sort by expert)
+    sorted_hidden, expert_offsets, original_indices, original_k, routing_weights = moe_token_dispatch(
+        hidden_states, topk_indices, topk_weights, num_experts
+    )
+
+    total_tokens_routed = sorted_hidden.shape[0]
+
+    # Compute per-expert token counts
+    expert_counts = (expert_offsets[1:] - expert_offsets[:-1]).to(torch.int32)
+
+    # Step 2: Reshape to 3D layout [E, M_max, K]
+    hidden_3d, M_max = reshape_to_3d_expert_layout(sorted_hidden, expert_counts, num_experts)
+
+    # Step 3: Gate projection (SINGLE kernel for all experts)
+    gate_out_3d = grouped_mxfp4_gemm_3d(
+        hidden_3d, gate_ptrs, gate_scale_ptrs, expert_counts,
+        N_intermediate, gate_weight_ref, gate_scale_ref
+    )
+
+    # Step 4: Up projection (SINGLE kernel for all experts)
+    up_out_3d = grouped_mxfp4_gemm_3d(
+        hidden_3d, up_ptrs, up_scale_ptrs, expert_counts,
+        N_intermediate, up_weight_ref, up_scale_ref
+    )
+
+    # Add biases if present (broadcasted over [E, M_max, N])
+    if gate_biases is not None:
+        gate_out_3d = gate_out_3d + gate_biases.unsqueeze(1)
+    if up_biases is not None:
+        up_out_3d = up_out_3d + up_biases.unsqueeze(1)
+
+    # Step 5: SwiGLU activation (in-place on 3D tensors)
+    gate_clamped = gate_out_3d.clamp(max=swiglu_limit)
+    up_clamped = up_out_3d.clamp(min=-swiglu_limit, max=swiglu_limit)
+    intermediate_3d = gate_clamped * torch.sigmoid(swiglu_alpha * gate_clamped) * (up_clamped + 1)
+
+    # Step 6: Down projection (SINGLE kernel for all experts)
+    output_3d = grouped_mxfp4_gemm_3d(
+        intermediate_3d, down_ptrs, down_scale_ptrs, expert_counts,
+        hidden_size, down_weight_ref, down_scale_ref
+    )
+
+    if down_biases is not None:
+        output_3d = output_3d + down_biases.unsqueeze(1)
+
+    # Step 7: Gather back from 3D to sorted 1D
+    sorted_output = gather_from_3d_expert_layout(output_3d, expert_counts, total_tokens_routed)
+
+    # Step 8: Scatter back to original order with routing weights
+    output = torch.zeros(num_tokens, hidden_size, dtype=hidden_states.dtype, device=device)
+    weighted_output = sorted_output * routing_weights.unsqueeze(-1)
+    output.scatter_add_(0, original_indices.unsqueeze(-1).expand_as(weighted_output), weighted_output)
+
+    return output
+
+
+# =============================================================================
+# Grouped MXFP4 MoE Forward with CUDA Routing Kernels
+# =============================================================================
+
+def grouped_mxfp4_moe_forward_cuda_routing(
+    hidden_states: torch.Tensor,          # [batch*seq, hidden] BF16
+    topk_indices: torch.Tensor,           # [batch*seq, num_experts_per_tok] int32
+    topk_weights: torch.Tensor,           # [batch*seq, num_experts_per_tok] FP32
+    # Pre-computed pointer arrays (from setup_expert_weight_pointers)
+    gate_ptrs: torch.Tensor,
+    gate_scale_ptrs: torch.Tensor,
+    up_ptrs: torch.Tensor,
+    up_scale_ptrs: torch.Tensor,
+    down_ptrs: torch.Tensor,
+    down_scale_ptrs: torch.Tensor,
+    # Reference weights for strides
+    gate_weight_ref: torch.Tensor,
+    gate_scale_ref: torch.Tensor,
+    up_weight_ref: torch.Tensor,
+    up_scale_ref: torch.Tensor,
+    down_weight_ref: torch.Tensor,
+    down_scale_ref: torch.Tensor,
+    # Optional biases
+    gate_biases: torch.Tensor = None,
+    up_biases: torch.Tensor = None,
+    down_biases: torch.Tensor = None,
+    num_experts: int = 128,
+    expert_start: int = 0,
+    num_local_experts: int = 128,
+    swiglu_alpha: float = 1.702,
+    swiglu_limit: float = 7.0,
+) -> torch.Tensor:
+    """Grouped MXFP4 MoE forward with CUDA routing (dispatch + reduce).
+
+    Replaces PyTorch sort/bincount dispatch and scatter_add_ reduce with
+    fused CUDA kernels. The 3D GEMM stages are unchanged.
+
+    Key differences from grouped_mxfp4_moe_forward_3d:
+    - CUDA dispatch: count + prefix_sum + gather (3 sub-kernels vs PyTorch sort)
+    - CUDA reduce: weighted scatter-add via topk_pos (vs scatter_add_ with index expansion)
+    - No int64 conversions: all routing indices stay int32 throughout
+
+    Args:
+        hidden_states: Input [batch*seq, hidden] in BF16
+        topk_indices: Expert indices [batch*seq, K] in int32 (from gate_topk_softmax_cuda)
+        topk_weights: Routing weights [batch*seq, K] in FP32
+        expert_start: First local expert index (for EP)
+        num_local_experts: Number of local experts
+        Other args: Same as grouped_mxfp4_moe_forward_3d
+    """
+    _refuse_dead_triton_grouped("grouped_mxfp4_moe_forward_cuda_routing")
+    from batchgen.ops.moe.routing import dispatch_count_gather_cuda, reduce_weighted_scatter_cuda
+
+    num_tokens, hidden_size = hidden_states.shape
+    K = topk_indices.shape[1]
+    N_intermediate = gate_weight_ref.shape[0]
+
+    # Step 1: CUDA dispatch (replaces moe_token_dispatch)
+    dispatched_x, expert_counts, expert_offsets, topk_pos = dispatch_count_gather_cuda(
+        hidden_states, topk_indices,
+        expert_start, num_local_experts,
+    )
+
+    # Trim to actual dispatched tokens (sync consolidated with reshape_to_3d below)
+    total_dispatched = int(expert_offsets[num_local_experts])
+    dispatched_x = dispatched_x[:total_dispatched]
+
+    # Step 2: Reshape to 3D layout for GEMM
+    hidden_3d, M_max = reshape_to_3d_expert_layout(
+        dispatched_x, expert_counts, num_local_experts
+    )
+
+    # Step 3: Gate projection
+    gate_out_3d = grouped_mxfp4_gemm_3d(
+        hidden_3d, gate_ptrs, gate_scale_ptrs, expert_counts,
+        N_intermediate, gate_weight_ref, gate_scale_ref
+    )
+
+    # Step 4: Up projection
+    up_out_3d = grouped_mxfp4_gemm_3d(
+        hidden_3d, up_ptrs, up_scale_ptrs, expert_counts,
+        N_intermediate, up_weight_ref, up_scale_ref
+    )
+
+    # Add biases if present
+    if gate_biases is not None:
+        gate_out_3d = gate_out_3d + gate_biases[:num_local_experts].unsqueeze(1)
+    if up_biases is not None:
+        up_out_3d = up_out_3d + up_biases[:num_local_experts].unsqueeze(1)
+
+    # Step 5: SwiGLU activation
+    gate_clamped = gate_out_3d.clamp(max=swiglu_limit)
+    up_clamped = up_out_3d.clamp(min=-swiglu_limit, max=swiglu_limit)
+    intermediate_3d = gate_clamped * torch.sigmoid(swiglu_alpha * gate_clamped) * (up_clamped + 1)
+
+    # Step 6: Down projection
+    output_3d = grouped_mxfp4_gemm_3d(
+        intermediate_3d, down_ptrs, down_scale_ptrs, expert_counts,
+        hidden_size, down_weight_ref, down_scale_ref
+    )
+
+    if down_biases is not None:
+        output_3d = output_3d + down_biases[:num_local_experts].unsqueeze(1)
+
+    # Step 7: Gather from 3D back to flat sorted layout
+    sorted_output = gather_from_3d_expert_layout(output_3d, expert_counts, total_dispatched)
+
+    # Step 8: CUDA reduce (replaces scatter_add_)
+    output = reduce_weighted_scatter_cuda(
+        sorted_output, topk_pos, topk_weights,
+        num_tokens, hidden_size, K,
+    )
+
+    return output
+
+
+# =============================================================================
+# Original Per-Expert Loop Implementation (for comparison/fallback)
+# =============================================================================
+
+def grouped_mxfp4_moe_forward(
+    hidden_states: torch.Tensor,          # [batch*seq, hidden]
+    topk_indices: torch.Tensor,           # [batch*seq, num_experts_per_tok]
+    topk_weights: torch.Tensor,           # [batch*seq, num_experts_per_tok]
+    gate_weights: List[torch.Tensor],     # [num_experts] of [N, K//2] uint8
+    gate_scales: List[torch.Tensor],      # [num_experts] of [N, K//32] uint8
+    gate_biases: List[torch.Tensor],      # [num_experts] of [N] BF16 (or None)
+    up_weights: List[torch.Tensor],       # [num_experts] of [N, K//2] uint8
+    up_scales: List[torch.Tensor],        # [num_experts] of [N, K//32] uint8
+    up_biases: List[torch.Tensor],        # [num_experts] of [N] BF16 (or None)
+    down_weights: List[torch.Tensor],     # [num_experts] of [hidden, N//2] uint8
+    down_scales: List[torch.Tensor],      # [num_experts] of [hidden, N//32] uint8
+    down_biases: List[torch.Tensor],      # [num_experts] of [hidden] BF16 (or None)
+    swiglu_alpha: float = 1.702,
+    swiglu_limit: float = 7.0,
+) -> torch.Tensor:
+    """Full MoE forward with grouped MXFP4 GEMM using triton_kernels.
+
+    This implementation groups tokens by expert and processes each expert's
+    tokens in a batch, significantly reducing per-token overhead compared
+    to the naive per-expert loop.
+
+    Stages:
+    1. Dispatch tokens to experts (sort by expert)
+    2. Process each expert's tokens in batch:
+       - Gate projection: x @ gate.T + gate_bias
+       - Up projection: x @ up.T + up_bias
+       - SwiGLU: gate * sigmoid(alpha * gate) * (up + 1)
+       - Down projection: intermediate @ down.T + down_bias
+    3. Combine results back to original order
+
+    Args:
+        hidden_states: Input [batch*seq, hidden] in BF16
+        topk_indices: Expert indices [batch*seq, num_experts_per_tok]
+        topk_weights: Routing weights [batch*seq, num_experts_per_tok]
+        gate_weights, gate_scales, gate_biases: Gate projection per expert
+        up_weights, up_scales, up_biases: Up projection per expert
+        down_weights, down_scales, down_biases: Down projection per expert
+        swiglu_alpha: SwiGLU alpha parameter (default 1.702 for OpenAI)
+        swiglu_limit: Clamping limit (default 7.0)
+
+    Returns:
+        Output [batch*seq, hidden] in BF16
+    """
+    if not HAS_TRITON_KERNELS:
+        raise ImportError("grouped_mxfp4_moe_forward requires triton_kernels")
+
+    num_tokens, hidden = hidden_states.shape
+    num_experts = len(gate_weights)
+    _refuse_dead_triton_grouped("grouped_mxfp4_moe_forward")
+    device = hidden_states.device
+
+    # Step 1: Dispatch tokens to experts
+    sorted_hidden, expert_offsets, original_indices, original_k, routing_weights = moe_token_dispatch(
+        hidden_states, topk_indices, topk_weights, num_experts
+    )
+
+    # Step 2: Process each expert's tokens in batch
+    # Allocate output for all sorted tokens
+    sorted_output = torch.zeros_like(sorted_hidden)
+
+    # Single CPU-GPU sync: read all offsets at once
+    offsets_list = expert_offsets[:num_experts + 1].tolist()
+
+    for expert_idx in range(num_experts):
+        start = offsets_list[expert_idx]
+        end = offsets_list[expert_idx + 1]
+
+        if start == end:
+            continue  # No tokens for this expert
+
+        expert_input = sorted_hidden[start:end]  # [num_tokens_for_expert, hidden]
+
+        # Get expert weights
+        gate_packed = gate_weights[expert_idx]
+        gate_scale = gate_scales[expert_idx]
+        gate_bias = gate_biases[expert_idx] if gate_biases else None
+
+        up_packed = up_weights[expert_idx]
+        up_scale = up_scales[expert_idx]
+        up_bias = up_biases[expert_idx] if up_biases else None
+
+        down_packed = down_weights[expert_idx]
+        down_scale = down_scales[expert_idx]
+        down_bias = down_biases[expert_idx] if down_biases else None
+
+        # Stage 1a: Gate projection
+        gate_out = fused_mxfp4_single_gemm(expert_input, gate_packed, gate_scale, gate_bias)
+
+        # Stage 1b: Up projection
+        up_out = fused_mxfp4_single_gemm(expert_input, up_packed, up_scale, up_bias)
+
+        # Stage 1c: SwiGLU activation
+        gate_clamped = gate_out.clamp(max=swiglu_limit)
+        up_clamped = up_out.clamp(min=-swiglu_limit, max=swiglu_limit)
+        glu = gate_clamped * torch.sigmoid(swiglu_alpha * gate_clamped)
+        intermediate = glu * (up_clamped + 1)
+
+        # Stage 2: Down projection
+        expert_output = fused_mxfp4_single_gemm(intermediate, down_packed, down_scale, down_bias)
+
+        # Store in sorted output
+        sorted_output[start:end] = expert_output
+
+    # Step 3: Combine results back to original order with routing weights
+    # Each original token position accumulates weighted outputs from its top-k experts
+    output = torch.zeros(num_tokens, hidden, dtype=hidden_states.dtype, device=device)
+
+    # Apply routing weights and scatter back
+    weighted_output = sorted_output * routing_weights.unsqueeze(-1)
+    output.scatter_add_(0, original_indices.unsqueeze(-1).expand_as(weighted_output), weighted_output)
+
+    return output
+
+
+def mxfp4_mlp_forward(
+    x: torch.Tensor,
+    gate_packed: torch.Tensor,
+    gate_scales: torch.Tensor,
+    gate_bias: torch.Tensor,
+    up_packed: torch.Tensor,
+    up_scales: torch.Tensor,
+    up_bias: torch.Tensor,
+    down_packed: torch.Tensor,
+    down_scales: torch.Tensor,
+    down_bias: torch.Tensor,
+    swiglu_alpha: float = 1.702,
+    swiglu_limit: float = 7.0,
+) -> torch.Tensor:
+    """Single expert MLP forward with MXFP4 weights.
+
+    Implements: down(SwiGLU(gate(x), up(x)))
+
+    This is the optimized path for a single expert using triton_kernels.
+
+    Args:
+        x: Input [M, hidden] in BF16
+        gate_packed, gate_scales, gate_bias: Gate projection weights
+        up_packed, up_scales, up_bias: Up projection weights
+        down_packed, down_scales, down_bias: Down projection weights
+        swiglu_alpha: SwiGLU alpha (default 1.702)
+        swiglu_limit: Clamping limit (default 7.0)
+
+    Returns:
+        Output [M, hidden] in BF16
+    """
+    # Ensure 2D input
+    original_shape = x.shape
+    if x.dim() > 2:
+        x = x.view(-1, x.shape[-1])
+
+    # Stage 1: Gate and Up projections (can be parallelized on GPU)
+    gate_out = fused_mxfp4_single_gemm(x, gate_packed, gate_scales, gate_bias)
+    up_out = fused_mxfp4_single_gemm(x, up_packed, up_scales, up_bias)
+
+    # Stage 2: SwiGLU activation
+    gate_clamped = gate_out.clamp(max=swiglu_limit)
+    up_clamped = up_out.clamp(min=-swiglu_limit, max=swiglu_limit)
+    glu = gate_clamped * torch.sigmoid(swiglu_alpha * gate_clamped)
+    intermediate = glu * (up_clamped + 1)
+
+    # Stage 3: Down projection
+    output = fused_mxfp4_single_gemm(intermediate, down_packed, down_scales, down_bias)
+
+    # Restore original shape
+    if len(original_shape) > 2:
+        output = output.view(*original_shape[:-1], -1)
+
+    return output
+
+
+@torch.inference_mode()
+def mxfp4_expert_forward_single(
+    x: torch.Tensor,
+    gate_packed: torch.Tensor,
+    gate_scales: torch.Tensor,
+    up_packed: torch.Tensor,
+    up_scales: torch.Tensor,
+    down_packed: torch.Tensor,
+    down_scales: torch.Tensor,
+    gate_bias: torch.Tensor = None,
+    up_bias: torch.Tensor = None,
+    down_bias: torch.Tensor = None,
+    swiglu_alpha: float = 1.702,
+    swiglu_limit: float = 7.0,
+) -> torch.Tensor:
+    """Single expert forward with optimized MXFP4 kernel.
+
+    Uses the same tiling pattern as the grouped GEMM kernel (BLOCK_M=64,
+    BLOCK_N=64, BLOCK_K=64) for consistent performance.
+
+    This function is intended for non-persistent experts that are loaded
+    on-demand, while persistent experts use the grouped GEMM kernel.
+
+    Args:
+        x: Input [M, hidden] in BF16
+        gate_packed: Gate weights [N_inter, hidden//2] uint8
+        gate_scales: Gate scales [N_inter, hidden//32] uint8
+        up_packed: Up weights [N_inter, hidden//2] uint8
+        up_scales: Up scales [N_inter, hidden//32] uint8
+        down_packed: Down weights [hidden, N_inter//2] uint8
+        down_scales: Down scales [hidden, N_inter//32] uint8
+        gate_bias: Optional gate bias [N_inter] BF16
+        up_bias: Optional up bias [N_inter] BF16
+        down_bias: Optional down bias [hidden] BF16
+        swiglu_alpha: SwiGLU alpha (default 1.702)
+        swiglu_limit: Clamping limit (default 7.0)
+
+    Returns:
+        Output [M, hidden] in BF16
+    """
+
+    # Gate projection - use working fused_mxfp4_single_gemm (not buggy custom kernel)
+    gate_out = fused_mxfp4_single_gemm(x, gate_packed, gate_scales, gate_bias)
+
+    # Up projection
+    up_out = fused_mxfp4_single_gemm(x, up_packed, up_scales, up_bias)
+
+    # SwiGLU activation
+    gate_clamped = gate_out.clamp(max=swiglu_limit)
+    up_clamped = up_out.clamp(min=-swiglu_limit, max=swiglu_limit)
+    intermediate = gate_clamped * torch.sigmoid(swiglu_alpha * gate_clamped) * (up_clamped + 1)
+
+    # Down projection
+    output = fused_mxfp4_single_gemm(intermediate, down_packed, down_scales, down_bias)
+
+    return output
+
+
+def mxfp4_linear(
+    x: torch.Tensor,
+    weight_packed: torch.Tensor,
+    weight_scales: torch.Tensor,
+    bias: torch.Tensor = None,
+    use_fused: bool = True,
+) -> torch.Tensor:
+    """Linear layer with MXFP4 quantized weights.
+
+    Uses fused dequant + GEMM kernel to avoid materializing full BF16 weights.
+
+    Args:
+        x: Input [batch, seq_len, hidden_size] in BF16
+        weight_packed: Packed FP4 weights [out_features, hidden_size//2] in uint8
+        weight_scales: Scales [out_features, hidden_size//32] in uint8
+        bias: Optional bias [out_features]
+        use_fused: If True, use fused Triton kernel. If False, use unfused path.
+
+    Returns:
+        Output [batch, seq_len, out_features] in BF16
+    """
+    original_shape = x.shape
+    x_2d = x.view(-1, x.shape[-1])
+
+    # Ensure BF16 input
+    if x_2d.dtype != torch.bfloat16:
+        x_2d = x_2d.to(torch.bfloat16)
+
+    if use_fused:
+        # Use fused dequant + GEMM kernel (no temporary BF16 allocation)
+        output = fused_mxfp4_single_gemm(x_2d, weight_packed, weight_scales, bias)
+    else:
+        # Fallback: unfused path (materializes full BF16 weights)
+        from batchgen.ops.quantization.mxfp4 import mxfp4_dequantize
+        weight_bf16 = mxfp4_dequantize(weight_packed, weight_scales, dtype=torch.bfloat16)
+        output = torch.mm(x_2d, weight_bf16.T)
+        if bias is not None:
+            output = output + bias
+
+    # Reshape to original batch dimensions
+    output = output.view(*original_shape[:-1], -1)
+
+    return output

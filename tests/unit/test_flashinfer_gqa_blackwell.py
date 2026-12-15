@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from batchgen.attention.gqa import flashinfer_gqa as fi
+from batchgen.ops.attention.gqa import flashinfer_gqa as fi
 
 
 @pytest.mark.parametrize("capability, expected", [((10, 3), True), ((10, 0), True), ((9, 0), False)])
@@ -135,7 +135,7 @@ def _forbid_host_reads(monkeypatch):
 @pytest.mark.parametrize('use_sinks', [False, True])
 def test_prepared_dispatch_lse_sinks_and_empty_rows(monkeypatch, flashinfer_mock, phase, window, use_sinks):
     import math
-    from batchgen.attention.gqa import gqa_prefill_fa, gqa_decode_fa, gqa_extend_fa
+    from batchgen.ops.attention.gqa import gqa_prefill_fa, gqa_decode_fa, gqa_extend_fa
 
     cu = torch.tensor([0, 2, 4], dtype=torch.int32)
     lengths = torch.tensor([5, 0], dtype=torch.int32)
@@ -226,7 +226,7 @@ def test_planning_rejects_device_metadata_and_graph_capture(monkeypatch, flashin
 @pytest.mark.parametrize('phase', ['prefill', 'decode', 'extend'])
 def test_hopper_retains_fa_dispatch(monkeypatch, phase):
     import importlib
-    module = importlib.import_module('batchgen.attention.gqa.fa_' + phase)
+    module = importlib.import_module('batchgen.ops.attention.gqa.fa_' + phase)
     monkeypatch.setattr(torch.cuda, 'is_available', lambda: True)
     monkeypatch.setattr(torch.cuda, 'get_device_capability', lambda: (9, 0))
     q = torch.zeros(2, 4, 8)
@@ -272,9 +272,9 @@ def mla_flashinfer_mock(monkeypatch, flashinfer_mock):
 
 def test_mla_cpu_plan_reuse_run_only_and_lse(monkeypatch, mla_flashinfer_mock):
     import math
-    from batchgen.attention.mla.flashinfer_decode import prepare_mla_decode
-    from batchgen.attention.mla.paged_decode import mla_paged_decode
-    from batchgen.attention.mla import paged_decode
+    from batchgen.ops.attention.mla.flashinfer_decode import prepare_mla_decode
+    from batchgen.ops.attention.mla.paged_decode import mla_paged_decode
+    from batchgen.ops.attention.mla import paged_decode
     monkeypatch.setattr(paged_decode, '_BACKEND', None)
     table = torch.tensor([[1, 2], [-1, -1]], dtype=torch.int32)
     lengths = torch.tensor([65, 0], dtype=torch.int32)
@@ -301,7 +301,7 @@ def test_mla_cpu_plan_reuse_run_only_and_lse(monkeypatch, mla_flashinfer_mock):
 
 
 def test_graph_dense_prefix_selection_is_device_only(monkeypatch):
-    from batchgen.attention.mla.sparse_dispatch import dense_token_rows
+    from batchgen.ops.attention.mla.sparse_dispatch import dense_token_rows
     table = torch.tensor([[3, 7], [-1, -1]], dtype=torch.int32)
     lengths = torch.tensor([5, 0], dtype=torch.int32)
     with monkeypatch.context() as m:

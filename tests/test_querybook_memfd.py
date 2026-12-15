@@ -28,7 +28,7 @@ import torch
 
 
 ROOT = Path(__file__).resolve().parents[1]
-WORKER = ROOT / "batchgen" / "batchgen_worker.py"
+WORKER = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 ALLOCATOR = ROOT / "batchgen" / "worker" / "node_memory_allocator.py"
 WORKER_MANAGER = ROOT / "batchgen" / "server" / "worker_manager.py"
 

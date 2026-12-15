@@ -952,7 +952,7 @@ class HyV4AttnWrapper(AttnWrapperBase):
                     valid_lengths=cached_lens,
                 )
         else:
-            from batchgen.attention.mla.paged_decode import decode_schedule
+            from batchgen.ops.attention.mla.paged_decode import decode_schedule
 
             schedule = None if indexer_selection is None else indexer_selection.dense_schedule
             if schedule is None:

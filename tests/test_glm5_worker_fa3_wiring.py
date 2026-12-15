@@ -24,7 +24,7 @@ from batchgen.sequence import SequenceStatus
 
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
-_WORKER_SRC = _REPO_ROOT / "batchgen/batchgen_worker.py"
+_WORKER_SRC = _REPO_ROOT / "batchgen/worker/engine/batchgen_worker.py"
 # The decode loop (and its inline whole-graph replay gate) lives in the
 # decode engine since the S4b extraction.
 _DECODE_ENGINE_SRC = _REPO_ROOT / "batchgen/worker/decode_engine.py"
@@ -353,7 +353,7 @@ def test_admission_refuses_over_budget_rows_in_an_all_short_lifetime():
     # (worker orchestrator or decode engine), the model-specific admission
     # guard must run in that same function, AFTER the selection.
     guard = "validate_decode_batch_admission"
-    paths = [_WORKER_SRC] + sorted(
+    paths = sorted(
         (_REPO_ROOT / "batchgen/worker").rglob("*.py")
     )
     owners = [fn for path in paths for fn in _functions_calling_attr(path, guard)]

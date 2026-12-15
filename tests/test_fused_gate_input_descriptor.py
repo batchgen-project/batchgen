@@ -47,7 +47,7 @@ def test_warmup_keeps_the_pinned_buffer_alive():
 
 
 def _context(e=32, k_dim=64):
-    from batchgen.moe.routing.cuda_routing import FusedGateContext
+    from batchgen.ops.moe.routing.cuda_routing import FusedGateContext
 
     torch.manual_seed(20261122)
     weight = (torch.randn(e, k_dim, device="cuda") * 0.1).to(torch.bfloat16)

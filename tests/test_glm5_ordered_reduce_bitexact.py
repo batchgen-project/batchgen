@@ -21,9 +21,7 @@ def _kernel():
     if _WRAPPER is None:
         path = (
             Path(__file__).resolve().parents[1]
-            / "batchgen"
-            / "moe"
-            / "dispatch_scatter_3d.py"
+            / "batchgen" / "ops" / "moe" / "dispatch_scatter_3d.py"
         )
         spec = importlib.util.spec_from_file_location(
             "glm52_ordered_reduce_wrapper", path

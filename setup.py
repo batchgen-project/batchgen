@@ -154,15 +154,6 @@ setup(
             "external/**/*.cpp",
             "external/**/*.cc",
             "external/**/*.rst",
-            # JIT-compiled kernel sources under batchgen/other_kernels/*/csrc/
-            # (e.g. hadamard_transform/csrc/* — required for runtime
-            # torch.utils.cpp_extension.load on the wheel-only install path).
-            "other_kernels/**/*.cpp",
-            "other_kernels/**/*.cu",
-            "other_kernels/**/*.cuh",
-            "other_kernels/**/*.h",
-            "other_kernels/**/*.hpp",
-            "other_kernels/**/*.cc",
             # Op builder Python files
             "op_builder/**/*.py",
             # Vendored upstream DeepSeek-V4 chat encoder. Its directory is kept

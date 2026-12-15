@@ -43,7 +43,7 @@ from .row_gather_triton import (
     row_gather_triton_available as _row_gather_available,
 )
 
-from batchgen.attention.mla.paged_decode import DecodeSchedule, decode_schedule
+from batchgen.ops.attention.mla.paged_decode import DecodeSchedule, decode_schedule
 from batchgen.cuda_graph.graph_manager import TensorSpec
 from .moe_tp_reshard import balanced_row_split
 from .layer_body import capture_kimi_hidden, validate_hidden_capture

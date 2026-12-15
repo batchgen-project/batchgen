@@ -17,8 +17,9 @@ from batchgen.contracts import (
     StepCompletionEvents,
     StepPlan,
 )
-from batchgen.worker import kv_plan, sequence_table, shared_prefix_charge, step_plan_bridge
-from batchgen.worker.sequence_table import SequenceTable
+from batchgen.worker import kv_plan, shared_prefix_charge, step_plan_bridge
+from batchgen.worker.state import sequence_table
+from batchgen.worker.state.sequence_table import SequenceTable
 from batchgen.worker.shared_prefix_charge import SharedPrefixLedger, SharedSegment
 from batchgen.worker.step_plan_bridge import (
     build_step_plan,
@@ -292,7 +293,8 @@ class BlockTorch:
             raise AssertionError('unexpected import: ' + fullname)
 sys.meta_path.insert(0, BlockTorch())
 sys.path.insert(0, sys.argv[1])
-from batchgen.worker import kv_plan, sequence_table, shared_prefix_charge, step_plan_bridge
+from batchgen.worker import kv_plan, shared_prefix_charge, step_plan_bridge
+from batchgen.worker.state import sequence_table
 assert 'torch' not in sys.modules
 """
     subprocess.run(
@@ -393,7 +395,7 @@ def test_bridge_and_store_k15_contracts_and_isolation():
     forbidden_roots = {
         "batchgen",
         "batchgen.worker",
-        "batchgen.batchgen_worker",
+        "batchgen.worker.engine.batchgen_worker",
     }
     for mod, lifetime in expected_lifetimes.items():
         contract = mod.MODULE_CONTRACT
@@ -408,10 +410,10 @@ def test_bridge_and_store_k15_contracts_and_isolation():
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     assert alias.name.split(".")[0] != "torch"
-                    assert alias.name != "batchgen.batchgen_worker"
+                    assert alias.name != "batchgen.worker.engine.batchgen_worker"
             elif isinstance(node, ast.ImportFrom) and node.module:
                 assert node.module.split(".")[0] != "torch"
-                assert node.module != "batchgen.batchgen_worker"
+                assert node.module != "batchgen.worker.engine.batchgen_worker"
     assert step_plan_bridge.project_csr_page_table is kv_plan.project_csr_page_table
     assert step_plan_bridge.MODULE_CONTRACT["owned_mutable_state"] == ()
     assert set(step_plan_bridge.MODULE_CONTRACT["allowed_collaborators"]) == {

@@ -58,7 +58,7 @@ def mxfp4_dequantize_weight(
         Dequantized weight tensor [out_features, in_features]
     """
     # Import the MXFP4 dequantization function
-    from batchgen.quantization.mxfp4 import mxfp4_dequantize
+    from batchgen.ops.quantization.mxfp4 import mxfp4_dequantize
     return mxfp4_dequantize(packed, scales, dtype)
 
 

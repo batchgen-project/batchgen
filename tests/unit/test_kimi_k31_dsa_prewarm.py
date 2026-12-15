@@ -306,7 +306,7 @@ def test_prefill_runner_drives_the_real_serving_scorer(k31_config,
 
     monkeypatch.setitem(sys.modules, "deep_gemm", types.SimpleNamespace(
         fp8_mqa_logits=fp8_mqa_logits))
-    monkeypatch.setitem(sys.modules, "batchgen.quantization.act_quant",
+    monkeypatch.setitem(sys.modules, "batchgen.ops.quantization.act_quant",
                         types.SimpleNamespace(act_quant=act_quant))
     monkeypatch.setitem(
         sys.modules, "batchgen_kernels.attention.dsa.fast_topk_cuda",

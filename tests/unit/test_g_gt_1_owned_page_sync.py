@@ -26,20 +26,20 @@ from types import SimpleNamespace
 
 import pytest
 
-from batchgen.continuous_batching import (
+from batchgen.worker.engine.continuous_batching import (
     host_kv_owner_reports,
     validate_boundary_payload_alignment,
 )
 from batchgen.sequence import SequenceEntry
 from batchgen.worker.rank_sync_engine import sync_sequence_metadata
-from batchgen.worker.trajectory_store import TrajectoryStore
+from batchgen.worker.state.trajectory_store import TrajectoryStore
 from tests.worker.worker_fakes import make_rank_context
 
 PAGE_TOKENS = 64
 HOST_PAGES = 6
 
 WORKER_SOURCE = (
-    Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
+    Path(__file__).resolve().parents[2] / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 )
 
 

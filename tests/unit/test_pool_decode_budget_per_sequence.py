@@ -21,7 +21,7 @@ import numpy as np
 import pytest
 import torch
 
-from batchgen.continuous_batching import AdaptiveChunkSizer
+from batchgen.worker.engine.continuous_batching import AdaptiveChunkSizer
 from batchgen.sequence import SequenceBatch, SequenceEntry
 from batchgen.worker.admission.context import (
     DecodePhaseContext,

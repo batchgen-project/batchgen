@@ -12,7 +12,7 @@ Invariants pinned here:
 * Deployments that do not request graphs are untouched.
 
 The worker module cannot be imported on a CPU-only machine, so its kept
-orchestration methods are compiled from ``batchgen/batchgen_worker.py`` directly.
+orchestration methods are compiled from ``batchgen/worker/engine/batchgen_worker.py`` directly.
 """
 
 from __future__ import annotations
@@ -47,7 +47,7 @@ from batchgen.worker.kv_manager import KVCacheManager, PageTableCapacityRequest
 from batchgen.worker.phase_runtime import PhaseRuntime
 from tests.worker.worker_fakes import attach_graph_state
 
-WORKER_SOURCE = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
+WORKER_SOURCE = Path(__file__).resolve().parents[2] / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 GLM5 = "zai-org/GLM-5-FP8"
 GPT_OSS = "openai/gpt-oss-120b"
 
@@ -284,7 +284,7 @@ def _worker_class(tree):
 
 def test_wave_size_estimate_clamp_is_gone():
     worker_src = WORKER_SOURCE.read_text()
-    decode_src = (WORKER_SOURCE.parent / "worker" / "decode.py").read_text()
+    decode_src = (WORKER_SOURCE.parents[1] / "decode.py").read_text()
     assert "estimate_max_decode_replica_batch" not in worker_src
     assert "estimate_max_decode_replica_batch" not in decode_src
     assert "max_num_seq_estimate" not in worker_src
@@ -356,10 +356,10 @@ def test_every_decode_model_load_lets_the_loader_size_the_width():
     # WorkerLifecycleEngine, and D8 moved the wave-dispatch call site into
     # decode_engine.run_decode_wave_iteration (bound to self._load_decode_model).
     lifecycle_tree = ast.parse(
-        (WORKER_SOURCE.parent / "worker" / "worker_lifecycle_engine.py").read_text()
+        (WORKER_SOURCE.parents[1] / "worker_lifecycle_engine.py").read_text()
     )
     decode_tree = ast.parse(
-        (WORKER_SOURCE.parent / "worker" / "decode_engine.py").read_text()
+        (WORKER_SOURCE.parents[1] / "decode_engine.py").read_text()
     )
     worker_cls = _worker_class(_worker_tree())
     direct_calls = [
@@ -422,7 +422,7 @@ def test_page_table_slots_cover_the_derived_top_bucket():
 def test_page_table_request_carries_the_top_bucket_only_for_graph_deployments():
     # S10a: _make_page_table_capacity_request runs in KVCapacityEngine.
     source = (
-        WORKER_SOURCE.parent / "worker" / "kv_capacity_engine.py"
+        WORKER_SOURCE.parents[1] / "kv_capacity_engine.py"
     ).read_text()
     assert "decode_graph_top_bucket=decode_graph_top_bucket" in source
     assert _worker(enable_cuda_graph=False)._decode_graph_top_bucket() is None
@@ -433,7 +433,7 @@ def test_capture_logs_and_checks_the_derived_ladder():
     # Wave 2: the capture loop is GraphRuntime.setup_cuda_graphs, reached by
     # the worker's _warmup_cuda_graphs with the worker's ladder callables.
     runtime_tree = ast.parse(
-        (WORKER_SOURCE.parent / "worker" / "graph_runtime.py").read_text()
+        (WORKER_SOURCE.parents[1] / "graph_runtime.py").read_text()
     )
     runtime = next(
         node for node in runtime_tree.body
@@ -530,7 +530,7 @@ def test_decode_loop_has_no_over_bucket_eager_exemption():
     # The decode forward-and-sample helper runs in decode_engine.py;
     # the worker keeps no copy of the over-bucket exemption either.
     assert "_glm5_whole_graph_over_bucket" not in WORKER_SOURCE.read_text()
-    source = (WORKER_SOURCE.parent / "worker" / "decode_engine.py").read_text()
+    source = (WORKER_SOURCE.parents[1] / "decode_engine.py").read_text()
     assert "_glm5_whole_graph_over_bucket" not in source
     assert "assert_decode_step_within_graph_buckets(deps, max_bs)" in source
     # The check precedes the graph/eager dispatch decision.

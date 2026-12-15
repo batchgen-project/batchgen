@@ -3,7 +3,7 @@
 The CUDA path is exercised on the remote GPU gates.  This CPU-only contract
 prevents a later edit from moving schedule generation back inside every MLA
 layer of the whole-model graph, or from calling a decode kernel around the
-capability-selected seam (``batchgen.attention.mla.paged_decode``).
+capability-selected seam (``batchgen.ops.attention.mla.paged_decode``).
 """
 
 import ast

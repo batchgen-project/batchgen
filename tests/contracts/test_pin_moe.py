@@ -1,4 +1,4 @@
-"""Interface-stability pins for batchgen/moe/.
+"""Interface-stability pins for batchgen/ops/moe/.
 
 These signatures are load-bearing for downstream callers; changing one is
 deliberate -- update this pin in the same PR and say why in the PR
@@ -16,9 +16,8 @@ and build JIT extensions at module scope. Every assertion is therefore made
 against the defining module's own AST, so this suite passes on a machine
 with no GPU toolchain and costs milliseconds.
 
-The names pinned here were each resolved to their single top-level
-definition inside ``batchgen/moe/``; a name that exists only as a family
-pattern is listed in SKIPPED rather than guessed at.
+Each pin follows its definition in the shared MoE operators or the model
+layer that consumes them. Family patterns are listed in SKIPPED.
 """
 
 from __future__ import annotations
@@ -30,7 +29,7 @@ REPO = Path(__file__).resolve().parents[2]
 
 # Frozen by reading the defining sources' AST.
 PINS = {
-    "batchgen/moe/deepep_ll.py": {
+    "batchgen/ops/moe/deepep_ll.py": {
         "deepep_available": {
             "kind": "function",
             "params": ["**shape"],
@@ -60,7 +59,7 @@ PINS = {
             "returns": "'DeepEPLowLatencyExchange'",
         },
     },
-    "batchgen/moe/dispatch_scatter_3d.py": {
+    "batchgen/ops/moe/dispatch_scatter_3d.py": {
         "dispatch_scatter_3d": {
             "kind": "function",
             "params": [
@@ -121,7 +120,7 @@ PINS = {
             "returns": "torch.Tensor",
         },
     },
-    "batchgen/moe/fp8_wgmma_pipeline.py": {
+    "batchgen/ops/moe/fp8_wgmma_pipeline.py": {
         "WGMMAMoEBuffers": {
             "kind": "class",
             "bases": [],
@@ -164,7 +163,7 @@ PINS = {
             "returns": None,
         },
     },
-    "batchgen/moe/fused_moe_bf16_resident.py": {
+    "batchgen/ops/moe/fused_moe_bf16_resident.py": {
         "ResidentEPMoELayer": {
             "kind": "class",
             "bases": [],
@@ -190,7 +189,7 @@ PINS = {
             },
         },
     },
-    "batchgen/moe/fused_moe_mxfp4_resident.py": {
+    "batchgen/models/moonshotai/kimi_linear/k3/fused_moe_mxfp4_resident.py": {
         "ResidentEPMXFP4MoELayer": {
             "kind": "class",
             "bases": [],
@@ -235,7 +234,7 @@ PINS = {
             },
         },
     },
-    "batchgen/moe/int4_single_expert_wgmma.py": {
+    "batchgen/ops/moe/int4_single_expert_wgmma.py": {
         "single_expert_int4_forward": {
             "kind": "function",
             "params": [
@@ -250,7 +249,7 @@ PINS = {
             "returns": "torch.Tensor",
         },
     },
-    "batchgen/moe/marlin_grouped_moe.py": {
+    "batchgen/ops/moe/marlin_grouped_moe.py": {
         "single_expert_marlin_decode": {
             "kind": "function",
             "params": [
@@ -282,14 +281,14 @@ PINS = {
             "returns": "torch.Tensor",
         },
     },
-    "batchgen/moe/mxfp4_grouped_gemm.py": {
+    "batchgen/ops/moe/mxfp4_grouped_gemm.py": {
         "mxfp4_linear": {
             "kind": "function",
             "params": ["x", "weight_packed", "weight_scales", "bias", "use_fused"],
             "returns": "torch.Tensor",
         },
     },
-    "batchgen/moe/routing/cuda_routing.py": {
+    "batchgen/ops/moe/routing/cuda_routing.py": {
         "FusedGateContext": {
             "kind": "class",
             "bases": [],
@@ -409,17 +408,23 @@ PINS = {
             "returns": None,
         },
     },
-    "batchgen/moe/streamed_sp8_mxfp4.py": {
-        "StreamedSP8LayerBuffer": {
+    "batchgen/ops/moe/stream_transport.py": {
+        "StreamTransport": {
             "kind": "class",
             "bases": [],
             "fields": [],
-            # Replica seam S4: the copy engine owns the cross-node payload
-            # transport; the layer only holds the broadcaster hook that the
-            # worker binds for hierarchical GDR (None for host_rdma).
-            "members": {
-                "seam_broadcaster": "None",
-            },
+            # The worker binds transport once for both streamed model classes.
+            "members": {"seam_broadcaster": "None", "verify_bytes_enabled": "False"},
+            "public_methods": [],
+            "methods": {},
+        },
+    },
+    "batchgen/models/moonshotai/kimi_linear/k3/streamed_sp8_mxfp4.py": {
+        "StreamedSP8LayerBuffer": {
+            "kind": "class",
+            "bases": ["StreamTransport"],
+            "fields": [],
+            "members": {},
             "public_methods": [
                 "allow_cross_launch",
                 "allow_full_overwrite",
@@ -462,12 +467,10 @@ PINS = {
         },
         "StreamedSP8MXFP4MoELayer": {
             "kind": "class",
-            "bases": [],
+            "bases": ["StreamTransport"],
             "fields": [],
             "members": {
                 "prefill_routed_kernel": "'dequant_once'",
-                # Batch-level byte-verify debug flag (batchgen_debug).
-                "verify_bytes_enabled": "False",
             },
             "public_methods": [
                 "begin_profile_span",

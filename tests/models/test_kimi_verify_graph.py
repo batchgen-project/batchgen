@@ -27,7 +27,7 @@ from tests.models.test_kimi_k31_spec_and_kda_rollback import (
 
 # The shared CPU fixture installs Triton/FLA import shims before model imports.
 # isort: split
-from batchgen.attention.mla import sparse_dispatch
+from batchgen.ops.attention.mla import sparse_dispatch
 from batchgen.contracts.spec_algorithm import CaptureSpec
 from batchgen.cuda_graph.graph_manager import CUDAGraphManager
 from batchgen.eventlog import process as eventlog_process
@@ -1716,7 +1716,7 @@ def test_verify_graph_replays_narrower_width_without_eager_fallback(monkeypatch,
 def fatal_worker_loop(monkeypatch):
     # Replace the native worker dependency at import. The entrypoint, payload
     # formatter, store publisher and local queue sender all run as shipped.
-    monkeypatch.setitem(sys.modules, "batchgen.batchgen_worker", SimpleNamespace(
+    monkeypatch.setitem(sys.modules, "batchgen.worker.engine.batchgen_worker", SimpleNamespace(
         BatchGenWorker=object, BatchGenWorkerArgs=object, release_process_phase_state=Mock(),
         runs_startup_before_readiness=Mock(),
     ))
@@ -1724,7 +1724,7 @@ def fatal_worker_loop(monkeypatch):
     if "batchgen.server" not in sys.modules:
         server = importlib.util.module_from_spec(importlib.util.find_spec("batchgen.server"))
         monkeypatch.setitem(sys.modules, "batchgen.server", server)
-    spec = importlib.util.find_spec("batchgen.server_worker_main_loop")
+    spec = importlib.util.find_spec("batchgen.worker.engine.server_worker_main_loop")
     loop = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(loop)
     return loop

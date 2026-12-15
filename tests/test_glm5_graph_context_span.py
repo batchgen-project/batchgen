@@ -39,7 +39,7 @@ from tests.worker.worker_fakes import make_graph_state
 
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
-_WORKER_SRC = _REPO_ROOT / "batchgen/batchgen_worker.py"
+_WORKER_SRC = _REPO_ROOT / "batchgen/worker/engine/batchgen_worker.py"
 # S7: the span warning runs on StepObservabilityEngine; the engine module is
 # CPU-importable, so the behavior tests below instantiate it directly.
 _STEP_OBSERVABILITY_SRC = (
@@ -483,7 +483,7 @@ def test_decode_step_only_raises_for_a_non_eager_servable_reason():
     # The decode loop (and the required-graph fatal) lives on the decode
     # engine; the worker no longer carries a copy of this gate.
     engine_tree = ast.parse(
-        (_WORKER_SRC.parent / "worker" / "decode_engine.py").read_text()
+        (_WORKER_SRC.parents[1] / "decode_engine.py").read_text()
     )
     raises = [
         node

@@ -37,7 +37,7 @@ MODULE_CONTRACT = {
     "owned_mutable_state": (),
     "allowed_collaborators": (
         "batchgen.decode_dp_group",
-        "batchgen.query_book",
+        "batchgen.worker.state.query_slots",
         "batchgen.sequence",
         "batchgen.worker.prefill",
     ),
@@ -347,7 +347,7 @@ class PrefillPolicy:
         if not plan:
             return []
         if release_slot is None:
-            from batchgen.query_book import release_query_book_slot as release_slot
+            from batchgen.worker.state.query_slots import release_query_book_slot as release_slot
 
         rank = rank_ctx.rank if rank_ctx is not None else ctx.facts.rank
         resolved_pool = pool if pool is not None else ctx.sched.pool

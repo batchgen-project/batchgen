@@ -174,7 +174,7 @@ def _drive_m2(m2, hidden_states):
 
 def _drive_serving(kl, hidden_states):
     """The worker's prepack-prefill loop, verbatim
-    (batchgen/batchgen_worker.py:7027-7038): no block_residual is passed in,
+    (batchgen/worker/engine/batchgen_worker.py:7027-7038): no block_residual is passed in,
     only ``layer_outputs[0]`` is kept, and ``model.norm`` is called directly."""
     trace = []
     for decoder_layer in kl.layers:

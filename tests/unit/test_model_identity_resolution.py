@@ -73,6 +73,7 @@ def hk(monkeypatch):
         ("zai-org/GLM-5.2-FP8", "GLM5_MLA_PROFILE", "GLM5_2_INDEXER_PROFILE"),
         ("zai-org/GLM-5.1", "GLM5_MLA_PROFILE", "GLM5_INDEXER_PROFILE"),
         ("openai/gpt-oss-120b", "GPT_OSS_GQA_PROFILE", None),
+        ("tencent/hy4-fp8", "HY4_MLA_PROFILE", "HY4_INDEXER_PROFILE"),
     ],
 )
 def test_a_model_value_resolves_to_the_registered_profiles(hk, model, primary, indexer):
@@ -80,6 +81,14 @@ def test_a_model_value_resolves_to_the_registered_profiles(hk, model, primary, i
     expected = None if indexer is None else getattr(kv_profiles, indexer)
     assert hk._resolve_indexer_profile(model) is expected
     assert hk.is_dsa_model(model) is (indexer is not None)
+
+
+@pytest.mark.parametrize("model", ["tencent/hy4-flash", "tencent/hy4-flash-fp8"])
+def test_hy4_flash_uses_its_own_mla_profile_without_generic_aux(hk, model):
+    profile = hk._resolve_profile(model)
+    assert profile.num_layers == 42
+    assert profile.k_head_dim == 576
+    assert hk._resolve_indexer_profile(model) is None
 
 
 @pytest.mark.parametrize("model", ["tencent/Hy4", "hy4-a49b"])
@@ -141,8 +150,8 @@ def test_hy4_builds_a_page_split_fp8_aux_indexer_profile(hk, model):
         "/data/models/Kimi-K3.2-Pro",
         "/dockerdata/converted",          # a directory that names no release
         "tencent/hy4-unknown",
-        "tencent/hy4-flash",
-        "tencent/hy4-fp8",
+        "tencent/hy4-flash-unknown",
+        "tencent/hy4-fp8-unknown",
         "tencent/hy4-instruct",
         "other-org/hy4",
         "",

@@ -1,4 +1,4 @@
-"""Interface-stability pins for batchgen/attention/.
+"""Interface-stability pins for batchgen/ops/attention/.
 
 These signatures are load-bearing for downstream callers; changing one is
 deliberate -- update this pin in the same PR and say why in the PR
@@ -17,7 +17,7 @@ assertion is therefore made against the defining module's own AST, so this
 suite passes on a machine with no GPU toolchain and costs milliseconds.
 
 The names pinned here were each resolved to their single top-level
-definition inside ``batchgen/attention/``; a name that exists only as a
+definition inside ``batchgen/ops/attention/``; a name that exists only as a
 family pattern is listed in SKIPPED rather than guessed at.
 """
 
@@ -31,7 +31,7 @@ REPO = Path(__file__).resolve().parents[2]
 # Frozen by reading the defining sources' AST.
 PINS = {
     # Shared quantizer remains re-exported by fa3_backend.
-    "batchgen/quantization/act_quant.py": {
+    "batchgen/ops/quantization/act_quant.py": {
         "act_quant": {
             "kind": "function",
             "params": [
@@ -45,7 +45,7 @@ PINS = {
             "returns": "Tuple[torch.Tensor, torch.Tensor]"
         }
     },
-    "batchgen/attention/dsa/aux_indexer_k_writer.py": {
+    "batchgen/ops/attention/dsa/aux_indexer_k_writer.py": {
         "write_aux_indexer_k": {
             "kind": "function",
             "params": [
@@ -84,7 +84,7 @@ PINS = {
             "returns": "Tuple[torch.Tensor, torch.Tensor]",
         },
     },
-    "batchgen/attention/dsa/unified_selector.py": {
+    "batchgen/ops/attention/dsa/unified_selector.py": {
         "select_mla_kv_for_flashmla_bf16_out": {
             "kind": "function",
             "params": [
@@ -105,7 +105,7 @@ PINS = {
             "returns": "tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor]",
         },
     },
-    "batchgen/attention/fused_kernels/ops.py": {
+    "batchgen/ops/attention/fused_kernels/ops.py": {
         "cuda_add_rmsnorm": {
             "kind": "function",
             "params": [
@@ -152,7 +152,7 @@ PINS = {
             "returns": None,
         },
     },
-    "batchgen/attention/fused_kernels/qkv_wgmma.py": {
+    "batchgen/ops/attention/fused_kernels/qkv_wgmma.py": {
         "create_qkv_tma_desc": {
             "kind": "function",
             "params": ["tensor", "block_rows", "block_cols"],
@@ -200,7 +200,7 @@ PINS = {
             "returns": "bool",
         },
     },
-    "batchgen/attention/gqa/batchgen_gqa_decode_bf16.py": {
+    "batchgen/ops/attention/gqa/batchgen_gqa_decode_bf16.py": {
         "batchgen_gqa_decode_bf16": {
             "kind": "function",
             "params": [
@@ -217,7 +217,7 @@ PINS = {
             "returns": "Tuple[torch.Tensor, torch.Tensor]",
         },
     },
-    "batchgen/attention/gqa/fa_decode.py": {
+    "batchgen/ops/attention/gqa/fa_decode.py": {
         "gqa_decode_fa": {
             "kind": "function",
             "params": [
@@ -234,7 +234,7 @@ PINS = {
             "returns": "Tuple[torch.Tensor, torch.Tensor]",
         },
     },
-    "batchgen/attention/gqa/fa_extend.py": {
+    "batchgen/ops/attention/gqa/fa_extend.py": {
         "gqa_extend_fa": {
             "kind": "function",
             "params": [
@@ -253,7 +253,7 @@ PINS = {
             "returns": "Tuple[torch.Tensor, Optional[torch.Tensor]]",
         },
     },
-    "batchgen/attention/gqa/fa_prefill.py": {
+    "batchgen/ops/attention/gqa/fa_prefill.py": {
         "gqa_prefill_fa": {
             "kind": "function",
             "params": [
@@ -272,7 +272,7 @@ PINS = {
             "returns": "Tuple[torch.Tensor, torch.Tensor]",
         },
     },
-    "batchgen/attention/gqa/gqa_attention.py": {
+    "batchgen/ops/attention/gqa/gqa_attention.py": {
         "gqa_attention_with_sinks": {
             "kind": "function",
             "params": [
@@ -288,14 +288,44 @@ PINS = {
             "returns": "torch.Tensor",
         },
     },
-    "batchgen/attention/mla/fa2_backend.py": {
+    "batchgen/ops/attention/gqa/gqa_mode3.py": {
+        "gqa_decoding_mode_3_bf16": {
+            "kind": "function",
+            "params": [
+                "hidden_states",
+                "position_ids",
+                "cache_seqlens",
+                "max_seqlen",
+                "qkv_weight",
+                "qkv_bias",
+                "out_weight",
+                "out_bias",
+                "norm_weight",
+                "norm_eps",
+                "sinks",
+                "rope_cos",
+                "rope_sin",
+                "gpu_paged_kv_manager",
+                "layer_idx",
+                "num_q_heads",
+                "num_kv_heads",
+                "head_dim",
+                "sm_scale",
+                "batch_slice",
+                "sliding_window",
+                "timing",
+            ],
+            "returns": "Tuple[torch.Tensor, torch.Tensor, torch.Tensor]",
+        },
+    },
+    "batchgen/ops/attention/mla/fa2_backend.py": {
         "mla_prefill_flashattention2": {
             "kind": "function",
             "params": ["self", "hidden_states", "attention_mask", "position_ids"],
             "returns": None,
         },
     },
-    "batchgen/attention/mla/fa3_backend.py": {
+    "batchgen/ops/attention/mla/fa3_backend.py": {
         "mla_prefill_flashattention3": {
             "kind": "function",
             "params": ["self", "hidden_states", "attention_mask", "position_ids"],
@@ -317,7 +347,7 @@ PINS = {
             "returns": "tuple[torch.Tensor, torch.Tensor]",
         },
     },
-    "batchgen/attention/mla/flashmla_backend.py": {
+    "batchgen/ops/attention/mla/flashmla_backend.py": {
         "deepseek_v3_dequantization": {
             "kind": "function",
             "params": ["x", "s", "block_size"],
@@ -344,7 +374,7 @@ PINS = {
             "returns": None,
         },
     },
-    "batchgen/attention/mla/rotary_embedding.py": {
+    "batchgen/ops/attention/mla/rotary_embedding.py": {
         "rotary_pos_emb_interleaved_native": {
             "kind": "function",
             "params": [
@@ -357,7 +387,7 @@ PINS = {
             "returns": None,
         },
     },
-    "batchgen/attention/mla/torch_backend.py": {
+    "batchgen/ops/attention/mla/torch_backend.py": {
         "mla_decoding_torch": {
             "kind": "function",
             "params": [
@@ -371,7 +401,7 @@ PINS = {
             "returns": "tuple[torch.Tensor, torch.Tensor]",
         },
     },
-    "batchgen/attention/sink/sink_softmax.py": {
+    "batchgen/ops/attention/sink/sink_softmax.py": {
         "softmax_with_sinks": {
             "kind": "function",
             "params": ["logits", "sinks", "dim", "return_lse"],
@@ -554,11 +584,65 @@ def test_pinned_signatures_are_unchanged():
 
 
 def test_fa3_backend_reexports_the_shared_act_quant():
-    tree = ast.parse((REPO / "batchgen/attention/mla/fa3_backend.py").read_text())
+    tree = ast.parse((REPO / "batchgen/ops/attention/mla/fa3_backend.py").read_text())
     assert any(
         isinstance(node, ast.ImportFrom)
-        and node.module == "batchgen.quantization.act_quant"
+        and node.module == "batchgen.ops.quantization.act_quant"
         and any(alias.name == "act_quant" and alias.asname is None
                 for alias in node.names)
         for node in tree.body
     )
+
+
+def test_gqa_timing_is_optional():
+    tree = ast.parse((REPO / "batchgen/ops/attention/gqa/gqa_mode3.py").read_text())
+    fn = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+              and node.name == "gqa_decoding_mode_3_bf16")
+    defaults = dict(zip(reversed(fn.args.args), reversed(fn.args.defaults)))
+    defaults.update(zip(fn.args.kwonlyargs, fn.args.kw_defaults))
+    assert {arg.arg: ast.unparse(value) for arg, value in defaults.items() if value is not None} == {
+        "batch_slice": "None", "sliding_window": "0", "timing": "None",
+    }
+
+
+def test_flashmla_reads_phase_state_from_the_attention_instance():
+    tree = ast.parse((REPO / "batchgen/ops/attention/mla/flashmla_backend.py").read_text())
+    readers = {
+        fn.name for fn in tree.body if isinstance(fn, ast.FunctionDef)
+        if any(isinstance(node, ast.Attribute) and node.attr == "batchgen_phase_state"
+               and isinstance(node.value, ast.Name) and node.value.id == "self"
+               and isinstance(node.ctx, ast.Load) for node in ast.walk(fn))
+    }
+    assert {
+        "mla_decoding_flashmla_",
+        "mla_decoding_flashmla_attn_mode_3_dequant_fusion",
+        "mla_decoding_flashmla",
+        "mla_decoding_flashmla_v2",
+    } <= readers
+    assert not any(isinstance(node, ast.Attribute) and node.attr == "current_phase_state"
+                   for node in ast.walk(tree))
+
+
+def test_flashmla_strategy_managers_bind_live_phase_state():
+    """A decode entry needs the live state, not a copy of startup cache lengths."""
+    for model in ("deepseek/deepseekv3", "glm/glm5", "moonshotai/kimi_k25"):
+        path = REPO / "batchgen/models" / model / "Parallel_Strategy_Manager.py"
+        tree = ast.parse(path.read_text())
+        owners = {
+            alias.asname or alias.name
+            for node in ast.walk(tree)
+            if isinstance(node, ast.ImportFrom) and node.module == "batchgen.models.wrappers.attention"
+            for alias in node.names if alias.name == "AttnWrapperBase"
+        }
+        bindings = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Attribute) and t.attr == "batchgen_phase_state"
+                    and isinstance(t.value, ast.Name) and t.value.id == "attn_module"
+                    for t in node.targets)
+        ]
+        assert len(bindings) == 1, model
+        value = bindings[0].value
+        assert isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute), model
+        assert value.func.attr == "current_phase_state", model
+        assert isinstance(value.func.value, ast.Name) and value.func.value.id in owners, model

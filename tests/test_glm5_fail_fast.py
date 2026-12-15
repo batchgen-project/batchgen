@@ -34,8 +34,8 @@ def test_moe_decode_kernel_imports_are_unconditional():
         node.module for node in tree.body
         if isinstance(node, ast.ImportFrom) and node.module
     }
-    for module in ("batchgen.moe.grouped_fp8_blockwise_moe",
-                   "batchgen.moe.dispatch_scatter_3d"):
+    for module in ("batchgen.ops.moe.grouped_fp8_blockwise_moe",
+                   "batchgen.ops.moe.dispatch_scatter_3d"):
         assert module in unconditional, f"{module} must import at top level"
         assert module not in guarded, f"{module} must not be try/except-ed"
 
@@ -113,7 +113,7 @@ def test_hadamard_import_guard_is_narrow_and_keeps_the_reason():
         imports = [
             sub for sub in ast.walk(node)
             if isinstance(sub, ast.ImportFrom)
-            and sub.module == "batchgen.other_kernels.hadamard_transform"
+            and sub.module == "batchgen.ops.attention.hadamard_transform"
             and any(alias.name == "hadamard_transform"
                     for alias in sub.names)
         ]

@@ -42,7 +42,7 @@ def _install_native_loader_stub() -> None:
 _install_native_loader_stub()
 
 import batchgen.worker.kv_capacity_engine as kv_capacity_engine_module  # noqa: E402
-from batchgen.query_book import QueryBook, QueryBookPoolCapacityError  # noqa: E402
+from batchgen.worker.state.query_book import QueryBook, QueryBookPoolCapacityError  # noqa: E402
 from batchgen.sequence import SequenceEntry  # noqa: E402
 from batchgen.worker.admission.context import (  # noqa: E402
     DecodePhaseContext,
@@ -54,8 +54,8 @@ from batchgen.worker.kv_capacity_engine import KVCapacityEngine  # noqa: E402
 from batchgen.worker.kv_capacity_state import KVCapacityState  # noqa: E402
 from batchgen.worker.kv_migration_types import MigrationOp  # noqa: E402
 from batchgen.worker.rank_context import RankContext  # noqa: E402
-from batchgen.worker.sequence_table import SequenceTable  # noqa: E402
-from batchgen.worker.trajectory_store import TrajectoryStore  # noqa: E402
+from batchgen.worker.state.sequence_table import SequenceTable  # noqa: E402
+from batchgen.worker.state.trajectory_store import TrajectoryStore  # noqa: E402
 
 LOCAL_WORLD_SIZE = 2
 NUM_NODES = 2

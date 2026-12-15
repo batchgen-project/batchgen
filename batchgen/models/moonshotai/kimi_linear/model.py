@@ -170,7 +170,7 @@ def _fused_rmsnorm_op():
             )
     if _FUSED_RMSNORM is None:
         try:
-            from batchgen.attention.fused_kernels.ops import cuda_rmsnorm
+            from batchgen.ops.attention.fused_kernels.ops import cuda_rmsnorm
             _FUSED_RMSNORM = cuda_rmsnorm
         except Exception as exc:  # pragma: no cover - environment dependent
             import logging

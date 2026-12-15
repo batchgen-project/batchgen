@@ -332,7 +332,7 @@ class GLM5ExpertWrapper(ExpertWrapperBase):
         (routed single-expert / non-persistent experts, and the reference the
         fused chain is pinned against). gate and up share one quantize of
         hidden_states; down quantizes its own distinct input."""
-        from batchgen.attention.mla.fa3_backend import (
+        from batchgen.ops.attention.mla.fa3_backend import (
             w8a16_gemm,
             w8a16_gemm_act_quant,
         )
@@ -640,7 +640,7 @@ class GLM5AttnWrapper(AttnWrapperBase):
         q_absorb and out_absorb matrices. Eliminates 78× per-step
         dequantization in _forward_decode_dsa().
         """
-        from batchgen.attention.mla.flashmla_backend import deepseek_v3_dequantization
+        from batchgen.ops.attention.mla.flashmla_backend import deepseek_v3_dequantization
         if self._decode_kv_b_proj_released:
             raise RuntimeError(
                 f"[layer {self.layer_idx}] initialize_decode_absorb after "
@@ -1416,8 +1416,8 @@ class GLM5AttnWrapper(AttnWrapperBase):
             return (attn_output, updated_past_key, updated_scale)
 
     def _project_dsa_attn_heads(self, attn_heads: torch.Tensor) -> torch.Tensor:
-        from batchgen.attention.mla.fa3_backend import act_quant
-        from batchgen.gemm.w8a8_deepgemm import w8a8_deepgemm
+        from batchgen.ops.attention.mla.fa3_backend import act_quant
+        from batchgen.ops.gemm.w8a8_deepgemm import w8a8_deepgemm
 
         attn = self.module
         bsz = attn_heads.shape[0]
@@ -1541,16 +1541,16 @@ class GLM5AttnWrapper(AttnWrapperBase):
                     (0, self.module.indexer.index_topk), dtype=torch.int32,
                     device=hidden_states.device)
             return hidden_states.new_empty((0, 1, self.module.hidden_size))
-        from batchgen.attention.dsa.glm5_decode_selector import (
+        from batchgen.models.glm.glm5.glm5_decode_selector import (
             _absorb_q_nope, _q_b_wq_b_merged_operand,
         )
-        from batchgen.attention.dsa.aux_indexer_k_writer import write_aux_indexer_k
-        from batchgen.attention.mla.fa3_backend import act_quant
-        from batchgen.attention.mla.fused_rmsnorm_rope import (
+        from batchgen.ops.attention.dsa.aux_indexer_k_writer import write_aux_indexer_k
+        from batchgen.ops.attention.mla.fa3_backend import act_quant
+        from batchgen_kernels.triton.fused_rmsnorm_rope import (
             fused_rmsnorm_rope_with_q_native,
         )
-        from batchgen.attention.mla.sparse_dispatch import sparse_mla_decode
-        from batchgen.gemm.w8a8_deepgemm import w8a8_deepgemm
+        from batchgen.ops.attention.mla.sparse_dispatch import sparse_mla_decode
+        from batchgen.ops.gemm.w8a8_deepgemm import w8a8_deepgemm
 
         attn = self.module
         rows = hidden_states.shape[0]
@@ -1726,11 +1726,11 @@ class GLM5AttnWrapper(AttnWrapperBase):
         bsz = hidden_states.shape[0]
         li = self.layer_idx
 
-        from batchgen.attention.dsa.glm5_decode_selector import (
+        from batchgen.models.glm.glm5.glm5_decode_selector import (
             build_glm5_dsa_flashmla_inputs,
         )
-        from batchgen.attention.mla.fa3_backend import act_quant
-        from batchgen.gemm.w8a8_deepgemm import w8a8_deepgemm
+        from batchgen.ops.attention.mla.fa3_backend import act_quant
+        from batchgen.ops.gemm.w8a8_deepgemm import w8a8_deepgemm
         from batchgen.timing import get_decode_timer
 
         weight_scale = self.weight_dequant_scale

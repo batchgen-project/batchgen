@@ -1,7 +1,7 @@
 """One ``BatchGenWorker`` per process owns the model phase state.
 
 The guard is exercised directly with stand-in owners; the worker side is
-pinned at source level, because importing ``batchgen.batchgen_worker`` needs
+pinned at source level, because importing ``batchgen.worker.engine.batchgen_worker`` needs
 the GPU toolchain.
 """
 
@@ -20,8 +20,8 @@ from batchgen.contracts.phase_state import (
 )
 
 ROOT = Path(__file__).resolve().parents[2]
-WORKER = ROOT / "batchgen" / "batchgen_worker.py"
-MAIN_LOOP = ROOT / "batchgen" / "server_worker_main_loop.py"
+WORKER = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
+MAIN_LOOP = ROOT / "batchgen" / "worker" / "engine" / "server_worker_main_loop.py"
 
 
 class _Owner:

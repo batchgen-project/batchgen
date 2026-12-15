@@ -60,11 +60,10 @@ and `batchgen_kernels` worktrees must be from the same release revision; a
 shared checkout that another model session moves can select incompatible
 kernels.
 
-This release requires `batchgen_kernels` 0.6.0 or newer. The GLM-5 DSA
-indexer kernels and the FP8 WGMMA MoE kernels are AOT extensions inside it,
-and the startup preflight refuses a build that lacks them; an environment
-built for an earlier release must rebuild `batchgen_kernels` (re-run
-`install_deps.sh --all` from the new checkout).
+This release requires `batchgen_kernels` 0.7.1 or newer for the Triton
+modules used by `batchgen.ops`. Startup also checks the AOT extensions for
+the GLM-5 DSA indexer and FP8 WGMMA MoE kernels. Run `install_deps.sh --all`
+from this checkout to replace an older or incomplete build.
 
 The GLM-5.3 FA3 path also imports the SGLang-maintained `sgl-deep-gemm`
 distribution (`0.1.5.post3`). This is the DeepGEMM runtime package only; it

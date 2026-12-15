@@ -1075,7 +1075,7 @@ def test_exit_finalizer_resolver_precedes_recorded_and_default_code(
 
 _RUNTIME_MODULES = (
     "batchgen/launch_http_server.py",
-    "batchgen/server_worker_main_loop.py",
+    "batchgen/worker/engine/server_worker_main_loop.py",
     "batchgen/server/http_server.py",
 )
 

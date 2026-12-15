@@ -18,7 +18,7 @@ import pytest
 torch = pytest.importorskip("torch")
 
 ROOT = Path(__file__).resolve().parents[1]
-SRC = ROOT / "batchgen" / "moe" / "fused_moe_mxfp4_resident.py"
+SRC = ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "k3" / "fused_moe_mxfp4_resident.py"
 RESHARD = ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "moe_tp_reshard.py"
 
 
@@ -168,7 +168,7 @@ def test_expert_output_pointers_use_device_offsets(monkeypatch, compact, capacit
     from types import SimpleNamespace
     from tests.triton_cpu_stub import install_triton_cpu_stub
     install_triton_cpu_stub()
-    from batchgen.moe import fused_moe_mxfp4_resident as resident
+    from batchgen.models.moonshotai.kimi_linear.k3 import fused_moe_mxfp4_resident as resident
 
     seen = []
     starts = torch.tensor([0, 2, 3], dtype=torch.int32)

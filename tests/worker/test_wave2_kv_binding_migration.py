@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-WORKER = ROOT / "batchgen" / "batchgen_worker.py"
+WORKER = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 KV_ENGINE = ROOT / "batchgen" / "worker" / "kv_capacity_engine.py"
 OBS_ENGINE = ROOT / "batchgen" / "worker" / "step_observability_engine.py"
 BOUNDARY_EXECUTOR = ROOT / "batchgen" / "worker" / "admission" / "boundary_executor.py"

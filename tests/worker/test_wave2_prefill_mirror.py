@@ -13,7 +13,7 @@ from batchgen.worker.prefill_mirror import MODULE_CONTRACT, mirror_group_host_kv
 from batchgen.worker.prefill_state import PrefillRuntimeState
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker.rank_context import RankContext
-from batchgen.worker.trajectory_store import TrajectoryStore
+from batchgen.worker.state.trajectory_store import TrajectoryStore
 
 
 class _FakeDist:
@@ -35,8 +35,8 @@ def test_prefill_mirror_declares_k15_contract() -> None:
     assert "batchgen.worker.prefill_state" in MODULE_CONTRACT["allowed_collaborators"]
     assert "batchgen.worker.prefix_reuse_state" in MODULE_CONTRACT["allowed_collaborators"]
     assert "batchgen.worker.rank_context" in MODULE_CONTRACT["allowed_collaborators"]
-    assert "batchgen.worker.trajectory_store" in MODULE_CONTRACT["allowed_collaborators"]
-    assert "batchgen.batchgen_worker" not in MODULE_CONTRACT["allowed_collaborators"]
+    assert "batchgen.worker.state.trajectory_store" in MODULE_CONTRACT["allowed_collaborators"]
+    assert "batchgen.worker.engine.batchgen_worker" not in MODULE_CONTRACT["allowed_collaborators"]
 
 
 def test_mirror_group_host_kv_is_noop_when_group_size_is_one() -> None:

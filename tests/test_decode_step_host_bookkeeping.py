@@ -28,9 +28,9 @@ from pathlib import Path
 from batchgen.worker import decode_engine
 from batchgen.worker.admission.intake import IntakePolicy
 from batchgen.worker.kv_capacity_engine import KVCapacityEngine
-from batchgen.worker.trajectory_store import TrajectoryStore
+from batchgen.worker.state.trajectory_store import TrajectoryStore
 
-WORKER = Path(__file__).resolve().parents[1] / "batchgen" / "batchgen_worker.py"
+WORKER = Path(__file__).resolve().parents[1] / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 ENGINE = Path(__file__).resolve().parents[1] / "batchgen" / "worker" / "decode_engine.py"
 SOURCE = WORKER.read_text()
 TREE = ast.parse(SOURCE)

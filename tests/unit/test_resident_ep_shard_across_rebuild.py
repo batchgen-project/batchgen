@@ -205,7 +205,7 @@ def test_the_resident_build_checks_the_claim_on_the_skip_path():
 
 
 def _resident_class():
-    from batchgen.moe.fused_moe_mxfp4_resident import ResidentEPMXFP4MoELayer
+    from batchgen.models.moonshotai.kimi_linear.k3.fused_moe_mxfp4_resident import ResidentEPMXFP4MoELayer
 
     return ResidentEPMXFP4MoELayer
 

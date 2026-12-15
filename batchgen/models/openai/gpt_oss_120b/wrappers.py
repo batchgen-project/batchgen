@@ -51,7 +51,7 @@ def _check_wgmma_fused_available():
         return _wgmma_fused_available
 
     try:
-        from batchgen.moe.fused_wgmma_expert import is_wgmma_available
+        from batchgen.ops.moe.fused_wgmma_expert import is_wgmma_available
         _wgmma_fused_available = is_wgmma_available()
         if _wgmma_fused_available:
             logging.info("WGMMA fused MoE kernels available (2.2-4.0x speedup)")
@@ -114,9 +114,8 @@ def log_gpu_memory(msg: str = ""):
         )
 
 
-from batchgen.attention.gqa import gqa_attention_with_sinks
-from batchgen.attention.gqa.batchgen_gqa_decode_bf16 import batchgen_gqa_decode_bf16
-from batchgen.attention.sink import softmax_with_sinks
+from batchgen.ops.attention.gqa import gqa_attention_with_sinks
+from batchgen.ops.attention.gqa.batchgen_gqa_decode_bf16 import batchgen_gqa_decode_bf16
 
 
 # Global timing accumulators for profiling
@@ -428,7 +427,7 @@ class GptOssExpertWrapper(ExpertWrapperBase):
 
         # Import MXFP4 dequantization
         try:
-            from batchgen.quantization.mxfp4 import mxfp4_dequantize
+            from batchgen.ops.quantization.mxfp4 import mxfp4_dequantize
             self.dequant_fn = mxfp4_dequantize
         except ImportError:
             logging.warning("MXFP4 dequantization not available, using identity")
@@ -723,7 +722,7 @@ class GptOssExpertWrapper(ExpertWrapperBase):
         Returns:
             Output [num_tokens, hidden_size] in BF16
         """
-        from batchgen.quantization.mxfp4 import mxfp4_dequantize
+        from batchgen.ops.quantization.mxfp4 import mxfp4_dequantize
 
         debug_expert = os.environ.get("BATCHGEN_DEBUG_EXPERT", "0") == "1"
 
@@ -796,7 +795,7 @@ class GptOssExpertWrapper(ExpertWrapperBase):
         Returns:
             Output [num_tokens, hidden_size] in BF16
         """
-        from batchgen.moe.mxfp4_grouped_gemm import mxfp4_linear
+        from batchgen.ops.moe.mxfp4_grouped_gemm import mxfp4_linear
 
         debug_expert = os.environ.get("BATCHGEN_DEBUG_EXPERT", "0") == "1"
 
@@ -863,7 +862,7 @@ class GptOssExpertWrapper(ExpertWrapperBase):
         Returns:
             Output [num_tokens, hidden_size] in BF16
         """
-        from batchgen.moe.fused_wgmma_expert import fused_mxfp4_expert_forward_from_dict
+        from batchgen.ops.moe.fused_wgmma_expert import fused_mxfp4_expert_forward_from_dict
 
         debug_expert = os.environ.get("BATCHGEN_DEBUG_EXPERT", "0") == "1"
 
@@ -974,7 +973,7 @@ class GptOssAttnWrapper(AttnWrapperBase):
     - Alternating sliding (128) / full attention per layer
 
     The wrapper delegates attention computation to GQA kernels in
-    batchgen/attention/gqa/ with sink token support from batchgen/attention/sink/.
+    batchgen/ops/attention/gqa/ with sink token support from batchgen/ops/attention/sink/.
 
     Attributes:
         is_sliding: Whether this layer uses sliding window attention
@@ -1026,7 +1025,7 @@ class GptOssAttnWrapper(AttnWrapperBase):
         self.sliding_window = model_config.sliding_window if self.is_sliding else None
 
         # Use WGMMA fused kernel when available (SM90+)
-        from batchgen.attention.fused_kernels import is_qkv_wgmma_available
+        from batchgen.ops.attention.fused_kernels import is_qkv_wgmma_available
         self._use_wgmma = is_qkv_wgmma_available()
 
         # Sink token parameter will be loaded with weights
@@ -1098,7 +1097,7 @@ class GptOssAttnWrapper(AttnWrapperBase):
         if seqlens is None:
             seqlens = AttnWrapperBase.current_phase_state().cache_seqlens
 
-        from batchgen.attention.gqa import flashinfer_gqa
+        from batchgen.ops.attention.gqa import flashinfer_gqa
         if flashinfer_gqa.is_blackwell():
             if is_decode:
                 raise ValueError("Blackwell decode requires the paged KV serving path")
@@ -1111,7 +1110,7 @@ class GptOssAttnWrapper(AttnWrapperBase):
             )
             return out.reshape(batch, seq_q, num_heads * head_dim)
 
-        # Use GQA attention with sinks from batchgen/attention/gqa/
+        # Use GQA attention with sinks from batchgen/ops/attention/gqa/
         output = gqa_attention_with_sinks(
             query=query,
             key=key,
@@ -1162,7 +1161,7 @@ class GptOssAttnWrapper(AttnWrapperBase):
             kv_seq_len += past_key_value[0].shape[1]
 
         if self._use_wgmma:
-            from batchgen.attention.fused_kernels import cuda_qkv_wgmma
+            from batchgen.ops.attention.fused_kernels import cuda_qkv_wgmma
             cos_table = self.module.rotary_emb.cos_cached[:kv_seq_len].to(hidden_states.dtype)
             sin_table = self.module.rotary_emb.sin_cached[:kv_seq_len].to(hidden_states.dtype)
             if position_ids is not None:
@@ -1181,7 +1180,7 @@ class GptOssAttnWrapper(AttnWrapperBase):
             value = value.view(batch, seq_len, self.num_kv_heads, self.head_dim)
         else:
             qkv = self.module.qkv_proj(hidden_states)
-            from batchgen.attention.fused_kernels import cuda_qkv_split
+            from batchgen.ops.attention.fused_kernels import cuda_qkv_split
             query, key, value = cuda_qkv_split(qkv, self.q_size, self.kv_size)
             query = query.view(batch, seq_len, self.num_heads, self.head_dim)
             key = key.view(batch, seq_len, self.num_kv_heads, self.head_dim)
@@ -1324,7 +1323,7 @@ class GptOssAttnWrapper(AttnWrapperBase):
             raise ValueError("RoPE cache does not cover the decode launch bound")
 
         if self._use_wgmma and cache_seqlens is not None:
-            from batchgen.attention.fused_kernels import cuda_qkv_wgmma
+            from batchgen.ops.attention.fused_kernels import cuda_qkv_wgmma
             if False:  # was: diagnostic print to verify eager path uses WGMMA
                 print("[WGMMA-QKV] eager decode: using cuda_qkv_wgmma (layer 0)")
             max_seqlen = AttnWrapperBase.current_phase_state().max_seqlen
@@ -1342,7 +1341,7 @@ class GptOssAttnWrapper(AttnWrapperBase):
             value = value.view(batch, seq_len, self.num_kv_heads, self.head_dim)
         else:
             qkv = self.module.qkv_proj(hidden_states)
-            from batchgen.attention.fused_kernels import cuda_qkv_split
+            from batchgen.ops.attention.fused_kernels import cuda_qkv_split
             query, key, value = cuda_qkv_split(qkv, self.q_size, self.kv_size)
 
             query = query.view(batch, seq_len, self.num_heads, self.head_dim)
@@ -1426,7 +1425,7 @@ class GptOssAttnWrapper(AttnWrapperBase):
                 flashinfer_plan=flashinfer_plan,
             )
         else:
-            from batchgen.attention.gqa.fa_extend import gqa_extend_fa
+            from batchgen.ops.attention.gqa.fa_extend import gqa_extend_fa
             attn_output, lse = gqa_extend_fa(
                 q=query.reshape(batch * seq_len, self.num_heads, self.head_dim),
                 k_cache=k_cache_layer, v_cache=v_cache_layer,
@@ -1590,7 +1589,7 @@ class GptOssAttnWrapper(AttnWrapperBase):
 
         # Project Q, K, V
         qkv = self.module.qkv_proj(hidden_states)
-        from batchgen.attention.fused_kernels import cuda_qkv_split
+        from batchgen.ops.attention.fused_kernels import cuda_qkv_split
         query, key, value = cuda_qkv_split(qkv, self.q_size, self.kv_size)
 
         # Reshape
@@ -1651,7 +1650,7 @@ class GptOssAttnWrapper(AttnWrapperBase):
         Returns:
             Tuple of rotated (query, key)
         """
-        from batchgen.attention.fused_kernels import cuda_rope
+        from batchgen.ops.attention.fused_kernels import cuda_rope
         return cuda_rope(query, key, cos, sin)
 
     def _forward_prefill_prepacked(
@@ -1672,7 +1671,7 @@ class GptOssAttnWrapper(AttnWrapperBase):
             Tuple of (output, None, None) - KV cache offloaded to host
         """
         # Import here to avoid circular imports
-        from batchgen.attention.gqa import gqa_extend_fa, gqa_prefill_fa
+        from batchgen.ops.attention.gqa import gqa_extend_fa, gqa_prefill_fa
 
         # Handle both 2D and 3D input
         if hidden_states.dim() == 3:
@@ -1784,7 +1783,7 @@ class GptOssAttnWrapper(AttnWrapperBase):
         # Project Q, K, V + RoPE in varlen format
         # hidden_states_2d: [total_tokens, hidden_size]
         if self._use_wgmma and position_ids is not None:
-            from batchgen.attention.fused_kernels import cuda_qkv_wgmma
+            from batchgen.ops.attention.fused_kernels import cuda_qkv_wgmma
             cos_table = self.module.rotary_emb.cos_cached[:rotary_seq_len].to(hidden_states_2d.dtype)
             sin_table = self.module.rotary_emb.sin_cached[:rotary_seq_len].to(hidden_states_2d.dtype)
             rope_cos = cos_table[position_ids]  # [total_tokens, head_dim]
@@ -1798,7 +1797,7 @@ class GptOssAttnWrapper(AttnWrapperBase):
             value = value.view(total_tokens, self.num_kv_heads, self.head_dim)
         else:
             qkv = self.module.qkv_proj(hidden_states_2d)  # [total_tokens, q_size + 2 * kv_size]
-            from batchgen.attention.fused_kernels import cuda_qkv_split
+            from batchgen.ops.attention.fused_kernels import cuda_qkv_split
             query, key, value = cuda_qkv_split(qkv, self.q_size, self.kv_size)
             query = query.view(total_tokens, self.num_heads, self.head_dim)
             key = key.view(total_tokens, self.num_kv_heads, self.head_dim)

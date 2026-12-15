@@ -78,10 +78,10 @@ from batchgen.worker.prefill_engine import (
 )
 from batchgen.worker.prefill_state import PrefillRuntimeState
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
-from batchgen.worker.trajectory_store import TrajectoryStore
+from batchgen.worker.state.trajectory_store import TrajectoryStore
 from tests.worker.worker_fakes import make_rank_context, make_sequence_table
 
-WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
+WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 PAGE_TOKENS = 64  # SequenceEntry.PAGE_SIZE
 HOST_PAGE_BYTES = 2048
 NAMESPACE = (1, 2, 3, 4)

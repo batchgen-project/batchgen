@@ -142,7 +142,7 @@ def test_fused_arm_matches_the_chain_and_the_reference(name, align):
 def test_s3_gemm_output_is_independent_of_the_scale_layout():
     pytest.importorskip("triton")
     pytest.importorskip("deep_gemm")
-    from batchgen.moe.grouped_fp8_deepgemm_moe import (
+    from batchgen.ops.moe.grouped_fp8_deepgemm_moe import (
         build_grouped_layout,
         deepgemm_m_alignment,
         grouped_fp8_deepgemm_gemm,

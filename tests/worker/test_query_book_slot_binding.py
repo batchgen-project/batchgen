@@ -14,7 +14,7 @@ import pytest
 
 from types import SimpleNamespace
 
-from batchgen.query_book import (
+from batchgen.worker.state.query_slots import (
     bind_local_sequence_to_query_book,
     bind_query_book_slot,
     ensure_query_book,
@@ -24,7 +24,7 @@ from batchgen.query_book import (
     reset_query_book,
 )
 from batchgen.sequence import SequenceEntry
-from batchgen.worker.sequence_table import SequenceTable
+from batchgen.worker.state.sequence_table import SequenceTable
 
 
 def _sequence(uuid, token_offset=10):

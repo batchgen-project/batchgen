@@ -32,7 +32,7 @@ import types
 import pytest
 import torch
 
-import batchgen.attention.fused_kernels as fused_kernels
+import batchgen.ops.attention.fused_kernels as fused_kernels
 import batchgen.models.glm.glm5.layer_body as layer_body_module
 import batchgen.models.glm.glm5.layer_cuda_graph_segments as layer_segments_module
 from batchgen.models.glm.glm5.layer_body import (

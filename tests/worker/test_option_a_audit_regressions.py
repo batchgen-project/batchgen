@@ -44,7 +44,7 @@ from batchgen.worker.prefill_state import MODULE_CONTRACT as PREFILL_STATE_CONTR
 from batchgen.worker.prefill_state import PrefillRuntimeState
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker.rank_context import RankContext
-from batchgen.worker.sequence_table import SequenceTable
+from batchgen.worker.state.sequence_table import SequenceTable
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -721,14 +721,14 @@ def test_worker_wiring_uses_step_obs_prefix_fields_and_direct_rank_sync():
     from pathlib import Path
 
     worker_path = (
-        Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
+        Path(__file__).resolve().parents[2] / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
     )
     src = worker_path.read_text(encoding="utf-8")
     tree = ast.parse(src)
 
     # P0-1: prefix_host_resource_fields lives on StepObservabilityEngine, not KVCapacityEngine.
     assert "self._kv_capacity_engine._prefix_host_resource_fields" not in src
-    prefill = (worker_path.parent / "worker" / "prefill_engine.py").read_text()
+    prefill = (worker_path.parents[1] / "prefill_engine.py").read_text()
     assert "self._obs._prefix_host_resource_fields(decode_ctx)" in prefill
     assert "self._kv_engine._prefix_host_resource_fields" not in prefill
 
@@ -740,7 +740,7 @@ def test_worker_wiring_uses_step_obs_prefix_fields_and_direct_rank_sync():
     kwargs = {kw.arg: ast.unparse(kw.value) for kw in wave.keywords}
     assert kwargs["rank_sync"] == "self._rank_sync_engine"
     assert kwargs["sync_ctx"] == "sync_ctx"
-    engine = ast.parse((worker_path.parent / "worker" / "decode_engine.py").read_text())
+    engine = ast.parse((worker_path.parents[1] / "decode_engine.py").read_text())
     select = next(fn for fn in engine.body if isinstance(fn, ast.FunctionDef)
                   and fn.name == "select_and_sync_decode_wave_batch")
     for name in ("_sync_decode_uuids_tensor", "_sync_completion_status_tensor"):
@@ -772,11 +772,11 @@ def test_shutdown_worker_runtime_drops_owner_refs_before_weights_storage():
     from batchgen.worker.kv_capacity_state import KVCapacityState
     from batchgen.worker.phase_runtime import PhaseRuntime
     from batchgen.worker.prefill_engine import PrefillEngine
-    from batchgen.worker.trajectory_store import TrajectoryStore
+    from batchgen.worker.state.trajectory_store import TrajectoryStore
     from batchgen.worker.weight_passes import WeightPasses
 
     loop_path = (
-        Path(__file__).resolve().parents[2] / "batchgen" / "server_worker_main_loop.py"
+        Path(__file__).resolve().parents[2] / "batchgen" / "worker" / "engine" / "server_worker_main_loop.py"
     )
     tree = ast.parse(loop_path.read_text(encoding="utf-8"))
     fn_names = {

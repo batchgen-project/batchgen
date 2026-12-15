@@ -32,7 +32,7 @@ MODULE_CONTRACT = {
         "batchgen.weight_replica_group",
         "batchgen.weight_replica_transport",
         "batchgen.worker.node_memory_allocator",
-        "batchgen.moe.streamed_sp8_mxfp4",
+        "batchgen.ops.moe.stream_transport",
     ),
     "reads": (
         "engine.install_replica_plan",
@@ -577,7 +577,7 @@ class CrossNodeTransport:
         """Launch collectives at the layer gate and reap completed frames on a thread."""
         import queue as _queue
 
-        from batchgen.moe.streamed_sp8_mxfp4 import StreamedSP8LayerBuffer
+        from batchgen.ops.moe.stream_transport import StreamTransport
         from batchgen.weight_replica_group import derive_frame_plan
 
         plan = self.plan
@@ -694,7 +694,7 @@ class CrossNodeTransport:
                     )
                     return
 
-        StreamedSP8LayerBuffer.seam_broadcaster = _SeamBroadcaster()
+        StreamTransport.seam_broadcaster = _SeamBroadcaster()
         thread = threading.Thread(
             target=_complete, name="xreplica-complete", daemon=True
         )
@@ -709,9 +709,9 @@ class CrossNodeTransport:
             )
 
     def stop(self) -> None:
-        from batchgen.moe.streamed_sp8_mxfp4 import StreamedSP8LayerBuffer
+        from batchgen.ops.moe.stream_transport import StreamTransport
 
-        StreamedSP8LayerBuffer.seam_broadcaster = None
+        StreamTransport.seam_broadcaster = None
         stop_event = self.stop_event
         thread = self.thread
         if stop_event is None or thread is None:

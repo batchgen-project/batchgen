@@ -905,6 +905,9 @@ def recording_exit() -> Iterator[None]:
     before it propagates. Either way, a process that never bound a run binds
     its fallback run, so its buffered records reach disk.
     """
+    # Leave time for diagnostics and the bounded exit finalizer when a sink
+    # stalls. Use the same failure budget for the record and fallback binding.
+    failure_timeout_s = 0.5
     record_exit_code(None)
     try:
         yield
@@ -912,11 +915,11 @@ def recording_exit() -> Iterator[None]:
         code = _normalize_exit_code(exc.code)
         record_exit_code(code)
         if code != 0:
-            record_exit(code, "exit with an error", stacklevel=3)
+            record_exit(code, "exit with an error", flush_timeout_s=failure_timeout_s, stacklevel=3)
         raise
     except Exception:
         record_exit_code(1)
-        record_exit(1, "unhandled exception", exc_info=True, stacklevel=3)
+        record_exit(1, "unhandled exception", exc_info=True, flush_timeout_s=failure_timeout_s, stacklevel=3)
         raise
     finally:
-        ensure_run_bound_bounded(timeout_s=0.5 if _last_exit_code not in (None, 0) else 2.0)
+        ensure_run_bound_bounded(timeout_s=failure_timeout_s if _last_exit_code not in (None, 0) else 2.0)

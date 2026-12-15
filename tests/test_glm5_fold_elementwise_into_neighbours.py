@@ -389,7 +389,7 @@ def _fake_add_rmsnorm(log):
 @pytest.fixture
 def add_rmsnorm_log(monkeypatch):
     log = []
-    import batchgen.attention.fused_kernels as fused
+    import batchgen.ops.attention.fused_kernels as fused
 
     monkeypatch.setattr(fused, "cuda_add_rmsnorm", _fake_add_rmsnorm(log))
     return log
@@ -611,7 +611,7 @@ def test_driver_defers_every_layer_and_materializes_one_add():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_cuda_add_rmsnorm_row_mask_matches_the_reference():
-    from batchgen.attention.fused_kernels import cuda_add_rmsnorm
+    from batchgen.ops.attention.fused_kernels import cuda_add_rmsnorm
 
     torch.manual_seed(7)
     rows, hidden = 8, 6144
@@ -634,7 +634,7 @@ def test_cuda_add_rmsnorm_row_mask_matches_the_reference():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_cuda_add_rmsnorm_masked_row_rejects_non_finite_hidden():
-    from batchgen.attention.fused_kernels import cuda_add_rmsnorm
+    from batchgen.ops.attention.fused_kernels import cuda_add_rmsnorm
 
     rows, hidden = 4, 6144
     residual = torch.ones(rows, hidden, dtype=torch.bfloat16, device="cuda")
@@ -656,7 +656,7 @@ def test_cuda_add_rmsnorm_masked_row_rejects_non_finite_hidden():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_cuda_add_rmsnorm_without_mask_is_unchanged():
-    from batchgen.attention.fused_kernels import cuda_add_rmsnorm
+    from batchgen.ops.attention.fused_kernels import cuda_add_rmsnorm
 
     torch.manual_seed(11)
     rows, hidden = 6, 6144
@@ -675,7 +675,7 @@ def test_cuda_add_rmsnorm_without_mask_is_unchanged():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_cuda_add_rmsnorm_rejects_a_mismatched_mask():
-    from batchgen.attention.fused_kernels import cuda_add_rmsnorm
+    from batchgen.ops.attention.fused_kernels import cuda_add_rmsnorm
 
     rows, hidden = 4, 6144
     residual = torch.zeros(rows, hidden, dtype=torch.bfloat16, device="cuda")

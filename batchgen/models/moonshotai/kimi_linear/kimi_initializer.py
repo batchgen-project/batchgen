@@ -170,7 +170,7 @@ class KimiLinearInitializer:
             G = 8
         else:
             G = requested_G
-        from batchgen.attention.mla import paged_decode, sparse_dispatch
+        from batchgen.ops.attention.mla import paged_decode, sparse_dispatch
 
         # A captured decode span runs the dense MLA kernel on every layer and,
         # for K3.1, the sparse one on its DSA layers: both must capture.

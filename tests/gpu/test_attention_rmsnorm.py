@@ -64,8 +64,8 @@ pytestmark = pytest.mark.skipif(
 @pytest.fixture(scope="module")
 def ops() -> tuple[Callable, Callable]:
     pytest.importorskip("batchgen_kernels")
-    from batchgen.attention.fused_kernels import cuda_add_rmsnorm, cuda_rmsnorm
-    from batchgen.attention.fused_kernels.ops import (
+    from batchgen.ops.attention.fused_kernels import cuda_add_rmsnorm, cuda_rmsnorm
+    from batchgen.ops.attention.fused_kernels.ops import (
         preload_fused_attention_kernels,
     )
 

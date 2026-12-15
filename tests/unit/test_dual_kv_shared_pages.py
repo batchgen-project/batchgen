@@ -31,8 +31,8 @@ from batchgen.worker.admission.decode_entry import (
 from batchgen.worker.kv_capacity_engine import KVCapacityEngine
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker.rank_context import RankContext
-from batchgen.worker.sequence_table import SequenceTable
-from batchgen.worker.trajectory_store import TrajectoryStore
+from batchgen.worker.state.sequence_table import SequenceTable
+from batchgen.worker.state.trajectory_store import TrajectoryStore
 
 
 def _cpu_coordinators():

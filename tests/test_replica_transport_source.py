@@ -22,7 +22,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 ENGINE = ROOT / "core/HtoD_Engine/HtoD_Engine.cu"
 BUFFER = ROOT / "core/GPU_Weight_Buffer/GPU_Weight_Buffer.cpp"
-WORKER = ROOT / "batchgen/batchgen_worker.py"
+WORKER = ROOT / "batchgen/worker/engine/batchgen_worker.py"
 TRANSPORT_ENGINE = ROOT / "batchgen/worker/replica_transport_engine.py"
 PREFILL_ENGINE = ROOT / "batchgen/worker/prefill_engine.py"
 

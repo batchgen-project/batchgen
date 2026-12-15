@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from batchgen.query_book import bind_query_book_slot, release_query_book_slot
+from batchgen.worker.state.query_slots import bind_query_book_slot, release_query_book_slot
 from batchgen.sequence import SequenceStatus
 from batchgen.worker.admission.intake import IntakePolicy
 from batchgen.worker.prefill_engine import PrefillDeploymentConfig, PrefillEngine
@@ -16,7 +16,7 @@ from batchgen.worker.rank_context import RankContext
 from tests.worker.worker_fakes import attach_identity
 
 
-WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
+WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 
 
 def _default_dist():

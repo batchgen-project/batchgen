@@ -14,7 +14,7 @@ BF16-only design (simpler than K2.5):
   - MoE decode (decode_moe_mode="resident_ep", M4 P0.3): each rank holds its
     EP-8 shard resident (32 experts x 26 MoE layers, stacked BF16, ~11.8 GB)
     and runs all_gather -> fused_moe_bf16 -> comm.all_reduce(SUM) per layer
-    (batchgen.moe.fused_moe_bf16_resident seam). "streamed" falls back to
+    (batchgen.ops.moe.fused_moe_bf16_resident seam). "streamed" falls back to
     the prefill-style streaming path.
   - Attention: NoPE-MLA layers use paged KV + FlashMLA decode; KDA layers
     use pooled conv/recurrent state (KimiLinearKDAWrapper pools).
@@ -1012,7 +1012,7 @@ class KimiLinearParallelStrategyManager:
     def _set_resident_ep_prefill_enabled(self, enabled):
         """Route K3 MoE through resident EP in prefill and compact its scratch."""
         if not enabled:
-            from batchgen.moe.fused_moe_mxfp4_resident import (
+            from batchgen.models.moonshotai.kimi_linear.k3.fused_moe_mxfp4_resident import (
                 ResidentEPMXFP4MoELayer,
             )
             ResidentEPMXFP4MoELayer.release_prefill_output()
@@ -1092,7 +1092,7 @@ class KimiLinearParallelStrategyManager:
         # is class-level, so nothing above drops it: a new model's passes
         # reserve their own (``prepare_prefill_output``), and holding the dead
         # pass's buffer across every rebuild is a per-switch leak.
-        from batchgen.moe.fused_moe_mxfp4_resident import (
+        from batchgen.models.moonshotai.kimi_linear.k3.fused_moe_mxfp4_resident import (
             ResidentEPMXFP4MoELayer,
         )
 
@@ -1143,7 +1143,7 @@ class KimiLinearParallelStrategyManager:
         # — once a rebuild clears the flag (``_reset_model_attached_state``),
         # everything below is skipped, and leaving the FP32 combine
         # output of a finished prefill mapped would be a per-switch leak.
-        from batchgen.moe.fused_moe_mxfp4_resident import (
+        from batchgen.models.moonshotai.kimi_linear.k3.fused_moe_mxfp4_resident import (
             ResidentEPMXFP4MoELayer,
         )
 
@@ -1318,7 +1318,7 @@ class KimiLinearParallelStrategyManager:
             raise RuntimeError(
                 "resident-EP prefill output requires LatentMoE hidden size"
             )
-        from batchgen.moe.fused_moe_mxfp4_resident import (
+        from batchgen.models.moonshotai.kimi_linear.k3.fused_moe_mxfp4_resident import (
             ResidentEPMXFP4MoELayer,
         )
         output = ResidentEPMXFP4MoELayer.prepare_prefill_output(
@@ -1763,12 +1763,12 @@ class KimiLinearParallelStrategyManager:
         block_table = torch.zeros((1, 1), dtype=torch.int32, device=device)
         # Warm the same capability-selected kernel the decode forward uses
         # (flash_mla on Hopper, flashinfer trtllm-gen on Blackwell).
-        from batchgen.attention.mla.paged_decode import mla_paged_decode
+        from batchgen.ops.attention.mla.paged_decode import mla_paged_decode
 
         mla_paged_decode(query, blocked_k, block_table, cache_seqlens, 512, 576 ** -0.5)
         # Compile the dense prefill signature before readiness as well. Packed
         # sequence lengths affect planning, not the native kernel signature.
-        from batchgen.attention.varlen_dispatch import varlen_attention_func
+        from batchgen.ops.attention.varlen_dispatch import varlen_attention_func
 
         cfg = self.loaded_model_config
         heads = cfg.num_attention_heads
@@ -1785,7 +1785,7 @@ class KimiLinearParallelStrategyManager:
 
     def _preload_family_runtime_extensions(self) -> tuple:
         """Load Kimi-K3's first-forward CUDA extensions before HTTP readiness."""
-        from batchgen.moe.dispatch_scatter_3d import _load_dispatch_reduce_module
+        from batchgen.ops.moe.dispatch_scatter_3d import _load_dispatch_reduce_module
         from batchgen_kernels.conv1d import _get_ext as _get_causal_conv1d_ext
         try:
             from batchgen_kernels.attention.kda_fused_decode import (
@@ -1869,7 +1869,7 @@ class KimiLinearParallelStrategyManager:
         if not bool(getattr(self.engine_config.Module_Batching_Config, "k3_deepep_ll", False)):
             return False
         import torch.distributed as dist
-        from batchgen.moe.deepep_ll import get_low_latency_exchange
+        from batchgen.ops.moe.deepep_ll import get_low_latency_exchange
         from .moe_cuda_graph_segments import k3_moe_graph_buckets
         if not dist.is_initialized() or dist.get_world_size() != self.world_size:
             raise RuntimeError("k3_deepep_ll: torch.distributed world != EP world")
@@ -2174,8 +2174,8 @@ class KimiLinearParallelStrategyManager:
         decode_graph = self._decode_graph
         saved_graph_mode = decode_graph.mode if decode_graph is not None else None
 
-        from batchgen.moe.fused_moe_bf16_resident import ResidentEPMoELayer
-        from batchgen.moe.fused_moe_mxfp4_resident import (
+        from batchgen.ops.moe.fused_moe_bf16_resident import ResidentEPMoELayer
+        from batchgen.models.moonshotai.kimi_linear.k3.fused_moe_mxfp4_resident import (
             ResidentEPMXFP4MoELayer,
         )
         saved_ntp = (
@@ -2491,7 +2491,7 @@ class KimiLinearParallelStrategyManager:
     def _resident_ep_arena_bytes(self, mxfp4):
         """Bytes the whole resident EP shard takes in the arena."""
         if mxfp4:
-            from batchgen.moe.fused_moe_mxfp4_resident import (
+            from batchgen.models.moonshotai.kimi_linear.k3.fused_moe_mxfp4_resident import (
                 resident_ep_mxfp4_arena_bytes,
             )
 
@@ -2501,7 +2501,7 @@ class KimiLinearParallelStrategyManager:
                 self.local_expert_start,
                 self.experts_per_rank,
             )
-        from batchgen.moe.fused_moe_bf16_resident import resident_ep_arena_bytes
+        from batchgen.ops.moe.fused_moe_bf16_resident import resident_ep_arena_bytes
 
         return resident_ep_arena_bytes(
             self.model.model.layers,
@@ -2526,7 +2526,7 @@ class KimiLinearParallelStrategyManager:
         the exact tensors the streamed path consumes) — after this H2D there
         is no per-step expert traffic in decode. HBM arithmetic for the
         ~84 GiB/rank K3 world16 shards lives at the allocation site
-        (batchgen.moe.fused_moe_bf16_resident.build_layer_shard).
+        (batchgen.ops.moe.fused_moe_bf16_resident.build_layer_shard).
         """
         if self._resident_ep_built:
             self._assert_resident_ep_attached()
@@ -2560,7 +2560,7 @@ class KimiLinearParallelStrategyManager:
             # K3 MXFP4 LatentMoE (M3.1a): repack-once marlin shards + a resident
             # layer that runs the latent dataflow (down/norm/up seam). The BF16
             # stacked shard cannot represent it (hidden-space, no latent seam).
-            from batchgen.moe.fused_moe_mxfp4_resident import (
+            from batchgen.models.moonshotai.kimi_linear.k3.fused_moe_mxfp4_resident import (
                 build_resident_ep_mxfp4_layers,
             )
 
@@ -2585,7 +2585,7 @@ class KimiLinearParallelStrategyManager:
                             self._attn_tp_size, self._attn_tp_rank, self._attn_tp_group
                         )
         else:
-            from batchgen.moe.fused_moe_bf16_resident import (
+            from batchgen.ops.moe.fused_moe_bf16_resident import (
                 build_resident_ep_layers,
             )
 
@@ -2615,7 +2615,7 @@ class KimiLinearParallelStrategyManager:
         if self._streamed_sp8_buffer is not None:
             return
         cfg = self.loaded_model_config
-        from batchgen.moe.streamed_sp8_mxfp4 import (
+        from batchgen.models.moonshotai.kimi_linear.k3.streamed_sp8_mxfp4 import (
             StreamedSP8LayerBuffer,
             StreamedSP8MXFP4MoELayer,
         )
@@ -2762,8 +2762,8 @@ class KimiLinearParallelStrategyManager:
         # latent shard), but num_tokens_per_rank is a class attribute so
         # setting the unused one is a harmless no-op — and the MXFP4 EP
         # forward (_forward_ep) asserts it before the collectives.
-        from batchgen.moe.fused_moe_bf16_resident import ResidentEPMoELayer
-        from batchgen.moe.fused_moe_mxfp4_resident import (
+        from batchgen.ops.moe.fused_moe_bf16_resident import ResidentEPMoELayer
+        from batchgen.models.moonshotai.kimi_linear.k3.fused_moe_mxfp4_resident import (
             ResidentEPMXFP4MoELayer,
         )
 
@@ -2779,7 +2779,7 @@ class KimiLinearParallelStrategyManager:
         so pass it to the resident layer once instead of probing it from every
         forward.
         """
-        from batchgen.moe.fused_moe_mxfp4_resident import (
+        from batchgen.models.moonshotai.kimi_linear.k3.fused_moe_mxfp4_resident import (
             ResidentEPMXFP4MoELayer,
         )
         ResidentEPMXFP4MoELayer.set_rank_token_counts(rank_token_counts)
@@ -3948,7 +3948,7 @@ class KimiLinearParallelStrategyManager:
                 KimiK3MXFP4ExpertWrapper,
             )
             KimiK3MXFP4ExpertWrapper.reset_prefill_profile(enabled)
-            from batchgen.moe.streamed_sp8_mxfp4 import (
+            from batchgen.models.moonshotai.kimi_linear.k3.streamed_sp8_mxfp4 import (
                 StreamedSP8MXFP4MoELayer,
             )
             StreamedSP8MXFP4MoELayer.reset_prefill_profile(enabled)
@@ -3959,7 +3959,7 @@ class KimiLinearParallelStrategyManager:
         from batchgen.models.moonshotai.kimi_linear.k3.mxfp4_expert import (
             KimiK3MXFP4ExpertWrapper,
         )
-        from batchgen.moe.streamed_sp8_mxfp4 import (
+        from batchgen.models.moonshotai.kimi_linear.k3.streamed_sp8_mxfp4 import (
             StreamedSP8MXFP4MoELayer,
         )
         free_hbm, total_hbm = torch.cuda.mem_get_info(local_rank)

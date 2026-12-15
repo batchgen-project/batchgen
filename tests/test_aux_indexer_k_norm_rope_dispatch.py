@@ -26,7 +26,7 @@ import torch
 # the AoS path's kernel), so a host without Triton cannot import it at all.
 pytest.importorskip("triton")
 
-from batchgen.attention.dsa import aux_indexer_k_writer  # noqa: E402
+from batchgen.ops.attention.dsa import aux_indexer_k_writer  # noqa: E402
 
 DATA_DIM = 128
 ROPE_DIM = 64

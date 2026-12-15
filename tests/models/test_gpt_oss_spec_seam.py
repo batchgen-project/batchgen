@@ -58,11 +58,11 @@ def no_host_sync(monkeypatch):
 
 @pytest.fixture
 def cpu_ops(monkeypatch):
-    fused = importlib.import_module("batchgen.attention.fused_kernels")
-    fa = importlib.import_module("batchgen.attention.gqa.fa_extend")
-    sink = importlib.import_module("batchgen.attention.gqa.sink_correction")
+    fused = importlib.import_module("batchgen.ops.attention.fused_kernels")
+    fa = importlib.import_module("batchgen.ops.attention.gqa.fa_extend")
+    sink = importlib.import_module("batchgen.ops.attention.gqa.sink_correction")
     decode = importlib.import_module(
-        "batchgen.attention.gqa.batchgen_gqa_decode_bf16"
+        "batchgen.ops.attention.gqa.batchgen_gqa_decode_bf16"
     )
     wrappers = importlib.import_module(
         "batchgen.models.openai.gpt_oss_120b.wrappers"
@@ -465,7 +465,7 @@ def test_verify_requires_metadata_and_lse(monkeypatch, cpu_ops):
     with pytest.raises(ValueError, match="Verify requires"):
         obj(hidden, verify=True)
     state.cache_seqlens = torch.tensor([65], dtype=torch.int32)
-    fa = importlib.import_module("batchgen.attention.gqa.fa_extend")
+    fa = importlib.import_module("batchgen.ops.attention.gqa.fa_extend")
     monkeypatch.setattr(fa, "_flash_with_kvcache", lambda q, *args, **kwargs: q)
     with pytest.raises(RuntimeError, match="LSE"):
         obj(hidden, verify=True)
@@ -631,7 +631,7 @@ def test_graph_specs_and_static_residual_copies(monkeypatch, cpu_ops, taps):
         slot_indices=torch.arange(8, dtype=torch.int32),
     )
     # Capture residual + MLP output at each layer using the mocked fused norm.
-    fused = importlib.import_module("batchgen.attention.fused_kernels")
+    fused = importlib.import_module("batchgen.ops.attention.fused_kernels")
     add_norm = fused.cuda_add_rmsnorm
     layer_counter = []
 
@@ -745,7 +745,7 @@ def test_released_shape_and_precision_contract():
 
 @pytest.mark.parametrize("width", [4, 10])
 def test_blackwell_verify_wrapper_consumes_prepared_plan(monkeypatch, cpu_ops, width):
-    from batchgen.attention.gqa import flashinfer_gqa as fi
+    from batchgen.ops.attention.gqa import flashinfer_gqa as fi
 
     class PagedWrapper:
         def __init__(self, workspace, **kwargs):
@@ -787,7 +787,7 @@ def test_blackwell_verify_omits_layer_metadata_preserving_output_and_kv(
 ):
     from contextlib import nullcontext
 
-    from batchgen.attention.gqa import fa_extend, flashinfer_gqa as fi
+    from batchgen.ops.attention.gqa import fa_extend, flashinfer_gqa as fi
     from batchgen.models.spec_verify_contexts import (
         BoundedVerifyWriter, bind_gpt_verify_context,
     )
@@ -965,8 +965,8 @@ def test_verify_rope_uses_launch_bound_with_unretired_page_crossing(
 def test_verify_twelve_steps_share_two_plans_across_all_layers(monkeypatch, cpu_ops, k):
     from batchgen.models import attention_plans
     from batchgen.models.wrappers import phase_state
-    from batchgen.attention.gqa import flashinfer_gqa as fi
-    from batchgen.other_kernels import flashinfer_plan as fi_plan
+    from batchgen.ops.attention.gqa import flashinfer_gqa as fi
+    from batchgen.ops.attention import flashinfer_plan as fi_plan
     from batchgen.models.spec_verify_contexts import BoundedVerifyWriter
 
     wrappers = []

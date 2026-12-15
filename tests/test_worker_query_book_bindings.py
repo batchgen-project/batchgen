@@ -2,7 +2,7 @@ from types import SimpleNamespace
 
 import torch
 
-from batchgen.query_book import (
+from batchgen.worker.state.query_slots import (
     QueryBookEntry,
     bind_local_sequence_to_query_book,
     release_local_query_slot,

@@ -20,7 +20,7 @@ import types
 
 import pytest
 
-import batchgen.moe.deepep_ll as deepep_ll
+import batchgen.ops.moe.deepep_ll as deepep_ll
 
 
 GLM52 = dict(hidden=6144, topk=8, num_experts=256, num_ranks=8,

@@ -414,7 +414,7 @@ def interval_cleanup(real_kv_wait, wave_inputs, monkeypatch):
         _step_control=SimpleNamespace(stream=SimpleNamespace(cuda_stream=4)),
     )
     worker._step_observability_engine = SimpleNamespace(_log_phase_memory_ledger=worker._log_phase_memory_ledger)
-    source = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
+    source = Path(__file__).resolve().parents[2] / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
     cls = next(n for n in ast.parse(source.read_text()).body
                if isinstance(n, ast.ClassDef) and n.name == "BatchGenWorker")
     methods = [n for n in cls.body if isinstance(n, ast.FunctionDef)

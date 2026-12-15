@@ -2,14 +2,14 @@
 
 import torch
 
-from batchgen.other_kernels import flashinfer_plan as fi
+from batchgen.ops.attention import flashinfer_plan as fi
 
 MODULE_CONTRACT = {
     "purpose": "Prepare shared attention plans before model layer loops, preserving device-only verify lengths.",
     "state_lifetime": "stateless",
     "owned_mutable_state": (),
     "allowed_collaborators": (
-        "batchgen.other_kernels.flashinfer_plan",
+        "batchgen.ops.attention.flashinfer_plan",
         "batchgen.kv_cache.gpu_paged_kv_manager",
     ),
 }

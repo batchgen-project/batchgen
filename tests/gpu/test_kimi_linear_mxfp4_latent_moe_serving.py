@@ -229,7 +229,7 @@ def _dequant_fp32_reference(block, x_3d: torch.Tensor):
     numeric difference vs the streamed oracle is the marlin kernel arithmetic.
 
     Returns (full_output, expert_path_before_shared)."""
-    from batchgen.moe.mxfp4_oracle_vector import mxfp4_dequantize_oracle
+    from batchgen.ops.moe.mxfp4_oracle_vector import mxfp4_dequantize_oracle
 
     orig_shape = x_3d.shape
     hidden = block.hidden_dim
@@ -395,7 +395,7 @@ def test_latent_projections_run_once_per_token(cfg_name):
 @pytest.mark.parametrize("cfg_name", sorted(CONFIGS))
 def test_resident_matches_fp32_dequant(cfg_name):
     """M3.1a (decision A13): the resident MXFP4-LatentMoE decode layer
-    (``batchgen.moe.fused_moe_mxfp4_resident.ResidentEPMXFP4MoELayer``, world=1)
+    (``batchgen.models.moonshotai.kimi_linear.k3.fused_moe_mxfp4_resident.ResidentEPMXFP4MoELayer``, world=1)
     reproduces the streamed oracle's latent expert path and gates against the
     SAME ``_dequant_fp32_reference`` at err_ratio < 3e-3 on syn25 + skew10.
 
@@ -406,7 +406,7 @@ def test_resident_matches_fp32_dequant(cfg_name):
     is K in {2,4,8} only; K3 top_k=16). So resident ≈ streamed is the tightest
     cross-check (kernel + repack identity), and resident ≈ reference clears the
     same gate the streamed path already does."""
-    from batchgen.moe.fused_moe_mxfp4_resident import (
+    from batchgen.models.moonshotai.kimi_linear.k3.fused_moe_mxfp4_resident import (
         ResidentEPMXFP4MoELayer,
         build_layer_shard,
     )

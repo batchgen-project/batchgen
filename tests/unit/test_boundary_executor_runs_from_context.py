@@ -59,7 +59,7 @@ _install_native_loader_stub()
 import batchgen.lifespan as lifespan  # noqa: E402
 import batchgen.worker.admission.boundary_executor as boundary_executor_module  # noqa: E402
 import batchgen.worker.kv_capacity_engine as kv_capacity_engine_module  # noqa: E402
-from batchgen.continuous_batching import (  # noqa: E402
+from batchgen.worker.engine.continuous_batching import (  # noqa: E402
     BoundaryDecisions,
     FastBoundaryTimingStats,
 )
@@ -83,8 +83,8 @@ from batchgen.worker.admission.plan import (  # noqa: E402
     apply_or_raise,
 )
 from batchgen.worker.rank_context import RankContext  # noqa: E402
-from batchgen.worker.sequence_table import SequenceTable  # noqa: E402
-from batchgen.worker.trajectory_store import TrajectoryStore  # noqa: E402
+from batchgen.worker.state.sequence_table import SequenceTable  # noqa: E402
+from batchgen.worker.state.trajectory_store import TrajectoryStore  # noqa: E402
 
 PAGE = SequenceEntry.PAGE_SIZE
 

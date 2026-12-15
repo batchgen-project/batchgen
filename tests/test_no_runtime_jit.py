@@ -95,8 +95,8 @@ def test_scan_covers_the_serving_packages():
     assert "batchgen_kernels/attention/dsa/indexer/__init__.py" in files
     assert "batchgen_kernels/attention/dsa/fast_topk_cuda.py" in files
     assert "batchgen_kernels/attention/dsa/fused_indexer_kv_proj_cuda.py" in files
-    assert "batchgen/other_kernels/hadamard_transform/__init__.py" in files
-    assert "batchgen/moe/fp8_wgmma_pipeline.py" in files
+    assert "batchgen/ops/attention/hadamard_transform/__init__.py" in files
+    assert "batchgen/ops/moe/fp8_wgmma_pipeline.py" in files
 
 
 def test_detector_flags_every_jit_spelling():

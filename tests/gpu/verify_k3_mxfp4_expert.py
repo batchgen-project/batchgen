@@ -174,7 +174,7 @@ def rand_expert_weight(K, N, seed):
 
 
 def check_repack_bit_identity(dev):
-    from batchgen.moe.marlin_weight_prep import repack_mxfp4_to_marlin_gs32
+    from batchgen.ops.moe.marlin_weight_prep import repack_mxfp4_to_marlin_gs32
     from batchgen.models.moonshotai.kimi_linear.k3.mxfp4_expert import (
         repack_mxfp4_to_marlin_device,
     )
@@ -311,7 +311,7 @@ def reference_expert(x, dequant_w, swap_gate_up=False, use_silu=False):
 
 
 def check_numerics(dev, num_tokens=64):
-    from batchgen.moe.mxfp4_oracle_vector import mxfp4_dequantize_oracle
+    from batchgen.ops.moe.mxfp4_oracle_vector import mxfp4_dequantize_oracle
 
     torch.manual_seed(20260806)
     raw = {}

@@ -12,8 +12,8 @@ from types import ModuleType, SimpleNamespace as NS
 import pytest
 import torch
 
-from batchgen.attention.dsa.fa3_split_policy import GLM5_SPARSE_FA3_NUM_SPLITS
-from batchgen.attention.mla import paged_decode, sparse_dispatch, trtllm_gen_mla
+from batchgen.ops.attention.dsa.fa3_split_policy import GLM5_SPARSE_FA3_NUM_SPLITS
+from batchgen.ops.attention.mla import paged_decode, sparse_dispatch, trtllm_gen_mla
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -43,10 +43,10 @@ def environment(monkeypatch):
     monkeypatch.setattr(sparse_dispatch, "_ANNOUNCED", set())
     monkeypatch.setattr(trtllm_gen_mla, "_FI_WORKSPACES", {})
     monkeypatch.setattr(trtllm_gen_mla, "_FI_WORKSPACE_BYTES", 64)
-    selector = ModuleType("batchgen.attention.dsa.glm5_decode_selector")
+    selector = ModuleType("batchgen.models.glm.glm5.glm5_decode_selector")
     selector.__dict__.update(torch=torch, _fa3_with_kvcache=None,
                             GLM5_SPARSE_FA3_NUM_SPLITS=GLM5_SPARSE_FA3_NUM_SPLITS)
-    load_nodes("batchgen/attention/dsa/glm5_decode_selector.py",
+    load_nodes("batchgen/models/glm/glm5/glm5_decode_selector.py",
                {"_require_fa3", "_run_all_short_fa3", "_run_selected_fa3"}, selector.__dict__)
     monkeypatch.setitem(sys.modules, selector.__name__, selector)
     ns = dict(torch=torch, _fa3_with_kvcache=None,

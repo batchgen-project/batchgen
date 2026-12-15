@@ -28,7 +28,7 @@ def settings(algorithm, depth):
 def test_native_flags_reach_worker_initializer_and_manager(algorithm, depth, expected):
     opts = native_spec_manager_options(settings(algorithm, depth))
     assert opts == expected
-    tree = ast.parse((ROOT / "batchgen/batchgen_worker.py").read_text())
+    tree = ast.parse((ROOT / "batchgen/worker/engine/batchgen_worker.py").read_text())
     args = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "InputArguments")
     values = dict(dataclass=dataclass, detect_gpu_arch=lambda: "blackwell")
     code = ast.Module(body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), args], type_ignores=[])

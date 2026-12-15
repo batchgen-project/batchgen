@@ -12,7 +12,7 @@ MODULE_CONTRACT = {
     "owned_mutable_state": (),
     "allowed_collaborators": (
         'batchgen.kv_cache.gpu_paged_kv_manager',
-        'batchgen.query_book',
+        'batchgen.worker.state.query_slots',
         'batchgen.worker.kv_migration_types',
     ),
 }
@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any, List, Mapping, Optional, Protocol, Sequen
 if TYPE_CHECKING:
     from batchgen.kv_cache.gpu_paged_kv_manager import GPUPagedKVConfig
     from batchgen.worker.kv_migration_types import MigrationOp
-    from batchgen.query_book import QueryBookEntry
+    from batchgen.worker.state.query_slots import QueryBookEntry
     from batchgen.sequence import SequenceBatch
 
 

@@ -5,11 +5,9 @@ of G ranks. The group size always matches exactly; the world size matches
 exactly unless a group-local profile leaves it unset.
 """
 
-import ast
 import dataclasses
 import logging
-from pathlib import Path
-from types import MethodType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -22,7 +20,6 @@ from batchgen.prefix_reuse.executor_cost import (
 
 
 GIB = 1 << 30
-WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
 
 
 def _gptoss():
@@ -94,19 +91,6 @@ def test_profile_fields_are_required():
         find_executor_cost_profile("gpt-oss-120b", (9, 0), 141 * GIB, 4)
 
 
-def _cached_profile_method():
-    tree = ast.parse(WORKER.read_text())
-    worker = next(node for node in tree.body if isinstance(node, ast.ClassDef)
-                  and node.name == "BatchGenWorker")
-    wanted = [node for node in worker.body if isinstance(node, ast.FunctionDef)
-              and node.name == "_cached_prefix_rank_cost_profile"]
-    assert len(wanted) == 1
-    module = ast.fix_missing_locations(ast.Module(body=wanted, type_ignores=[]))
-    namespace = {"torch": torch, "logging": logging}
-    exec(compile(module, str(WORKER), "exec"), namespace)
-    return namespace["_cached_prefix_rank_cost_profile"]
-
-
 @pytest.mark.parametrize("G,expected_group,matched", [(1, 1, False), (8, 8, True)])
 def test_worker_lookup_passes_the_serve_group_size(
     monkeypatch, caplog, G, expected_group, matched
@@ -125,20 +109,20 @@ def test_worker_lookup_passes_the_serve_group_size(
 
     monkeypatch.setattr(executor_cost, "find_executor_cost_profile", lookup)
     monkeypatch.setattr(torch.cuda, "get_device_properties", device_properties)
-    from batchgen.worker.prefill_engine import PrefillEngine
+    from batchgen.worker.prefill_engine import PrefillDeploymentConfig, PrefillEngine
+    from batchgen.worker.prefix_reuse_state import PrefixReuseState
+    from batchgen.worker.rank_context import RankContext
 
-    # The worker owns its PrefillEngine from __init__ (Wave 2); the method
-    # reads it directly instead of lazily creating one.
-    worker = SimpleNamespace(
-        rank=11, local_rank=3, world_size=16, model_name="moonshotai/Kimi-K3",
-        _prefill_engine=PrefillEngine(),
-        _decode_attn_tp_size=lambda: G,
-        _prefill_attn_tp_size=lambda: G,
+    engine = PrefillEngine(
+        config=PrefillDeploymentConfig(model_name="moonshotai/Kimi-K3"),
+        prefix_reuse=PrefixReuseState(rank=11, world_size=16),
+        rank_ctx=RankContext(
+            rank=11, local_rank=3, world_size=16, local_world_size=8, decode_group_size=G,
+        ),
     )
-    worker._cached_prefix_rank_cost_profile = MethodType(_cached_profile_method(), worker)
     with caplog.at_level(logging.INFO):
-        assert worker._cached_prefix_rank_cost_profile() is profile
-        assert worker._cached_prefix_rank_cost_profile() is profile
+        assert engine.prefix_rank_cost_profile_for_seqs() is profile
+        assert engine.prefix_rank_cost_profile_for_seqs() is profile
         # The default arm uses the profile; the "off" arm is covered in
         # test_prefix_cost_profile_switch.py.
     assert calls == [("moonshotai/Kimi-K3", (9, 0), 141 * GIB, 16, expected_group)]

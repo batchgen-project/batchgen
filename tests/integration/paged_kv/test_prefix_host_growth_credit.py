@@ -15,7 +15,7 @@ import pytest
 if sys.platform != "linux":
     pytest.skip("host paged KV backend is Linux-only", allow_module_level=True)
 
-from batchgen.continuous_batching import plan_host_kv_growth_evictions
+from batchgen.worker.engine.continuous_batching import plan_host_kv_growth_evictions
 from batchgen.native_loader import core_engine as bg
 from batchgen.prefix_reuse.commit import (
     build_prefix_commit_request,

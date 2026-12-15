@@ -61,15 +61,14 @@ fail-closed startup rules.
 
 ### Upgrading from an earlier release
 
-This release requires `batchgen_kernels` 0.6.0 or newer. The GLM-5 DSA
-indexer kernels (the Hadamard pair, the 2048 top-k and the indexer KV
-projection) and the FP8 WGMMA MoE pipeline kernels are now AOT extensions in
-`batchgen_kernels`; earlier releases compiled them at run time. An environment
-built for an earlier release must rebuild `batchgen_kernels` from the new
-checkout. Re-running `./scripts/install_deps.sh --all` from that checkout does
-this: it finds the missing extensions and rebuilds the package. Until then the
-server refuses to start with `batchgen requires batchgen_kernels >= 0.6.0`, or,
-for the GLM-5 family, with `required runtime module ... failed to import`.
+This release requires `batchgen_kernels` 0.7.1 or newer. Its Triton package
+now provides the kernels used by `batchgen.ops`. An older wheel can contain
+all the required CUDA extensions and still lack these Python modules.
+
+Run `./scripts/install_deps.sh --all` from the new checkout. The installer
+checks the kernel package version and AOT extensions before reusing a wheel.
+If the version check fails at startup, the server reports
+`batchgen requires batchgen_kernels >= 0.7.1`.
 
 BatchGen does not compile its own C++/CUDA code at server startup or on the
 first request, so `TORCH_EXTENSIONS_DIR` and a warm torch-extensions cache play
@@ -204,7 +203,7 @@ This does not apply to Docker (Option A), where the source is the install target
 | **batchgen_kernels** | Must use `--no-build-isolation` (needs installed PyTorch headers) |
 | **H20 GPUs** | Set `TORCH_CUDA_ARCH_LIST=9.0a` before building kernels |
 | **Core engine** | AOT-built during installation (`BUILD_OPS=1`); the server refuses a missing or non-AOT `core_engine` instead of compiling it |
-| **No JIT for compute kernels** | Every BatchGen CUDA extension is AOT-compiled in `batchgen_kernels` (0.6.0 or newer) |
+| **No JIT for compute kernels** | Every BatchGen CUDA extension is AOT-compiled in `batchgen_kernels` (0.7.1 or newer) |
 
 ## Verification
 

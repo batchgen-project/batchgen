@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 
 ROOT = Path(__file__).resolve().parents[1]
-MAIN_LOOP = ROOT / "batchgen" / "server_worker_main_loop.py"
+MAIN_LOOP = ROOT / "batchgen" / "worker" / "engine" / "server_worker_main_loop.py"
 SCHEDULER = ROOT / "batchgen" / "server" / "batch_scheduler.py"
 WORKER_MANAGER = ROOT / "batchgen" / "server" / "worker_manager.py"
 

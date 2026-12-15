@@ -189,9 +189,9 @@ def test_triton_kernel_and_fp8_container_are_not_deleted():
 def test_attention_call_sites_use_the_dispatch_not_the_fp8_entry():
     """Both attention-side sites must go through absorb_*, or the paths diverge."""
     for rel, wanted, banned in (
-        ("batchgen/attention/dsa/glm5_decode_selector.py", {"absorb_q"},
+        ("batchgen/models/glm/glm5/glm5_decode_selector.py", {"absorb_q"},
          {"fp8_q_absorb"}),
-        ("batchgen/attention/mla/flashmla_backend.py", {"absorb_q", "absorb_out"},
+        ("batchgen/ops/attention/mla/flashmla_backend.py", {"absorb_q", "absorb_out"},
          {"fp8_q_absorb", "fp8_out_absorb"}),
     ):
         tree = ast.parse((KD / rel).read_text())

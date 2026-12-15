@@ -1,4 +1,4 @@
-"""Tests for batchgen.attention.varlen_dispatch (Blackwell MLA prefill shim).
+"""Tests for batchgen.ops.attention.varlen_dispatch (Blackwell MLA prefill shim).
 
 The dispatch table is exercised with mocked capabilities; the explicit SDPA reference
 is checked against a naive float32 reference on CPU. flashinfer and
@@ -15,7 +15,7 @@ import types
 import pytest
 import torch
 
-from batchgen.attention import varlen_dispatch
+from batchgen.ops.attention import varlen_dispatch
 
 
 @pytest.fixture(autouse=True)
@@ -104,7 +104,7 @@ def test_blackwell_missing_flashinfer_fails_fast(monkeypatch):
 
 @pytest.mark.parametrize("capability", [(10, 0), (10, 3)])
 def test_native_ragged_plan_cpu_lengths_and_reuse(monkeypatch, capability):
-    from batchgen.other_kernels import flashinfer_plan
+    from batchgen.ops.attention import flashinfer_plan
     plans, runs = [], []
     class Wrapper:
         def __init__(self, workspace, **kw):

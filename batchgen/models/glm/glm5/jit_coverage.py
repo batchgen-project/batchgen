@@ -16,9 +16,9 @@ from batchgen_kernels.jit_site_registry import (
     register_slot,
 )
 
-_FA3 = "batchgen/attention/mla/fa3_backend.py"
-_FLASHMLA = "batchgen/attention/mla/flashmla_backend.py"
-_SELECTOR = "batchgen/attention/dsa/glm5_decode_selector.py"
+_FA3 = "batchgen/ops/attention/mla/fa3_backend.py"
+_FLASHMLA = "batchgen/ops/attention/mla/flashmla_backend.py"
+_SELECTOR = "batchgen/models/glm/glm5/glm5_decode_selector.py"
 _GLM5 = "batchgen/models/glm/glm5/"
 _SCORER = "batchgen_kernels/attention/dsa/paged_mqa_scorer.py"
 _UNFUSED_EXPERT = ("expert_gate_up", "expert_down", "shared_gate_up_unfused",
@@ -28,11 +28,11 @@ DEEP_GEMM_INVENTORY = register_backend_inventory(BackendInventory(
     backend="deep_gemm",
     paths=(
         "batchgen/models/glm",
-        "batchgen/attention/dsa",
-        "batchgen/attention/mla/fa3_backend.py",
-        "batchgen/attention/mla/flashmla_backend.py",
-        "batchgen/gemm/w8a8_deepgemm.py",
-        "batchgen/moe",
+        "batchgen/ops/attention/dsa",
+        "batchgen/ops/attention/mla/fa3_backend.py",
+        "batchgen/ops/attention/mla/flashmla_backend.py",
+        "batchgen/ops/gemm/w8a8_deepgemm.py",
+        "batchgen/ops/moe",
         "batchgen_kernels/attention/dsa",
     ),
     callees=(
@@ -68,9 +68,9 @@ DEEP_GEMM_INVENTORY = register_backend_inventory(BackendInventory(
             (4, ("q_a", "q_b_wq_b", "q_b", "kv_a")),
         (_SELECTOR, "build_glm5_dsa_graph_segment_inputs", "w8a8_deepgemm"):
             (3, ("q_a", "q_b", "kv_a")),
-        ("batchgen/gemm/w8a8_deepgemm.py", "w8a8_deepgemm",
+        ("batchgen/ops/gemm/w8a8_deepgemm.py", "w8a8_deepgemm",
          "deep_gemm.fp8_gemm_nt"): (1, "wrapper"),
-        ("batchgen/gemm/w8a8_deepgemm.py", "w8a8_deepgemm", "masked_gemm"):
+        ("batchgen/ops/gemm/w8a8_deepgemm.py", "w8a8_deepgemm", "masked_gemm"):
             (1, "wrapper"),
         # Decode graph segments: masked one-group GEMMs and the DeepGEMM wk.
         (_GLM5 + "cuda_graph_segments.py", "Glm5FullDsaAttnSegment.forward",
@@ -106,7 +106,7 @@ DEEP_GEMM_INVENTORY = register_backend_inventory(BackendInventory(
         # Grouped contiguous prefill MoE (the DEFAULT S1/S3 backend since the
         # m-grouped contiguous adoption): the wrapper resolves the kernel
         # with getattr, which the scanner reads as this deep_gemm call site.
-        ("batchgen/moe/grouped_fp8_deepgemm_moe.py", "_get_deepgemm",
+        ("batchgen/ops/moe/grouped_fp8_deepgemm_moe.py", "_get_deepgemm",
          "deep_gemm.m_grouped_fp8_gemm_nt_contiguous"): (1, "wrapper"),
         (_GLM5 + "model.py", "Glm5MoE._forward_prefill_grouped_impl",
          "grouped_fp8_deepgemm_gemm"): (3, ("contiguous:moe_gate_up",

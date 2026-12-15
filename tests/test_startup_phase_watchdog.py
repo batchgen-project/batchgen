@@ -37,8 +37,8 @@ from batchgen.worker.startup_phases import (  # noqa: E402
     phase_budget_s,
 )
 
-WORKER = ROOT / "batchgen" / "batchgen_worker.py"
-MAIN_LOOP = ROOT / "batchgen" / "server_worker_main_loop.py"
+WORKER = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
+MAIN_LOOP = ROOT / "batchgen" / "worker" / "engine" / "server_worker_main_loop.py"
 WORKER_MANAGER = ROOT / "batchgen" / "server" / "worker_manager.py"
 
 

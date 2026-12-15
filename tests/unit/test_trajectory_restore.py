@@ -28,7 +28,7 @@ What these tests are defending:
 
 import ast
 import pathlib
-import types
+from functools import partial
 
 import pytest
 import torch
@@ -444,7 +444,7 @@ def test_the_worker_lookup_is_guarded_by_that_one_flag():
     """
 
     root = pathlib.Path(__file__).resolve().parents[2]
-    worker_tree = ast.parse((root / "batchgen" / "batchgen_worker.py").read_text())
+    worker_tree = ast.parse((root / "batchgen" / "worker" / "engine" / "batchgen_worker.py").read_text())
     prefix_tree = ast.parse(
         (root / "batchgen" / "worker" / "prefix_reuse_state.py").read_text()
     )
@@ -465,17 +465,18 @@ def test_the_worker_lookup_is_guarded_by_that_one_flag():
             and isinstance(child.func, ast.Name)
         ]
 
-    assert attr_calls(worker_tree).count("_lookup_trajectory_frontiers") == 0
-    total = name_calls(prefix_tree).count("lookup_trajectory_frontiers")
+    assert "lookup_frontiers" not in attr_calls(worker_tree)
+    assert attr_calls(prefix_tree).count("lookup_frontiers") == 1
+    total = name_calls(prefix_tree).count("resolved_lookup_frontiers")
     assert total == 1, f"expected one lookup call site, found {total}"
     gated = 0
     for node in ast.walk(prefix_tree):
         if not isinstance(node, ast.If):
             continue
-        if "commit_requested" not in name_calls(node.test):
+        if "resolved_commit_requested" not in name_calls(node.test):
             continue
         for statement in node.body:
-            gated += name_calls(statement).count("lookup_trajectory_frontiers")
+            gated += name_calls(statement).count("resolved_lookup_frontiers")
     assert gated == 1, "the admission lookup is not behind the batch flag"
 
 
@@ -1714,9 +1715,8 @@ def test_the_u_unit_arena_holds_every_unit_and_only_those_pages():
 # The plan decides; the restore checks the hand-off
 # ---------------------------------------------------------------------------
 #
-# The worker's two restore seams, compiled out of ``batchgen_worker.py`` onto
-# a fake that holds only what they read, driving the REAL restorer over the
-# real committed frontier above. Scaled to this harness: a one-page pool
+# PrefillEngine settles the plan and TrajectoryStore drives the real
+# restorer over the committed frontier above. Scaled to this harness: a one-page pool
 # chain stands for the 64-token system page and the two-page frontier for the
 # 5120-token boundary of the original failure.
 
@@ -1726,58 +1726,37 @@ def _worker_seam(harness, restorer, *, compute_cached, planned):
 
     from batchgen.prefix_reuse.prefill import PrefixCacheSequenceState
 
-    names = (
-        "_settle_trajectory_restore_plan",
-        "_restore_trajectory_frontiers",
-        "_get_trajectory_restorer",
-    )
-    worker_source = (
-        pathlib.Path(__file__).resolve().parents[2]
-        / "batchgen"
-        / "batchgen_worker.py"
-    )
-    nodes = [
-        node
-        for node in ast.walk(ast.parse(worker_source.read_text()))
-        if isinstance(node, ast.FunctionDef) and node.name in names
-    ]
-    assert sorted(node.name for node in nodes) == sorted(names)
-    namespace = {}
-    exec(
-        compile(ast.Module(body=nodes, type_ignores=[]), str(worker_source), "exec"),
-        namespace,
-    )
-    from tests.worker.worker_fakes import attach_prefix_state, attach_trajectory_state
+    from batchgen.worker.prefill_engine import PrefillEngine
+    from batchgen.worker.prefix_reuse_state import PrefixReuseState
+    from batchgen.worker.state.trajectory_store import TrajectoryStore
+
     seq = SimpleNamespace(uuid="u9", global_idx=9, decode_dp_group=0)
-    worker = SimpleNamespace(
-        rank=0,
-        global_batch=SimpleNamespace(get_sequence={"u9": seq}.get),
-        _local_to_uuid_map={0: "u9"},
-        _host_views_by_group=lambda: {},
-        _host_views_provider=lambda: (lambda: {}),
-        _next_pool_segment_sid=lambda: -1,
-    )
-    attach_trajectory_state(
-        worker,
-        trajectory_frontier_committer=harness.committer,
-        trajectory_restorer=restorer,
-        trajectory_mirrored_restores={},
-        trajectory_attachments={9: _hit(harness, restorer)},
-    )
-    attach_prefix_state(worker, prefix_sequence_states={
+    rank_ctx = SimpleNamespace(rank=0)
+    traj = TrajectoryStore()
+    traj.trajectory_frontier_committer = harness.committer
+    traj.trajectory_restorer = restorer
+    traj.trajectory_attachments = {9: _hit(harness, restorer)}
+    prefix = PrefixReuseState(rank=0, world_size=1)
+    prefix.prefix_sequence_states = {
         9: PrefixCacheSequenceState(
             lookup_result=None,
             attached_tokens=compute_cached,
             compute_cached_tokens=compute_cached,
             trajectory_restore_boundary=planned,
         )
-    })
-    # Aliases kept for the assertions below.
-    worker._trajectory_attachments = worker._traj.trajectory_attachments
-    worker._prefix_sequence_states = worker._prefix.prefix_sequence_states
-    for name in names:
-        setattr(worker, name, types.MethodType(namespace[name], worker))
-    return worker, seq
+    }
+    engine = PrefillEngine(rank_ctx=rank_ctx, traj_store=traj, prefix_reuse=prefix)
+    return SimpleNamespace(
+        traj=traj,
+        settle=engine._settle_trajectory_restore_plan,
+        restore=partial(
+            traj.restore_frontiers,
+            global_batch=SimpleNamespace(get_sequence={"u9": seq}.get),
+            seq_table=SimpleNamespace(local_to_uuid={0: "u9"}),
+            prefix_reuse=prefix,
+            rank_ctx=rank_ctx,
+        ),
+    ), seq
 
 
 def test_restore_applies_when_the_plan_raised_the_start_to_the_boundary(caplog):
@@ -1788,14 +1767,14 @@ def test_restore_applies_when_the_plan_raised_the_start_to_the_boundary(caplog):
     worker, seq = _worker_seam(
         harness, restorer, compute_cached=boundary, planned=boundary
     )
-    attachment = worker._trajectory_attachments[9]
+    attachment = worker.traj.trajectory_attachments[9]
 
     # Plan time: the row is planned, so nothing is declined.
-    worker._settle_trajectory_restore_plan([seq], {}, "unused")
-    assert worker._trajectory_attachments == {9: attachment}
+    worker.settle([seq], {}, "unused")
+    assert worker.traj.trajectory_attachments == {9: attachment}
     # Restore time: the plan's decision is applied at exactly the boundary.
     with caplog.at_level("INFO"):
-        worker._restore_trajectory_frontiers([0])
+        worker.restore([0])
 
     counters = restorer.counters()
     assert counters["trajectory_restores"] == 1
@@ -1820,7 +1799,7 @@ def test_the_pre_fix_ladder_row_is_declined_at_plan_time_and_never_restored(capl
     worker, seq = _worker_seam(
         harness, restorer, compute_cached=PAGE_TOKENS, planned=0
     )
-    attachment = worker._trajectory_attachments[9]
+    attachment = worker.traj.trajectory_attachments[9]
     record = attachment.record
     restore_calls = []
     real_restore = restorer.restore
@@ -1832,15 +1811,15 @@ def test_the_pre_fix_ladder_row_is_declined_at_plan_time_and_never_restored(capl
     restorer.restore = _counting_restore
 
     with caplog.at_level("WARNING"):
-        worker._settle_trajectory_restore_plan(
+        worker.settle(
             [seq], {0: "the serve group could not confirm the mirrored frontier set"},
             "unused",
         )
-    assert worker._trajectory_attachments == {}
+    assert worker.traj.trajectory_attachments == {}
     assert attachment.consumed is True
     assert restorer.live_attachments == 0
     assert record.refcount == 1  # the frontier is evictable again
-    worker._restore_trajectory_frontiers([0])
+    worker.restore([0])
 
     assert restore_calls == []
     counters = restorer.counters()
@@ -2179,16 +2158,16 @@ def test_the_seam_raises_a_planned_rows_capacity_refusal(caplog):
     worker, seq = _worker_seam(
         harness, restorer, compute_cached=boundary, planned=boundary
     )
-    attachment = worker._trajectory_attachments[9]
-    worker._settle_trajectory_restore_plan([seq], {}, "unused")
-    assert worker._trajectory_attachments == {9: attachment}
+    attachment = worker.traj.trajectory_attachments[9]
+    worker.settle([seq], {}, "unused")
+    assert worker.traj.trajectory_attachments == {9: attachment}
 
     with pytest.raises(TrajectoryPlannedRestoreFailed) as excinfo:
-        worker._restore_trajectory_frontiers([0])
+        worker.restore([0])
 
     assert excinfo.value.reason == DECLINE_SLOTS_EXHAUSTED
     assert excinfo.value.sequence_id == 9
-    assert worker._trajectory_attachments == {}
+    assert worker.traj.trajectory_attachments == {}
     assert attachment.consumed is True
     assert restorer.live_attachments == 0
     assert harness.manager.has_sequence_state_item(9) is False
@@ -2204,10 +2183,10 @@ def test_the_seam_raises_a_planned_row_with_no_restore_source():
     worker, _seq = _worker_seam(
         harness, restorer, compute_cached=boundary, planned=boundary
     )
-    restorer.release(worker._trajectory_attachments.pop(9))
+    restorer.release(worker.traj.trajectory_attachments.pop(9))
 
     with pytest.raises(TrajectoryPlannedRestoreFailed) as excinfo:
-        worker._restore_trajectory_frontiers([0])
+        worker.restore([0])
 
     error = excinfo.value
     assert error.reason == FAIL_NO_RESTORE_SOURCE
@@ -2226,8 +2205,8 @@ def test_the_seam_leaves_an_unplanned_row_without_an_attachment_alone():
     worker, _seq = _worker_seam(
         harness, restorer, compute_cached=PAGE_TOKENS, planned=0
     )
-    restorer.release(worker._trajectory_attachments.pop(9))
-    worker._restore_trajectory_frontiers([0])
+    restorer.release(worker.traj.trajectory_attachments.pop(9))
+    worker.restore([0])
     assert restorer.counters()["trajectory_restores"] == 0
     assert restorer.counters()["trajectory_declines"] == 0
 

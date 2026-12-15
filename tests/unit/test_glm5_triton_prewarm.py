@@ -890,20 +890,17 @@ def test_missing_deepep_stacks_fail_every_attempt_until_present(monkeypatch, cap
 
 def test_missing_deepep_stacks_propagate_through_manager_and_startup(monkeypatch):
     from tests.worker.test_startup_decode_graph_capture import GLM5, _worker
-    from tests.worker_method_source import load_worker_methods
 
     h = glm5_prewarm_harness(monkeypatch)
     h.manager.loaded_model_config.enable_deepep = True
     worker = _worker(GLM5, retains_decode=True, graphs=False)
     worker._spec_settings = object()
-    worker.gpu_paged_kv_cache_manager = object()
     worker._ensure_spec_runtime = lambda: None
     worker.parallel_manager.decode_prewarm_compiles_kernels = True
     worker.parallel_manager.prewarm_decode_graphs = h.manager.prewarm_decode_graphs
     worker._spec_runtime = SimpleNamespace(
         prewarm_verify_graphs=lambda **kw: worker.events.append("verify"))
-    worker._prewarm_decode_jit = load_worker_methods(
-        ["_prewarm_decode_jit"], {})["_prewarm_decode_jit"].__get__(worker)
+    del worker._prewarm_decode_jit
     for _ in range(2):
         with pytest.raises(TP.Glm5PrewarmIncompleteError, match="fused masked-GEMM stacks"):
             worker.prepare_deployment()

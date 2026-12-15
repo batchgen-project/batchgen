@@ -1104,7 +1104,7 @@ def test_legacy_reload_symbols_are_absent():
 
 
 def test_status_broadcast_contract_has_two_slots():
-    text = (ROOT / "batchgen/batchgen_worker.py").read_text()
+    text = (ROOT / "batchgen/worker/engine/batchgen_worker.py").read_text()
     assert "status[2]" not in text
     assert (
         "[1 if has_new else 0, 1 if self._worker_lifecycle_engine.shutdown_requested else 0]"
@@ -1183,7 +1183,7 @@ def test_release_all_binding_walks_metadata_without_memset():
 #       the loop boundary is the primary exit and the guard is the secondary.
 # --------------------------------------------------------------------------
 
-WORKER_LOOP_PATH = ROOT / "batchgen/server_worker_main_loop.py"
+WORKER_LOOP_PATH = ROOT / "batchgen/worker/engine/server_worker_main_loop.py"
 
 _WORKER_LOOP_HELPERS = (
     "_shutdown_requested",
@@ -2921,7 +2921,7 @@ def _cohort_flag_probe_child(flag, observed, child_pid, deadline_s):
 #       status as set, which makes a bounded self-exit net viable.
 # --------------------------------------------------------------------------
 
-BATCHGEN_WORKER_PATH = ROOT / "batchgen/batchgen_worker.py"
+BATCHGEN_WORKER_PATH = ROOT / "batchgen/worker/engine/batchgen_worker.py"
 DECODE_ENGINE_PATH = ROOT / "batchgen/worker/decode_engine.py"
 DUAL_COORDINATOR_PATH = ROOT / "batchgen/kv_cache/dual_host_kv_coordinator.py"
 
@@ -5244,7 +5244,7 @@ def test_spawn_hands_workers_the_admitted_cohort_epoch():
         "self._distributed_weight_cohort()"
     )
 
-    worker = (ROOT / "batchgen/batchgen_worker.py").read_text()
+    worker = (ROOT / "batchgen/worker/engine/batchgen_worker.py").read_text()
     worker_tree = ast.parse(worker)
     init_calls = [
         node for node in ast.walk(worker_tree)

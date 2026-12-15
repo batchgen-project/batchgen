@@ -120,6 +120,7 @@ def _harness(monkeypatch, *, probe_requested=True, failure=None, prior_probe=Non
             name: Segment
             for name in (
                 "FullAttnSegment",
+                "GroupedBF16MoESegment",
                 "MoESegment",
                 "MoEComputeSegment",
                 "SharedMoEBufferPool",
@@ -365,6 +366,7 @@ def test_gpt_oss_capture_keeps_probe_fields_untouched(monkeypatch):
 
     state, run, probe = _harness(monkeypatch)
     state.model_name = "openai/gpt-oss-120b"
+    state.model_config.num_hidden_layers = 36
     state._graph.criticality_probe = probe
     state._graph.cuda_graph_adapter = GptOssCudaGraphAdapter(
         model_config=state.model_config,

@@ -33,7 +33,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from batchgen.models.wrappers import ExpertWrapperBase, AttnWrapperBase
-from batchgen.quantization.fp8e4m3 import deepseek_v3_dequantization
+from batchgen_kernels.triton.fp8_quantize import deepseek_v3_dequantization
 from .model import rotate_half
 
 
@@ -50,7 +50,7 @@ _DECODE_TIMING = _decode_timing_enabled()
 DecodeTimingStats.set_model_name("MiniMax-M25")
 
 try:
-    from batchgen.attention.mla.fa3_backend import w8a16_gemm, w8a16_gemm_act_quant
+    from batchgen.ops.attention.mla.fa3_backend import w8a16_gemm, w8a16_gemm_act_quant
     _HAS_W8A16 = True
 except ImportError:
     _HAS_W8A16 = False
@@ -425,8 +425,8 @@ class MiniMaxM25AttnWrapper(AttnWrapperBase):
 
     def _forward_prefill(self, hidden_states, **kwargs):
         """Prefill forward: FP8 Q/K/V projection + QK norm + partial RoPE + FA varlen."""
-        from batchgen.attention.gqa import gqa_prefill_fa
-        from batchgen.attention.fused_kernels import cuda_rmsnorm
+        from batchgen.ops.attention.gqa import gqa_prefill_fa
+        from batchgen.ops.attention.fused_kernels import cuda_rmsnorm
 
         fp8_q, q_scale, fp8_k, k_scale, fp8_v, v_scale, fp8_o, o_scale = self._get_attn_weights()
 
@@ -546,8 +546,8 @@ class MiniMaxM25AttnWrapper(AttnWrapperBase):
         Uses batchgen WGMMA decode kernel on H20, FlashAttention fallback otherwise.
         Partial RoPE via CUDA rope_forward kernel (half_dim=rotary_dim//2).
         """
-        from batchgen.attention.gqa import gqa_decode_fa
-        from batchgen.attention.fused_kernels import cuda_rmsnorm
+        from batchgen.ops.attention.gqa import gqa_decode_fa
+        from batchgen.ops.attention.fused_kernels import cuda_rmsnorm
 
         fp8_q, q_scale, fp8_k, k_scale, fp8_v, v_scale, fp8_o, o_scale = self._get_attn_weights()
 
@@ -672,7 +672,7 @@ class MiniMaxM25AttnWrapper(AttnWrapperBase):
 
         # Decode attention — WGMMA kernel default (3× vs FA3 at B≥8), auto split-K for B=1.
         # Set BATCHGEN_DISABLE_WGMMA_DECODE=1 to force FlashAttention fallback.
-        from batchgen.attention.gqa.batchgen_gqa_decode_bf16 import batchgen_gqa_decode_bf16
+        from batchgen.ops.attention.gqa.batchgen_gqa_decode_bf16 import batchgen_gqa_decode_bf16
         if not getattr(self.__class__, '_warned_attn', False):
             self.__class__._warned_attn = True
             _backend = "FA3 (forced)" if os.environ.get("BATCHGEN_DISABLE_WGMMA_DECODE") == "1" \

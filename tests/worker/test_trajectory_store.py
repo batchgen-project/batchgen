@@ -12,15 +12,15 @@ from batchgen.prefix_reuse.trajectory_commit import (
     SnapshotArena,
     TrajectoryStateUnavailable,
 )
-from batchgen.query_book import QueryBook
+from batchgen.worker.state.query_book import QueryBook
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
-from batchgen.worker.trajectory_store import TrajectoryStore
+from batchgen.worker.state.trajectory_store import TrajectoryStore
 from batchgen.worker.kv_capacity_engine import KVCapacityEngine
 
 
 def _worker_method_from_source(name):
 	"""Load one current worker method without importing CUDA-only modules."""
-	path = Path(__file__).parents[2] / "batchgen" / "batchgen_worker.py"
+	path = Path(__file__).parents[2] / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 	tree = ast.parse(path.read_text())
 	worker_class = next(
 		node for node in tree.body
@@ -195,10 +195,10 @@ def test_store_resolves_the_owner_through_the_psm_declaration():
 
 def test_scaffolding_never_imports_the_model_state_wrapper():
     root = Path(__file__).parents[2] / "batchgen"
-    worker = (root / "batchgen_worker.py").read_text()
+    worker = (root / "worker" / "engine" / "batchgen_worker.py").read_text()
     assert "self._traj = TrajectoryStore()" in worker
     assert "self._traj.bind_parallel_manager(self.parallel_manager)" in worker
-    for path in [root / "batchgen_worker.py", *sorted((root / "worker").glob("*.py"))]:
+    for path in sorted((root / "worker").rglob("*.py")):
         for node in ast.walk(ast.parse(path.read_text())):
             if isinstance(node, ast.ImportFrom):
                 modules = [node.module or ""]

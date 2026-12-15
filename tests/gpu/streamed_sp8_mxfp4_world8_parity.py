@@ -163,11 +163,11 @@ def worker(rank, world, out_path, master_port):
     _install_core_engine_from_cache()
     import kimi_k3_harness as H
     import test_kimi_linear_mxfp4_latent_moe_serving as TT
-    from batchgen.moe.fused_moe_mxfp4_resident import (
+    from batchgen.models.moonshotai.kimi_linear.k3.fused_moe_mxfp4_resident import (
         ResidentEPMXFP4MoELayer,
         build_layer_shard,
     )
-    from batchgen.moe.streamed_sp8_mxfp4 import (
+    from batchgen.models.moonshotai.kimi_linear.k3.streamed_sp8_mxfp4 import (
         StreamedSP8MXFP4MoELayer,
     )
     from batchgen.models.moonshotai.kimi_linear.moe_tp_reshard import (

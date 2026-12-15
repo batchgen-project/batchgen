@@ -53,7 +53,7 @@ def launch_args(tmp_path, name=None):
 
 def capture_worker_args(server_args):
     """Execute the spawn method until its real argument dataclass is built."""
-    worker_source = ROOT / "batchgen/batchgen_worker.py"
+    worker_source = ROOT / "batchgen/worker/engine/batchgen_worker.py"
     tree = ast.parse(worker_source.read_text())
     cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "BatchGenWorkerArgs")
     namespace = {"dataclass": dataclass, "__name__": __name__}

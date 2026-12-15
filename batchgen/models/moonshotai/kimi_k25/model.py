@@ -43,16 +43,15 @@ import torch.distributed as dist
 from typing import Optional, Tuple
 
 from dataclasses import dataclass
-from batchgen.layers.rotary_embedding import YarnRotaryEmbedding
-from batchgen.moe.routing import gate_sigmoid_topk_cuda
+from batchgen.ops.attention.rotary_embedding import YarnRotaryEmbedding
+from batchgen.ops.moe.routing import gate_sigmoid_topk_cuda
 from batchgen.batch_invariant_matmul import matmul_persistent as _bi_matmul
 _HAS_BATCH_INVARIANT = os.environ.get("BATCHGEN_BATCH_INVARIANT", "0") == "1"
-from batchgen.moe.fused_int4_wgmma_grouped import (
+from batchgen.ops.moe.fused_int4_wgmma_grouped import (
     _load_int4_grouped_module,
     create_tma_descriptor,
 )
-from batchgen.moe.int4_single_expert_wgmma import single_expert_int4_forward
-from batchgen.moe.dispatch_scatter_3d import (
+from batchgen.ops.moe.dispatch_scatter_3d import (
     dispatch_scatter_3d,
     reduce_weighted_scatter,
 )
@@ -375,7 +374,7 @@ class RMSNorm(nn.Module):
         if RMSNorm._fused_fn is not None:
             return RMSNorm._fused_fn
         try:
-            from batchgen.other_kernels.cuda_rmsnorm import cuda_rmsnorm
+            from batchgen.ops.normalization.cuda_rmsnorm import cuda_rmsnorm
             RMSNorm._fused_fn = cuda_rmsnorm
             return cuda_rmsnorm
         except Exception:
@@ -858,7 +857,7 @@ class KimiK25MoE(nn.Module):
         mw['s3_C_ptrs'] = None
 
         # Cache Marlin module to avoid per-step import + function call
-        from batchgen.moe.marlin_grouped_moe import _load_module
+        from batchgen.ops.moe.marlin_grouped_moe import _load_module
         self._marlin_mod = _load_module()
 
         self._marlin_mtp = mtp
@@ -1224,7 +1223,7 @@ class KimiK25DecoderLayer(nn.Module):
         if KimiK25DecoderLayer._fused_add_rmsnorm_fn is not None:
             return KimiK25DecoderLayer._fused_add_rmsnorm_fn
         try:
-            from batchgen.other_kernels.cuda_rmsnorm import cuda_add_rmsnorm
+            from batchgen.ops.normalization.cuda_rmsnorm import cuda_add_rmsnorm
             KimiK25DecoderLayer._fused_add_rmsnorm_fn = cuda_add_rmsnorm
             return cuda_add_rmsnorm
         except Exception:

@@ -11,7 +11,7 @@ anything).
 import pytest
 import torch
 
-from batchgen.query_book import QueryBook, QueryBookCapacityError
+from batchgen.worker.state.query_book import QueryBook, QueryBookCapacityError
 
 
 def _book(page_tokens=4, pages=8):

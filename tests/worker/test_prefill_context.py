@@ -30,8 +30,8 @@ from batchgen.worker.prefill_engine import (
 from batchgen.worker.prefill_state import PrefillRuntimeState
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker.rank_context import RankContext
-from batchgen.worker.sequence_table import SequenceTable
-from batchgen.worker.trajectory_store import TrajectoryStore
+from batchgen.worker.state.sequence_table import SequenceTable
+from batchgen.worker.state.trajectory_store import TrajectoryStore
 
 
 def setup_module():
@@ -476,8 +476,8 @@ def test_zero_ferry_dataclasses_remain_and_contract_is_process_owned():
         "batchgen.worker.prefill_state",
         "batchgen.worker.kv_capacity_state",
         "batchgen.worker.prefix_reuse_state",
-        "batchgen.worker.trajectory_store",
-        "batchgen.worker.sequence_table",
+        "batchgen.worker.state.trajectory_store",
+        "batchgen.worker.state.sequence_table",
         "batchgen.worker.phase_runtime",
     ):
         assert collab in contract["allowed_collaborators"]

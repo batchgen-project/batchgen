@@ -1,13 +1,12 @@
 """Source guard: the query book is mutated directly only where pinned.
 
 The worker's ``query_book`` dict (local slot -> ``QueryBookEntry``) is owned
-by ``batchgen/query_book.py``: its binding/release/refresh helpers
+by ``batchgen/worker/state/query_slots.py``: its binding/release/refresh helpers
 (``bind_query_book_slot``, ``release_query_book_slot``,
 ``refresh_query_book_entry``, ``bind_local_sequence_to_query_book``,
-``release_local_query_slot``, ``make_query_book_entry``), the attribute
-lifecycle pair (``ensure_query_book``, ``reset_query_book``) and the
-``QueryBook`` classes are the intended write path, so every mutation inside
-that module is an owner write.  The offender list reached EMPTY on
+``release_local_query_slot``, ``make_query_book_entry``), and its attribute
+lifecycle pair (``ensure_query_book``, ``reset_query_book``) are the intended
+write path. Every mutation inside that module is an owner write.  The offender list reached EMPTY on
 2026-11-26 (every direct outside mutation was routed through the owner
 helpers), and it may never grow again: any entry appearing here is a
 regression, and the fix is to route the new write through an owner helper,
@@ -31,7 +30,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "batchgen"
-OWNER = PACKAGE / "query_book.py"
+OWNER = PACKAGE / "worker" / "state" / "query_slots.py"
 TARGET = "query_book"
 MUTATORS = {
     "clear", "pop", "popitem", "setdefault", "update",
@@ -115,7 +114,7 @@ def _offences(path: Path):
 
 # The exact outside mutations that exist today.  The list reached empty on
 # 2026-11-26; it must stay empty.  A new direct mutation outside the owner
-# module is routed through a ``batchgen/query_book.py`` helper, never added
+# module is routed through a ``batchgen/worker/state/query_slots.py`` helper, never added
 # here.
 KNOWN_OFFENDERS: list = []
 

@@ -7,7 +7,7 @@ worker file.  This one covers the mirror image: an engine operation **receives**
 the worker, defines a function inside itself, and that function refers to the
 received worker -- so the worker travels wherever the function goes.
 
-A capture counts when, in a file other than ``batchgen/batchgen_worker.py``, a
+A capture counts when, in a file other than ``batchgen/worker/engine/batchgen_worker.py``, a
 function whose own parameters include ``worker`` (or which opens by rebinding
 ``self = worker``, the spelling the pre-seam engines use so a moved body reads
 unchanged) contains a nested function or lambda that refers to that name without
@@ -38,7 +38,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "batchgen"
-WORKER_FILE = PACKAGE / "batchgen_worker.py"
+WORKER_FILE = PACKAGE / "worker" / "engine" / "batchgen_worker.py"
 
 # (file, enclosing operation, closure, destination) -- exact, only shrinks.
 ALLOWED: set = set()

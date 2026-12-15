@@ -25,11 +25,11 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-WORKER = ROOT / "batchgen" / "batchgen_worker.py"
+WORKER = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 # S8: the communicator helpers run in RankSyncEngine (the worker delegates).
 RANK_SYNC = ROOT / "batchgen" / "worker" / "rank_sync_engine.py"
 PREFILL_ENGINE = ROOT / "batchgen" / "worker" / "prefill_engine.py"
-MAIN_LOOP = ROOT / "batchgen" / "server_worker_main_loop.py"
+MAIN_LOOP = ROOT / "batchgen" / "worker" / "engine" / "server_worker_main_loop.py"
 KIMI_LINEAR_SERVING = (
     ROOT
     / "batchgen"
@@ -436,7 +436,7 @@ def _bind_preload(monkeypatch, trace, rank, flash_mla):
     conv1d._get_ext = lambda: trace.append("causal_conv1d") or object()
     kda_fused_decode = ModuleType("batchgen_kernels.attention.kda_fused_decode")
     kda_fused_decode._get_ext = lambda: trace.append("kda_fused_decode") or object()
-    dispatch = ModuleType("batchgen.moe.dispatch_scatter_3d")
+    dispatch = ModuleType("batchgen.ops.moe.dispatch_scatter_3d")
     dispatch._load_dispatch_reduce_module = (
         lambda: trace.append("dispatch_scatter_3d") or object()
     )
@@ -542,7 +542,7 @@ def test_kimi_k3_decode_imports_only_the_validated_flashmla_symbols(
     decode = _function(KIMI_LINEAR_SERVING, "mla_decode_nope_core")
     assert any(
         isinstance(node, ast.ImportFrom)
-        and node.module == "batchgen.attention.mla.paged_decode"
+        and node.module == "batchgen.ops.attention.mla.paged_decode"
         and [alias.name for alias in node.names] == ["mla_paged_decode"]
         for node in ast.walk(decode)
     )
@@ -553,7 +553,7 @@ def test_kimi_k3_decode_imports_only_the_validated_flashmla_symbols(
             for node in ast.walk(function)
         )
     seam = ast.parse(
-        (ROOT / "batchgen" / "attention" / "mla" / "paged_decode.py").read_text()
+        (ROOT / "batchgen" / "ops" / "attention" / "mla" / "paged_decode.py").read_text()
     )
     imported = {
         alias.name
@@ -568,7 +568,7 @@ def test_kimi_k3_decode_imports_only_the_validated_flashmla_symbols(
     # call it.
     assert not any(
         isinstance(node, ast.ImportFrom)
-        and node.module == "batchgen.attention.mla.flashmla_backend"
+        and node.module == "batchgen.ops.attention.mla.flashmla_backend"
         for node in ast.walk(decode)
     )
 
@@ -651,7 +651,7 @@ def test_kimi_k3_flashmla_warmup_launches_the_real_decode_kernel_and_syncs(
             trace.append(value)
             return value
 
-    from batchgen.attention.mla import paged_decode
+    from batchgen.ops.attention.mla import paged_decode
 
     # The warmup runs the capability-selected seam the decode forward uses
     # (flash_mla on Hopper, flashinfer trtllm-gen on Blackwell).
@@ -659,7 +659,7 @@ def test_kimi_k3_flashmla_warmup_launches_the_real_decode_kernel_and_syncs(
         trace.append(("decode", args, kwargs))
 
     monkeypatch.setattr(paged_decode, "mla_paged_decode", seam)
-    from batchgen.attention import varlen_dispatch
+    from batchgen.ops.attention import varlen_dispatch
     monkeypatch.setattr(varlen_dispatch, "varlen_attention_func",
                         lambda *args, **kwargs: trace.append(("prefill", args, kwargs)))
 
@@ -692,7 +692,7 @@ def test_kimi_k3_startup_fails_closed_when_a_runtime_extension_is_missing(
 ):
     conv1d = ModuleType("batchgen_kernels.conv1d")
     conv1d._get_ext = lambda: object()
-    dispatch = ModuleType("batchgen.moe.dispatch_scatter_3d")
+    dispatch = ModuleType("batchgen.ops.moe.dispatch_scatter_3d")
     dispatch._load_dispatch_reduce_module = lambda: None
     monkeypatch.setitem(sys.modules, conv1d.__name__, conv1d)
     monkeypatch.setitem(sys.modules, dispatch.__name__, dispatch)
@@ -791,7 +791,7 @@ def test_kimi_decode_graph_is_prewarmed_before_continuous_decode():
     gen_source = _body_source(generate)
     assert "prewarm_decode_jit=self._prewarm_decode_jit" in gen_source
 
-    decode_engine_path = WORKER.parent / "worker" / "decode_engine.py"
+    decode_engine_path = WORKER.parents[1] / "decode_engine.py"
     cfg_fn = _function(decode_engine_path, "configure_decode_wave_local_rows_and_graphs")
     cfg_calls = _calls(cfg_fn)
     assert len(cfg_calls["prewarm_decode_jit"]) == 1
@@ -833,7 +833,7 @@ def _bind_install(worker, trace, monkeypatch):
     expert_module.KimiK3MXFP4ExpertWrapper = SimpleNamespace(
         reset_prefill_profile=lambda flag: trace.append(("expert_profile", flag))
     )
-    sp8_module = ModuleType("batchgen.moe.streamed_sp8_mxfp4")
+    sp8_module = ModuleType("batchgen.models.moonshotai.kimi_linear.k3.streamed_sp8_mxfp4")
     sp8_module.StreamedSP8MXFP4MoELayer = SimpleNamespace(
         reset_prefill_profile=lambda flag: trace.append(("sp8_profile", flag))
     )

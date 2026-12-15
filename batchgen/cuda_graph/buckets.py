@@ -1,6 +1,6 @@
 """Bucket-size generation for CUDA-graph capture.
 
-Moved from `batchgen.batchgen_worker._generate_bucket_sizes` so adapters can
+Moved from `batchgen.worker.engine.batchgen_worker._generate_bucket_sizes` so adapters can
 call it from `select_buckets` without depending on the worker module.
 """
 

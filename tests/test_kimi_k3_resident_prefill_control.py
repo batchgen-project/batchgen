@@ -1286,7 +1286,7 @@ def test_block_residual_merges_reuse_the_surviving_prefix():
 
 
 def test_streamed_sp8_layer_forward_touches_neither_side_of_the_handshake():
-    path = ROOT / "batchgen" / "moe" / "streamed_sp8_mxfp4.py"
+    path = ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "k3" / "streamed_sp8_mxfp4.py"
     forward = _function(path, "StreamedSP8MXFP4MoELayer", "forward")
     guards = _call_guards(forward)
 
@@ -1445,7 +1445,7 @@ def test_streamed_sp8_attention_reduces_before_retaining_rows(monkeypatch):
 
 
 def test_streamed_sp8_finite_trace_is_batch_gated_and_non_synchronizing():
-    moe_path = ROOT / "batchgen" / "moe" / "streamed_sp8_mxfp4.py"
+    moe_path = ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "k3" / "streamed_sp8_mxfp4.py"
     record = ast.unparse(
         _function(
             moe_path,
@@ -1521,7 +1521,7 @@ def test_streamed_sp8_finite_trace_is_batch_gated_and_non_synchronizing():
 
 
 def test_streamed_sp8_weight_batch_leases_by_module_name_only():
-    path = ROOT / "batchgen" / "moe" / "streamed_sp8_mxfp4.py"
+    path = ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "k3" / "streamed_sp8_mxfp4.py"
     function = _function(
         path, "StreamedSP8LayerBuffer", "_acquire_local_shard"
     )
@@ -1547,7 +1547,7 @@ def test_streamed_sp8_weight_batch_leases_by_module_name_only():
 
 
 def test_streamed_sp8_reusable_buffers_are_not_inference_tensors():
-    path = ROOT / "batchgen" / "moe" / "streamed_sp8_mxfp4.py"
+    path = ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "k3" / "streamed_sp8_mxfp4.py"
     function = _function(path, "StreamedSP8LayerBuffer", "_allocate")
     source = ast.unparse(function)
 
@@ -1595,7 +1595,7 @@ def _mock_sp8_buffer(
     trace, method_names, *, acquire=None, cross_group=None, profile=False
 ):
     """Bind real ``StreamedSP8LayerBuffer`` methods onto fake CUDA streams."""
-    path = ROOT / "batchgen" / "moe" / "streamed_sp8_mxfp4.py"
+    path = ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "k3" / "streamed_sp8_mxfp4.py"
     compute_stream = _FakeStream("compute", trace)
     prefetch_stream = _FakeStream("prefetch", trace)
 
@@ -1682,7 +1682,7 @@ def _mock_sp8_buffer(
 
 
 def test_streamed_sp8_transport_only_pass_drives_bytes_without_model_math():
-    path = ROOT / "batchgen" / "moe" / "streamed_sp8_mxfp4.py"
+    path = ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "k3" / "streamed_sp8_mxfp4.py"
     trace = []
     buffer = SimpleNamespace(
         seam_broadcaster=SimpleNamespace(enqueue=lambda layer_idx: None),
@@ -1710,7 +1710,7 @@ def test_streamed_sp8_transport_only_pass_drives_bytes_without_model_math():
 
 
 def test_streamed_sp8_transport_only_pass_requires_a_bound_seam():
-    path = ROOT / "batchgen" / "moe" / "streamed_sp8_mxfp4.py"
+    path = ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "k3" / "streamed_sp8_mxfp4.py"
     buffer = SimpleNamespace(
         seam_broadcaster=None, _pending=None, layer_indices=()
     )
@@ -1898,7 +1898,7 @@ def test_streamed_sp8_prefetch_failure_does_not_poison_teardown():
 
 
 def test_streamed_sp8_handoff_timeout_matches_ring_lease_bound():
-    path = ROOT / "batchgen" / "moe" / "streamed_sp8_mxfp4.py"
+    path = ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "k3" / "streamed_sp8_mxfp4.py"
     tree = ast.parse(path.read_text())
     assignment = next(
         node
@@ -1988,7 +1988,7 @@ def _mock_sp8_moe_layer(
     router so ownership accounting can be checked.
     """
     torch = pytest.importorskip("torch")
-    path = ROOT / "batchgen" / "moe" / "streamed_sp8_mxfp4.py"
+    path = ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "k3" / "streamed_sp8_mxfp4.py"
     hidden, latent = SP8_HIDDEN, SP8_LATENT
     if num_rows is None:
         num_rows = rows
@@ -2108,7 +2108,7 @@ def _mock_sp8_moe_layer(
             "dist": fake_dist,
             "ResidentEPMXFP4MoELayer": FakeHelper,
             "compact_dispatch_route_stats_by_chunk": _isolated_function(
-                ROOT / "batchgen" / "moe" / "fused_moe_mxfp4_resident.py",
+                ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "k3" / "fused_moe_mxfp4_resident.py",
                 "compact_dispatch_route_stats_by_chunk",
                 {"torch": torch},
             ),
@@ -2604,7 +2604,7 @@ def test_streamed_sp8_profile_counts_only_this_rank_owned_assignments():
 
 
 def test_streamed_sp8_profile_does_not_synchronize_each_layer():
-    path = ROOT / "batchgen" / "moe" / "streamed_sp8_mxfp4.py"
+    path = ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "k3" / "streamed_sp8_mxfp4.py"
     forward = _function(path, "StreamedSP8MXFP4MoELayer", "forward")
     snapshot = _function(
         path, "StreamedSP8MXFP4MoELayer", "prefill_profile_snapshot"
@@ -2720,7 +2720,7 @@ def test_streamed_sp8_empty_node_publishes_no_layer_boundaries():
 
 
 def test_streamed_sp8_e0_records_are_gated_on_the_profile_flag():
-    path = ROOT / "batchgen" / "moe" / "streamed_sp8_mxfp4.py"
+    path = ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "k3" / "streamed_sp8_mxfp4.py"
     forward = _function(path, "StreamedSP8MXFP4MoELayer", "forward")
 
     # Every boundary in the layer path, and the record that publishes them,
@@ -2774,7 +2774,7 @@ class _NotATensor:
 
 def _isolated_profile_class(synchronizes):
     """The real class profile state plus reset / stats / snapshot."""
-    path = ROOT / "batchgen" / "moe" / "streamed_sp8_mxfp4.py"
+    path = ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "k3" / "streamed_sp8_mxfp4.py"
     klass = next(
         node
         for node in ast.parse(path.read_text()).body
@@ -2980,7 +2980,7 @@ def test_streamed_sp8_snapshot_aggregates_spans_and_reset_replaces_them():
 
 
 def test_streamed_sp8_grouped_chunk_is_wide_enough_for_large_token_runs():
-    path = ROOT / "batchgen" / "moe" / "streamed_sp8_mxfp4.py"
+    path = ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "k3" / "streamed_sp8_mxfp4.py"
     init = _function(path, "StreamedSP8MXFP4MoELayer", "__init__")
     defaults = {
         arg.arg: ast.literal_eval(default)
@@ -2996,7 +2996,7 @@ def test_streamed_sp8_grouped_chunk_is_wide_enough_for_large_token_runs():
 
 def test_streamed_sp8_make_shard_exposes_only_the_rank_expert_range():
     torch = pytest.importorskip("torch")
-    path = ROOT / "batchgen" / "moe" / "streamed_sp8_mxfp4.py"
+    path = ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "k3" / "streamed_sp8_mxfp4.py"
     from batchgen.models.moonshotai.kimi_linear.k3.mxfp4_layout import (
         MXFP4_GROUP_SIZE,
         ROUTED_EXPERT_PROJECTIONS,
@@ -3060,7 +3060,7 @@ def test_streamed_sp8_make_shard_exposes_only_the_rank_expert_range():
 
 
 def test_streamed_sp8_assembly_is_a_same_rank_copy_and_frees_the_local_shard():
-    path = ROOT / "batchgen" / "moe" / "streamed_sp8_mxfp4.py"
+    path = ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "k3" / "streamed_sp8_mxfp4.py"
     source = ast.unparse(
         _function(path, "StreamedSP8LayerBuffer", "_assemble_compute_shard")
     )
@@ -3075,7 +3075,7 @@ def test_streamed_sp8_assembly_is_a_same_rank_copy_and_frees_the_local_shard():
 
 
 def test_streamed_sp8_buffers_hold_only_this_rank_expert_shard():
-    path = ROOT / "batchgen" / "moe" / "streamed_sp8_mxfp4.py"
+    path = ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "k3" / "streamed_sp8_mxfp4.py"
     allocate = ast.unparse(
         _function(path, "StreamedSP8LayerBuffer", "_allocate")
     )
@@ -3163,7 +3163,7 @@ def _sp8_ingress_buffer(
     acquire_batch_size=2,
 ):
     """Bind the real ingress/assembly methods onto fake streams and NCCL."""
-    path = ROOT / "batchgen" / "moe" / "streamed_sp8_mxfp4.py"
+    path = ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "k3" / "streamed_sp8_mxfp4.py"
     profile = type("Profile", (), {
         "_prefill_profile_enabled": True,
         "_prefill_profile_cross_broadcast_calls": 0,
@@ -3381,7 +3381,7 @@ def test_hierarchical_gdr_cancelled_gate_issues_no_cross_collective():
 
 
 def test_cross_node_seam_launch_stays_inside_the_early_ingress_phase():
-    path = ROOT / "batchgen" / "moe" / "streamed_sp8_mxfp4.py"
+    path = ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "k3" / "streamed_sp8_mxfp4.py"
     acquire = ast.unparse(
         _function(path, "StreamedSP8LayerBuffer", "_acquire_local_shard")
     )
@@ -3397,7 +3397,7 @@ def test_cross_node_seam_launch_stays_inside_the_early_ingress_phase():
 
 
 def test_streamed_sp8_node_empty_check_happens_after_the_load():
-    path = ROOT / "batchgen" / "moe" / "streamed_sp8_mxfp4.py"
+    path = ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "k3" / "streamed_sp8_mxfp4.py"
     function = _function(
         path, "StreamedSP8MXFP4MoELayer", "forward"
     )
@@ -3411,7 +3411,7 @@ def test_streamed_sp8_node_empty_check_happens_after_the_load():
 
 
 def test_streamed_sp8_profile_counts_grouped_assignments():
-    path = ROOT / "batchgen" / "moe" / "streamed_sp8_mxfp4.py"
+    path = ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "k3" / "streamed_sp8_mxfp4.py"
     forward = _function(path, "StreamedSP8MXFP4MoELayer", "forward")
     source = ast.unparse(forward)
 
@@ -3429,12 +3429,12 @@ def test_streamed_sp8_profile_counts_grouped_assignments():
 
 
 def test_streamed_sp8_profile_is_emitted_separately_from_legacy_expert_profile():
-    path = ROOT / "batchgen" / "batchgen_worker.py"
+    path = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
     k3_psm_path = (
         ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "Parallel_Strategy_Manager.py"
     )
     function = _function(
-        path.parent / "worker" / "prefill_engine.py",
+        path.parents[1] / "prefill_engine.py",
         "PrefillEngine", "_config_prefill_for_batch",
     )
     assert function is not None
@@ -3487,8 +3487,7 @@ def test_streamed_sp8_detailed_profile_hooks_cover_the_non_load_gap():
     assert 'end_profile_span("shared_expert_reduce"' in model_source
     assert "profiler.end_profile_span(" in residual_source
     for name in ("self_depth_mix", "mlp_depth_mix", "output_depth_mix"):
-        assert f'"{name}"' in (ROOT / "batchgen" / "moe" /
-                               "streamed_sp8_mxfp4.py").read_text()
+        assert f'"{name}"' in (ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "k3" / "streamed_sp8_mxfp4.py").read_text()
 
 
 def test_distributed_daemon_joins_bootstrap_threads_on_failure():
@@ -3606,7 +3605,7 @@ def test_kimi_initializer_cross_checks_store_nodes_against_world_size():
 
 def test_streamed_sp8_reinterprets_offline_marlin_as_int32():
     torch = pytest.importorskip("torch")
-    path = ROOT / "batchgen" / "moe" / "streamed_sp8_mxfp4.py"
+    path = ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "k3" / "streamed_sp8_mxfp4.py"
     method = _isolated_method(
         path,
         "StreamedSP8LayerBuffer",
@@ -3743,13 +3742,13 @@ def test_prefill_schedule_checks_microbatch_count_before_sync_loop():
     assert check_lines and sync_lines
     assert min(check_lines) < min(sync_lines)
 
-    worker_path = ROOT / "batchgen" / "batchgen_worker.py"
+    worker_path = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
     align = _function(worker_path, "BatchGenWorker", "_prefill_pass_alignment")
     assert _called_at(align, "all_reduce")
 
 
 def test_compact_resident_prefill_chunks_before_one_all_reduce():
-    path = ROOT / "batchgen" / "moe" / "fused_moe_mxfp4_resident.py"
+    path = ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "k3" / "fused_moe_mxfp4_resident.py"
     function = _function(path, "ResidentEPMXFP4MoELayer", "_forward_ep")
     loops = [
         node
@@ -3783,7 +3782,7 @@ def test_compact_resident_prefill_chunks_before_one_all_reduce():
 
 
 def test_packed_compact_dispatch_avoids_per_chunk_host_sync():
-    path = ROOT / "batchgen" / "moe" / "fused_moe_mxfp4_resident.py"
+    path = ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "k3" / "fused_moe_mxfp4_resident.py"
     function = _function(path, "ResidentEPMXFP4MoELayer", "_expert_path")
     compact_branch = next(
         node
@@ -3819,7 +3818,7 @@ def test_packed_compact_dispatch_avoids_per_chunk_host_sync():
 
 
 def test_compact_dispatch_plans_all_chunk_route_stats_in_one_transfer():
-    path = ROOT / "batchgen" / "moe" / "fused_moe_mxfp4_resident.py"
+    path = ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "k3" / "fused_moe_mxfp4_resident.py"
     torch = pytest.importorskip("torch")
     plan = _isolated_function(
         path,
@@ -3845,7 +3844,7 @@ def test_compact_dispatch_plans_all_chunk_route_stats_in_one_transfer():
 
 
 def test_streamed_packed_dispatch_passes_precomputed_chunk_bounds():
-    path = ROOT / "batchgen" / "moe" / "streamed_sp8_mxfp4.py"
+    path = ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "k3" / "streamed_sp8_mxfp4.py"
     tree = ast.parse(path.read_text())
     expert_calls = [
         node
@@ -3865,7 +3864,7 @@ def test_streamed_packed_dispatch_passes_precomputed_chunk_bounds():
 
 
 def test_compact_resident_prefill_uses_preallocated_output():
-    path = ROOT / "batchgen" / "moe" / "fused_moe_mxfp4_resident.py"
+    path = ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "k3" / "fused_moe_mxfp4_resident.py"
     function = _function(path, "ResidentEPMXFP4MoELayer", "_forward_ep")
     prefill_y_reads = [
         node
@@ -3893,7 +3892,7 @@ def test_compact_resident_prefill_uses_preallocated_output():
 
 
 def test_compact_resident_prefill_chunk_policy():
-    path = ROOT / "batchgen" / "moe" / "fused_moe_mxfp4_resident.py"
+    path = ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "k3" / "fused_moe_mxfp4_resident.py"
     choose = _isolated_function(path, "compact_prefill_chunk_rows")
     assert choose(16384, 2048) == 2048
     assert choose(65536, 2048) == 256
@@ -3906,7 +3905,7 @@ def test_compact_resident_prefill_chunk_policy():
 
 
 def test_resident_decode_combine_masks_unwritten_nonlocal_rows_before_math():
-    path = ROOT / "batchgen" / "moe" / "fused_moe_mxfp4_resident.py"
+    path = ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "k3" / "fused_moe_mxfp4_resident.py"
     torch = pytest.importorskip("torch")
     combine = _isolated_method(
         path,
@@ -4090,7 +4089,7 @@ def test_streamed_prefill_keeps_ffn_and_norm_on_even_tile():
     assert moe._streamed_sp8_prefill_enabled is False
 
 def test_worker_preallocates_resident_output_before_configure_prefill():
-    worker_path = ROOT / "batchgen" / "batchgen_worker.py"
+    worker_path = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
     transition = _function(worker_path, "BatchGenWorker", "_transition_phase")
     t_calls = [
         (
@@ -4108,7 +4107,7 @@ def test_worker_preallocates_resident_output_before_configure_prefill():
     assert destroy < phase_enter
 
     function = _function(
-        worker_path.parent / "worker" / "prefill_engine.py",
+        worker_path.parents[1] / "prefill_engine.py",
         "PrefillEngine", "_config_prefill_for_batch",
     )
     calls = [
@@ -4135,7 +4134,7 @@ def test_worker_preallocates_resident_output_before_configure_prefill():
 def test_worker_initializes_streamed_sp8_install_state():
     from batchgen.worker.prefill_state import PrefillRuntimeState
 
-    worker_path = ROOT / "batchgen" / "batchgen_worker.py"
+    worker_path = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
     source = ast.unparse(_function(worker_path, "BatchGenWorker", "__init__"))
     assert "self._prefill_state = PrefillRuntimeState()" in source
     state = PrefillRuntimeState()
@@ -4194,7 +4193,7 @@ def test_only_hierarchical_gdr_aligns_and_drives_empty_prefill_passes():
     ),
 )
 def test_worker_aligns_hierarchical_prefill_pass_counts(pass_counts):
-    path = ROOT / "batchgen" / "batchgen_worker.py"
+    path = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
     method = _isolated_method(
         path,
         "BatchGenWorker",
@@ -4252,7 +4251,7 @@ def test_worker_aligns_hierarchical_prefill_pass_counts(pass_counts):
 
 
 def test_worker_skips_pass_collective_outside_hierarchical_streamed_sp8():
-    path = ROOT / "batchgen" / "batchgen_worker.py"
+    path = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
     method = _isolated_method(
         path,
         "BatchGenWorker",
@@ -4283,7 +4282,7 @@ def test_worker_skips_pass_collective_outside_hierarchical_streamed_sp8():
 
 
 def test_worker_runs_missing_weight_passes_outside_the_local_row_guard():
-    path = ROOT / "batchgen" / "batchgen_worker.py"
+    path = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
     generate = _function(path, "BatchGenWorker", "generate")
     guards = _call_guards(generate)
 
@@ -4481,7 +4480,7 @@ def test_streamed_sp8_installer_has_one_install_path():
 
 
 def test_resident_decode_preserves_streamed_sp8_weight_pipeline():
-    worker_path = ROOT / "batchgen" / "batchgen_worker.py"
+    worker_path = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
     load_guards = _call_guards(
         _function(worker_path, "BatchGenWorker", "_load_decode_model")
     )
@@ -4541,7 +4540,7 @@ def test_resident_decode_preserves_streamed_sp8_weight_pipeline():
 
 
 def test_weight_copy_task_fingerprint_pins_type_and_order():
-    worker_path = ROOT / "batchgen" / "batchgen_worker.py"
+    worker_path = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
     fingerprint = _isolated_function(
         worker_path, "_weight_copy_task_fingerprint"
     )
@@ -4851,7 +4850,7 @@ def _store_pair(
 
 def _boundary_guard():
     return _isolated_function(
-        ROOT / "batchgen" / "moe" / "fused_moe_mxfp4_resident.py",
+        ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "k3" / "fused_moe_mxfp4_resident.py",
         "_stage_registration_boundary_packed",
     )
 
@@ -4907,7 +4906,7 @@ def test_resident_offline_marlin_leaves_every_other_packed_on_the_direct_path():
 
 
 def test_resident_boundary_guard_is_scoped_to_the_offline_marlin_branch():
-    path = ROOT / "batchgen" / "moe" / "fused_moe_mxfp4_resident.py"
+    path = ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "k3" / "fused_moe_mxfp4_resident.py"
     tree = ast.parse(path.read_text())
     repack = next(
         node

@@ -7,7 +7,7 @@ import sys
 import pytest
 import torch
 
-from batchgen.batchgen_worker import QueryBookBufferPool, allocate_node_shared_int64
+from batchgen.worker.engine.batchgen_worker import QueryBookBufferPool, allocate_node_shared_int64
 
 
 def test_recycled_slot_after_pool_creation_in_inference_mode():

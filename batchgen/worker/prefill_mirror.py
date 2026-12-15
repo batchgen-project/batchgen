@@ -21,7 +21,7 @@ MODULE_CONTRACT = {
         "batchgen.worker.prefill_state",
         "batchgen.worker.prefix_reuse_state",
         "batchgen.worker.rank_context",
-        "batchgen.worker.trajectory_store",
+        "batchgen.worker.state.trajectory_store",
     ),
 }
 

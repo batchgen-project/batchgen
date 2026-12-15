@@ -517,11 +517,11 @@ def test_drop_wave_refs_yields_each_sid_once_and_keeps_other_waves():
 
 def test_prefix_reuse_state_direct_owner_credit_prune_and_segments():
     import torch
-    from batchgen.query_book import QueryBook
+    from batchgen.worker.state.query_book import QueryBook
     from batchgen.sequence import SequenceBatch, SequenceEntry
     from batchgen.worker.prefill_state import PrefillRuntimeState
     from batchgen.worker.rank_context import RankContext
-    from batchgen.worker.trajectory_store import TrajectoryStore
+    from batchgen.worker.state.trajectory_store import TrajectoryStore
 
     store = PrefixReuseState(rank=0, world_size=1)
     store.update_prefix_cache_state(shared_prefix_admission=True)
@@ -576,12 +576,12 @@ def test_prefix_reuse_state_direct_owner_credit_prune_and_segments():
 def test_prefix_reuse_state_attach_for_prefill_uses_self_config_and_direct_owners(monkeypatch):
     import torch
     from batchgen.prefix_reuse import prefill as prefill_mod
-    from batchgen.query_book import QueryBook
+    from batchgen.worker.state.query_book import QueryBook
     from batchgen.sequence import SequenceBatch, SequenceEntry
     from batchgen.worker.kv_capacity_state import KVCapacityState
     from batchgen.worker.prefill_state import PrefillRuntimeState
     from batchgen.worker.rank_context import RankContext
-    from batchgen.worker.trajectory_store import TrajectoryStore
+    from batchgen.worker.state.trajectory_store import TrajectoryStore
 
     store = PrefixReuseState(rank=0, world_size=1)
     coord = SimpleNamespace(tag="self-coord")

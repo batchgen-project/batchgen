@@ -61,7 +61,7 @@ from tests.worker.test_stage3_per_step_decode_loop import (
 )
 
 ROOT = Path(__file__).resolve().parents[2]
-SOURCE = ROOT / 'batchgen/batchgen_worker.py'
+SOURCE = ROOT / 'batchgen/worker/engine/batchgen_worker.py'
 TREE = ast.parse(SOURCE.read_text())
 WORKER = next(n for n in TREE.body if isinstance(n, ast.ClassDef) and n.name == 'BatchGenWorker')
 
@@ -2258,7 +2258,7 @@ def run_worker_page_collectives(worker, clock, *, pending_load=None):
 
 def page_collective_case(monkeypatch, stall_at, shutdown):
     """Real dispatch/planner/KV stats with a peer that stops at one transport op."""
-    from batchgen.continuous_batching import FastBoundaryTimingStats
+    from batchgen.worker.engine.continuous_batching import FastBoundaryTimingStats
     from batchgen.worker import bounded_collective as bounded
     from batchgen.worker import decode_engine as engine
     from batchgen.worker.admission import boundary_executor

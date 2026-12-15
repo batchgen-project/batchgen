@@ -1,6 +1,6 @@
 """Source guard: the trajectory store is the only writer of trajectory state.
 
-``TrajectoryStore`` (``batchgen/worker/trajectory_store.py``) owns the
+``TrajectoryStore`` (``batchgen/worker/state/trajectory_store.py``) owns the
 worker's trajectory book, frontier lifecycle objects and their lazy state;
 everything else must go through its methods.  This test fails when any module
 other than the owner touches the store's private storage, or mutates one of
@@ -30,7 +30,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "batchgen"
-OWNER = PACKAGE / "worker" / "trajectory_store.py"
+OWNER = PACKAGE / "worker" / "state" / "trajectory_store.py"
 OWNER_CLASSES = {"TrajectoryStore"}
 HOLDER_NAMES = {"_traj", "trajectory_store"}
 MUTATORS = {

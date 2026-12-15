@@ -43,7 +43,7 @@ from batchgen.worker.kv_capacity_state import KVCapacityState
 
 
 ROOT = Path(__file__).resolve().parents[1]
-WORKER = ROOT / "batchgen" / "batchgen_worker.py"
+WORKER = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 PREFILL_ENGINE = ROOT / "batchgen" / "worker" / "prefill_engine.py"
 
 
@@ -396,7 +396,7 @@ def _assignment_targets(method_name, value_name):
     if method_name == "BoundaryExecutor.apply":
         # The page boundary's carry-out lives in the boundary executor.
         tree = ast.parse(
-            (WORKER.parent / "worker" / "admission" / "boundary_executor.py").read_text()
+            (WORKER.parents[1] / "admission" / "boundary_executor.py").read_text()
         )
         owner_name, method_name = "BoundaryExecutor", "apply"
     else:

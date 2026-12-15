@@ -130,7 +130,7 @@ def _get_unpad_data(attention_mask):
 # 		# logger.info(f"Weight dtype: {self.weight.dtype}")
 # 		return F.rms_norm(hidden_states, (self.dim,), self.weight, self.variance_epsilon)
 
-# from batchgen.other_kernels.fused_rmsnorm import fused_rmsnorm_func
+# from batchgen.ops.normalization.fused_rmsnorm import fused_rmsnorm_func
 from batchgen_kernels.common.mgn import fused_rmsnorm
 
 class DeepseekV3RMSNorm(nn.Module):
@@ -593,8 +593,8 @@ def apply_rotary_pos_emb(q, k, cos, sin, position_ids, unsqueeze_dim=1):
 	k_embed = (k * cos) + (rotate_half(k) * sin)
 	return q_embed, k_embed
 
-from batchgen.moe.fused_dequant_gemm import fused_fp8_bf16_gemm
-from batchgen.attention.mla.fa3_backend import w8a16_gemm, w8a16_gemm_act_quant
+from batchgen_kernels.triton.fused_dequant_gemm import fused_fp8_bf16_gemm
+from batchgen.ops.attention.mla.fa3_backend import w8a16_gemm, w8a16_gemm_act_quant
 
 class DeepseekV3MLP(nn.Module):
 	def __init__(self, config, hidden_size=None, intermediate_size=None):
@@ -771,7 +771,7 @@ class MoEGate(nn.Module):
 
 		# K2.5 (n_group=1): fused CUDA kernel for sigmoid + topk + normalize + scale
 		if self.n_group == 1 and self.topk_group == 1:
-			from batchgen.moe.routing import gate_sigmoid_topk_cuda
+			from batchgen.ops.moe.routing import gate_sigmoid_topk_cuda
 			topk_idx, topk_weight = gate_sigmoid_topk_cuda(
 				logits, self.e_score_correction_bias.float(),
 				k=self.top_k, routed_scaling_factor=self.routed_scaling_factor,
@@ -908,7 +908,7 @@ class MoEGate(nn.Module):
 		)
 
 		# K2.5 (n_group=1): fused CUDA kernel for sigmoid + topk + normalize + scale
-		from batchgen.moe.routing import gate_sigmoid_topk_cuda
+		from batchgen.ops.moe.routing import gate_sigmoid_topk_cuda
 		topk_idx, topk_weight = gate_sigmoid_topk_cuda(
 			logits,
 			self.e_score_correction_bias.float(),
@@ -1095,7 +1095,7 @@ class DeepseekV3MoE_Prefill(nn.Module):
 
 	@torch.no_grad()
 	def moe_infer(self, x, topk_ids, topk_weight):
-		from batchgen.moe.routing import dispatch_count_gather_cuda, reduce_weighted_scatter_cuda
+		from batchgen.ops.moe.routing import dispatch_count_gather_cuda, reduce_weighted_scatter_cuda
 
 		N, H = x.shape
 		K = topk_ids.shape[1]
@@ -1127,20 +1127,19 @@ class DeepseekV3MoE_Prefill(nn.Module):
 		output = reduce_weighted_scatter_cuda(outs, topk_pos, topk_weight, N, H, K)
 		return output
 
-from batchgen.moe.fused_grouped_dequant_gemm import (
+from batchgen.ops.moe.fused_grouped_dequant_gemm import (
 	fused_dequant_grouped_gemm_bf16_fp8_triton,
 	fused_dequant_grouped_gemm_bf16_fp8_triton_v2,
 	fused_dequant_grouped_gemm_fp8_fp8_triton,
 	fused_dequant_grouped_gemm_fp8_tma
 )
-from batchgen.moe.fused_dequant_moe import (
+from batchgen.ops.moe.fused_dequant_moe import (
 	fused_dequant_weighted_moe_stage_1,
 	fused_fp8_moe_stage_1
 )
-from batchgen.gemm.w8a8_grouped_gemm_stage_1 import fused_fp8_moe_stage_1_optimized, fused_fp8_moe_stage_1_baseline_v2, fused_fp8_moe_stage_1_tma
-from batchgen.gemm.w8a8_grouped_gemm_stage_2 import fused_dequant_grouped_gemm_fp8_fp8_triton_optimized, fused_dequant_grouped_gemm_fp8_fp8_fp32_triton
-from batchgen.attention.mla.fa3_backend import act_quant
-from batchgen.quantization.block_quantization import act_quant_transposed_scale
+from batchgen.ops.gemm.w8a8_grouped_gemm_stage_1 import fused_fp8_moe_stage_1_tma
+from batchgen.ops.gemm.w8a8_grouped_gemm_stage_2 import fused_dequant_grouped_gemm_fp8_fp8_fp32_triton
+from batchgen.ops.attention.mla.fa3_backend import act_quant
 class DeepseekV3MoE_Decoding(nn.Module):
 	def __init__(self, config):
 		super().__init__()
@@ -1298,10 +1297,9 @@ class DeepseekV3MoE_Decoding(nn.Module):
 		)
 		return res
 
-from batchgen.moe.token_permutation.token_permutation_launcher import FusedMoETokenPermutation
-# from batchgen.moe.expert_bincount.expert_bincount_launcher import FusedExpertBincount
+# from batchgen.ops.moe.expert_bincount.expert_bincount_launcher import FusedExpertBincount
 from batchgen_kernels.common.mgn import expert_bincount, fused_moe_token_dispatch, compact_expert_data
-from batchgen.moe.moe_weighted_sum import moe_weighted_sum_triton_v2, moe_weighted_sum_v3
+from batchgen_kernels.triton.moe_weighted_sum import moe_weighted_sum_triton_v2
 @triton.jit
 def scatter_weight_reduce_optimized_kernel(
 	# Input pointers
@@ -2711,7 +2709,7 @@ class DeepseekV3MoE_Decoding_FP8(nn.Module):
 		global_x = global_x.squeeze(1)
 		# ---- 3) Process tokens assigned to local experts ------------------
 		topk_idx = topk_idx.to(torch.int32)
-		from batchgen.moe.routing import dispatch_count_gather_cuda, reduce_weighted_scatter_cuda
+		from batchgen.ops.moe.routing import dispatch_count_gather_cuda, reduce_weighted_scatter_cuda
 		dispatched_x, expert_counts, expert_offsets, topk_pos = dispatch_count_gather_cuda(
 			global_x, topk_idx, self.routed_expert_start_idx, self.experts_per_rank,
 		)
@@ -2762,7 +2760,7 @@ class DeepseekV3MoE_Decoding_FP8(nn.Module):
 		global_x = global_x.squeeze(1)
 		# ---- 3) Process tokens assigned to local experts ------------------
 		topk_idx = topk_idx.to(torch.int32)
-		from batchgen.moe.routing import dispatch_count_gather_cuda, reduce_weighted_scatter_cuda
+		from batchgen.ops.moe.routing import dispatch_count_gather_cuda, reduce_weighted_scatter_cuda
 		dispatched_x, expert_counts, expert_offsets, topk_pos = dispatch_count_gather_cuda(
 			global_x, topk_idx, self.routed_expert_start_idx, self.experts_per_rank,
 		)
@@ -2811,7 +2809,7 @@ class DeepseekV3MoE_Decoding_FP8(nn.Module):
 		global_x = global_x.squeeze(1)
 		# ---- 3) Process tokens assigned to local experts ------------------
 		topk_idx = topk_idx.to(torch.int32)
-		from batchgen.moe.routing import dispatch_count_gather_cuda, reduce_weighted_scatter_cuda
+		from batchgen.ops.moe.routing import dispatch_count_gather_cuda, reduce_weighted_scatter_cuda
 		dispatched_x, expert_counts, expert_offsets, topk_pos = dispatch_count_gather_cuda(
 			global_x, topk_idx, self.routed_expert_start_idx, self.experts_per_rank,
 		)
@@ -2883,7 +2881,7 @@ class DeepseekV3MoE_Decoding_FP8(nn.Module):
 			global_x = global_x.squeeze(1)
 			
 			topk_idx = topk_idx.to(torch.int32)
-			from batchgen.moe.routing import dispatch_count_gather_cuda, reduce_weighted_scatter_cuda
+			from batchgen.ops.moe.routing import dispatch_count_gather_cuda, reduce_weighted_scatter_cuda
 			dispatched_x, expert_counts, expert_offsets, topk_pos = dispatch_count_gather_cuda(
 				global_x, topk_idx, self.routed_expert_start_idx, self.experts_per_rank,
 			)
@@ -2946,7 +2944,7 @@ class DeepseekV3MoE_Decoding_FP8(nn.Module):
 		
 		# ---- 3) Process tokens assigned to local experts ------------------
 		topk_idx = topk_idx.to(torch.int32)
-		from batchgen.moe.routing import dispatch_count_gather_cuda, reduce_weighted_scatter_cuda
+		from batchgen.ops.moe.routing import dispatch_count_gather_cuda, reduce_weighted_scatter_cuda
 		dispatched_x, expert_counts, expert_offsets, topk_pos = dispatch_count_gather_cuda(
 			global_x, topk_idx, self.routed_expert_start_idx, self.experts_per_rank,
 		)

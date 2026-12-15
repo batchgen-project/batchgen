@@ -57,7 +57,8 @@ MODULE_CONTRACT = {
         "batchgen.prefix_reuse.trajectory_restore",
         "batchgen.prefix_reuse.wave_plan",
         "batchgen.prefix_reuse.wave_runtime",
-        "batchgen.query_book",
+        "batchgen.worker.state.query_book",
+        "batchgen.worker.state.query_slots",
         "batchgen.sequence",
         "batchgen.worker.admission.context",
         "batchgen.worker.admission.decode_entry",
@@ -73,8 +74,8 @@ MODULE_CONTRACT = {
         "batchgen.worker.prefill_mirror",
         "batchgen.worker.prefill_state",
         "batchgen.worker.prefix_reuse_state",
-        "batchgen.worker.sequence_table",
-        "batchgen.worker.trajectory_store",
+        "batchgen.worker.state.sequence_table",
+        "batchgen.worker.state.trajectory_store",
     ),
     "reads": (
         "attn_wrapper_base_cls.current_phase_state",
@@ -196,8 +197,10 @@ from batchgen.prefill.prepack import (
     get_prepack_stats,
     prepack_sequences,
 )
-from batchgen.query_book import (
+from batchgen.worker.state.query_book import (
     QueryBookPoolCapacityError,
+)
+from batchgen.worker.state.query_slots import (
     bind_query_book_slot,
     refresh_query_book_entry,
 )
@@ -239,9 +242,9 @@ from batchgen.worker.protocols import (
     PrefillRankSyncProtocol,
     PrefillTransportProtocol,
 )
-from batchgen.worker.sequence_table import SequenceTable
+from batchgen.worker.state.sequence_table import SequenceTable
 from batchgen.worker.server_config import BATCHGEN_CB_DEBUG
-from batchgen.worker.trajectory_store import TrajectoryStore
+from batchgen.worker.state.trajectory_store import TrajectoryStore
 
 native_core_engine = None
 _RUNTIME_UNSET: Any = object()

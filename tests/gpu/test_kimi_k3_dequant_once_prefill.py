@@ -34,7 +34,7 @@ def test_streamed_layer_registers_the_staging_span_and_selector():
     """The live path publishes a 'grouped_dequant_once' span on every layer
     (the span profiler is on in production runs) and selects the kernel
     through the class attribute / batchgen_debug override."""
-    from batchgen.moe.streamed_sp8_mxfp4 import StreamedSP8MXFP4MoELayer as L
+    from batchgen.models.moonshotai.kimi_linear.k3.streamed_sp8_mxfp4 import StreamedSP8MXFP4MoELayer as L
     assert "grouped_dequant_once" in L._prefill_profile_span_names
     assert "grouped_dequant_once" in L._prefill_profile_named_spans
     L.reset_prefill_profile(True)
@@ -49,7 +49,7 @@ def test_streamed_layer_registers_the_staging_span_and_selector():
 
 def test_dequant_from_marlin_order_is_bit_exact():
     from batchgen.models.moonshotai.kimi_linear.k3.mxfp4_expert import repack_mxfp4_to_marlin_device
-    from batchgen.moe.k3_prefill_dequant_once import dequant_marlin_bf16
+    from batchgen.models.moonshotai.kimi_linear.k3.k3_prefill_dequant_once import dequant_marlin_bf16
     dev = torch.device("cuda", 0)
     gen = torch.Generator(device=dev).manual_seed(11)
     for n_out, k_in in ((N, K), (K, N)):  # w1/w3 and w2 shapes
@@ -62,10 +62,10 @@ def test_dequant_from_marlin_order_is_bit_exact():
 
 
 def test_expert_path_matches_marlin_compact_path():
-    from batchgen.moe.fused_moe_mxfp4_resident import (
+    from batchgen.models.moonshotai.kimi_linear.k3.fused_moe_mxfp4_resident import (
         ResidentEPMXFP4MoELayer, build_layer_shard, compact_dispatch_route_stats_by_chunk,
     )
-    from batchgen.moe.k3_prefill_dequant_once import K3PrefillDequantOnce
+    from batchgen.models.moonshotai.kimi_linear.k3.k3_prefill_dequant_once import K3PrefillDequantOnce
     dev = torch.device("cuda", 0)
     gen = torch.Generator(device=dev).manual_seed(5)
     E, E_global, rows, top_k = 6, 24, 1500, 16

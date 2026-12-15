@@ -23,7 +23,7 @@ import os
 import pytest
 import torch
 
-from batchgen.moe.deepep_ll import (
+from batchgen.ops.moe.deepep_ll import (
     DeepEPLowLatencyExchange,
     deepep_unavailable_reason,
     get_low_latency_exchange,

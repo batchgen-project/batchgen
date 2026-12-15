@@ -65,8 +65,8 @@ def _calls(path: str, func: str):
 
 
 @pytest.mark.parametrize("path, func, call", [
-    ("batchgen/batchgen_worker.py", "arm_late_compile_guard_at_readiness", "arm:self.rank"),
-    ("batchgen/batchgen_worker.py", "_record_decode_graph_capture",
+    ("batchgen/worker/engine/batchgen_worker.py", "arm_late_compile_guard_at_readiness", "arm:self.rank"),
+    ("batchgen/worker/graph_runtime.py", "record_capture",
      "record:post_readiness.GRAPH_CAPTURE"),
     ("batchgen/models/glm/glm5/deepgemm_prewarm.py", "check_late_compiles",
      "record:post_readiness.DEEPGEMM_COMPILE"),

@@ -111,8 +111,8 @@ def _grouped_fp8_masked(x, weights, ids, experts):
 def _grouped_fp8_contiguous(x, weights, ids, experts):
     import deep_gemm
     import triton
-    from batchgen.moe.grouped_fp8_deepgemm_moe import deepgemm_m_alignment
-    from batchgen.quantization.act_quant import act_quant
+    from batchgen.ops.moe.grouped_fp8_deepgemm_moe import deepgemm_m_alignment
+    from batchgen.ops.quantization.act_quant import act_quant
     from batchgen_kernels.triton.hy4_flash import (
         fp8_contig_clamped_swiglu_kernel,
         fp8_contig_count_kernel,

@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 def test_dispatch_preload_reuses_extension_cache(monkeypatch):
     import batchgen_kernels
-    from batchgen.moe import dispatch_scatter_3d
+    from batchgen.ops.moe import dispatch_scatter_3d
 
     fake = SimpleNamespace()
     calls = []
@@ -22,7 +22,7 @@ def test_dispatch_preload_reuses_extension_cache(monkeypatch):
 
 def test_fused_attention_preload_reuses_extension_cache(monkeypatch):
     import batchgen_kernels
-    from batchgen.attention.fused_kernels import ops
+    from batchgen.ops.attention.fused_kernels import ops
 
     fake = object()
     calls = []

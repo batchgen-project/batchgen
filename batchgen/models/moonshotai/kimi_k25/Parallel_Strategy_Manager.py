@@ -794,11 +794,14 @@ class KimiK25ParallelStrategyManager:
                         "Kimi-K2.5 attention on Blackwell is unsupported pending "
                         "sub-project work"
                     )
-                from batchgen.attention.mla.fa3_backend import (
+                from batchgen.ops.attention.mla.fa3_backend import (
                     mla_prefill_flashattention3,
                     mla_prefill_flashattention3_prepacked,
                 )
-                from batchgen.attention.mla.flashmla_backend import (
+                from batchgen.models.wrappers.attention import AttnWrapperBase as PhaseOwner
+                # Bind the live state object rather than a snapshot of the current lengths.
+                attn_module.batchgen_phase_state = PhaseOwner.current_phase_state()
+                from batchgen.ops.attention.mla.flashmla_backend import (
                     mla_decoding_flashmla,
                     fused_get_query_states_triton,
                     mla_decoding_flashmla_attn_mode_3_bf16,
@@ -820,7 +823,7 @@ class KimiK25ParallelStrategyManager:
                 # Use optimized decode path if enabled via env var
                 import os as _os
                 if _os.environ.get("BATCHGEN_OPTIMIZED_DECODE", "0") == "1":
-                    from batchgen.attention.mla.flashmla_backend import mla_decoding_optimized_with_pagekv
+                    from batchgen.ops.attention.mla.flashmla_backend import mla_decoding_optimized_with_pagekv
                     setattr(
                         attn_module, "decoding_attn_mode_3_bf16",
                         types.MethodType(
@@ -844,11 +847,11 @@ class KimiK25ParallelStrategyManager:
                     types.MethodType(fused_get_query_states_triton, attn_module),
                 )
             elif self.engine_config.Basic_Config.gpu_arch == "ampere":
-                from batchgen.attention.mla.fa2_backend import (
+                from batchgen.ops.attention.mla.fa2_backend import (
                     mla_prefill_flashattention2,
                     mla_chunked_prefill_flashattention2,
                 )
-                from batchgen.attention.mla.torch_backend import (
+                from batchgen.ops.attention.mla.torch_backend import (
                     mla_decoding_torch,
                 )
                 setattr(

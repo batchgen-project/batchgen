@@ -7,7 +7,7 @@ import pathlib
 import types
 
 WORKER_PATH = (
-    pathlib.Path(__file__).resolve().parents[2] / "batchgen" / "batchgen_worker.py"
+    pathlib.Path(__file__).resolve().parents[2] / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 )
 
 

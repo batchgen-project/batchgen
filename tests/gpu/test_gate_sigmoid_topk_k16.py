@@ -40,7 +40,7 @@ What the CPU contracts cannot see, and this file pins:
 import pytest
 import torch
 
-from batchgen.moe.routing import gate_sigmoid_topk_cuda
+from batchgen.ops.moe.routing import gate_sigmoid_topk_cuda
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="gate_sigmoid_topk is a CUDA kernel"

@@ -73,7 +73,7 @@ K31_DSA_AOT_EXTENSIONS: Tuple[str, ...] = (
 
 #: Third-party modules the DSA indexer calls, and the callables it needs. The
 #: sparse-attention modules depend on the device and come from
-#: ``batchgen.attention.mla.sparse_dispatch.site_symbols()``.
+#: ``batchgen.ops.attention.mla.sparse_dispatch.site_symbols()``.
 K31_DSA_SITE_SYMBOLS: Dict[str, Tuple[str, ...]] = {
     "deep_gemm": (
         "fp8_paged_mqa_logits",
@@ -145,7 +145,7 @@ def preload_dsa_runtime(
     naming the first missing piece.
     """
     if attention_symbols is None:
-        from batchgen.attention.mla.sparse_dispatch import site_symbols
+        from batchgen.ops.attention.mla.sparse_dispatch import site_symbols
 
         attention_symbols = site_symbols()
     resolved = []

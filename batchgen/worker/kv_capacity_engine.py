@@ -39,7 +39,8 @@ MODULE_CONTRACT = {
         "batchgen.native_loader",
         "batchgen.phase_lifecycle",
         "batchgen.prefix_reuse.eviction",
-        "batchgen.query_book",
+        "batchgen.worker.state.query_book",
+        "batchgen.worker.state.query_slots",
         "batchgen.sequence",
         "batchgen.worker.admission.context",
         "batchgen.worker.admission.plan",
@@ -263,9 +264,11 @@ from batchgen.config.max_model_len import (
 )
 from batchgen.kv_cache.host_kv_health import format_host_kv_health
 from batchgen.lifespan import SeqEvent
-from batchgen.query_book import (
+from batchgen.worker.state.query_book import (
     QueryBook,
     QueryBookPoolCapacityError,
+)
+from batchgen.worker.state.query_slots import (
     refresh_query_book_entry,
     release_query_book_slot,
 )

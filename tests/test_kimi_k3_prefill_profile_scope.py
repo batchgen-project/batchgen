@@ -11,7 +11,7 @@ from batchgen.worker.prefill_engine import PrefillDeploymentConfig, PrefillEngin
 from batchgen.worker.prefill_state import PrefillRuntimeState
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker.rank_context import RankContext
-from batchgen.worker.sequence_table import SequenceTable
+from batchgen.worker.state.sequence_table import SequenceTable
 
 _PREFILL_ENGINE_PATH = (
     Path(__file__).resolve().parents[1]
@@ -75,7 +75,7 @@ def test_k3_prefill_profile_locals_are_defined_in_prepacked_scope():
 
 def test_k3_prefill_profile_uses_sequence_debug_in_both_prefill_stages():
     worker_path = (
-        Path(__file__).resolve().parents[1] / "batchgen" / "batchgen_worker.py"
+        Path(__file__).resolve().parents[1] / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
     )
     tree = ast.parse(worker_path.read_text())
     worker = next(
@@ -89,7 +89,7 @@ def test_k3_prefill_profile_uses_sequence_debug_in_both_prefill_stages():
         if isinstance(node, ast.FunctionDef)
     }
     engine_tree = ast.parse(
-        (worker_path.parent / "worker" / "prefill_engine.py").read_text()
+        (worker_path.parents[1] / "prefill_engine.py").read_text()
     )
     engine = next(
         node

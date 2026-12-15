@@ -9,7 +9,7 @@ passes ``self.<method>`` into a constructor or factory, which is how a bound
 method -- and through it the whole worker -- ends up living inside another
 object.
 
-A hand-off counts when, inside ``batchgen/batchgen_worker.py``, a call whose
+A hand-off counts when, inside ``batchgen/worker/engine/batchgen_worker.py``, a call whose
 callee looks like a constructor or a factory (a capitalised final name, or one
 starting ``build_``/``new_``/``make_``/``create_``) receives ``self.<name>``
 where ``<name>`` is a method of the worker class.
@@ -42,7 +42,7 @@ import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-WORKER = ROOT / "batchgen" / "batchgen_worker.py"
+WORKER = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 
 # (callee as written, the method names handed to it) -- empty and stays empty.
 ALLOWED = set()

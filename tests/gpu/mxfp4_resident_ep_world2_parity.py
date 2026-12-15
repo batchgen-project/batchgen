@@ -122,7 +122,7 @@ def worker(rank, world, out_path, master_port):
     dev = f"cuda:{rank}"
 
     import test_kimi_linear_mxfp4_latent_moe_serving as TT
-    from batchgen.moe.fused_moe_mxfp4_resident import (
+    from batchgen.models.moonshotai.kimi_linear.k3.fused_moe_mxfp4_resident import (
         ResidentEPMXFP4MoELayer, build_layer_shard,
     )
     import kimi_k3_harness as H

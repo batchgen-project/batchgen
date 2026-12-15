@@ -315,14 +315,14 @@ def test_dense_and_one_group_gemm_receive_matching_quantized_pairs(quant, monkey
     ns.update(deep_gemm=SimpleNamespace(fp8_gemm_nt=gemm, m_grouped_fp8_gemm_nt_masked=gemm),
               W8A16_GEMM_BLOCK_SIZE=128,
               act_quant=funcs.per_token_blocked_quantize_bf16_to_fp8_1d)
-    dense = functions('batchgen/attention/mla/fa3_backend.py',
+    dense = functions('batchgen/ops/attention/mla/fa3_backend.py',
                       ['w8a16_gemm', 'w8a16_gemm_act_quant', '_w8a16_gemm_check_act_quant_pair', '_w8a16_gemm_as_2d'], ns)
     x = torch.zeros((4,128),dtype=torch.bfloat16)
     dense.w8a16_gemm(state['x.weight'],state['x.weight_scale_inv'],x)
     pair = dense.w8a16_gemm_act_quant(x)
     dense.w8a16_gemm(state['x.weight'],state['x.weight_scale_inv'],x,x_fp8=pair)
     assert torch.equal(calls[0][0][1], calls[1][0][1])
-    w8a8 = functions('batchgen/gemm/w8a8_deepgemm.py',
+    w8a8 = functions('batchgen/ops/gemm/w8a8_deepgemm.py',
                      ['w8a8_deepgemm', '_tma_aligned_m', '_as_one_group_lhs_scale',
                       '_as_one_group_rhs_scale', '_masked_fp8_grouped_gemm'], ns)
     a, s = funcs.per_token_blocked_quantize_bf16_to_fp8_1d(x,scale_tma_aligned=True)
@@ -339,7 +339,7 @@ def test_shared_act_quant_dispatch_and_mqa_override(quant, monkeypatch):
     funcs, ns = quant
     monkeypatch.setitem(sys.modules, 'batchgen_kernels.triton.fp8_quantize', funcs)
     ns['Tuple'] = tuple
-    wrapper = functions('batchgen/quantization/act_quant.py',['act_quant'],ns)
+    wrapper = functions('batchgen/ops/quantization/act_quant.py',['act_quant'],ns)
     x = torch.zeros(3,256,dtype=torch.bfloat16)
     _, scales = wrapper.act_quant(x)
     assert_ue8m0(scales)

@@ -54,12 +54,6 @@ ENGINE = (
     / "batchgen" / "worker" / "prefill_engine.py"
 )
 ENGINE_TREE = ast.parse(ENGINE.read_text())
-# S5b: the two prefill forwards live verbatim on PrefillEngine; they are only
-# read structurally here, never executed. Step 4 of the three-step
-# extraction: their shared epilogue lives in the one model pass.
-_ENGINE_FORWARDS = {
-    "_prefill_prepacked_pool", "prefill_prepacked", "_prefill_model_pass",
-}
 
 
 def _method(name: str) -> ast.FunctionDef:
@@ -302,15 +296,15 @@ def _record_gather_calls(function_name: str) -> list:
 
 
 def test_the_one_model_pass_forwards_the_tracer_into_the_real_gather():
-    """Step 4: the gather epilogue exists once, in ``_prefill_model_pass``,
+    """The gather epilogue exists once, in ``_run_prefill_model_pass``,
     and it forwards the armed tracer into the real gather."""
 
-    for driver in ("_prefill_prepacked_pool", "prefill_prepacked"):
+    for driver in ("_prefill_prepacked_pool", "prefill_prepacked", "_prefill_model_pass"):
         assert _gather_calls(driver) == [], (
             f"{driver} must drive the gather through the one model pass"
         )
-    calls = _gather_calls("_prefill_model_pass")
-    assert len(calls) == 1, f"_prefill_model_pass: {len(calls)} gather calls"
+    calls = _gather_calls("_run_prefill_model_pass")
+    assert len(calls) == 1, f"_run_prefill_model_pass: {len(calls)} gather calls"
     expansions = [
         ast.unparse(keyword.value) for keyword in calls[0].keywords
         if keyword.arg is None
@@ -322,7 +316,7 @@ def test_the_one_model_pass_forwards_the_tracer_into_the_real_gather():
 
 @pytest.mark.parametrize(
     "function_name",
-    ["_prefill_prepacked_pool", "prefill_prepacked", "_prefill_model_pass"],
+    ["_prefill_prepacked_pool", "prefill_prepacked", "_prefill_model_pass", "_run_prefill_model_pass"],
 )
 def test_no_prefill_path_hand_writes_a_gather_record(function_name):
     """A hand-written ``tp=0/1, owned`` record is only legal behind the
@@ -332,26 +326,19 @@ def test_no_prefill_path_hand_writes_a_gather_record(function_name):
 
 
 @pytest.mark.parametrize(
-    "function_name,tracer_local",
-    [("_prefill_prepacked_pool", "epilogue_trace"),
-     ("prefill_prepacked", "unpooled_trace")],
+    "function_name,target,tracer_local",
+    [
+        ("_prefill_prepacked_pool", "_prefill_model_pass", "epilogue_trace"),
+        ("prefill_prepacked", "_prefill_model_pass", "unpooled_trace"),
+        ("_prefill_model_pass", "_run_prefill_model_pass", "trace"),
+    ],
 )
 def test_both_drivers_hand_their_tracer_to_the_one_model_pass(
-    function_name, tracer_local,
+    function_name, target, tracer_local,
 ):
-    # D7.5: the converted pooled driver reaches the pass as a keyword-only
-    # collaborator (a bare ``Name`` callee); the still-worker-shaped unpooled
-    # driver keeps the direct engine call. The tracer it hands over is the
-    # claim here, not the route.
     passes = [
         node for node in ast.walk(_method(function_name))
-        if isinstance(node, ast.Call)
-        and (
-            (isinstance(node.func, ast.Attribute)
-             and node.func.attr == "_prefill_model_pass")
-            or (isinstance(node.func, ast.Name)
-                and node.func.id == "_prefill_model_pass")
-        )
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == f"self.{target}"
     ]
     assert len(passes) == 1, f"{function_name}: {len(passes)} pass calls"
     trace_kw = {kw.arg: ast.unparse(kw.value) for kw in passes[0].keywords}

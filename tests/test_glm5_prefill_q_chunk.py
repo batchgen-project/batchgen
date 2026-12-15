@@ -7,7 +7,7 @@ import torch.nn.functional as F
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="FA3 requires CUDA")
 def test_single_sequence_q_chunks_match_full_fa3(monkeypatch):
-    from batchgen.attention.mla import fa3_backend
+    from batchgen.ops.attention.mla import fa3_backend
 
     torch.manual_seed(23)
     device = "cuda"

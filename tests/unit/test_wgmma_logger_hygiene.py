@@ -17,8 +17,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 
 FILES = (
-    "batchgen/moe/fused_wgmma_expert.py",
-    "batchgen/moe/fused_wgmma_grouped.py",
+    "batchgen/ops/moe/fused_wgmma_expert.py",
+    "batchgen/ops/moe/fused_wgmma_grouped.py",
 )
 
 _ROOT_CONVENIENCE = {"debug", "info", "warning", "error", "critical", "exception", "log"}

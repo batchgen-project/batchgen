@@ -14,7 +14,7 @@ def test_dense_mlp_long_prefill_matches_full_forward(monkeypatch, fp8_path):
     x = torch.randn(1, 262_145, 8)
 
     if fp8_path:
-        from batchgen.attention.mla import fa3_backend
+        from batchgen.ops.attention.mla import fa3_backend
 
         for name in ("gate_scale", "up_scale", "down_scale"):
             setattr(mlp, name, torch.ones(1))

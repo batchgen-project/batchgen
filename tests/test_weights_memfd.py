@@ -25,7 +25,7 @@ PARAMETER_SERVER_HEADER = ROOT / "core" / "Parameter_Server" / "Parameter_Server
 WEIGHTS_STORAGE = ROOT / "core" / "Weights_Storage" / "Weights_Storage.cpp"
 WEIGHTS_STORAGE_HEADER = ROOT / "core" / "Weights_Storage" / "Weights_Storage.h"
 BINDING = ROOT / "core" / "batchgen_Binding.cpp"
-WORKER = ROOT / "batchgen" / "batchgen_worker.py"
+WORKER = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 WORKER_MANAGER = ROOT / "batchgen" / "server" / "worker_manager.py"
 PROCESS_UTILS = ROOT / "batchgen" / "server" / "process_utils.py"
 

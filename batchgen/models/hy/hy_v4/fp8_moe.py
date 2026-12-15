@@ -18,7 +18,7 @@ I32 = torch.int32
 def require_kernels():
     import deep_gemm
 
-    from batchgen.quantization.act_quant import act_quant
+    from batchgen.ops.quantization.act_quant import act_quant
     from batchgen_kernels.triton import hy4_fp8_routing
 
     for name in ("fp8_gemm_nt", "m_grouped_fp8_gemm_nt_contiguous",

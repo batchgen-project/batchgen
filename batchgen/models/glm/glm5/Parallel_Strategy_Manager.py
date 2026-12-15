@@ -371,7 +371,7 @@ class GLM5ParallelStrategyManager:
             validate_glm52_sparse_prefill_runtime()
         timings['triton_prewarm'] = self._prewarm_triton_kernels(PHASE_PREFILL)
         if self.is_fp8_experts:
-            from batchgen.attention.fused_kernels import (
+            from batchgen.ops.attention.fused_kernels import (
                 preload_fused_attention_kernels,
             )
 
@@ -1981,13 +1981,16 @@ class GLM5ParallelStrategyManager:
         for layer_idx in range(len(active_layers)):
             attn_module = active_layers[layer_idx].self_attn
             if self.engine_config.Basic_Config.gpu_arch in ("hopper", "blackwell"):
-                from batchgen.attention.mla.fa3_backend import (
+                from batchgen.ops.attention.mla.fa3_backend import (
                     mla_prefill_flashattention3,
                     mla_prefill_flashattention3_w8a16_deepgemm,
                     mla_prefill_flashattention3_prepacked,
                     mla_prefill_flashattention3_w8a16_deepgemm_prepacked,
                 )
-                from batchgen.attention.mla.flashmla_backend import (
+                from batchgen.models.wrappers.attention import AttnWrapperBase as PhaseOwner
+                # Bind the live state object rather than a snapshot of the current lengths.
+                attn_module.batchgen_phase_state = PhaseOwner.current_phase_state()
+                from batchgen.ops.attention.mla.flashmla_backend import (
                     mla_decoding_flashmla,
                     mla_decoding_flashmla_attn_mode_3_bf16_with_pagekv,
                     mla_decoding_flashmla_attn_mode_3_fp8_kv_bf16_attn,
@@ -2011,8 +2014,8 @@ class GLM5ParallelStrategyManager:
                 setattr(attn_module, "fused_get_query_states_triton", types.MethodType(
                     fused_get_query_states_triton, attn_module))
             elif self.engine_config.Basic_Config.gpu_arch == "ampere":
-                from batchgen.attention.mla.fa2_backend import mla_chunked_prefill_flashattention2
-                from batchgen.attention.mla.torch_backend import mla_decoding_torch
+                from batchgen.ops.attention.mla.fa2_backend import mla_chunked_prefill_flashattention2
+                from batchgen.ops.attention.mla.torch_backend import mla_decoding_torch
                 setattr(attn_module, "prefill_attn", types.MethodType(
                     mla_chunked_prefill_flashattention2, attn_module))
                 setattr(attn_module, "decoding_attn", types.MethodType(

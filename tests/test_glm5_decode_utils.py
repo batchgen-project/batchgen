@@ -6,7 +6,7 @@ import torch
 import pytest
 
 from batchgen.config.decode_strategy import normalize_attn_mode
-from batchgen.attention.dsa.sparse_gather import sparse_gather_from_paged_kv
+from batchgen.ops.attention.dsa.sparse_gather import sparse_gather_from_paged_kv
 from batchgen.cuda_graph import BatchSizeBucketing
 from batchgen.models.glm.glm5.decode_utils import (
     build_flat_paged_gather_indices,
@@ -186,7 +186,7 @@ def test_reordered_block_table_prevents_cross_sequence_reads():
 
 def test_glm5_dsa_selector_preserves_dense_short_circuit():
     pytest.importorskip("flash_attn_interface")
-    from batchgen.attention.dsa.glm5_decode_selector import _select_glm5_dsa_indices
+    from batchgen.models.glm.glm5.glm5_decode_selector import _select_glm5_dsa_indices
 
     class FakeIndexer:
         index_topk = 8
@@ -238,7 +238,7 @@ def test_glm5_dsa_selector_preserves_dense_short_circuit():
 
 def test_glm5_dsa_selector_scores_only_long_rows_in_mixed_batch():
     pytest.importorskip("flash_attn_interface")
-    from batchgen.attention.dsa.glm5_decode_selector import _select_glm5_dsa_indices
+    from batchgen.models.glm.glm5.glm5_decode_selector import _select_glm5_dsa_indices
 
     class FakeIndexer:
         index_topk = 8
@@ -388,20 +388,20 @@ def test_glm5_dsa_graph_segment_inputs_expose_rotated_q_rope(monkeypatch):
     flash_attn_mod = types.ModuleType("flash_attn_interface")
     flash_attn_mod.flash_attn_varlen_func = lambda *args, **kwargs: None
     monkeypatch.setitem(sys.modules, "flash_attn_interface", flash_attn_mod)
-    fa3_mod = types.ModuleType("batchgen.attention.mla.fa3_backend")
+    fa3_mod = types.ModuleType("batchgen.ops.attention.mla.fa3_backend")
     fa3_mod.act_quant = lambda x: (x, torch.ones(x.shape[0], 1, dtype=torch.float32, device=x.device))
-    flashmla_backend_mod = types.ModuleType("batchgen.attention.mla.flashmla_backend")
+    flashmla_backend_mod = types.ModuleType("batchgen.ops.attention.mla.flashmla_backend")
     flashmla_backend_mod.deepseek_v3_dequantization = lambda weight, scale: weight
-    rope_mod = types.ModuleType("batchgen.attention.mla.fused_rmsnorm_rope")
+    rope_mod = types.ModuleType("batchgen_kernels.triton.fused_rmsnorm_rope")
     rope_mod.fused_rmsnorm_rope_with_q_native = lambda *args, **kwargs: None
-    gemm_mod = types.ModuleType("batchgen.gemm.w8a8_deepgemm")
+    gemm_mod = types.ModuleType("batchgen.ops.gemm.w8a8_deepgemm")
     gemm_mod.w8a8_deepgemm = lambda *args, **kwargs: None
-    monkeypatch.setitem(sys.modules, "batchgen.attention.mla.fa3_backend", fa3_mod)
-    monkeypatch.setitem(sys.modules, "batchgen.attention.mla.flashmla_backend", flashmla_backend_mod)
-    monkeypatch.setitem(sys.modules, "batchgen.attention.mla.fused_rmsnorm_rope", rope_mod)
-    monkeypatch.setitem(sys.modules, "batchgen.gemm.w8a8_deepgemm", gemm_mod)
+    monkeypatch.setitem(sys.modules, "batchgen.ops.attention.mla.fa3_backend", fa3_mod)
+    monkeypatch.setitem(sys.modules, "batchgen.ops.attention.mla.flashmla_backend", flashmla_backend_mod)
+    monkeypatch.setitem(sys.modules, "batchgen_kernels.triton.fused_rmsnorm_rope", rope_mod)
+    monkeypatch.setitem(sys.modules, "batchgen.ops.gemm.w8a8_deepgemm", gemm_mod)
 
-    from batchgen.attention.dsa import glm5_decode_selector as selector
+    from batchgen.models.glm.glm5 import glm5_decode_selector as selector
 
     batch_size = 2
     num_heads = 2
@@ -768,7 +768,7 @@ def test_server_disable_cuda_graphs_sets_no_glm_env(tmp_path, monkeypatch):
 
 
 def test_worker_enable_cuda_graph_requests_glm5_whole_model_path(monkeypatch):
-    from batchgen.batchgen_worker import BatchGenWorker
+    from batchgen.worker.engine.batchgen_worker import BatchGenWorker
     from batchgen.cuda_graph.adapter import BatchState, GraphMode
     from batchgen.models.glm.glm5.cuda_graph_adapter import Glm5CudaGraphAdapter
 
@@ -815,7 +815,7 @@ def test_worker_enable_cuda_graph_requests_glm5_whole_model_path(monkeypatch):
 
 
 def test_glm5_dispatch_trace_records_requested_paths(monkeypatch):
-    from batchgen.batchgen_worker import BatchGenWorker
+    from batchgen.worker.engine.batchgen_worker import BatchGenWorker
 
     ps = AttnWrapperBase.current_phase_state()
     monkeypatch.setattr(
@@ -931,7 +931,7 @@ def test_glm5_moe_graph_capacity_validates_world_size():
 
 
 def test_glm5_gpu_kv_config_uses_deployment_context_for_graph_page_table():
-    from batchgen.batchgen_worker import BatchGenWorker
+    from batchgen.worker.engine.batchgen_worker import BatchGenWorker
     from batchgen.worker.kv_capacity_engine import KVCapacityEngine
     from batchgen.kv_cache.gpu_paged_kv_manager import (
         GPUPagedKVCacheManager,
@@ -970,7 +970,7 @@ def test_glm5_gpu_kv_config_uses_deployment_context_for_graph_page_table():
 
 
 def test_glm5_gpu_kv_config_uses_model_max_for_graph_page_table():
-    from batchgen.batchgen_worker import BatchGenWorker
+    from batchgen.worker.engine.batchgen_worker import BatchGenWorker
     from batchgen.worker.kv_capacity_engine import KVCapacityEngine
     from batchgen.kv_cache.gpu_paged_kv_manager import GPUPagedKVConfig
 
@@ -1020,7 +1020,7 @@ def test_glm5_dsa_graph_score_capacity_uses_page_table_capacity():
 
 
 def test_glm5_composite_fallback_forward_delegates_through_decode_model_forward(monkeypatch):
-    from batchgen.batchgen_worker import BatchGenWorker
+    from batchgen.worker.engine.batchgen_worker import BatchGenWorker
     from batchgen.models.glm.glm5.cuda_graph_adapter import Glm5CudaGraphAdapter
 
     original_debug = {
@@ -1248,7 +1248,7 @@ def test_glm5_whole_graph_missing_bucket_after_capture_uses_eager(monkeypatch):
 def test_glm5_setup_cuda_graphs_captures_all_configured_whole_model_buckets(
     monkeypatch,
 ):
-    from batchgen.batchgen_worker import BatchGenWorker
+    from batchgen.worker.engine.batchgen_worker import BatchGenWorker
     import batchgen.cuda_graph as cuda_graph_module
     import batchgen.models.glm.glm5.cuda_graph_segments as dsa_segments
     import batchgen.models.glm.glm5.layer_cuda_graph_segments as layer_segments_module
@@ -1466,7 +1466,7 @@ def test_glm5_setup_cuda_graphs_captures_all_configured_whole_model_buckets(
 
 
 def test_glm5_release_whole_model_graph_state_resets_graph_and_adapter():
-    from batchgen.batchgen_worker import BatchGenWorker
+    from batchgen.worker.engine.batchgen_worker import BatchGenWorker
     from batchgen.models.glm.glm5.cuda_graph_adapter import Glm5CudaGraphAdapter
 
     class FakeBucketing:
@@ -1536,7 +1536,7 @@ def test_glm5_layer_signature_uses_stable_page_table_storage():
 
 
 def test_glm5_deep_free_resets_segmented_graph_capture_attempts(monkeypatch):
-    from batchgen.batchgen_worker import BatchGenWorker
+    from batchgen.worker.engine.batchgen_worker import BatchGenWorker
     from batchgen.models.glm.glm5.cuda_graph_adapter import Glm5CudaGraphAdapter
 
     class FakeModel:
@@ -2126,7 +2126,7 @@ def test_prefill_offload_lifetime_keeps_current_layer_refs(monkeypatch):
 
 
 def test_max_decode_rank_bsz_env_name_mismatch_raises(monkeypatch):
-    worker_mod = pytest.importorskip("batchgen.batchgen_worker")
+    worker_mod = pytest.importorskip("batchgen.worker.engine.batchgen_worker")
     fake = types.SimpleNamespace(
         engine_config=types.SimpleNamespace(
             Module_Batching_Config=types.SimpleNamespace(

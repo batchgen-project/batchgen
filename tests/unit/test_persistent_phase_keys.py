@@ -37,7 +37,7 @@ from batchgen.worker.worker_lifecycle_engine import release_decode_graph_state
 
 
 ROOT = Path(__file__).resolve().parents[2]
-WORKER = ROOT / "batchgen" / "batchgen_worker.py"
+WORKER = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 KIMI_PSM = (
     ROOT
     / "batchgen"

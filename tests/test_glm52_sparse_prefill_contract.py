@@ -84,7 +84,7 @@ def test_score_chunk_rows_bounds_logits_to_two_gib():
 
 def test_rope_hadamard_q_uses_corrected_kernel_and_repeats_positions(monkeypatch):
     calls = {}
-    module = types.ModuleType("batchgen.other_kernels.hadamard_transform")
+    module = types.ModuleType("batchgen.ops.attention.hadamard_transform")
 
     def fused_rope_hadamard(x, cos, sin, positions, scale, apply_hadamard=True):
         calls.update(
@@ -100,7 +100,7 @@ def test_rope_hadamard_q_uses_corrected_kernel_and_repeats_positions(monkeypatch
     module.fused_rope_hadamard = fused_rope_hadamard
     monkeypatch.setitem(
         sys.modules,
-        "batchgen.other_kernels.hadamard_transform",
+        "batchgen.ops.attention.hadamard_transform",
         module,
     )
 
@@ -130,7 +130,7 @@ def test_rope_hadamard_q_uses_corrected_kernel_and_repeats_positions(monkeypatch
 
 def test_compute_indexer_kv_uses_corrected_kernel_contract(monkeypatch):
     calls = {}
-    module = types.ModuleType("batchgen.other_kernels.hadamard_transform")
+    module = types.ModuleType("batchgen.ops.attention.hadamard_transform")
 
     def fused_rope_hadamard(x, cos, sin, positions, scale, apply_hadamard=True):
         calls.update(
@@ -146,7 +146,7 @@ def test_compute_indexer_kv_uses_corrected_kernel_contract(monkeypatch):
     module.fused_rope_hadamard = fused_rope_hadamard
     monkeypatch.setitem(
         sys.modules,
-        "batchgen.other_kernels.hadamard_transform",
+        "batchgen.ops.attention.hadamard_transform",
         module,
     )
     projected = torch.arange(3 * 128, dtype=torch.float32).reshape(3, 128)
@@ -221,12 +221,12 @@ def test_indexer_score_weights_match_deepgemm_contract(monkeypatch):
             return value, q_scale
         raise AssertionError(f"unexpected quantization shape {tuple(value.shape)}")
 
-    fa3_backend = types.ModuleType("batchgen.attention.mla.fa3_backend")
+    fa3_backend = types.ModuleType("batchgen.ops.attention.mla.fa3_backend")
     fa3_backend.act_quant = fake_act_quant
     fa3_backend.w8a16_gemm = lambda *_args, **_kwargs: None
     monkeypatch.setitem(
         sys.modules,
-        "batchgen.attention.mla.fa3_backend",
+        "batchgen.ops.attention.mla.fa3_backend",
         fa3_backend,
     )
     monkeypatch.setattr(
@@ -598,7 +598,7 @@ def test_glm52_sparse_prefill_runtime_smoke():
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_packed_indexer_scoring_is_causal_and_sequence_local_at_2049():
-    from batchgen.attention.mla.fa3_backend import act_quant
+    from batchgen.ops.attention.mla.fa3_backend import act_quant
     from batchgen.models.glm.glm5.sparse_prefill import (
         _score_packed_indexer_topk_chunk,
     )
@@ -701,7 +701,7 @@ def test_pinned_flashmla_sparse_prefill_matches_reference():
 def test_sparse_absorbed_layer_matches_dense_attention(monkeypatch):
     from flash_mla import flash_mla_sparse_fwd
 
-    from batchgen.attention.mla import fa3_backend, flashmla_backend
+    from batchgen.ops.attention.mla import fa3_backend, flashmla_backend
     from batchgen.models.glm.glm5.sparse_prefill import (
         glm52_sparse_prefill_prepacked,
     )

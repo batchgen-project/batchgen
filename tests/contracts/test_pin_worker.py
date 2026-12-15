@@ -1,4 +1,4 @@
-"""Interface-stability pins for batchgen_worker.py and batchgen/worker/.
+"""Interface-stability pins for batchgen/worker/.
 
 These signatures are load-bearing for downstream callers; changing one is
 deliberate -- update this pin in the same PR and say why in the PR
@@ -10,8 +10,8 @@ unparsed return annotation; for a class, its base classes, annotated field
 names, class-level members, the set of public method names, and each of
 those methods' parameters and return annotation.
 
-Nothing here imports batchgen. ``batchgen_worker.py`` is ~21.6k lines and
-imports torch, the native engine loader and libucx at module scope. Every
+Nothing here imports batchgen. ``worker/engine/batchgen_worker.py`` imports
+torch, the native engine loader and libucx at module scope. Every
 assertion is therefore made against the defining module's own AST, so this
 suite passes on a machine with no GPU toolchain and costs milliseconds.
 """
@@ -25,7 +25,7 @@ REPO = Path(__file__).resolve().parents[2]
 
 # Frozen by reading the defining sources' AST.
 PINS = {
-    "batchgen/batchgen_worker.py": {
+    "batchgen/worker/engine/batchgen_worker.py": {
         "BatchGenWorker": {
             "kind": "class",
             "bases": [],

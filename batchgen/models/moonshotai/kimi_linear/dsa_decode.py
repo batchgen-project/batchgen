@@ -13,7 +13,7 @@ differences a capture forces.
 
 Route B: the index keys live in DeepGEMM's page-split FP8 layout and are scored
 by the ReLU-gated ``fp8_paged_mqa_logits``; attention over the selected keys
-runs through ``batchgen.attention.mla.sparse_dispatch`` (FlashAttention-3
+runs through ``batchgen.ops.attention.mla.sparse_dispatch`` (FlashAttention-3
 against a page-size-1 view on Hopper, flashinfer trtllm-gen sparse MLA on
 Blackwell) over the resident latent cache, so the selected KV is never
 gathered. These are the production
@@ -56,7 +56,7 @@ from typing import NamedTuple, Optional, Sequence, Tuple
 import torch
 import torch.nn.functional as F
 
-from batchgen.attention.mla.sparse_dispatch import sparse_mla_decode
+from batchgen.ops.attention.mla.sparse_dispatch import sparse_mla_decode
 
 from .dsa_index_rotation import (
     KERNEL_INDEX_HEAD_DIM,
@@ -291,7 +291,7 @@ def sparse_mla_attention(
     num_valid_tokens: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Sparse MLA over the selected PHYSICAL tokens; ``[B, 1, H, kv_lora_rank]``
-    (``batchgen.attention.mla.sparse_dispatch``).
+    (``batchgen.ops.attention.mla.sparse_dispatch``).
 
     ``primary_page_table`` rows are batch rows, the convention the dense K3
     decode hands FlashMLA, so no slot indirection is passed. Rows at or beyond

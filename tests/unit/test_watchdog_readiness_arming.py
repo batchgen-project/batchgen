@@ -47,7 +47,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-MAIN_LOOP = ROOT / "batchgen" / "server_worker_main_loop.py"
+MAIN_LOOP = ROOT / "batchgen" / "worker" / "engine" / "server_worker_main_loop.py"
 WATCHDOG = ROOT / "batchgen" / "contracts" / "watchdog.py"
 HTTP_SERVER = ROOT / "batchgen" / "server" / "http_server.py"
 

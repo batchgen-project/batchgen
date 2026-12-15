@@ -13,7 +13,7 @@ import torch
 
 pytest.importorskip("triton")  # batchgen_worker imports triton at module scope
 
-from batchgen.batchgen_worker import (  # noqa: E402
+from batchgen.worker.engine.batchgen_worker import (  # noqa: E402
     _check_repeating_pattern,
     _repetition_check_enabled,
 )
@@ -44,7 +44,7 @@ def test_both_worker_sites_are_gated():
     gate, so a future third site copied from an old revision fails here.
     """
     import inspect
-    import batchgen.batchgen_worker as worker_mod
+    import batchgen.worker.engine.batchgen_worker as worker_mod
 
     src = inspect.getsource(worker_mod)
     srclines = src.splitlines()

@@ -32,7 +32,7 @@ import ast
 from pathlib import Path
 
 _ROOT = Path(__file__).resolve().parents[2]
-WORKER = _ROOT / "batchgen" / "batchgen_worker.py"
+WORKER = _ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 GRAPH_RUNTIME = _ROOT / "batchgen" / "worker" / "graph_runtime.py"
 WORKER_TREE = ast.parse(WORKER.read_text())
 TREE = ast.parse(GRAPH_RUNTIME.read_text())

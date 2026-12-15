@@ -165,7 +165,7 @@ def dequantize_expert_weights(sliced: dict) -> dict:
     from tests.triton_cpu_stub import install_triton_cpu_stub
 
     install_triton_cpu_stub()
-    from batchgen.quantization.mxfp4 import mxfp4_dequantize_reference
+    from batchgen.ops.quantization.mxfp4 import mxfp4_dequantize_reference
 
     result = {}
 

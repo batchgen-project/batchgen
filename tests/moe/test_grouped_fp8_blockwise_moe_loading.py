@@ -8,7 +8,7 @@ from unittest import mock
 import pytest
 import torch
 
-import batchgen.moe.grouped_fp8_blockwise_moe as fp8_moe
+import batchgen.ops.moe.grouped_fp8_blockwise_moe as fp8_moe
 
 
 @pytest.fixture

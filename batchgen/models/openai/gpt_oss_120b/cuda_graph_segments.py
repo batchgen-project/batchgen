@@ -48,7 +48,7 @@ class FullAttnSegment:
         self.qkv_bias = self.qkv_proj.bias       # [N] BF16 or None
 
         # Use WGMMA fused kernel when available (SM90+)
-        from batchgen.attention.fused_kernels import is_qkv_wgmma_available
+        from batchgen.ops.attention.fused_kernels import is_qkv_wgmma_available
         self.use_wgmma = is_qkv_wgmma_available()
 
         # Dimensions
@@ -84,7 +84,7 @@ class FullAttnSegment:
         """Pre-allocate WGMMA scratch buffers + TMA descs. Must be called before graph capture."""
         if not self.use_wgmma or hasattr(self, '_normed_scratch'):
             return
-        from batchgen.attention.fused_kernels import create_qkv_tma_desc
+        from batchgen.ops.attention.fused_kernels import create_qkv_tma_desc
         device = self.qkv_weight.device
         B = bucket_size
 
@@ -148,10 +148,10 @@ class FullAttnSegment:
         page_table: torch.Tensor, slot_indices: torch.Tensor,
         num_valid_tokens: torch.Tensor,
     ) -> Dict[str, torch.Tensor]:
-        from batchgen.attention.fused_kernels import (
+        from batchgen.ops.attention.fused_kernels import (
             cuda_rmsnorm, cuda_qkv_split, cuda_rope, cuda_add_rmsnorm,
         )
-        from batchgen.attention.gqa.batchgen_gqa_decode_bf16 import batchgen_gqa_decode_bf16
+        from batchgen.ops.attention.gqa.batchgen_gqa_decode_bf16 import batchgen_gqa_decode_bf16
         from batchgen.kv_cache.gpu_kv_kernels import run_paged_kv_token_update_fused
 
         B = hidden_states.shape[0]
@@ -166,7 +166,7 @@ class FullAttnSegment:
         current_pos = (cache_seqlens - 1).clamp(min=0)
 
         if self.use_wgmma:
-            from batchgen.attention.fused_kernels import cuda_qkv_wgmma_inplace
+            from batchgen.ops.attention.fused_kernels import cuda_qkv_wgmma_inplace
             # Pre-built BF16 cos/sin gathered by position
             rope_cos = self._cos_bf16[current_pos]  # [B, head_dim]
             rope_sin = self._sin_bf16[current_pos]  # [B, head_dim]
@@ -317,7 +317,7 @@ class SharedMoEBufferPool:
             self._create_views(B)
 
     def _create_views(self, B: int) -> None:
-        from batchgen.moe.fused_wgmma_grouped import create_tma_descriptor
+        from batchgen.ops.moe.fused_wgmma_grouped import create_tma_descriptor
 
         WB = self.W * B
         NK = WB * self.K
@@ -443,7 +443,7 @@ class MoESegment:
 
         # Fused gate context: caches weight transpose + TMA descriptor at init
         # Replaces: cuBLAS mm + router_bias_cast + gate_topk_softmax (3 kernels → 2)
-        from batchgen.moe.routing import FusedGateContext
+        from batchgen.ops.moe.routing import FusedGateContext
         _bias = getattr(moe_decode.router, 'bias', None)
         _bias_bf16 = _bias.to(torch.bfloat16) if _bias is not None else None
         self.fused_gate_ctx = FusedGateContext(
@@ -496,11 +496,11 @@ class MoESegment:
 
     def forward(self, hidden_states: torch.Tensor) -> Dict[str, torch.Tensor]:
         """CUDA-graph-compatible forward: no allocations, no CPU driver calls."""
-        from batchgen.moe.routing import (
+        from batchgen.ops.moe.routing import (
             dispatch_count_gather_cuda,
             reduce_weighted_scatter_cuda,
         )
-        from batchgen.moe.fused_wgmma_grouped import (
+        from batchgen.ops.moe.fused_wgmma_grouped import (
             fused_mxfp4_grouped_stage1_inplace,
             fused_mxfp4_grouped_stage2_inplace,
         )
@@ -609,7 +609,7 @@ class MoEComputeSegment:
         self.num_local_experts = len(moe_decode.persistent_expert_indices)
 
         # Fused gate context: caches weight transpose + TMA descriptor at init
-        from batchgen.moe.routing import FusedGateContext
+        from batchgen.ops.moe.routing import FusedGateContext
         _bias = getattr(moe_decode.router, 'bias', None)
         _bias_bf16 = _bias.to(torch.bfloat16) if _bias is not None else None
         self.fused_gate_ctx = FusedGateContext(
@@ -667,11 +667,11 @@ class MoEComputeSegment:
 
         all_reduce and local slice are done eagerly after graph replay.
         """
-        from batchgen.moe.routing import (
+        from batchgen.ops.moe.routing import (
             dispatch_count_gather_cuda,
             reduce_weighted_scatter_cuda,
         )
-        from batchgen.moe.fused_wgmma_grouped import (
+        from batchgen.ops.moe.fused_wgmma_grouped import (
             fused_mxfp4_grouped_stage1_inplace,
             fused_mxfp4_grouped_stage2_inplace,
         )
@@ -798,7 +798,7 @@ class WholeModelSegment:
         self._kv_buffers = None
 
         # Use WGMMA fused kernel when available (SM90+)
-        from batchgen.attention.fused_kernels import is_qkv_wgmma_available
+        from batchgen.ops.attention.fused_kernels import is_qkv_wgmma_available
         self.use_wgmma = is_qkv_wgmma_available()
 
     def setup_static_buffers(self, bucket_size: int) -> None:
@@ -838,7 +838,7 @@ class WholeModelSegment:
 
         # Pre-allocate WGMMA scratch buffers + TMA descriptors (must happen before capture)
         if self.use_wgmma and not hasattr(self, '_normed_scratch'):
-            from batchgen.attention.fused_kernels import create_qkv_tma_desc
+            from batchgen.ops.attention.fused_kernels import create_qkv_tma_desc
 
             layers = self.model.model.layers
             attn0 = layers[0].self_attn
@@ -884,7 +884,7 @@ class WholeModelSegment:
 
     def get_static_input_specs(self, bucket_size: int) -> Dict[str, TensorSpec]:
         from batchgen.models.attention_plans import prepare_decode_graph_plans
-        from batchgen.attention.gqa.flashinfer_gqa import is_blackwell
+        from batchgen.ops.attention.gqa.flashinfer_gqa import is_blackwell
         if is_blackwell():
             manager = AttnWrapperBase.current_phase_state().gpu_paged_kv_manager
             prepare_decode_graph_plans(
@@ -919,10 +919,10 @@ class WholeModelSegment:
         slot_indices: torch.Tensor,
     ) -> Dict[str, torch.Tensor]:
         """Full decode forward: embed → layers → norm → lm_head."""
-        from batchgen.attention.fused_kernels import (
+        from batchgen.ops.attention.fused_kernels import (
             cuda_rmsnorm, cuda_qkv_split, cuda_rope, cuda_add_rmsnorm,
         )
-        from batchgen.attention.gqa.batchgen_gqa_decode_bf16 import batchgen_gqa_decode_bf16
+        from batchgen.ops.attention.gqa.batchgen_gqa_decode_bf16 import batchgen_gqa_decode_bf16
         from batchgen.kv_cache.gpu_kv_kernels import run_paged_kv_token_update_fused
 
         B = input_ids.shape[0]
@@ -937,7 +937,7 @@ class WholeModelSegment:
         # === Pre-compute RoPE cos/sin (shared across all 36 layers) ===
         current_pos = (cache_seqlens - 1).clamp(min=0)
         if self.use_wgmma:
-            from batchgen.attention.fused_kernels import cuda_qkv_wgmma_inplace
+            from batchgen.ops.attention.fused_kernels import cuda_qkv_wgmma_inplace
             rope_cos = self._cos_bf16[current_pos]  # [B, head_dim]
             rope_sin = self._sin_bf16[current_pos]  # [B, head_dim]
 

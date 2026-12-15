@@ -17,7 +17,6 @@ import copy
 import gc
 import logging
 import math
-import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,8 +24,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 from torch import nn
-
-from batchgen_kernels import post_readiness
 
 import batchgen.models.openai.gpt_oss_120b.Parallel_Strategy_Manager as psm_module
 from batchgen.models.glm.glm5.cuda_graph_policy import (
@@ -38,11 +35,13 @@ from batchgen.models.openai.gpt_oss_120b.Parallel_Strategy_Manager import (
 from typing import Optional
 
 from batchgen.phase_lifecycle import PHASES, ExitMode, PhaseEnterContext, PhaseKey
+from batchgen.worker.phase_runtime import PhaseRuntime
+from batchgen.worker.prefill_state import PrefillRuntimeState
 from batchgen.worker.worker_lifecycle_engine import release_decode_graph_state
 from tests.worker.worker_fakes import attach_graph_state
 
 ROOT = Path(__file__).resolve().parents[2]
-WORKER = ROOT / "batchgen" / "batchgen_worker.py"
+WORKER = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 
 NUM_LAYERS = 2
 NUM_EXPERTS = 8
@@ -398,16 +397,15 @@ _WORKER_METHODS = (
     "_require_server_prefill_moe_mode",
     "_retire_kept_phase_instances",
     "_require_resumable_instance",
-    "_finish_decode_interval",
-    "_assert_decode_graph_capture_allowed",
-    "_record_decode_graph_capture",
-    "_release_decode_graph_state",
+    "_finish_decode_wave_model_interval",
+    "_assert_phase_switch_clean",
+    "_persistent_phase_enabled",
     "deep_free_model_memory",
     "_request_phase_instance_reuse",
 )
 
 
-def _isolated_worker_class():
+def _isolated_worker_class(events):
     tree = ast.parse(WORKER.read_text())
     source = next(
         node for node in tree.body
@@ -426,8 +424,9 @@ def _isolated_worker_class():
     namespace = {
         "ExitMode": ExitMode, "PhaseEnterContext": PhaseEnterContext,
         "PhaseKey": PhaseKey, "PHASES": PHASES, "Optional": Optional,
-        "torch": torch, "sys": sys, "time": time,
-        "gc": gc, "logging": logging, "post_readiness": post_readiness,
+        "torch": torch, "time": time,
+        "gc": gc, "logging": logging,
+        "unregister_fp8_weights": lambda **kw: events.append("unregister"),
         # D5: the worker's release binds the plain engine function's outcome.
         "release_decode_graph_state": release_decode_graph_state,
     }
@@ -436,30 +435,40 @@ def _isolated_worker_class():
 
 
 def _worker(manager, events):
-    worker = _isolated_worker_class()()
+    worker = _isolated_worker_class(events)()
     worker.rank = 0
     worker._spec_runtime = None
-    worker._live_phase_key = None
+    worker._phase_runtime = PhaseRuntime()
     # GPT-OSS declares no prefill MoE modes: the server mode is None.
-    worker._server_prefill_moe_mode_resolved = (None,)
-    worker._kept_phase_keys = {}
+    worker._phase_runtime.server_prefill_moe_mode_resolved = (None,)
     worker.parallel_manager = manager
     worker.comm = object()
     worker.args = SimpleNamespace(persistent_phase_instances=False)
-    worker._streamed_sp8_h2d_installed = False
+    worker._prefill_state = PrefillRuntimeState()
+    worker._prefill_engine = SimpleNamespace(bind_runtime=lambda **kw: None)
+    worker.loaded_model_config = manager.loaded_model_config
+    worker.model_config = manager.model_config
+    worker.torch_device = torch.device("cpu")
     worker._weight_passes = SimpleNamespace(close=lambda: None)
     # The replica-transport seam is worker-owned; the phase tests fake it.
-    worker._uninstall_replica_transport = lambda: None
+    worker._cross_transport = SimpleNamespace(
+        uninstall_replica_transport=lambda **kw: None,
+        set_weight_copy_task=lambda task: setattr(worker, "weight_copy_task", task),
+    )
     worker.core_engine = SimpleNamespace(
         stop_h2d_worker=lambda: None,
         clear_kv_copy_queue=lambda: None,
         reset_decoding_buffer=lambda: None,
     )
     worker._destroy_gpu_paged_kv_cache = lambda **kw: events.append("destroy_kv")
-    worker._persistent_phase_enabled = lambda: False
-    worker._release_suspended_decode_kv_pool = lambda: events.append("release_kv")
-    worker._log_phase_memory_ledger = lambda label: None
-    worker._unregister_fp8_weights = lambda: events.append("unregister")
+    worker._kv_capacity_engine = SimpleNamespace(
+        _release_suspended_decode_kv_pool=lambda **kw: events.append("release_kv"),
+        _assert_kv_region_released=lambda *a, **kw: None,
+    )
+    worker._decode_phase_context = lambda: None
+    worker._step_observability_engine = SimpleNamespace(
+        _log_phase_memory_ledger=lambda *args, **kw: None,
+    )
     worker.init_nvshmem = lambda: None
     # S2: the decode-graph state is GraphRuntime's (adapter/manager None,
     # capture counter 0 by default).
@@ -471,11 +480,13 @@ def _worker(manager, events):
 
 def _capture(worker, events):
     """The `_setup_cuda_graphs` contract: guard, capture, count."""
-    worker._assert_decode_graph_capture_allowed()
+    worker._graph.assert_capture_allowed(
+        rank=worker.rank, persistent_phase=worker.parallel_manager.holds_instance("decode")
+    )
     events.append("capture")
     worker._graph.cuda_graph_manager = object()
     worker._graph.whole_model_segment = object()
-    worker._record_decode_graph_capture()
+    worker._graph.record_capture()
 
 
 def _decode_interval(worker, events):
@@ -489,7 +500,7 @@ def _decode_interval(worker, events):
         model_name="gpt-oss-120b",
     ):
         _capture(worker, events)
-    worker._finish_decode_interval()
+    worker._finish_decode_wave_model_interval()
     worker._transition_phase(PREFILL)
     return changed, resumed
 
@@ -524,8 +535,9 @@ def test_capture_requested_again_for_a_kept_instance_fails_loud(monkeypatch):
     worker._graph.cuda_graph_manager = None  # graph state lost under a kept instance
     with pytest.raises(RuntimeError, match="captured once per"):
         _decode_interval(worker, events)
-    worker._criticality_probe_recapture = True
-    worker._transition_phase(PREFILL)
+    # Repair the missing graph in the live decode phase. A suspend with a
+    # missing manager must fail the switch's graph retention check.
+    worker._graph.update_graph_state(criticality_probe_recapture=True)
     _decode_interval(worker, events)  # the armed probe recapture is admitted
     assert events.count("capture") == 2
 

@@ -53,11 +53,11 @@ except ImportError as _triton_exc:
     triton = None
     tl = None
 
-from batchgen.attention.mla.paged_decode import (
+from batchgen.ops.attention.mla.paged_decode import (
     decode_schedule,
     mla_paged_decode,
 )
-from batchgen.attention.mla.sparse_dispatch import sparse_mla_decode
+from batchgen.ops.attention.mla.sparse_dispatch import sparse_mla_decode
 from batchgen.cuda_graph.graph_manager import (
     BatchSizeBucketing,
     CUDAGraphManager,
@@ -1249,13 +1249,13 @@ class HyV4DecodeStepGraph:
             and self.model_config.qk_rope_head_dim == 64
             and self.device.type == "cuda"
         )
-        from batchgen.attention.gqa.flashinfer_gqa import is_blackwell
+        from batchgen.ops.attention.gqa.flashinfer_gqa import is_blackwell
         blackwell_dense = not sparse and not use_triton_mla and is_blackwell()
         if blackwell_dense:
             # FlashInfer MLA's CPU schedule embeds exact lengths. Graph replay
             # instead uses the BF16 sparse kernel over the complete dense prefix;
             # this regime is bounded by index_topk and keeps KV storage unchanged.
-            from batchgen.attention.mla.sparse_dispatch import dense_token_rows
+            from batchgen.ops.attention.mla.sparse_dispatch import dense_token_rows
             rows, lengths = dense_token_rows(
                 st.page_table, st.cache_seqlens, self._page_size, self.index_topk,
             )
@@ -1914,7 +1914,7 @@ class HyV4DecodeStepGraph:
                     f"group batch {group_size} or is negative; refusing asymmetric fallback"
                 )
         else:
-            from batchgen.moe.fused_moe_bf16_resident import ResidentEPMoELayer
+            from batchgen.ops.moe.fused_moe_bf16_resident import ResidentEPMoELayer
 
             ntp = int(getattr(ResidentEPMoELayer, "num_tokens_per_rank", 0) or 0)
             if ntp > 0:

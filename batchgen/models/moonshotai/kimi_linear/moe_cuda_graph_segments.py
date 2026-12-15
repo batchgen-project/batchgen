@@ -35,11 +35,11 @@ import torch.distributed as dist
 import torch.nn as nn
 
 from batchgen.cuda_graph.graph_manager import TensorSpec
-from batchgen.moe.dispatch_scatter_3d import (
+from batchgen.ops.moe.dispatch_scatter_3d import (
     dispatch_scatter_3d,
     reduce_weighted_scatter_fp32,
 )
-from batchgen.moe.routing import gate_sigmoid_topk_cuda
+from batchgen.ops.moe.routing import gate_sigmoid_topk_cuda
 
 logger = logging.getLogger(__name__)
 
@@ -381,7 +381,7 @@ class K3MoEGraphBufferPool:
         )
 
     def _setup_deepep(self, max_mtp: int) -> None:
-        from batchgen.moe.deepep_ll import get_low_latency_exchange
+        from batchgen.ops.moe.deepep_ll import get_low_latency_exchange
 
         e = self.num_local_experts
         k = self.latent_size

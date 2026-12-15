@@ -56,7 +56,7 @@ from batchgen.worker.phase_runtime import (
 )
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-WORKER_SOURCE = ROOT / "batchgen" / "batchgen_worker.py"
+WORKER_SOURCE = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 
 
 class _PhaseDriver:

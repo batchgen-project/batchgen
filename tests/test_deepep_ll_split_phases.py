@@ -18,7 +18,7 @@ Contract under test:
 import pytest
 import torch
 
-import batchgen.moe.deepep_ll as deepep_ll
+import batchgen.ops.moe.deepep_ll as deepep_ll
 
 
 class _PhaseBuffer:

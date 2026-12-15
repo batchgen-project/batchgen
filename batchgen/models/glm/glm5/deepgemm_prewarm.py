@@ -381,15 +381,15 @@ def _run_dense(site: DenseSite, rows: int, device,
     if site.via == VIA_W8A16:
         gemm = fns.get("gemm")
         if gemm is None:
-            from batchgen.attention.mla.fa3_backend import w8a16_gemm as gemm
+            from batchgen.ops.attention.mla.fa3_backend import w8a16_gemm as gemm
         gemm(weight, scale, x)
         return
     if site.via == VIA_W8A8:
         quant, gemm = fns.get("quant"), fns.get("gemm")
         if quant is None:
-            from batchgen.attention.mla.fa3_backend import act_quant as quant
+            from batchgen.ops.attention.mla.fa3_backend import act_quant as quant
         if gemm is None:
-            from batchgen.gemm.w8a8_deepgemm import w8a8_deepgemm as gemm
+            from batchgen.ops.gemm.w8a8_deepgemm import w8a8_deepgemm as gemm
         x_fp8, x_scale = quant(x)
         gemm(x_fp8, x_scale, weight, scale)
         return
@@ -410,7 +410,7 @@ def _run_dense(site: DenseSite, rows: int, device,
     if site.via == VIA_WK:
         quant, gemm, wrap = fns.get("quant"), fns.get("gemm"), fns.get("wrap")
         if quant is None:
-            from batchgen.attention.mla.fa3_backend import act_quant as quant
+            from batchgen.ops.attention.mla.fa3_backend import act_quant as quant
         if gemm is None or wrap is None:
             from batchgen_kernels.attention.dsa.indexer_wk_proj_deepgemm import (
                 IndexerWkDeepGemmWeights,
@@ -432,9 +432,9 @@ def _run_masked_dense(site: MaskedSite, expected_m: int, device,
     fns = dict(fns or {})
     quant, gemm = fns.get("quant"), fns.get("gemm")
     if quant is None:
-        from batchgen.attention.mla.fa3_backend import act_quant as quant
+        from batchgen.ops.attention.mla.fa3_backend import act_quant as quant
     if gemm is None:
-        from batchgen.gemm.w8a8_deepgemm import w8a8_deepgemm as gemm
+        from batchgen.ops.gemm.w8a8_deepgemm import w8a8_deepgemm as gemm
     rows = int(expected_m)
     valid = _valid_count(rows, device)
     x = torch.zeros((rows, site.k), dtype=torch.bfloat16, device=device)
@@ -479,7 +479,7 @@ def _run_contiguous(site: ContiguousSite, rows: int, device,
     GB for the full expert count) and freed when the call returns.
     """
     if fn is None:
-        from batchgen.moe.grouped_fp8_deepgemm_moe import (
+        from batchgen.ops.moe.grouped_fp8_deepgemm_moe import (
             grouped_fp8_deepgemm_gemm,
         )
 

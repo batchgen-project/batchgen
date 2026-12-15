@@ -67,9 +67,9 @@ def _import_ext(name: str, required_symbol: str):
 def dispatch_mod():
     _require_cuda()
     try:
-        from batchgen.moe.dispatch_scatter_3d import _load_dispatch_reduce_module
+        from batchgen.ops.moe.dispatch_scatter_3d import _load_dispatch_reduce_module
     except Exception as exc:  # noqa: BLE001
-        pytest.skip(f"batchgen.moe.dispatch_scatter_3d unavailable: {exc}")
+        pytest.skip(f"batchgen.ops.moe.dispatch_scatter_3d unavailable: {exc}")
     mod = _load_dispatch_reduce_module()
     if mod is None:
         pytest.skip("dispatch_scatter_3d extension unavailable")
@@ -94,9 +94,9 @@ def gemm_mod():
 
 def test_dispatch_wrapper_symbols_preserved():
     try:
-        from batchgen.moe import dispatch_scatter_3d as wrapper
+        from batchgen.ops.moe import dispatch_scatter_3d as wrapper
     except Exception as exc:  # noqa: BLE001
-        pytest.skip(f"batchgen.moe.dispatch_scatter_3d unavailable: {exc}")
+        pytest.skip(f"batchgen.ops.moe.dispatch_scatter_3d unavailable: {exc}")
     for name in (
         "dispatch_scatter_3d",
         "reduce_weighted_scatter",

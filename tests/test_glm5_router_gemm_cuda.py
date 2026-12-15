@@ -37,7 +37,7 @@ def _reference_router(hidden: torch.Tensor, weight: torch.Tensor) -> torch.Tenso
 
 @pytest.mark.parametrize("m", [1, 3, 7, 8, 11, 16, 32, 61, 64, 128, 256, 512, 1024])
 def test_glm5_router_gemm_shape_sweep_matches_reference(m):
-    from batchgen.moe.routing import glm5_router_gemm_cuda
+    from batchgen.ops.moe.routing import glm5_router_gemm_cuda
 
     torch.manual_seed(1234 + m)
     device = torch.device("cuda")
@@ -49,7 +49,7 @@ def test_glm5_router_gemm_shape_sweep_matches_reference(m):
 
 
 def test_glm5_router_gemm_glm_shape_smoke_matches_reference():
-    from batchgen.moe.routing import glm5_router_gemm_cuda
+    from batchgen.ops.moe.routing import glm5_router_gemm_cuda
 
     torch.manual_seed(2026)
     device = torch.device("cuda")
@@ -61,7 +61,7 @@ def test_glm5_router_gemm_glm_shape_smoke_matches_reference():
 
 
 def test_glm5_router_gemm_rank_counts_zero_invalid_rows():
-    from batchgen.moe.routing import glm5_router_gemm_cuda
+    from batchgen.ops.moe.routing import glm5_router_gemm_cuda
 
     torch.manual_seed(99)
     device = torch.device("cuda")
@@ -90,7 +90,7 @@ def test_glm5_router_gemm_rank_counts_zero_invalid_rows():
 
 
 def test_glm5_router_gemm_valid_rows_are_bucket_stable():
-    from batchgen.moe.routing import glm5_router_gemm_cuda
+    from batchgen.ops.moe.routing import glm5_router_gemm_cuda
 
     torch.manual_seed(100)
     device = torch.device("cuda")
@@ -115,7 +115,7 @@ def test_glm5_router_gemm_valid_rows_are_bucket_stable():
 
 @pytest.mark.parametrize("world_size,bucket", [(16, 1), (16, 8), (16, 32)])
 def test_glm5_router_gemm_production_graph_envelope_rank_counts(world_size, bucket):
-    from batchgen.moe.routing import glm5_router_gemm_cuda
+    from batchgen.ops.moe.routing import glm5_router_gemm_cuda
 
     torch.manual_seed(20260511 + bucket)
     device = torch.device("cuda")
@@ -151,7 +151,7 @@ def test_glm5_router_gemm_production_graph_envelope_rank_counts(world_size, buck
 
 
 def test_glm5_router_gemm_cuda_graph_replay_uses_device_rank_counts():
-    from batchgen.moe.routing import glm5_router_gemm_cuda
+    from batchgen.ops.moe.routing import glm5_router_gemm_cuda
 
     torch.manual_seed(777)
     device = torch.device("cuda")
@@ -204,7 +204,7 @@ def test_glm5_router_gemm_cuda_graph_replay_uses_device_rank_counts():
 
 @pytest.mark.parametrize("m", [160, 320, 600])
 def test_glm5_tensorcore_router_matches_bf16_reference_and_graph_replay(m):
-    from batchgen.moe.routing import FusedGateContext
+    from batchgen.ops.moe.routing import FusedGateContext
 
     torch.manual_seed(20260818 + m)
     device = torch.device("cuda")

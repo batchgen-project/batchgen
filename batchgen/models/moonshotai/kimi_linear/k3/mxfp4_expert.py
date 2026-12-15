@@ -157,7 +157,7 @@ def _marlin_perms(device) -> Tuple[torch.Tensor, torch.Tensor]:
     key = str(device)
     cached = _PERM_CACHE.get(key)
     if cached is None:
-        from batchgen.moe.marlin_weight_prep import _get_scale_perms, get_weight_perm
+        from batchgen.ops.moe.marlin_weight_prep import _get_scale_perms, get_weight_perm
 
         weight_perm = get_weight_perm(4).to(device=device, dtype=torch.long)
         scale_perm, _ = _get_scale_perms()
@@ -198,7 +198,7 @@ def repack_mxfp4_to_marlin_device(
         (marlin_qw [K//16, N*2] int32,
          marlin_s [K//32, N] uint8 when ``scale_bf16=False`` else bf16)
     """
-    from batchgen.moe.marlin_weight_prep import mxfp4_scale_e8m0_to_bf16
+    from batchgen.ops.moe.marlin_weight_prep import mxfp4_scale_e8m0_to_bf16
 
     weight_perm, scale_perm = _marlin_perms(weight_packed.device)
 
@@ -329,7 +329,7 @@ class K3MXFP4Expert(nn.Module):
         if hidden_states.shape[0] == 0:
             raise ValueError("K3MXFP4Expert received 0 tokens")
 
-        from batchgen.moe.marlin_grouped_moe import (
+        from batchgen.ops.moe.marlin_grouped_moe import (
             single_expert_marlin_mxfp4_decode,
         )
 

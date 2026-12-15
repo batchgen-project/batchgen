@@ -16,7 +16,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from batchgen.moe.routing import (
+from batchgen.ops.moe.routing import (
     gate_topk_softmax_cuda,
     dispatch_count_gather_cuda,
     reduce_weighted_scatter_cuda,

@@ -168,7 +168,7 @@ def test_load_budget_is_physical_free_plus_exclusive_release_minus_extension():
 # ---------------------------------------------------------------- Part B
 
 def _functions() -> Dict[str, List[Tuple[str, ast.FunctionDef]]]:
-    files = [_ROOT / "batchgen" / "batchgen_worker.py"]
+    files = [_ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"]
     files += sorted((_ROOT / "batchgen" / "worker").glob("*_engine.py"))
     files.append(_ROOT / "batchgen" / "worker" / "completion.py")
     files.append(_ROOT / "batchgen" / "worker" / "admission" / "plan.py")
@@ -181,10 +181,6 @@ def _functions() -> Dict[str, List[Tuple[str, ast.FunctionDef]]]:
 
 
 _INDEX = _functions()
-def _worker_function(name: str) -> ast.FunctionDef:
-    return next(
-        node for file_name, node in _INDEX[name] if file_name == "batchgen_worker.py"
-    )
 
 
 def _dispatch_function() -> ast.FunctionDef:
@@ -317,7 +313,7 @@ def _status_reads(node: ast.AST) -> Set[Tuple[str, str]]:
 
 
 # The executor reaches the completion outlet through its CompletionIO argument;
-# these are the worker methods the caller binds to its two fields.
+# these are the outlet methods the caller binds to its two fields.
 _COMPLETION_OUTLET = {
     "gather_completed_tokens": "gather_completed_tokens",
     "report_completion": "report_completion",
@@ -564,7 +560,7 @@ extend remove clear count wait print type repr abs any all ceil decode start wri
 #: name is a different object on a different process.
 _PINNED = {
     "update_batch_status": "batchgen/worker/admission/plan.py",
-    "metadata": "batchgen/trajectory_book.py",
+    "metadata": "batchgen/worker/state/query_book.py",
 }
 
 #: Status-keyed accessors and status-dependent methods of
@@ -713,28 +709,30 @@ def test_whole_package_closure_reads_status_only_in_pinned_places():
     }
 
 
-def _assert_wrapper_binds_boundary_step(name: str) -> None:
-    wrapper = _worker_function("_page_boundary_fast")
-    method = f"self._{name}"
-    direct_calls = [
-        call for call in _calls(wrapper, f"_{name}") if ast.unparse(call.func) == method
+def _boundary_step(name: str) -> ast.FunctionDef:
+    tree = ast.parse(_EXECUTOR.read_text(), filename=str(_EXECUTOR))
+    (wrapper,) = [
+        node for node in tree.body
+        if isinstance(node, ast.FunctionDef) and node.name == "page_boundary_fast"
     ]
-    assert len(direct_calls) == 0, f"_page_boundary_fast must not call {method} directly"
-
-    (dispatch,) = _calls(wrapper, "page_boundary_fast")
-    bound_values = [kw.value for kw in dispatch.keywords if kw.arg == name]
-    assert [ast.unparse(value) for value in bound_values] == [method]
-    references = [
+    (step,) = [
         node for node in ast.walk(wrapper)
-        if isinstance(node, ast.Attribute) and ast.unparse(node) == method
+        if isinstance(node, ast.FunctionDef) and node.name == name
     ]
-    assert references == bound_values, (
-        f"_page_boundary_fast must reference {method} only in the {name} dispatch keyword"
-    )
+    assert not _calls(wrapper, name), f"page_boundary_fast must not call {name} directly"
+    (dispatch,) = _calls(wrapper, "dispatch_page_boundary")
+    (bound,) = [kw.value for kw in dispatch.keywords if kw.arg == name]
+    assert ast.unparse(bound) == name
+    assert [
+        node for node in ast.walk(wrapper)
+        if isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, ast.Load)
+        and node.lineno >= step.lineno
+    ] == [bound]
+    return step
 
 
 def test_the_carry_out_is_one_method_with_a_declared_result():
-    """The carry-out is ``BoundaryExecutor.apply``; the worker only wires it.
+    """The carry-out is ``BoundaryExecutor.apply``; the decode loop wires it.
 
     ``apply`` takes the decode context and the completion outlet, never the
     worker. It ends in exactly two places: early, when no decode row is left
@@ -764,27 +762,30 @@ def test_the_carry_out_is_one_method_with_a_declared_result():
         "None", "async_load_tensors",
     ]
 
-    # The worker's method builds the context and the worker-free outlet,
-    # calls apply once, and keeps the pointer bundle.
-    wiring = _worker_function("_apply_boundary_decisions")
-    applies = _calls(wiring, "apply")
-    assert len(applies) == 1
-    assert ast.unparse(applies[0].args[0]) == "decode_ctx"
-    assert "decode_ctx = self._decode_phase_context()" in ast.unparse(wiring)
-    assert "outlet = self._completion_outlet(decode_ctx)" in ast.unparse(wiring)
-    outlet = applies[0].args[1]
+    # The decode loop supplies the phase context, outlet and DMA owner.
+    (loop,) = [node for file, node in _INDEX["run_decoupled_gpu_decode"]
+               if file == "decode_engine.py"]
+    (boundary,) = _calls(loop, "page_boundary_fast")
+    assert ast.unparse(boundary.args[0]) == "deps.phase_ctx"
+    assert "outlet = deps.completion_outlet" in ast.unparse(loop)
+    inputs = {kw.arg: kw.value for kw in boundary.keywords}
+    assert ast.unparse(inputs["async_dma"]) == "deps.async_dma"
+    outlet = inputs["completion"]
     assert {kw.arg: ast.unparse(kw.value) for kw in outlet.keywords} == {
         "gather_completed_tokens": "outlet.gather_completed_tokens",
         "report_completion": "outlet.report_completion",
     }
-    kwargs = {kw.arg: ast.unparse(kw.value) for kw in applies[0].keywords}
-    assert kwargs["register_async_load"] == "async_dma.register_async_load"
-    assert kwargs["upgrade_async_load"] == "async_dma.update_async_load_task"
+    wiring = _boundary_step("apply_boundary_decisions")
+    (apply,) = _calls(wiring, "apply")
+    assert [ast.unparse(arg) for arg in apply.args[:2]] == ["ctx", "completion"]
+    kwargs = {kw.arg: ast.unparse(kw.value) for kw in apply.keywords}
+    assert kwargs["async_dma"] == "async_dma"
+    assert "register_async_load = async_dma.register_async_load" in ast.unparse(carry_out)
+    assert "upgrade_async_load = async_dma.update_async_load_task" in ast.unparse(carry_out)
 
     assert [ast.unparse(call.func) for call in _calls(
         _dispatch_function(), "apply_boundary_decisions"
     )] == ["apply_boundary_decisions"]
-    _assert_wrapper_binds_boundary_step("apply_boundary_decisions")
 
 
 def test_the_plan_step_takes_the_context_and_returns_what_the_carry_out_reads():
@@ -817,16 +818,15 @@ def test_the_plan_step_takes_the_context_and_returns_what_the_carry_out_reads():
     assert len(decide) == 1 and len(broadcast) == 1 and gather
     assert gather[0].lineno < decide[0].lineno < broadcast[0].lineno
 
-    wiring = _worker_function("_plan_boundary")
+    wiring = _boundary_step("plan_boundary")
     plans = _calls(wiring, "plan")
     assert len(plans) == 1
     assert [ast.unparse(arg) for arg in plans[0].args[:3]] == [
-        "self._decode_phase_context()",
-        "self._is_sequence_completed",
-        "getattr(self, '_decode_padding_bsz', 0) or 0",
+        "ctx",
+        "is_sequence_completed",
+        "int(getattr(phase_runtime, 'decode_padding_bsz', 0) or 0)",
     ]
     assert [ast.unparse(call.func) for call in _calls(
         _dispatch_function(), "plan_boundary"
     )] == ["plan_boundary"]
-    _assert_wrapper_binds_boundary_step("plan_boundary")
 

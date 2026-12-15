@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from batchgen.attention.mla import paged_decode, sparse_dispatch
+from batchgen.ops.attention.mla import paged_decode, sparse_dispatch
 
 
 class _DummyComm:
@@ -49,9 +49,7 @@ class _DummyComm:
 def _load_resident_with_stub():
     mod_path = (
         Path(__file__).resolve().parents[1]
-        / "batchgen"
-        / "moe"
-        / "fused_moe_bf16_resident.py"
+        / "batchgen" / "ops" / "moe" / "fused_moe_bf16_resident.py"
     )
     pkg = types.ModuleType("batchgen_kernels")
     triton_pkg = types.ModuleType("batchgen_kernels.triton")
@@ -109,7 +107,7 @@ def test_mla_paged_decode_return_lse_flashmla(monkeypatch):
 
 def test_mla_paged_decode_return_lse_blackwell(monkeypatch):
     import math
-    from batchgen.attention.mla.flashinfer_decode import FlashInferMLAPlan
+    from batchgen.ops.attention.mla.flashinfer_decode import FlashInferMLAPlan
 
     monkeypatch.setattr(paged_decode, "_BACKEND", None)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 3))

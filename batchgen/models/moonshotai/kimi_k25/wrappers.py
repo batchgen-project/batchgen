@@ -76,7 +76,7 @@ class KimiK25ExpertWrapper(ExpertWrapperBase):
 
         # Import INT4 dequantization
         try:
-            from batchgen.quantization.int4 import int4_dequantize
+            from batchgen.ops.quantization.int4 import int4_dequantize
             self.dequant_fn = int4_dequantize
         except ImportError:
             logging.warning("INT4 dequantization not available, using identity")
@@ -158,7 +158,7 @@ class KimiK25ExpertWrapper(ExpertWrapperBase):
         data is in Marlin layout [K//16, N*2]. Both have the same number of
         elements (N*K/8), so we reshape to Marlin dims before transforming.
         """
-        from batchgen.moe.marlin_transform import marlin_to_wgmma_fused_gpu
+        from batchgen.ops.moe.marlin_transform import marlin_to_wgmma_fused_gpu
         transformed = 0
         for key in list(weights.keys()):
             if not key.endswith("_packed") and not key.endswith("packed"):
@@ -315,7 +315,7 @@ class KimiK25ExpertWrapper(ExpertWrapperBase):
         device = self.engine_config.Basic_Config.device_torch
         weights = self.load_weights(self.module_key)   # blocks until this expert is copied
 
-        from batchgen.moe.marlin_grouped_moe import single_expert_marlin_decode
+        from batchgen.ops.moe.marlin_grouped_moe import single_expert_marlin_decode
         if hidden_states.dtype != torch.bfloat16:
             hidden_states = hidden_states.to(torch.bfloat16)
         out = single_expert_marlin_decode(
@@ -339,7 +339,7 @@ class KimiK25ExpertWrapper(ExpertWrapperBase):
 
         # Try fused WGMMA kernel (stage1: gate+up+SiLU, stage2: down)
         try:
-            from batchgen.moe.int4_single_expert_wgmma import single_expert_int4_forward
+            from batchgen.ops.moe.int4_single_expert_wgmma import single_expert_int4_forward
             return single_expert_int4_forward(
                 x,
                 weights["gate_proj.weight_packed"], weights["gate_proj.weight_scale"],

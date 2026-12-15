@@ -17,7 +17,7 @@ from batchgen.sequence import (
     SequenceBatch,
 )
 from batchgen.worker.admission.plan import StatusEdge, Transition, TransitionPlan, apply_or_raise
-from batchgen.continuous_batching import (
+from batchgen.worker.engine.continuous_batching import (
     AdaptiveChunkSizer,
     EvictionStrategy,
     select_sequences_for_eviction,

@@ -35,8 +35,8 @@ from batchgen.worker.prefill_mirror import mirror_group_host_kv
 from batchgen.worker.prefill_state import PrefillRuntimeState
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker.rank_context import RankContext
-from batchgen.worker.sequence_table import SequenceTable
-from batchgen.worker.trajectory_store import TrajectoryStore
+from batchgen.worker.state.sequence_table import SequenceTable
+from batchgen.worker.state.trajectory_store import TrajectoryStore
 
 ROOT = Path(__file__).resolve().parents[2]
 KV_ENGINE_PATH = ROOT / "batchgen" / "worker" / "kv_capacity_engine.py"

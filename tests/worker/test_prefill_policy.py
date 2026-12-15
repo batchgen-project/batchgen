@@ -311,7 +311,7 @@ def test_reserve_host_kv_direct_owners_commit_and_rollback():
     from batchgen.worker.prefill_state import PrefillRuntimeState
     from batchgen.worker.prefix_reuse_state import PrefixReuseState
     from batchgen.worker.rank_context import RankContext
-    from batchgen.worker.trajectory_store import TrajectoryStore
+    from batchgen.worker.state.trajectory_store import TrajectoryStore
 
     PrefillPolicy = _load_prefill_policy()
     seq = _FakeSequence("u-dir", 55)
@@ -405,7 +405,7 @@ def test_reserve_host_kv_direct_owners_commit_and_rollback():
     assert prefix_fail.shared_prefix_credit_suspended is True
 
     # apply_unsatisfiable_rejections drops decode_state.batch_logprobs directly.
-    from batchgen.worker.sequence_table import SequenceTable
+    from batchgen.worker.state.sequence_table import SequenceTable
 
     decode_state = DecodeRuntimeState()
     decode_state.batch_logprobs = {"u-fail": object()}

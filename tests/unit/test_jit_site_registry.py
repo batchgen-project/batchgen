@@ -96,16 +96,16 @@ def test_scan_reaches_a_direct_call_under_batchgen_moe(tmp_path):
     call = ("import deep_gemm\n"
             "def grouped(a, b, out, layout):\n"
             "    deep_gemm.planted_kernel(a, b, out, layout)\n")
-    for rel in ("batchgen/moe/planted_direct.py",
+    for rel in ("batchgen/ops/moe/planted_direct.py",
                 "batchgen/elsewhere/planted.py"):
         (tmp_path / rel).parent.mkdir(parents=True)
         (tmp_path / rel).write_text(call)
     for rel in inv.paths:
         if not (tmp_path / rel).exists():
             (tmp_path / rel).mkdir(parents=True)
-    assert "batchgen/moe" in inv.paths
+    assert "batchgen/ops/moe" in inv.paths
     assert dict(_scan_calls(inv, tmp_path)) == {
-        ("batchgen/moe/planted_direct.py", "grouped",
+        ("batchgen/ops/moe/planted_direct.py", "grouped",
          "deep_gemm.planted_kernel"): 1,
     }
 
@@ -122,7 +122,7 @@ def test_scan_reaches_a_getattr_resolved_kernel(tmp_path):
         " 'get_m_alignment_for_contiguous_layout', None)\n"
         "    return fn, align\n"
     )
-    rel = "batchgen/moe/planted_getattr.py"
+    rel = "batchgen/ops/moe/planted_getattr.py"
     (tmp_path / rel).parent.mkdir(parents=True)
     (tmp_path / rel).write_text(call)
     for other in inv.paths:
