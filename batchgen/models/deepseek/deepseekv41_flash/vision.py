@@ -4,6 +4,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from batchgen.utils import preserve_module_shapes
+
 MODULE_CONTRACT = {
     "purpose": "Encode patch grids and scatter aligned image spans into text.",
     "state_lifetime": "phase",
@@ -12,7 +14,7 @@ MODULE_CONTRACT = {
         "DeepSeekV41Aligner.w1",
         "DeepSeekV41Aligner.w2",
     ),
-    "allowed_collaborators": (),
+    "allowed_collaborators": ("batchgen.utils",),
 }
 
 IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END = range(4)
@@ -142,6 +144,7 @@ class Block(nn.Module):
 class DeepSeekV41VisionTower(nn.Module):
     """DeepSeek ViT: full bidirectional attention over one image with 2D RoPE."""
 
+    @preserve_module_shapes()
     def __init__(self, args: VisionConfig = VisionConfig()):
         super().__init__()
         if args.vision_dim % (4 * args.vision_n_heads):
@@ -171,6 +174,7 @@ class DeepSeekV41VisionTower(nn.Module):
 
 
 class DeepSeekV41Aligner(nn.Module):
+    @preserve_module_shapes()
     def __init__(self, args: VisionConfig = VisionConfig()):
         super().__init__()
         self.downsample_ratio = args.vision_downsample_ratio

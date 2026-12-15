@@ -7,6 +7,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from batchgen.contracts.spec_algorithm import CapturedHiddenStates, CaptureSpec
+from batchgen.utils import preserve_module_shapes
 
 from . import serving_hc
 from .decode_cuda_graph import DecodeGraphs
@@ -48,6 +49,7 @@ MODULE_CONTRACT = {
         "batchgen.models.deepseek.deepseekv41_flash.worker_runtime",
         "batchgen.speculative.composition",
         "batchgen.speculative.serving",
+        "batchgen.utils",
     ),
 }
 
@@ -133,6 +135,7 @@ class DeepSeekV41FlashServingModel(WorkerRuntime, nn.Module):
     dtype = torch.bfloat16
     has_linear_attention_state = False
 
+    @preserve_module_shapes()
     def __init__(self, *, config, layout, rank, device, comm, max_num_seq, weights):
         super().__init__()
         self.device = torch.device(device)

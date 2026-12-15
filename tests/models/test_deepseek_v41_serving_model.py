@@ -981,3 +981,50 @@ def test_backbone_taps_are_pre_layer_hc_means_and_hooks_agree(monkeypatch):
     for index in taps:
         assert torch.equal(taps[index], incoming[index])
         assert torch.equal(taps[index], hooked[index])
+
+
+def test_preserve_module_shapes_protects_embed_and_vision_under_archer_init(monkeypatch):
+    from batchgen.models.deepseek.deepseekv41_flash.vision import (
+        DeepSeekV41Aligner,
+        DeepSeekV41VisionTower,
+        VisionConfig,
+    )
+    from batchgen.utils import config_torch_module_initializer
+
+    modules = {
+        m
+        for m in torch.nn.modules.__dict__.values()
+        if isinstance(m, type) and issubclass(m, torch.nn.Module)
+    }
+    for module in modules:
+        for name in ("__init__", "reset_parameters", "_old_init", "_old_reset_parameters"):
+            if hasattr(module, name):
+                monkeypatch.setattr(module, name, getattr(module, name))
+            elif name.startswith("_old_"):
+                monkeypatch.setattr(module, name, None, raising=False)
+    config_torch_module_initializer()
+
+    assert nn.Embedding.from_pretrained(torch.randn(8, 4), freeze=True).weight.shape == (1,)
+
+    vc = VisionConfig(
+        vision_patch_size=2,
+        vision_dim=16,
+        vision_n_heads=2,
+        vision_inter_dim=32,
+        vision_n_layers=1,
+        vision_downsample_ratio=2,
+        dim=32,
+    )
+    with torch.device("meta"):
+        tower = DeepSeekV41VisionTower(vc)
+        aligner = DeepSeekV41Aligner(vc)
+    assert tower.patch_embed.proj.weight.shape == (16, 12)
+    assert aligner.w1.weight.shape == (32, 64)
+    assert aligner.w2.weight.shape == (32, 32)
+
+    assert hasattr(serving_model.DeepSeekV41FlashServingModel.__init__, "__wrapped__")
+    with serving_model.preserve_module_shapes():
+        w = torch.randn(32, 16, dtype=torch.bfloat16)
+        emb = nn.Embedding.from_pretrained(w, freeze=True)
+    assert emb.weight.shape == (32, 16)
+    assert emb(torch.tensor([[0, 1]])).shape == (1, 2, 16)
