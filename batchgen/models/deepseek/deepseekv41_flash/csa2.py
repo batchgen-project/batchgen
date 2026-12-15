@@ -56,11 +56,12 @@ def _e2m1(x):
 
 
 def _unpack_e2m1(data):
-    levels = torch.tensor(
-        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float32
-    )
     codes = torch.stack((data & 15, data >> 4), -1).flatten(-2)
-    return torch.cat((levels, -levels))[codes.long()]
+    # Build the eight E2M1 levels on the input device. A host LUT copied
+    # inside a captured forward would introduce a synchronous H2D transfer.
+    mag = (codes & 7).float()
+    values = torch.where(mag < 4, mag * 0.5, torch.where(mag == 7, 6, mag - 2))
+    return torch.where(codes >= 8, -values, values)
 
 
 @dataclass(frozen=True)
@@ -395,7 +396,8 @@ def rotary(x, positions, config, *, compressed, inverse=False):
     """Interleaved pairs in the last rotary channels, with YaRN on CSA2 layers."""
     d = config.qk_rope_head_dim
     base = config.compress_rope_theta if compressed else config.rope_theta
-    freq = 1.0 / (base ** (torch.arange(0, d, 2, dtype=torch.float32) / d))
+    channels = torch.arange(0, d, 2, dtype=torch.float32, device=x.device)
+    freq = 1.0 / (base ** (channels / d))
     if compressed and config.original_seq_len > 0:
 
         def boundary(beta):
@@ -404,15 +406,15 @@ def rotary(x, positions, config, *, compressed, inverse=False):
 
         lo = max(0, math.floor(boundary(config.beta_fast)))
         hi = min(d - 1, math.ceil(boundary(config.beta_slow)))
-        ramp = (torch.arange(d // 2, dtype=torch.float32) - lo) / max(
+        ramp = (channels * 0.5 - lo) / max(
             hi - lo, 1e-3
         )
         smooth = 1 - ramp.clamp(0, 1)
         freq = freq / config.rope_factor * (1 - smooth) + freq * smooth
-    angle = torch.outer(positions.float(), freq)
+    angle = positions.float()[..., None] * freq
     phase = torch.polar(torch.ones_like(angle), angle)
     if x.ndim == 4:
-        phase = phase.unsqueeze(1)
+        phase = phase.unsqueeze(-2)
     pairs = torch.view_as_complex(x[..., -d:].float().unflatten(-1, (-1, 2)))
     rotated = torch.view_as_real(pairs * (phase.conj() if inverse else phase))
     return torch.cat((x[..., :-d], rotated.flatten(-2).to(x.dtype)), -1)
@@ -476,12 +478,13 @@ def select_candidate_blocks(logits, compress_lens, topk_blocks, block_size):
     if not width:
         return torch.zeros_like(logits, dtype=torch.bool)
     masked = logits.masked_fill(
-        torch.arange(width) >= compress_lens, -torch.inf
+        torch.arange(width, device=logits.device) >= compress_lens, -torch.inf
     )
     blocks = F.pad(masked, (0, -width % block_size), value=-torch.inf)
     scores = blocks.unflatten(-1, (-1, block_size)).amax(-1)
     last = (compress_lens - 1) // block_size
-    scores.masked_fill_(torch.arange(scores.size(-1)) == last, torch.inf)
+    ids = torch.arange(scores.size(-1), device=logits.device)
+    scores.masked_fill_(ids == last, torch.inf)
     top = scores.topk(min(topk_blocks, scores.size(-1)), -1)
     keep = torch.zeros_like(scores, dtype=torch.bool)
     keep.scatter_(-1, top.indices, top.values > -torch.inf)
@@ -599,10 +602,10 @@ def sparse_attention(q, kv, sink, indices):
     """Online softmax in 64-key tiles. The sink has a logit and no value."""
     if not indices.size(-1):
         return torch.zeros_like(q, dtype=torch.bfloat16)
-    maximum = torch.full((*q.shape[:-1], 1), -1e30, dtype=torch.float32)
+    maximum = q.new_full((*q.shape[:-1], 1), -1e30, dtype=torch.float32)
     total = torch.zeros_like(maximum)
     out = torch.zeros_like(q, dtype=torch.float32)
-    batch = torch.arange(q.size(0))[:, None, None]
+    batch = torch.arange(q.size(0), device=q.device)[:, None, None]
     for idx in indices.split(64, dim=-1):
         values = kv[batch, idx.clamp_min(0)].float()
         score = q.float() @ values.transpose(-1, -2) * q.size(-1) ** -0.5

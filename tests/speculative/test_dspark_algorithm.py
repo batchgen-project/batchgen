@@ -1,5 +1,6 @@
 """DSpark checkpoint, dense formula oracle and transaction tests."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -12,10 +13,13 @@ from batchgen.contracts.spec_algorithm import (
     SpecCapability,
     SpecVerifyResult,
 )
+from batchgen.speculative.algorithms.draft_kv import MLADraftKVCacheStore
 from batchgen.speculative.algorithms.dspark import (
     DSparkConfig,
     DSparkDraft,
     DSparkRing,
+    attend,
+    rotary,
 )
 from batchgen.speculative.composition import create_spec_algorithm
 from batchgen_kernels.ue8m0 import BlockLinear
@@ -114,7 +118,10 @@ def norm(x, layer):
 
 def rotate(x, start, inverse=False):
     pos = torch.arange(start, start + x.size(1))
-    phase = torch.outer(pos.float(), 10000.0 ** (-torch.arange(4) / 4))
+    # For eight rotary channels the 1214 correction interval is [2, 5].
+    freq = 1.0 / 10000.0 ** (torch.arange(4) / 4)
+    freq[-1] *= (2 + 1 / 16) / 3
+    phase = torch.outer(pos.float(), freq)
     if inverse:
         phase = -phase
     if x.ndim == 4:
@@ -243,6 +250,147 @@ def test_three_stage_forward():
     )
     for got, want in zip(outputs[:3], oracle(alg, taps, 13)):
         torch.testing.assert_close(got, want, atol=1e-5, rtol=0)
+
+
+@torch.no_grad()
+def test_draft_yarn_at_nonzero_positions():
+    from batchgen.models.deepseek.deepseekv41_flash import (
+        BackboneConfig,
+        csa2,
+    )
+
+    cfg = DSparkConfig()
+    # CSA2 selects its YaRN branch and its base with a single flag. DSpark
+    # uses the same ramp with the window base, not the compressor base.
+    ref = replace(BackboneConfig(), compress_rope_theta=cfg.rope_theta)
+    assert cfg.rope_theta == ref.rope_theta == 10000
+    assert cfg.factor == ref.rope_factor == 16
+    assert cfg.beta_fast == ref.beta_fast == 32
+    assert cfg.beta_slow == ref.beta_slow == 1
+    assert cfg.original_max_position_embeddings == ref.original_seq_len == 65536
+    positions = torch.tensor([1, 7, 128, 65536, 1048575])
+    x = torch.randn(1, len(positions), 2, 128)
+    for inverse in (False, True):
+        actual = rotary(x, positions[None], 64, inverse)
+        expected = csa2.rotary(
+            x, positions, ref, compressed=True, inverse=inverse
+        )
+        plain = csa2.rotary(x, positions, ref, compressed=False, inverse=inverse)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        assert not torch.allclose(actual, plain)
+
+    alg = setup_draft()
+    start = torch.tensor([65537])
+    ring = torch.randn(1, 3, 128, 32)
+    args = (
+        torch.tensor([13]), start, ring, alg.target_embed_tokens,
+        alg.target_lm_head, alg._sample,
+    )
+    yarn = alg.head(*args)[1]
+    for layer in alg.head.mtp:
+        assert layer.attn.softmax_scale == alg.cfg.head_dim**-0.5
+    plain = DSparkDraft(replace(alg.cfg, factor=1))
+    plain.load_state_dict(alg.head.state_dict())
+    assert not torch.allclose(yarn, plain(*args)[1])
+
+
+def test_draft_scale_matches_csa2_with_sink_and_across_tiles():
+    from batchgen.models.deepseek.deepseekv41_flash.csa2 import sparse_attention
+
+    c = DSparkConfig()
+    assert (c.mscale, c.mscale_all_dim) == (0.0, 0.0)
+    torch.manual_seed(8123)
+    q = torch.randn(2, 5, 2, 512).bfloat16()
+    values = torch.randn(2, 133, 512).bfloat16()
+    starts = torch.tensor([1, 131])
+    sink = torch.tensor([-1.0, 0.125])
+    actual = attend(q, values, sink, starts, c.softmax_scale)
+    idx = torch.arange(133).expand(2, 5, -1).clone()
+    idx[0, :, 1:6] = torch.arange(128, 133)
+    idx[0, :, 6:] = -1
+    expected = sparse_attention(q, values, sink, idx)
+    torch.testing.assert_close(actual.bfloat16(), expected, atol=0, rtol=0)
+    scaled = replace(c, mscale=1.0, mscale_all_dim=1.0)
+    assert scaled.make_rotary(64).attention_factor == 1.0
+    assert scaled.softmax_scale == pytest.approx(
+        (1 + 0.1 * torch.log(torch.tensor(16.0)).item()) ** 2 / 512**0.5
+    )
+    for override in (
+        {"factor": 0}, {"rope_theta": 1}, {"beta_slow": 33},
+        {"original_max_position_embeddings": 0}, {"mscale": -1},
+        {"mscale_all_dim": float("nan")},
+    ):
+        with pytest.raises(ValueError):
+            replace(c, **override)
+
+
+def test_draft_device_ring_keeps_absolute_order_after_suffix_and_partial_commit():
+    alg = setup_draft()
+    alg.cache = MLADraftKVCacheStore(alg.cfg.sliding_window, rollback_tokens=1)
+    ids = (11, 42)
+    alg.cache.allocate(ids, 3, *alg.cache_geometry, torch.float32, torch.device("cpu"))
+    starts = torch.tensor([0, 931])
+    values = torch.randn(2, 3, 128, 32)
+    counts = torch.tensor([7, 128])
+    expected = DSparkRing(alg.cfg, torch.float32)
+    expected.allocate(ids)
+    for data, accepted in (
+        (values, counts),
+        (torch.randn(2, 3, 6, 32), torch.tensor([2, 0])),
+        (torch.randn(2, 3, 6, 32), torch.tensor([6, 4])),
+    ):
+        alg._append(ids, starts, data, accepted)
+        expected.stage(ids, starts, data)
+        expected.commit_accepted(accepted)
+        starts = starts + accepted
+        assert torch.equal(
+            alg._rings(ids, starts), torch.stack([expected.rows[i] for i in ids])
+        )
+
+
+def test_draft_keeps_fp32_router_and_norm_parameters():
+    alg = setup_draft(True, torch.bfloat16)
+    for layer in alg.head.mtp:
+        assert layer.ffn.gate.weight.dtype == torch.float32
+        assert layer.ffn.gate.bias.dtype == torch.float32
+        assert layer.attn.q_norm.weight.dtype == torch.float32
+        assert layer.ffn_norm.weight.dtype == torch.float32
+        assert layer.attn.attn_sink.dtype == torch.float32
+
+
+@torch.no_grad()
+def test_host_prefill_uses_the_absolute_suffix_and_an_empty_ep_peer_participates():
+    alg = setup_draft()
+    alg.cache = MLADraftKVCacheStore(128, rollback_tokens=1)
+    lengths = torch.tensor([7, 133], dtype=torch.int32)
+    layers = alg.cfg.target_layer_ids
+    history = {i: torch.randn(2, 133, 32) for i in layers}
+    anchors = {i: t[torch.arange(2), lengths - 1][:, None] for i, t in history.items()}
+    state = SimpleNamespace(batch_key=(9, 4), row_epochs=(0, 0), cache_seqlens=lengths)
+    view = SimpleNamespace(
+        state=state, anchor_only_taps=True, history_width=133,
+        host_hidden_taps=history, host_lengths=(7, 133),
+    )
+    alg.on_prefill(view, anchors, torch.tensor([4, 5]))
+    positions = torch.arange(128)[None] + torch.tensor([[0], [5]])
+    indices = torch.minimum(positions, lengths[:, None] - 1)
+    suffix = {i: t[torch.arange(2)[:, None], indices] for i, t in history.items()}
+    conditioned = alg.head.condition(suffix, positions)
+    rings = alg._rings(state.batch_key, lengths)
+    assert torch.equal(rings[0, :, :7], conditioned[0, :, :7])
+    assert not rings[0, :, 7:].any()
+    assert torch.equal(rings[1], conditioned[1].roll(5, 1))
+    alg.head.parallel_width = lambda: 2
+    seen = []
+    for layer in alg.head.mtp:
+        layer.ffn.register_forward_hook(lambda module, args, out: seen.append(len(out)))
+    empty = torch.empty(0, dtype=torch.long)
+    peer = SimpleNamespace(
+        state=SimpleNamespace(batch_key=(), row_epochs=(), cache_seqlens=empty), draft_k=5
+    )
+    proposal = alg.propose(peer, {}, empty)
+    assert proposal.tokens.shape == (0, 5)
+    assert seen == [2, 2, 2]
 
 
 def test_ring_transaction():

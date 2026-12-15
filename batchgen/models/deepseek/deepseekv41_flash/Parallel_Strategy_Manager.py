@@ -24,6 +24,8 @@ MODULE_CONTRACT = {
         "DeepSeekV41FlashParallelStrategyManager._graph",
         "DeepSeekV41FlashParallelStrategyManager._sealed",
         "DeepSeekV41FlashParallelStrategyManager._comm",
+        "DeepSeekV41FlashParallelStrategyManager._rows_per_rank",
+        "DeepSeekV41FlashParallelStrategyManager.host_pages",
         "DeepSeekV41FlashParallelStrategyManager.model",
     ),
     "allowed_collaborators": (
@@ -31,6 +33,8 @@ MODULE_CONTRACT = {
         "batchgen.parallel_declaration",
         "batchgen.phase_lifecycle",
         "batchgen.models.deepseek.deepseekv41_flash.deepseekv41_flash_parameter_server",
+        "batchgen.models.deepseek.deepseekv41_flash.serving_kv",
+        "batchgen.models.kv_profiles",
         "batchgen.models.deepseek.deepseekv41_flash.tensor_contract",
         "batchgen.models.deepseek.deepseekv41_flash.wrappers",
     ),
@@ -174,6 +178,9 @@ class DeepSeekV41FlashParallelStrategyManager:
         self.device = basic.device_torch
         self.rank = global_rank
         self.world_size = world_size
+        self.core_engine = core_engine
+        self.host_pages = None
+        self._rows_per_rank = None
         self._instances = {}
         self._active = None
         self._graph = DecodeGraphDeclaration.off()
@@ -225,6 +232,14 @@ class DeepSeekV41FlashParallelStrategyManager:
             self.rank,
             published_weights(self.config.parameter_server),
         )
+        other_phase = "prefill" if layout.phase == "decode" else "decode"
+        if other_phase in self._instances:
+            peer = self._instances[other_phase][2]
+            if hasattr(peer, "shared_phase_weights"):
+                shared = peer.shared_phase_weights()
+                if not shared.keys() <= other.keys():
+                    raise ValueError("unexpected V4.1 shared phase weight")
+                other.update(shared)
         model = factory(
             config=self.config,
             layout=layout,
@@ -234,8 +249,28 @@ class DeepSeekV41FlashParallelStrategyManager:
             max_num_seq=ctx.max_num_seq,
             weights=other,
         )
-        bind_layer_weights(model, layers, layout, self.device)
-        return model.eval()
+        try:
+            bind_layer_weights(model, layers, layout, self.device)
+            if hasattr(model, "attach_host"):
+                if self.host_pages is None:
+                    from batchgen.models.kv_profiles import (
+                        DEEPSEEK_V41_FLASH_PROFILE,
+                    )
+
+                    from .serving_kv import HostPages
+
+                    self.host_pages = HostPages(
+                        model.config, self.core_engine.host_paged_kv_worker_view,
+                        DEEPSEEK_V41_FLASH_PROFILE.page_size, self.device,
+                        self.rank, self.world_size,
+                    )
+                model.attach_host(self.host_pages)
+            return model.eval()
+        except BaseException:
+            if hasattr(model, "close"):
+                model.close()
+            self.release_class_level_buffers()
+            raise
 
     def phase_enter(self, key, ctx):
         layout = self.server_layout.phase(key.phase)
@@ -268,6 +303,13 @@ class DeepSeekV41FlashParallelStrategyManager:
             raise UnsupportedLayoutError(
                 f"deepseek_v41 incompatible held phase {held!r}, width={width}"
             )
+        if self._active is None and hasattr(model, "resume"):
+            model.resume()
+        if (
+            key.phase == "decode" and self._rows_per_rank is not None
+            and hasattr(model, "set_num_tokens_per_rank")
+        ):
+            model.set_num_tokens_per_rank(self._rows_per_rank)
         self._active = key
         self.model = model
         # Wrappers own the copy stream, so no native weight-pass tasks are queued.
@@ -287,8 +329,15 @@ class DeepSeekV41FlashParallelStrategyManager:
             mode is ExitMode.SUSPEND and key != self._active
         ):
             raise ValueError(f"deepseek_v41 invalid exit {mode!r} for {key!r}")
+        model = self._instances[key.phase][2]
+        if mode is ExitMode.RETIRE and hasattr(model, "close"):
+            model.close()
+        elif mode is ExitMode.SUSPEND and hasattr(model, "suspend"):
+            model.suspend()
         if key == self._active:
             self._active = self.model = None
+            if key.phase == "decode":
+                self._rows_per_rank = None
         if mode is ExitMode.RETIRE:
             del self._instances[key.phase]
             if key.phase == "decode":
@@ -307,6 +356,10 @@ class DeepSeekV41FlashParallelStrategyManager:
                 raise UnsupportedLayoutError(
                     "deepseek_v41 cannot replace the captured graph buckets"
                 )
+        if self._graph.mode == "graph" and hasattr(self.model, "primary"):
+            primary = getattr(gpu_manager, "primary", gpu_manager)
+            if self.model.primary is not primary:
+                raise RuntimeError("cannot replace the captured V4.1 GPU page pool")
         if self._graph.mode == "off":
             buckets = self.model.prewarm_decode_graphs(
                 gpu_manager, decode_buckets
@@ -323,6 +376,9 @@ class DeepSeekV41FlashParallelStrategyManager:
             raise RuntimeError(
                 "deepseek_v41 decode graphs must be captured before readiness"
             )
+        decode = self._instances["decode"][2]
+        if hasattr(decode, "seal"):
+            decode.seal()
         self._sealed = True
 
     @property
@@ -331,7 +387,20 @@ class DeepSeekV41FlashParallelStrategyManager:
 
     @property
     def decode_experts_resident(self):
-        return self.holds_instance("decode")
+        if not self.holds_instance("decode"):
+            return False
+        store = getattr(self._instances["decode"][2], "expert_store", None)
+        return store.arena.is_mapped if store is not None else self._active is not None and (
+            self._active.phase == "decode"
+        )
+
+    def set_num_tokens_per_rank(self, num_tokens_per_rank):
+        """Use the worker's scheduling-boundary maximum on every EP peer."""
+        if type(num_tokens_per_rank) is not int or num_tokens_per_rank < 0:
+            raise ValueError("invalid V4.1 peer token count")
+        self._rows_per_rank = num_tokens_per_rank
+        if self._active is not None and self._active.phase == "decode":
+            self.model.set_num_tokens_per_rank(num_tokens_per_rank)
 
     def prepare_model_attention_for_phase(self, model, phase):
         if (
@@ -350,7 +419,9 @@ class DeepSeekV41FlashParallelStrategyManager:
         self.model.on_decode_step_empty()
 
     def on_decode_round_cleanup(self):
-        self.model.on_decode_round_cleanup()
+        self._rows_per_rank = None
+        if self._active is not None and self._active.phase == "decode":
+            self.model.on_decode_round_cleanup()
 
     # Required worker diagnostics. No class-level buffers or optional trace producers.
     def configure_decode_dispatch_trace(self, debug, batch_sequences, rank):
@@ -360,7 +431,9 @@ class DeepSeekV41FlashParallelStrategyManager:
         return None
 
     def release_class_level_buffers(self):
-        return None
+        if not self._instances and self.host_pages is not None:
+            self.host_pages.close()
+            self.host_pages = None
 
     def prefill_profile_debug_key(self):
         return None

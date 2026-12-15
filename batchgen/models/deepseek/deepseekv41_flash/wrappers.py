@@ -3,6 +3,10 @@
 import torch
 from torch import nn
 
+from batchgen.cuda_graph.vmm_arena import VmmArena
+
+from .serving_mxfp8 import interleave_mx_scales
+
 MODULE_CONTRACT = {
     "purpose": "Own phase-local weight buffers and order pinned copies against layer execution.",
     "state_lifetime": "phase",
@@ -11,25 +15,141 @@ MODULE_CONTRACT = {
         "_LayerCopies.ready",
         "_LayerCopies.consumed",
         "_LayerCopies.next_layer",
+        "_LayerCopies.packed",
         "_WeightWrapper.resident",
+        "ResidentExperts.arena",
+        "ResidentExperts.copies",
+        "ResidentExperts.scales",
     ),
-    "allowed_collaborators": (),
+    "allowed_collaborators": (
+        "batchgen.cuda_graph.vmm_arena",
+        "batchgen.models.deepseek.deepseekv41_flash.serving_mxfp8",
+    ),
 }
+
+
+def _expert_views(weights, allocate):
+    """Point the per-expert DMA destinations directly into grouped matrices."""
+    ids = sorted(
+        int(k.split(".")[1])
+        for k in weights
+        if k.startswith("experts.") and k.endswith(".w1.weight")
+    )
+    if not ids or ids != list(range(ids[0], ids[0] + len(ids))):
+        raise ValueError("expected one contiguous expert shard")
+    views, packed = {}, []
+    for projections in (("w1", "w3"), ("w2",)):
+        for kind in ("weight", "scale"):
+            first = weights[f"experts.{ids[0]}.{projections[0]}.{kind}"]
+            n, k = first.shape
+            matrix = allocate((len(ids), len(projections) * n, k), torch.uint8)
+            packed.append(matrix)
+            for j, expert in enumerate(ids):
+                for i, proj in enumerate(projections):
+                    key = f"experts.{expert}.{proj}.{kind}"
+                    src = weights[key]
+                    if src.shape != (n, k) or src.dtype != torch.uint8:
+                        raise ValueError(f"invalid published FP4 tensor {key}")
+                    views[key] = matrix[j, i * n : (i + 1) * n]
+    if views.keys() != {k for k in weights if k.startswith("experts.")}:
+        raise ValueError("incomplete packed expert mapping")
+    return tuple(packed), views
+
+
+class ResidentExperts:
+    """Drop the physical EP shard at suspend while keeping graph addresses."""
+
+    def __init__(self, device, layers):
+        self.device = device
+        size = sum(
+            t.nbytes
+            for layer in layers
+            for k, t in layer.items()
+            if k.startswith("experts.")
+        )
+        # All four packed matrix sizes are multiples of VmmArena's alignment.
+        self.arena = VmmArena(device, size, chunk_bytes=512 << 20)
+        self.arena.map()
+        self.copies = []
+        self.scales = []
+
+    def bind(self, module, weights):
+        packed, views = _expert_views(weights, self.arena.carve)
+        for key, dst in views.items():
+            src = weights[key]
+            if not src.is_pinned() or not src.is_contiguous():
+                raise ValueError(f"{key} requires contiguous pinned storage")
+            dst.copy_(src, non_blocking=True)
+            self.copies.append((dst, src))
+        module.bind_resident(packed)
+        if module.backend.native_mx:
+            self.scales.extend(packed[1::2])
+        return {
+            name: src.to(
+                device=self.device,
+                dtype=torch.float32 if name == "gate.weight" else src.dtype,
+                non_blocking=True,
+            )
+            for name, src in weights.items()
+            if name not in views
+        }
+
+    def suspend(self):
+        if self.arena.is_mapped:
+            # Phase boundary. Graph work must finish before cuMemUnmap.
+            torch.cuda.synchronize(self.device)
+            self.arena.unmap()
+
+    def resume(self):
+        if self.arena.is_mapped:
+            return
+        self.arena.map()
+        for dst, src in self.copies:
+            dst.copy_(src, non_blocking=True)
+        for scale in self.scales:
+            scale.copy_(interleave_mx_scales(scale).view_as(scale))
 
 
 class _LayerCopies:
     """Two reusable slots per module kind. Only the copy stream writes a slot."""
 
-    def __init__(self, layers, stream):
+    def __init__(self, layers, stream, *, group_experts=False):
         self.layers = layers
         self.stream = stream
+        self.group_experts = group_experts
+        self.buffers = self.packed = None
+        self.resume()
+
+    def suspend(self):
+        """Streamed slots have no captured addresses and can be released."""
+        if self.buffers is None:
+            return
+        self.stream.synchronize()
+        for event in self.consumed:
+            event.synchronize()
+        self.buffers = self.packed = None
+        self.ready = self.consumed = None
+
+    def resume(self):
+        if self.buffers is not None:
+            return
+        stream = self.stream
         self.buffers = [{}, {}]
+        self.packed = [None, None]
         self.ready = [torch.cuda.Event(), torch.cuda.Event()]
         self.consumed = [torch.cuda.Event(), torch.cuda.Event()]
         self.next_layer = 0
         with torch.cuda.stream(stream):
-            for i, weights in enumerate(layers):
+            for i, weights in enumerate(self.layers):
                 slot = self.buffers[i % 2]
+                if self.group_experts and self.packed[i % 2] is None:
+                    self.packed[i % 2], views = _expert_views(
+                        weights,
+                        lambda shape, dtype: torch.empty(
+                            shape, dtype=dtype, device=stream.device
+                        ),
+                    )
+                    slot.update(views)
                 for name, tensor in weights.items():
                     if (
                         tensor.device.type != "cpu"
@@ -61,6 +181,8 @@ class _LayerCopies:
             self.ready[b].record(self.stream)
 
     def run(self, i, module, args, kwargs):
+        if self.buffers is None:
+            raise RuntimeError("V4.1 streamed weight slots are suspended")
         if i != self.next_layer:
             raise RuntimeError(
                 f"expected streamed layer {self.next_layer}, got {i}"
@@ -73,9 +195,17 @@ class _LayerCopies:
         compute = torch.cuda.current_stream(self.stream.device)
         compute.wait_event(self.ready[b])
         # Compressor/indexer parameters exist only on source layers.
-        weights = {name: self.buffers[b][name] for name in self.layers[i]}
+        weights = {
+            name: self.buffers[b][name]
+            for name in self.layers[i]
+            if self.packed[b] is None or not name.startswith("experts.")
+        }
         for tensor in weights.values():
             tensor.record_stream(compute)
+        if self.packed[b] is not None:
+            weights["packed"] = self.packed[b]
+            for tensor in self.packed[b]:
+                tensor.record_stream(compute)
         try:
             result = module(*args, weights=weights, **kwargs)
         finally:
@@ -126,10 +256,22 @@ def bind_layer_weights(model, layers, layout, device):
         ("ffn", DeepSeekV41FlashExpertWrapper),
     ):
         weights = [layer[name] for layer in layers]
-        copies = _LayerCopies(weights, stream) if stream is not None else None
+        grouped = name == "ffn" and hasattr(model.layers[0].ffn, "bind_resident")
+        copies = (
+            _LayerCopies(weights, stream, group_experts=grouped)
+            if stream is not None
+            else None
+        )
+        if grouped and copies is None:
+            model.expert_store = ResidentExperts(
+                device, [*weights, *model.draft_expert_weights]
+            )
+            model.bind_draft_experts()
         for i, block in enumerate(model.layers):
             resident = None
-            if copies is None:
+            if grouped and copies is None:
+                resident = model.expert_store.bind(block.ffn, weights[i])
+            elif copies is None:
                 resident = {
                     k: v.to(device=device, non_blocking=True)
                     for k, v in weights[i].items()

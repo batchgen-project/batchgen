@@ -1,0 +1,421 @@
+"""Paged V4.1 CSA2. Verify reads a committed prefix plus private token deltas."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+from batchgen_kernels.ue8m0 import round_fp8_groups
+
+from .csa2 import QuantizedKV, fp32_linear, rotary, sparse_attention
+from .serving_mxfp8 import mxfp8_linear
+
+MODULE_CONTRACT = {
+    "purpose": "Run paged window and compressed attention and publish only accepted CSA2 rows.",
+    "state_lifetime": ("phase", "round"),
+    "owned_mutable_state": (
+        "CSA2Batch.window",
+        "CSA2Batch.compressed",
+        "CSA2Batch.keys",
+        "CSA2Batch.tails",
+        "CSA2Batch.history",
+        "CSA2Batch.source",
+        "CSA2Batch.indices",
+        "CSA2Batch.candidates",
+        "CSA2Batch.resolved",
+    ),
+    "allowed_collaborators": (
+        "batchgen.models.deepseek.deepseekv41_flash.csa2",
+        "batchgen.models.deepseek.deepseekv41_flash.serving_kv",
+        "batchgen.models.deepseek.deepseekv41_flash.serving_mxfp8",
+        "batchgen_kernels.ue8m0",
+    ),
+}
+
+
+def rms(x, weight, eps):
+    h = x.float()
+    return (h * torch.rsqrt(h.square().mean(-1, True) + eps) * weight.float()).to(x.dtype)
+
+
+def linear(x, weights, name):
+    return mxfp8_linear(
+        x.contiguous(), weights[name + ".weight"], weights[name + ".scale"]
+    )
+
+
+def pack(kv):
+    return torch.cat((kv.data.view(torch.uint8), kv.scale.view(torch.uint8)), -1)
+
+
+def unpack(raw, dim, kind):
+    width = dim if kind == "window" else dim // 2
+    data = raw[..., :width]
+    if kind == "window":
+        data = data.view(torch.float8_e4m3fn)
+    dtype = torch.float8_e4m3fn if kind == "compressed" else torch.float8_e8m0fnu
+    return QuantizedKV(data, raw[..., width:].view(dtype)).dequantize()
+
+
+def _physical(table, positions, page_size, ratio):
+    """Translate raw (last contributing token) positions into packed rows."""
+    columns = (positions // page_size).clamp(0, table.size(1) - 1)
+    page = table.gather(1, columns.flatten(1)).view_as(positions)
+    return page * (page_size // ratio) + positions.remainder(page_size) // ratio
+
+
+def _prefix(rows, ends):
+    index = (ends - 1).clamp_min(0)
+    return rows[torch.arange(len(rows), device=rows.device), index]
+
+
+@dataclass
+class CSA2Batch:
+    """One sequence interval per row. Projection and indexing are CUDA tensor ops.
+
+    `starts` is the number of committed tokens, `widths` is the maximum
+    permitted write count. Zero-width graph padding has no page leases.
+    """
+
+    config: object
+    starts: torch.Tensor
+    widths: torch.Tensor
+    width: int
+    context: int
+    table: torch.Tensor
+    pages: object
+    primary: list | None
+    host_table: torch.Tensor
+    host: object
+    prefill: bool = False
+    offload: object = None
+
+    def __post_init__(self):
+        if self.width < 1 or self.context < 1 or self.width > self.context:
+            raise ValueError("invalid CSA2 interval")
+        if (
+            self.starts.ndim != 1
+            or self.widths.shape != self.starts.shape
+            or self.table.ndim != 2 or self.table.size(0) != len(self.starts)
+            or self.host_table.shape != self.table.shape
+            or self.table.size(1) * self.pages.page_size < self.context
+            or self.pages.page_size != self.host.page_size
+            or any(
+                t.device != self.starts.device or t.dtype not in (torch.int32, torch.int64)
+                for t in (self.starts, self.widths, self.table, self.host_table)
+            )
+        ):
+            raise ValueError("inconsistent CSA2 page metadata")
+        self.starts = self.starts.long()
+        self.widths = self.widths.long()
+        torch._assert_async(
+            ((self.starts >= 0) & (self.widths >= 0) & (self.widths <= self.width)
+             & (self.starts + self.widths <= self.context)).all(),
+            "V4.1 interval exceeds its planned context",
+        )
+        self.lanes = torch.arange(self.width, device=self.starts.device)
+        pages = torch.arange(self.table.size(1), device=self.starts.device)
+        required = (pages * self.pages.page_size < (self.starts + self.widths)[:, None])
+        required = required & (self.widths[:, None] > 0)
+        for mapping, count in (
+            (self.table, self.host.count if self.prefill else self.pages.count - 1),
+            (self.host_table, self.host.count),
+        ):
+            torch._assert_async(
+                (~required | ((mapping >= 0) & (mapping < count))).all(),
+                "missing or invalid V4.1 page",
+            )
+        self.positions = self.starts[:, None] + self.lanes
+        scratch = self.host.scratch if self.prefill else self.pages.count - 1
+        self.heads = self.table[:, 0].long().masked_fill(self.widths == 0, scratch)
+        self.window, self.compressed, self.keys, self.tails = {}, {}, {}, {}
+        self.source = self.indices = self.candidates = self.history = None
+        self.resolved = False
+
+    def read(self, pool, delta, positions, ratio=1):
+        """Gather a visible row without first overwriting any old window slots."""
+        shape = (-1,) + (1,) * (positions.ndim - 1)
+        row = torch.arange(len(self.starts), device=positions.device).view(shape)
+        relative = positions - self.starts.view(shape)
+        new = delta[row, relative.clamp(0, self.width - 1)]
+        if pool is None:
+            return new
+        old = _physical(self.table, positions, self.pages.page_size, ratio)
+        # Native rows beyond a lease need not contain initialized page IDs.
+        old = old.masked_fill((relative >= 0) | (self.widths.view(shape) == 0), 0)
+        return torch.where((relative >= 0)[..., None], new, pool[old.clamp_min(0)])
+
+    def _publish_side(self, target, table, counts, scratch):
+        p = target.page_size
+        active = self.lanes < counts[:, None]
+        for i in self.compressed:
+            ratio = self.config.compress_ratios[i]
+            live = active & (self.positions % ratio == ratio - 1)
+            rows = _physical(table, self.positions, p, ratio)
+            torch._assert_async(
+                (~live | (rows >= 0)).all(), "missing V4.1 side page"
+            )
+            dest = rows.masked_fill(~live, scratch * (p // ratio)).flatten()
+            for pool, values in (
+                (target.compressed[i], self.compressed[i]),
+                (target.indexer[i], self.keys[i]),
+            ):
+                pool.flatten(0, 1).index_copy_(
+                    0, dest, values.masked_fill(~live[..., None], 0).flatten(0, 1)
+                )
+        # The first page leases per-sequence metadata. It survives appends.
+        heads = table[:, 0].masked_fill(counts == 0, scratch)
+        live = counts > 0
+        for i, raw in self.tails.items():
+            last = _prefix(raw, counts)
+            target.tails[i].index_copy_(
+                0, heads, last.masked_fill(~live[:, None, None], 0)
+            )
+        if self.history is not None:
+            history = self.history.gather(
+                1, counts[:, None] + torch.arange(
+                    target.history.size(1), device=counts.device
+                )
+            )
+            target.history.index_copy_(0, heads, history.masked_fill(~live[:, None], -1))
+        target.lengths.index_copy_(0, heads, (self.starts + counts).masked_fill(~live, 0))
+
+    def commit(self, counts):
+        if self.resolved:
+            raise RuntimeError("CSA2 interval already resolved")
+        if counts.shape != self.widths.shape or counts.dtype not in (torch.int32, torch.int64):
+            raise ValueError("expected one accepted integer count per CSA2 row")
+        counts = counts.long()
+        torch._assert_async(
+            ((counts >= 0) & (counts <= self.widths)).all(),
+            "accepted prefix exceeds bounded CSA2 interval",
+        )
+        if not self.prefill:
+            live = self.lanes < counts[:, None]
+            rows = _physical(self.table, self.positions, self.pages.page_size, 1)
+            torch._assert_async((~live | (rows >= 0)).all(), "missing V4.1 window page")
+            dst = rows.masked_fill(~live, 0).flatten()
+            for i, raw in self.window.items():
+                # The borrowed primary has no scratch row. A masked delta
+                # adds zero even if a live token owns physical row zero.
+                # Subtraction and addition are modulo 256 on the raw bytes.
+                pool = self.primary[i]
+                diff = raw.flatten(0, 1) - pool.index_select(0, dst)
+                pool.index_add_(0, dst, diff.masked_fill(~live.flatten()[:, None], 0))
+            self._publish_side(self.pages, self.table, counts, self.pages.count - 1)
+        self._publish_side(self.host.mapped, self.host_table, counts, self.host.scratch)
+        self.resolved = True
+
+    def decode_window(self, positions, active):
+        """Snapshot committed bytes for the worker's one-token host append.
+
+        A completed row may repeat its last position. Its graph lane processed
+        a dummy token, so the host must receive the previous cache entry.
+        """
+        if not self.resolved or self.prefill or self.width != 1:
+            raise RuntimeError("decode offload requires a resolved single-token step")
+        rows = _physical(
+            self.table, positions[:, None], self.pages.page_size, 1
+        ).squeeze(1)
+        limit = (self.pages.count - 1) * self.pages.page_size
+        torch._assert_async(
+            (~active | ((rows >= 0) & (rows < limit))).all(), "missing decode offload page"
+        )
+        rows = rows.masked_fill(~active, 0)
+        snapshot = torch.stack([pool.index_select(0, rows) for pool in self.primary], 1)
+        return snapshot.masked_fill_(~active[:, None, None], 0)
+
+    def abort(self):
+        if self.resolved:
+            raise RuntimeError("CSA2 interval already resolved")
+        self.resolved = True
+
+
+def _compress(x, batch, weights, layer, ratio):
+    c = batch.config
+    weight = weights["compressor.wkv.weight"]
+    if ratio == 1:
+        latent = F.linear(x, weight)
+    else:
+        # Keep the raw FP32 pair candidates until the accepted prefix is known.
+        kv = fp32_linear(x, weight, prefill=batch.prefill)
+        gate = fp32_linear(x, weights["compressor.wgate.weight"], prefill=batch.prefill)
+        raw = batch.tails[layer] = torch.stack((kv, gate), dim=2)
+        previous = batch.pages.tails[layer][batch.heads]
+        previous = previous.masked_fill((batch.starts % 2 == 0)[:, None, None], 0)
+        left = torch.cat((previous[:, None], raw[:, :-1]), dim=1)
+        pair = torch.stack((left, raw), dim=2)
+        latent = (pair[..., 0, :] * pair[..., 1, :].softmax(2)).sum(2).bfloat16()
+    return rms(latent, weights["compressor.norm.weight"], c.rms_norm_eps)
+
+
+def _publish_source(x, batch, w, layer, ratio):
+    c = batch.config
+    latent = _compress(x, batch, w, layer, ratio)
+    # WK sees the unrotated latent. The rotation is at the group's first token.
+    k = rms(F.linear(latent, w["indexer.wk.weight"]),
+            w["indexer.k_norm.weight"], c.rms_norm_eps)
+    pos = (batch.positions - ratio + 1).clamp_min(0)
+    keys = rotary(k, pos, c, compressed=True)
+    values = rotary(latent, pos, c, compressed=True)
+    batch.compressed[layer] = pack(QuantizedKV.fp4(values, compressed=True))
+    batch.keys[layer] = pack(QuantizedKV.fp4(keys, compressed=False))
+    batch.source = layer
+
+
+def rank_keys(scores, lengths, c, layer, candidates):
+    """Keep the newest reachable block. Filtering begins after the source."""
+    width = scores.size(-1)
+    device = scores.device
+    ids = torch.arange(width, device=device)
+    scores = scores.masked_fill(ids >= lengths, -torch.inf)
+    block = c.candidate_block_size
+    if layer == c.candidate_source_layer_id:
+        padded = F.pad(scores, (0, -width % block), value=-torch.inf)
+        blocks = padded.unflatten(-1, (-1, block)).amax(-1)
+        newest = (lengths - 1) // block
+        blocks.masked_fill_(
+            torch.arange(blocks.size(-1), device=device) == newest, torch.inf
+        )
+        # Retain block IDs instead of a quadratic boolean mask across layers.
+        candidates = blocks.topk(min(c.candidate_topk_blocks, blocks.size(-1)), -1).indices
+    elif 0 <= c.candidate_source_layer_id < layer:
+        if candidates is None:
+            raise RuntimeError("missing CSA2 candidate source")
+        keep = torch.zeros(
+            *scores.shape[:-1], (width + block - 1) // block,
+            dtype=torch.bool, device=device,
+        )
+        keep.scatter_(-1, candidates, True)
+        scores = scores.masked_fill(~keep.repeat_interleave(block, -1)[..., :width], -torch.inf)
+    k = min(c.index_topk, width)
+    idx = scores.topk(k, dim=-1, sorted=False).indices.sort(-1).values
+    return idx.masked_fill(idx >= lengths, -1), candidates
+
+
+def _index(x, qr, batch, weights, layer, ratio):
+    c = batch.config
+    q = linear(qr, weights, "indexer.wq_b").unflatten(
+        -1, (c.index_n_heads, c.index_head_dim)
+    )
+    q = rotary(q, batch.positions, c, compressed=True)
+    q = QuantizedKV.fp4(q, compressed=False).dequantize()
+    coeff = F.linear(x, weights["indexer.weights_proj.weight"]) * (
+        c.index_head_dim**-0.5 * c.index_n_heads**-0.5
+    )
+    source = batch.source
+    width = batch.context // ratio
+    if not width:
+        batch.indices = batch.positions.new_empty((*x.shape[:2], 0))
+        return
+    history = None if batch.prefill and batch.primary is None else (
+        batch.pages.indexer[source].flatten(0, 1)
+    )
+    # Fixed tile sizes bound score scratch. Neither the live length nor
+    # the selected token count is materialized on the host.
+    results, candidates = [], []
+    queries = max(1, min(128, (1 << 22) // (len(x) * width)))
+    for j in range(0, x.size(1), queries):
+        sl = slice(j, j + queries)
+        pieces = []
+        for a in range(0, width, 4096):
+            ids = torch.arange(a, min(a + 4096, width), device=x.device)
+            pos = ((ids + 1) * ratio - 1).expand(len(x), -1)
+            raw = batch.read(history, batch.keys[source], pos, ratio)
+            raw = raw.masked_fill((pos >= (batch.starts + batch.widths)[:, None])[..., None], 0)
+            keys = unpack(raw, c.index_head_dim, "index")
+            dots = torch.einsum("bshd,btd->bsht", q[:, sl], keys)
+            pieces.append((dots.relu() * coeff[:, sl, :, None]).sum(2))
+        lengths = (batch.positions[:, sl, None] + 1) // ratio
+        previous = None if batch.candidates is None else batch.candidates[:, sl]
+        selected, keep = rank_keys(torch.cat(pieces, -1), lengths, c, layer, previous)
+        results.append(selected)
+        if layer == c.candidate_source_layer_id:
+            candidates.append(keep)
+    batch.indices = torch.cat(results, 1)
+    if candidates:
+        batch.candidates = torch.cat(candidates, 1)
+
+
+def _attend(q, current, batch, layer, ratio, sink):
+    c = batch.config
+    old = None if batch.primary is None else batch.primary[layer]
+    win = min(c.sliding_window, batch.width) if batch.prefill and old is None else c.sliding_window
+    offsets = torch.arange(win, device=q.device)
+    outputs = []
+    for j in range(0, batch.width, 128):
+        sl = slice(j, j + 128)
+        end = batch.positions[:, sl, None]
+        start = end + 1 - win
+        if batch.prefill and old is None:
+            start = start.clamp_min(0)
+        pos = start + offsets
+        valid = (pos >= 0) & (pos <= end)
+        raw = batch.read(old, current, pos.clamp_min(0))
+        values = unpack(raw.masked_fill(~valid[..., None], 0), c.head_dim, "window")
+        if ratio and batch.indices.size(-1):
+            ids = batch.indices[:, sl]
+            source = batch.source
+            previous = None if old is None else batch.pages.compressed[source].flatten(0, 1)
+            raw = batch.read(
+                previous, batch.compressed[source], ((ids + 1) * ratio - 1).clamp_min(0), ratio
+            )
+            extras = unpack(raw.masked_fill((ids < 0)[..., None], 0), c.head_dim, "compressed")
+            values = torch.cat((values, extras), 2)
+            valid = torch.cat((valid, ids >= 0), 2)
+        # Each query owns a distinct gathered window + compressed selection.
+        keys = values.flatten(0, 1)
+        idx = torch.arange(keys.size(1), device=q.device).expand_as(valid)
+        idx = idx.masked_fill(~valid, -1).flatten(0, 1)[:, None]
+        query = q[:, sl].flatten(0, 1)[:, None]
+        result = sparse_attention(query, keys, sink, idx)
+        outputs.append(result[:, 0].unflatten(0, (len(q), -1)))
+    return torch.cat(outputs, 1)
+
+
+class ServingCSA2Attention(nn.Module):
+    """One replicated attention layer. KV/index/candidate sources are distinct."""
+
+    def __init__(self, config, layer):
+        super().__init__()
+        self.config = config
+        self.layer = layer
+        self.ratio = config.compress_ratios[layer]
+
+    def _row_group(self, x, batch, weights):
+        c, i, ratio = self.config, self.layer, self.ratio
+        qr = rms(linear(x, weights, "wq_a"), weights["q_norm.weight"], c.rms_norm_eps)
+        q = linear(qr, weights, "wq_b").unflatten(-1, (c.num_attention_heads, c.head_dim))
+        kv = rms(linear(x, weights, "wkv"), weights["kv_norm.weight"], c.rms_norm_eps)
+        q = rotary(q, batch.positions, c, compressed=bool(ratio))
+        kv = rotary(kv, batch.positions, c, compressed=bool(ratio))
+        current = pack(QuantizedKV.window(kv))
+        if i in c.kv_source_layer_ids:
+            _publish_source(x, batch, weights, i, ratio)
+        if i in c.index_source_layer_ids:
+            _index(x, qr, batch, weights, i, ratio)
+        out = _attend(q, current, batch, i, ratio, weights["attn_sink"])
+        if batch.offload is not None:
+            batch.offload(i, current)
+        else:
+            batch.window[i] = current
+        out = rotary(out, batch.positions, c, compressed=bool(ratio), inverse=True)
+        grouped = out.reshape(*x.shape[:2], c.o_groups, -1)
+        wo = weights["wo_a.weight"].view(c.o_groups, c.o_lora_rank, -1)
+        out = torch.einsum("bsgd,grd->bsgr", round_fp8_groups(grouped), wo)
+        return linear(out.flatten(2), weights, "wo_b")
+
+    def forward(self, x, batches, *, weights):
+        result = []
+        offset = 0
+        for batch in batches:
+            n = len(batch.starts) * batch.width
+            group = x.narrow(0, offset, n).view(len(batch.starts), batch.width, -1)
+            result.append(self._row_group(group, batch, weights).flatten(0, 1))
+            offset += n
+        if offset != len(x):
+            raise ValueError("packed CSA2 token count disagrees with metadata")
+        return torch.cat(result, 0)

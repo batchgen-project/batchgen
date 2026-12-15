@@ -205,18 +205,26 @@ def merge_image_embeddings(
                 ((types >= IMAGE_START) & (types <= IMAGE_END)).all(),
                 "unknown image token type",
             )
-            slots = (types == IMAGE).nonzero().flatten()
             if (
                 img.start < 0
                 or len(span) != len(types)
-                or rows.shape != (slots.numel(), h.size(-1))
+                or rows.ndim != 2
+                or not len(rows)
+                or rows.size(1) != h.size(-1)
             ):
                 raise ValueError("invalid image span or aligner grid")
+            # A variable-size nonzero on CUDA would synchronize each image.
+            patches = types == IMAGE
+            if types.device.type == "cpu" and patches.sum() != len(rows):
+                raise ValueError("invalid image span or aligner grid")
+            torch._assert_async(patches.sum() == len(rows), "invalid image patch count")
+            indices = (patches.long().cumsum(0) - 1).clamp(0, len(rows) - 1)
+            merged = rows.to(h).index_select(0, indices)
             for kind, embedding in (
                 (IMAGE_START, image_start),
                 (IMAGE_END, image_end),
                 (IMAGE_NEW_LINE, image_newline),
             ):
-                span[types == kind] = embedding.to(h)
-            span.index_copy_(0, slots, rows.to(h))
+                merged = torch.where((types == kind)[:, None], embedding.to(h), merged)
+            span.copy_(merged)
     return h

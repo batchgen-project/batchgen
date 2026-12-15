@@ -4,6 +4,9 @@ import torch
 
 from batchgen_kernels.ue8m0 import decode_ue8m0
 
+from .engram import DeepSeekV41EngramTokenizerMap, EngramLayout, NgramHashState
+from .serving_mxfp8 import mxfp8_linear
+
 MODULE_CONTRACT = {
     "purpose": "Map Engram table shards and launch lookup and residual gating.",
     "state_lifetime": "phase",
@@ -15,6 +18,9 @@ MODULE_CONTRACT = {
         "MappedFP8UE8M0EngramTable._in_use",
     ),
     "allowed_collaborators": (
+        "batchgen.models.deepseek.deepseekv41_flash.engram",
+        "batchgen.models.deepseek.deepseekv41_flash.serving_mxfp8",
+        "batchgen.models.deepseek.deepseekv41_flash.tokenizer",
         "batchgen_kernels.triton.dsv41_engram",
         "batchgen_kernels.ue8m0",
     ),
@@ -24,6 +30,64 @@ _HASH_COLS = 24
 _HEAD_DIM = 256
 _HC = 4
 _DIM = 5120
+
+
+def build_hash_state(c, device):
+    """Keep only the immutable lookup tables on the worker device."""
+    from .tokenizer import DeepSeekV41Tokenizer
+
+    layout = EngramLayout.build(
+        c.engram_layer_ids, c.engram_max_ngram_size, c.engram_n_heads,
+        c.engram_head_dim, c.engram_vocab_size,
+    )
+    if layout.num_embeddings != c.engram_num_embeddings:
+        raise ValueError("Engram prime buckets differ from published table sizes")
+    mapping = DeepSeekV41EngramTokenizerMap.from_tokenizer(
+        DeepSeekV41Tokenizer(), c.engram_compressed_vocab_size, c.engram_pad_token_id
+    )
+    return NgramHashState(mapping, layout, 1, 1).to(device)
+
+
+def hash_interval(state, batch, ids, image_mask):
+    """Stage compressed IDs with the interval, including DEAD at image boundaries."""
+    current = state.token_map.index_select(0, ids.reshape(-1)).view_as(ids)
+    if image_mask is not None:
+        current = current.masked_fill(image_mask, state.DEAD)
+    previous = batch.pages.history.index_select(0, batch.heads)
+    previous = previous.masked_fill(batch.starts[:, None] == 0, state.DEAD)
+    batch.history = torch.cat((previous, current), 1)
+    n = state.layout.max_ngram_size
+    tokens = batch.history.unfold(1, n, 1).flip(-1)
+    blocked = (tokens == state.DEAD).cumsum(-1) > 0
+    products = tokens.masked_fill(blocked, state.pad_id).unsqueeze(2) * state.multipliers
+    rolling, hashes = products[..., 0], []
+    for i in range(1, n):
+        rolling = torch.bitwise_xor(rolling, products[..., i])
+        hashes.append(rolling.unsqueeze(-1) % state.primes[:, i - 1])
+    return (torch.cat(hashes, dim=-1) + state.offsets).flatten(0, 1)
+
+
+class ServingEngram(torch.nn.Module):
+    def __init__(self, weights, device, rows):
+        super().__init__()
+        if len(weights["embed.weight"]) != rows:
+            raise ValueError("expected the complete mapped Engram table")
+        self.table = MappedFP8UE8M0EngramTable(
+            weights["embed.weight"], weights["embed.scale"], device
+        )
+        self.weight = weights["wkv.weight"].to(device, non_blocking=True)
+        self.scale = weights["wkv.scale"].to(device, non_blocking=True)
+        self.q_weight = weights["q_weight"].to(device, torch.float32, non_blocking=True)
+        self.k_weight = weights["k_weight"].to(device, torch.float32, non_blocking=True)
+
+    def forward(self, x, hashes, image_mask):
+        values = self.table.lookup(hashes)
+        kv = mxfp8_linear(values, self.weight, self.scale)
+        key, value = kv.split((_HC * _DIM, _DIM), -1)
+        return engram_gate_residual(
+            x, key.view(-1, _HC, _DIM).contiguous(), value.contiguous(),
+            self.q_weight, self.k_weight, image_mask,
+        )
 
 
 def _check_table(weight, scale, row_start):

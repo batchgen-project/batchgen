@@ -58,6 +58,10 @@ def test_registry(name, tmp_path):
     [("hopper", MachineFamily.H200), ("blackwell", MachineFamily.PRO5000)],
 )
 def test_initializer(arch, family):
+    from batchgen.models.deepseek.deepseekv41_flash.serving_model import (
+        create_serving_model,
+    )
+
     args = SimpleNamespace(
         gpu_arch=arch,
         machine_family=family,
@@ -68,6 +72,8 @@ def test_initializer(arch, family):
     )
     initializer = get_initializer(MODEL)(args)
     config, engine, model = initializer.get_configs()
+    assert config.serving_model_factory is create_serving_model
+    assert config.serving_max_length == 4096 + 257
     assert (
         config.num_hidden_layers == 40
         and config.candidate_source_layer_id == 20
@@ -485,6 +491,65 @@ def test_v41_resident_rank_and_graph_lifetime(monkeypatch):
     manager.phase_exit(key, ExitMode.RETIRE)
     with pytest.raises(RuntimeError, match="after readiness"):
         manager.phase_enter(key, ctx)
+
+
+def test_manager_forwards_worker_events_and_seals_before_suspend(monkeypatch):
+    from unittest.mock import Mock
+
+    from batchgen.phase_lifecycle import (
+        AdmitContext,
+        ExitMode,
+        PhaseEnterContext,
+        PhaseKey,
+    )
+
+    manager = _v41_manager(MachineFamily.H200)
+    decode = Mock()
+    decode.expert_store = None
+    decode.prewarm_decode_graphs.return_value = (1, 2, 4)
+    decode.primary = object()
+    prefill = Mock()
+    built = Mock(side_effect=[decode, prefill])
+    monkeypatch.setattr(manager, "_build", built)
+    key = PhaseKey("decode", "streamed")
+    ctx = PhaseEnterContext(comm=object(), max_num_seq=4)
+    with pytest.raises(RuntimeError, match="before readiness"):
+        manager.arm_late_compile_guard()
+    manager.set_num_tokens_per_rank(3)
+    assert manager.phase_enter(key, ctx)[0] is decode
+    decode.set_num_tokens_per_rank.assert_called_once_with(3)
+    admitted = AdmitContext(["first"], [0])
+    manager.admit(key, admitted)
+    decode.admit.assert_called_once_with(admitted)
+    manager.prewarm_decode_graphs(decode.primary, (1, 2, 4))
+    manager.prewarm_decode_graphs(decode.primary, (1, 2, 4))
+    decode.prewarm_decode_graphs.assert_called_once()
+    with pytest.raises(RuntimeError, match="GPU page pool"):
+        manager.prewarm_decode_graphs(object(), (1, 2, 4))
+    manager.arm_late_compile_guard()
+    decode.seal.assert_called_once()
+    lengths = torch.tensor([1], dtype=torch.int32)
+    manager.on_decode_step_metadata(lengths, 512)
+    decode.on_decode_step_metadata.assert_called_once_with(lengths, 512)
+    manager.on_decode_step_empty()
+    decode.on_decode_step_empty.assert_called_once()
+    manager.on_decode_round_cleanup()
+    decode.on_decode_round_cleanup.assert_called_once()
+    manager.phase_exit(key, ExitMode.SUSPEND)
+    decode.suspend.assert_called_once()
+    assert manager.decode_graphs_persist_across_suspend
+    assert not manager.decode_experts_resident
+    prompt = PhaseKey("prefill", "streamed")
+    assert manager.phase_enter(prompt, PhaseEnterContext())[0] is prefill
+    manager.admit(prompt, AdmitContext(["next"]))
+    prefill.admit.assert_called_once()
+    manager.phase_exit(prompt, ExitMode.RETIRE)
+    prefill.close.assert_called_once()
+    assert manager.phase_enter(key, ctx)[0] is decode
+    assert decode.resume.call_count == 2
+    assert built.call_count == 2
+    manager.phase_exit(key, ExitMode.RETIRE)
+    decode.close.assert_called_once()
 
 
 def test_v41_prefill_copy_stream_order(monkeypatch):

@@ -1,0 +1,489 @@
+"""V4.1 phase lifecycle, packed worker inputs and transactional decode."""
+
+from __future__ import annotations
+
+from functools import partial
+from types import SimpleNamespace
+
+import torch
+from torch.nn import functional as F
+
+from batchgen.contracts.spec_algorithm import CapturedHiddenStates
+from batchgen.models.wrappers.attention import AttnWrapperBase
+
+from .decode_cuda_graph import decode_widths
+from .serving_csa2 import CSA2Batch
+from .serving_fp4_moe import HopperGraphWorkspace
+from .serving_kv import PagedKV
+
+MODULE_CONTRACT = {
+    "purpose": "Bind worker page leases and stage graph and speculative KV publication.",
+    "state_lifetime": ("phase", "round"),
+    "owned_mutable_state": (
+        "WorkerRuntime.host",
+        "WorkerRuntime.pool",
+        "WorkerRuntime.primary",
+        "WorkerRuntime._step_lengths",
+        "WorkerRuntime._global_rows",
+        "WorkerRuntime._spec_verify_counts",
+        "WorkerRuntime._bound",
+        "WorkerRuntime._table_key",
+        "WorkerRuntime._slots",
+        "WorkerRuntime._pending",
+        "WorkerRuntime._hopper_workspace",
+    ),
+    "allowed_collaborators": (
+        "batchgen.contracts.spec_algorithm",
+        "batchgen.models.wrappers.attention",
+        "batchgen.models.deepseek.deepseekv41_flash.decode_cuda_graph",
+        "batchgen.models.deepseek.deepseekv41_flash.serving_csa2",
+        "batchgen.models.deepseek.deepseekv41_flash.serving_fp4_moe",
+        "batchgen.models.deepseek.deepseekv41_flash.serving_kv",
+    ),
+}
+
+
+def _device_rows(data, device):
+    rows = torch.as_tensor(data, dtype=torch.long, device="cpu")
+    if device.type == "cuda":
+        rows = rows.pin_memory()
+    return rows.to(device, non_blocking=True)
+
+
+def _offload(view, sid, start, layer, window):
+    AttnWrapperBase.retire_pending_prefill_offloads_before_layer(layer)
+    payload = window.view(torch.float8_e4m3fn).unsqueeze(2)
+    task = view.async_offload_layer_kv_range_to_host(
+        layer_idx=layer, sequence_ids=[sid], k_tensor=payload, v_tensor=None,
+        raw_start_positions=[start], token_counts=[payload.size(1)],
+    )
+    AttnWrapperBase.pin_prefill_offload_tensor(payload, layer)
+    AttnWrapperBase.track_prefill_offload_task(task, layer)
+
+
+class _Verification:
+    """Keep deltas private until the scheduler clamps acceptance at EOS/budget."""
+
+    def __init__(self, owner, batch, rows, logits, taps, capture):
+        self.owner = owner
+        self.batch, self.rows, self.capture = batch, rows, capture
+        self.logits = logits.view(len(batch.starts), batch.width, -1)[:rows]
+        self.captured_hidden_states = CapturedHiddenStates(
+            {
+                i: t.view(len(batch.starts), batch.width, -1)[:rows]
+                for i, t in taps.items()
+            },
+            capture_spec=taps.capture_spec,
+        )
+
+    def commit(self, counts):
+        if self.owner._pending is not self:
+            raise RuntimeError("V4.1 verify has already been resolved")
+        if (
+            counts.shape != (self.rows,) or counts.device != self.batch.starts.device
+            or counts.dtype not in (torch.int32, torch.int64)
+        ):
+            raise ValueError("expected one device acceptance count per sequence")
+        if self.capture is not None and self.rows:
+            # Stage the offload before publishing pages. A failed writer must
+            # leave a transaction the scheduler can still abort.
+            torch._assert_async(
+                ((counts >= 0) & (counts <= self.batch.widths[:self.rows])).all(),
+                "accepted prefix exceeds bounded CSA2 interval",
+            )
+            rejected = self.batch.lanes >= counts[:, None]
+            for i, raw in self.batch.window.items():
+                payload = raw[:self.rows].masked_fill(rejected[..., None], 0)
+                self.capture(i, payload.view(torch.float8_e4m3fn).unsqueeze(2), None)
+        self.batch.commit(F.pad(counts, (0, len(self.batch.starts) - self.rows)))
+        self.owner._pending = None
+
+    def abort(self):
+        if self.owner._pending is not self:
+            raise RuntimeError("V4.1 verify has already been resolved")
+        self.batch.abort()
+        self.owner._pending = None
+
+
+class WorkerRuntime:
+    def _init_runtime(self):
+        self.host = self.primary = self.pool = None
+        self._hopper_workspace = None
+        self._pending = self._step_lengths = self._global_rows = None
+        self._table_key = self._slots = self._spec_verify_counts = None
+        self._bound = set()
+
+    def attach_host(self, host):
+        if self.host is not None and self.host is not host:
+            raise RuntimeError("cannot replace a held V4.1 host pool")
+        self.host = host
+
+    def suspend(self):
+        self.on_decode_round_cleanup()
+        if self.layout.phase == "prefill":
+            # Binding may have failed between the attention and expert passes.
+            for module in (self.layers[0].attn, self.layers[0].ffn):
+                copies = getattr(module, "copies", None)
+                if copies is not None:
+                    copies.suspend()
+        if self.expert_store is not None:
+            self.expert_store.suspend()
+        if self.pool is not None:
+            self.pool.suspend()
+
+    def resume(self):
+        if self.layout.phase == "prefill":
+            self.layers[0].attn.copies.resume()
+            self.layers[0].ffn.copies.resume()
+        if self.expert_store is not None:
+            self.expert_store.resume()
+        if self.pool is not None:
+            self.pool.resume()
+
+    def close(self):
+        self.suspend()
+        if self.graphs is not None:
+            self.graphs.close()
+        if self.draft is not None and self.draft.head is not None:
+            self.draft.head.parallel_width = None
+        for block in self.layers:
+            if block.engram is not None:
+                block.engram.table.close()
+
+    def admit(self, ctx):
+        if len(set(ctx.uuids)) != len(ctx.uuids):
+            raise ValueError("duplicate V4.1 admission UUID")
+        if self.layout.phase == "decode":
+            rows = ctx.local_indices
+            if (
+                rows is None or len(rows) > min(len(ctx.uuids), self.max_num_seq)
+                or len(set(rows)) != len(rows)
+                or any(type(i) is not int or i < 0 for i in rows)
+            ):
+                raise ValueError("invalid V4.1 decode admission rows")
+            # Admission precedes native page allocation. The first actual
+            # forward sees final global sequence IDs and rebuilt page tables.
+            self._table_key = None
+
+    def set_num_tokens_per_rank(self, n):
+        if type(n) is not int or n < 0:
+            raise ValueError("invalid synchronized EP8 width")
+        self._global_rows = n
+        self._table_key = None
+
+    def parallel_width(self):
+        if self._spec_verify_counts is not None:
+            _, rows = self._spec_verify_counts
+            if rows is not None:
+                return rows
+        if self._global_rows is None:
+            raise RuntimeError("V4.1 requires the worker's synchronized EP8 batch maximum")
+        return self._global_rows
+
+    def on_decode_step_metadata(self, cache_seqlens, index_topk):
+        if self.layout.phase != "decode" or index_topk not in (None, self.config.index_topk):
+            raise ValueError("unexpected V4.1 decode metadata")
+        if (
+            cache_seqlens.ndim != 1 or cache_seqlens.device != self.device
+            or cache_seqlens.dtype not in (torch.int32, torch.int64)
+        ):
+            raise ValueError("expected device integer cache lengths")
+        self._step_lengths = cache_seqlens
+
+    def on_decode_step_empty(self):
+        # The worker still calls forward with [0, 1]. Dispatch exactly once.
+        self._step_lengths = torch.empty(0, dtype=torch.long, device=self.device)
+        self._bound.clear()
+        self._table_key = None
+
+    def on_decode_round_cleanup(self):
+        if self._pending is not None:
+            self._pending.abort()
+        self._step_lengths = self._global_rows = self._spec_verify_counts = None
+        self._table_key = self._slots = None
+        self._bound.clear()
+
+    def seal(self):
+        self.graphs.seal()
+
+    @torch.no_grad()
+    def prewarm_decode_graphs(self, gpu_manager, decode_buckets=None):
+        if self.layout.phase != "decode" or self.host is None:
+            raise RuntimeError("V4.1 prewarm requires attached decode pools")
+        widths = decode_widths(self.max_num_seq, decode_buckets)
+        primary = getattr(gpu_manager, "primary", gpu_manager)
+        if self.pool is not None:
+            if self.primary is not primary or tuple(self.graphs.bucketing.bucket_sizes) != widths:
+                raise RuntimeError("cannot change captured V4.1 KV pools or graph shapes")
+            return widths
+        self.pool = PagedKV(
+            self.config, primary, self.host, self.max_num_seq, self.max_length, self.device
+        )
+        self.primary = primary
+        old_width = self._global_rows
+        try:
+            self._global_rows = 1
+            self.draft.prewarm(self.embed_tokens, self.lm_head)
+            if self.device.type == "cuda" and torch.cuda.get_device_capability(self.device)[0] == 9:
+                self._hopper_workspace = HopperGraphWorkspace(self.device, widths)
+                for layer in self.layers:
+                    layer.ffn.module.backend.graph_workspace = self._hopper_workspace
+            self.graphs.capture(widths, self._graph_forward)
+        except BaseException:
+            if self.device.type == "cuda":
+                torch.cuda.synchronize(self.device)
+            self.pool.suspend()
+            self.primary = self.pool = None
+            raise
+        finally:
+            if self._hopper_workspace is not None:
+                # Graph launches retain addresses. Eager verify has a different
+                # token count and owns its operands independently of the graph.
+                for layer in self.layers:
+                    layer.ffn.module.backend.graph_workspace = None
+                if self.pool is None:
+                    self._hopper_workspace = None
+            self._global_rows = old_width
+        return widths
+
+    def _bind_rows(self, sids, positions):
+        if self.pool is None or self._pending is not None:
+            raise RuntimeError("V4.1 requires captured decode and resolved verification")
+        if len(set(sids)) != len(sids) or len(sids) > self.max_num_seq:
+            raise ValueError("invalid V4.1 active sequence IDs")
+        key = (sids, self.primary.get_page_table_version())
+        if key == self._table_key:
+            return self._slots
+        pool = self.pool
+        slots = torch.arange(1, len(sids) + 1, device=self.device)
+        if sids:
+            host = self.host.view.build_page_table(list(sids))
+            page_count = sum(len(row) for row in host)
+            if (
+                len(host) != len(sids) or any(not len(row) for row in host)
+                or any(p < 0 or p >= self.host.count for row in host for p in row)
+                or len({p for row in host for p in row}) != page_count
+            ):
+                raise ValueError("missing or shared V4.1 host page leases")
+            cols = pool.table.size(1)
+            native = self.primary.get_cuda_graph_page_table()
+            mapping = {sid: i for i, sid in enumerate(self.primary.page_table_slot_order)}
+            idx = _device_rows([mapping[s] for s in sids], self.device)
+            local = native.index_select(0, idx)[:, :cols].long()
+            remote = _device_rows(
+                [list(row[:cols]) + [-1] * max(0, cols - len(row)) for row in host],
+                self.device,
+            )
+            pool.table.index_copy_(0, slots, local)
+            pool.host_table.index_copy_(0, slots, remote)
+            fresh = [i for i, sid in enumerate(sids) if sid not in self._bound]
+            if fresh:
+                index = _device_rows(fresh, self.device)
+                pool.restore(
+                    slots.index_select(0, index), positions.index_select(0, index),
+                    columns=min(cols, max(len(host[i]) for i in fresh)),
+                )
+        self._slots, self._table_key, self._bound = slots, key, set(sids)
+        return slots
+
+    def _interval(self, slots, positions, widths, width, *, verify=False):
+        pool = self.pool
+        table = pool.table.index_select(0, slots)
+        remote = pool.host_table.index_select(0, slots)
+        torch._assert_async(
+            ((widths >= 0) & (widths <= width)).all(), "invalid V4.1 write widths"
+        )
+        live = widths > 0
+        heads = table[:, 0].masked_fill(~live, pool.num_pages)
+        torch._assert_async(
+            (~live | ((heads >= 0) & (heads < pool.num_pages))).all(),
+            "missing first GPU page for V4.1",
+        )
+        expected = pool.pages.lengths.index_select(0, heads)
+        # Ordinary decode can keep completed rows at frozen positions.
+        # Verify already marks those rows with a zero write width.
+        allowed = positions == expected if verify else positions <= expected
+        torch._assert_async((~live | allowed).all(), "non-contiguous V4.1 decode prefix")
+        active = live & (positions == expected)
+        starts = positions.masked_fill(~active, 0)
+        widths = widths.masked_fill(~active, 0)
+        return CSA2Batch(
+            self.config, starts, widths, width, self.max_length, table, pool.pages,
+            pool.window, remote, self.host,
+        )
+
+    def _graph_forward(self, input_ids, positions, slots, active):
+        batch = self._interval(slots, positions, active.long(), 1)
+        logits, _ = self._network(input_ids.masked_fill(batch.widths == 0, 0), [batch])
+        batch.commit(batch.widths)
+        return {
+            "logits": logits,
+            "window": batch.decode_window(positions, active),
+        }
+
+    def _decode(self, input_ids, positions, ps):
+        sids = tuple(ps.cur_batch)
+        ids = input_ids.reshape(-1).long()
+        lengths = self._step_lengths
+        if lengths is None or lengths.shape != ids.shape or len(sids) != len(ids):
+            raise ValueError("V4.1 decode requires one metadata row per sequence")
+        if positions is None:
+            positions = lengths - 1
+        positions = positions.reshape(-1).long()
+        if positions.shape != ids.shape or positions.device != self.device:
+            raise ValueError("V4.1 decode requires device position IDs")
+        slots = self._bind_rows(sids, positions)
+        n = len(ids)
+        result = self.graphs.replay(
+            self.parallel_width(), input_ids=ids, slots=slots,
+            positions=positions, active=positions >= 0,
+        )
+        if n and ps.kv_append_callback is not None:
+            # Borrowed graph outputs will be overwritten by the next replay.
+            staging = result["window"].transpose(0, 1).clone(memory_format=torch.contiguous_format)
+            for i, window in enumerate(staging.unbind(0)):
+                payload = window.view(torch.float8_e4m3fn).view(n, 1, 1, -1)
+                ps.kv_append_callback(i, payload, None)
+        return SimpleNamespace(logits=result["logits"].unsqueeze(1))
+
+    @torch.no_grad()
+    def verify_forward(
+        self, *, input_ids, prefix_lengths, valid_token_widths, capture_layer_indices,
+        capture_spec=None, sequence_ids=None, kv_capture=None,
+    ):
+        if (
+            self.layout.phase != "decode" or input_ids.ndim != 2
+            or input_ids.device != self.device or input_ids.dtype not in (torch.int32, torch.long)
+        ):
+            raise ValueError("V4.1 verify expects decode IDs [B,K+1]")
+        if (
+            tuple(capture_layer_indices) != self.capture_spec.target_layer_ids
+            or capture_spec not in (None, self.capture_spec)
+        ):
+            raise ValueError("DSpark requires ordered pre-layer HC mean taps")
+        n, width = input_ids.shape
+        if not 1 <= width <= self.config.dspark_block_size + 1:
+            raise ValueError("V4.1 verification width exceeds DSpark capacity")
+        if any(
+            t.shape != (n,) or t.device != self.device or t.dtype not in (torch.int32, torch.long)
+            for t in (prefix_lengths, valid_token_widths)
+        ):
+            raise ValueError("V4.1 verify requires device prefix and width per row")
+        if sequence_ids is None:
+            sequence_ids = AttnWrapperBase.current_phase_state().cur_batch
+        if len(sequence_ids) != n:
+            raise ValueError("V4.1 verification sequence count mismatch")
+        starts = prefix_lengths.long()
+        torch._assert_async((starts >= 0).all(), "negative V4.1 verify prefix")
+        slots = self._bind_rows(tuple(sequence_ids), starts)
+        size = self.parallel_width()
+        if self._spec_verify_counts is not None:
+            counts, rows = self._spec_verify_counts
+            if rows is None:
+                if any(count % width for count in counts):
+                    raise ValueError("inconsistent V4.1 EP8 verification widths")
+                size = max(counts, default=0) // width
+        if not n <= size <= self.max_num_seq or size == 0:
+            raise ValueError("invalid V4.1 EP8 verification batch")
+        pad = size - n
+        batch = self._interval(
+            F.pad(slots, (0, pad)), F.pad(starts, (0, pad)),
+            F.pad(valid_token_widths.long(), (0, pad)), width, verify=True,
+        )
+        ids = F.pad(input_ids.long(), (0, 0, 0, pad))
+        ids.masked_fill_(batch.lanes >= batch.widths[:, None], 0)
+        logits, taps = self._network(ids.flatten(), [batch])
+        self._pending = _Verification(self, batch, n, logits, taps, kv_capture)
+        return self._pending
+
+    def _prefill(self, ids, tail_rows, counts, ps, images, token_types, layer_probe):
+        if self.layout.phase != "prefill" or self.host is None:
+            raise RuntimeError("packed prefill requires the V4.1 host pool")
+        sids = list(ps.cur_batch)
+        if (
+            not counts or len(counts) != len(sids) or sum(counts) != ids.numel()
+            or any(n < 1 or n > self.max_length for n in counts)
+        ):
+            raise ValueError("V4.1 packed lengths disagree with input IDs")
+        rows = getattr(ps, "prefill_pool_batch", None)
+        if (
+            getattr(ps, "prefill_prefix_materialization", None) is not None
+            or (rows is not None and any(item.token_start for item in rows.items))
+        ):
+            raise ValueError("V4.1 prefill requires independent, complete prompt rows")
+        p = self.host.page_size
+        tables = self.host.view.build_page_table(sids)
+        used = set()
+        batches = []
+        for sid, n, pages in zip(sids, counts, tables, strict=True):
+            size = (n + p - 1) // p
+            pages = pages[:size]
+            if (
+                len(pages) != size or len(set(pages)) != size or used.intersection(pages)
+                or any(index < 0 or index >= self.host.count for index in pages)
+            ):
+                raise ValueError("missing or shared V4.1 prefill pages")
+            used.update(pages)
+            table = _device_rows([pages], self.device)
+            starts = torch.zeros(1, dtype=torch.long, device=self.device)
+            batches.append(CSA2Batch(
+                self.config, starts, starts + n, n, n, table, self.host.mapped, None,
+                table, self.host, prefill=True, offload=partial(_offload, self.host.view, sid, 0),
+            ))
+        if tail_rows is None:
+            tail_rows = torch.empty(0, dtype=torch.long, device=self.device)
+        if tail_rows.ndim != 1 or tail_rows.dtype not in (torch.int32, torch.int64):
+            raise ValueError("expected a vector of packed logit rows")
+        logits, _ = self._network(
+            ids.reshape(-1).long(), batches,
+            tail_rows=tail_rows.to(self.device, torch.long, non_blocking=True),
+            images=images, token_types=token_types, layer_probe=layer_probe,
+        )
+        for batch in batches:
+            batch.commit(batch.widths)
+        return logits
+
+    @torch.no_grad()
+    def run_prefill_model_pass(
+        self, input_ids, tail_rows, *, layer_probe=None, images=None,
+        multimodal_inputs=None, token_types=None,
+    ):
+        ps = AttnWrapperBase.current_phase_state()
+        if images is not None and multimodal_inputs is not None:
+            raise ValueError("supply one source of image spans")
+        if images is None:
+            images = multimodal_inputs
+        if token_types is not None:
+            token_types = token_types.reshape(-1)
+        return self._prefill(
+            input_ids, tail_rows, list(ps.prepack_seq_lengths), ps, images, token_types, layer_probe
+        )
+
+    @torch.no_grad()
+    def forward(
+        self, input_ids, attention_mask=None, position_ids=None, use_cache=False, *,
+        images=None, multimodal_inputs=None, token_types=None,
+    ):
+        ps = AttnWrapperBase.current_phase_state()
+        if self.layout.phase == "decode":
+            if any(x is not None for x in (images, multimodal_inputs, token_types)):
+                raise ValueError("V4.1 images are prefill-only")
+            positions = ps.position_ids if position_ids is None else position_ids
+            return self._decode(input_ids, positions, ps)
+        if attention_mask is None or attention_mask.shape != input_ids.shape or input_ids.ndim != 2:
+            raise ValueError("padded V4.1 prefill requires a matching attention mask")
+        if images is not None and multimodal_inputs is not None:
+            raise ValueError("supply one source of image spans")
+        if images is None:
+            images = multimodal_inputs
+        mask = attention_mask.bool()
+        # This padded API has no host row lengths. The worker's normal packed
+        # path passes lengths explicitly and does not need a device readback.
+        lengths = mask.sum(-1)
+        counts = lengths.cpu().tolist()
+        if token_types is not None:
+            token_types = token_types.to(self.device, non_blocking=True)[mask]
+        logits = self._prefill(
+            input_ids[mask], lengths.cumsum(0) - 1, counts, ps, images, token_types, None
+        )
+        return SimpleNamespace(logits=logits.unsqueeze(1))

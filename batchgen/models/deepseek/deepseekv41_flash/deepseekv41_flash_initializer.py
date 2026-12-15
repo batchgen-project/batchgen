@@ -36,6 +36,7 @@ MODULE_CONTRACT = {
         "batchgen.models.kv_profiles",
         "batchgen.native_loader",
         "batchgen.models.deepseek.deepseekv41_flash.Parallel_Strategy_Manager",
+        "batchgen.models.deepseek.deepseekv41_flash.serving_model",
         "batchgen.models.deepseek.deepseekv41_flash.set_basic_config",
         "batchgen.models.deepseek.deepseekv41_flash.tensor_contract",
     ),
@@ -115,6 +116,12 @@ class DeepSeekV41FlashInitializer:
             args, "huggingface_ckpt_name", "deepseek_v41"
         )
         self.loaded_model_config = rich
+        if serving_model_factory is None:
+            from .serving_model import create_serving_model
+
+            serving_model_factory = create_serving_model
+        if not callable(serving_model_factory):
+            raise TypeError("V4.1 requires a callable serving_model_factory")
         rich.serving_model_factory = serving_model_factory
         self.model_config = ModelConfig()
         for field in (
@@ -146,6 +153,7 @@ class DeepSeekV41FlashInitializer:
         profile = DEEPSEEK_V41_FLASH_PROFILE
         kv = engine.KV_Storage_Config
         kv.reserved_length = prompt + args.max_decoding_length
+        rich.serving_max_length = kv.reserved_length
         if kv.reserved_length > rich.max_position_embeddings:
             raise ValueError(
                 f"deepseek_v41 exceeds max_position_embeddings={rich.max_position_embeddings}"
