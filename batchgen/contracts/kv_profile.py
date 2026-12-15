@@ -14,7 +14,7 @@ records; process startup wires the validated ``HostKVCatalog`` once via
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Dict, Iterator, Mapping, Optional, Sequence, Tuple
 
@@ -35,6 +35,8 @@ MODULE_CONTRACT = {
 PAGE_FORMAT_CONTIGUOUS_AOS = "contiguous_aos"
 PAGE_FORMAT_FP8_PAGE_SPLIT = "page_split_fp8_scale"
 PAGE_SPLIT_SCALE_BYTES_PER_TOKEN = 4
+# Four 128-value E4M3 blocks, four FP32 scales, and 64 BF16 RoPE values.
+FP8_DS_MLA_BYTES_PER_TOKEN = 512 + 4 * 4 + 64 * 2
 
 
 def dtype_size_bytes(dtype: str) -> int:
@@ -44,7 +46,7 @@ def dtype_size_bytes(dtype: str) -> int:
         return 2
     if normalized == "float32":
         return 4
-    if normalized in {"float8_e4m3fn", "float8_e5m2"}:
+    if normalized in {"uint8", "float8_e4m3fn", "float8_e5m2"}:
         return 1
     raise ValueError(f"Unsupported kv dtype '{dtype}'")
 
@@ -158,6 +160,7 @@ class HostKVCatalogEntry:
     aliases: Tuple[str, ...]
     aux_name: Optional[str] = None
     aux: Optional[HostKVModelProfile] = None
+    fp8_ds_mla: Optional[HostKVModelProfile] = None
 
     def __post_init__(self) -> None:
         if not self.primary_name:
@@ -166,6 +169,17 @@ class HostKVCatalogEntry:
             raise ValueError(
                 f"HostKVCatalogEntry '{self.primary_name}' must declare at least one alias"
             )
+        if self.fp8_ds_mla is not None and (
+            self.primary.is_page_split
+            or self.primary.num_k_heads != 1
+            or self.primary.num_v_heads != 0
+            or self.primary.kv_dtype != "bfloat16"
+            or self.primary.k_head_dim != 512 + 64
+            or self.fp8_ds_mla != replace(
+                self.primary, k_head_dim=FP8_DS_MLA_BYTES_PER_TOKEN, kv_dtype="uint8"
+            )
+        ):
+            raise ValueError(f"Invalid fp8_ds_mla layout for '{self.primary_name}'")
         if (self.aux_name is None) != (self.aux is None):
             raise ValueError(
                 f"HostKVCatalogEntry '{self.primary_name}' must declare both "
@@ -189,6 +203,7 @@ class HostKVCatalog:
         profiles: Mapping[str, HostKVModelProfile],
         primary_aliases: Mapping[str, str],
         aux_aliases: Mapping[str, str],
+        fp8_ds_mla_profiles: Optional[Mapping[str, HostKVModelProfile]] = None,
     ) -> None:
         self._profiles: Mapping[str, HostKVModelProfile] = MappingProxyType(
             dict(profiles)
@@ -197,6 +212,7 @@ class HostKVCatalog:
             dict(primary_aliases)
         )
         self._aux_aliases: Mapping[str, str] = MappingProxyType(dict(aux_aliases))
+        self._fp8_ds_mla_profiles = MappingProxyType(dict(fp8_ds_mla_profiles or {}))
         self._primary_index = model_identity.build_index(self._primary_aliases)
         self._aux_index = model_identity.build_index(self._aux_aliases)
 
@@ -214,11 +230,13 @@ class HostKVCatalog:
 
     def _signature(self) -> Tuple[
         Tuple[Tuple[str, HostKVModelProfile], ...],
+        Tuple[Tuple[str, HostKVModelProfile], ...],
         Tuple[Tuple[str, str], ...],
         Tuple[Tuple[str, str], ...],
     ]:
         return (
             tuple(sorted(self._profiles.items())),
+            tuple(sorted(self._fp8_ds_mla_profiles.items())),
             tuple(sorted(self._primary_aliases.items())),
             tuple(sorted(self._aux_aliases.items())),
         )
@@ -228,7 +246,9 @@ class HostKVCatalog:
             return NotImplemented
         return self._signature() == other._signature()
 
-    def resolve_primary(self, model_name: str) -> HostKVModelProfile:
+    def resolve_primary(
+        self, model_name: str, kv_dtype: str = "bfloat16"
+    ) -> HostKVModelProfile:
         canonical = model_identity.lookup(self._primary_index, model_name)
         if canonical is not None:
             profile = self._profiles[canonical]
@@ -236,7 +256,16 @@ class HostKVCatalog:
                 not profile.require_exact_model_name
                 or self._primary_aliases.get(model_name.lower()) == canonical
             ):
-                return profile
+                packed = self._fp8_ds_mla_profiles.get(canonical)
+                if kv_dtype in ("bfloat16", "bf16"):
+                    return profile
+                if kv_dtype == "fp8_ds_mla":
+                    if packed is not None:
+                        return packed
+                elif packed is None:
+                    # Other families validate existing dtype options at initialization.
+                    return profile
+                raise ValueError(f"Unsupported kv dtype '{kv_dtype}' for '{model_name}'")
         raise ValueError(
             f"Unsupported model '{model_name}' for host KV cache: it names no "
             "registered model id (a local path must be a directory named after "
@@ -265,6 +294,7 @@ def build_kv_catalog(entries: Sequence[HostKVCatalogEntry]) -> HostKVCatalog:
         raise ValueError("Host KV catalog requires at least one HostKVCatalogEntry")
 
     profiles: Dict[str, HostKVModelProfile] = {}
+    fp8_ds_mla_profiles: Dict[str, HostKVModelProfile] = {}
     primary_aliases: Dict[str, str] = {}
     aux_aliases: Dict[str, str] = {}
 
@@ -274,7 +304,11 @@ def build_kv_catalog(entries: Sequence[HostKVCatalogEntry]) -> HostKVCatalog:
             raise ValueError(
                 f"Conflicting primary KV profile definition for '{entry.primary_name}'"
             )
+        if existing_primary and fp8_ds_mla_profiles.get(entry.primary_name) != entry.fp8_ds_mla:
+            raise ValueError(f"Conflicting fp8_ds_mla profiles for '{entry.primary_name}'")
         profiles[entry.primary_name] = entry.primary
+        if entry.fp8_ds_mla is not None:
+            fp8_ds_mla_profiles[entry.primary_name] = entry.fp8_ds_mla
 
         if entry.aux is not None:
             assert entry.aux_name is not None
@@ -310,6 +344,7 @@ def build_kv_catalog(entries: Sequence[HostKVCatalogEntry]) -> HostKVCatalog:
 
     return HostKVCatalog(
         profiles=profiles,
+        fp8_ds_mla_profiles=fp8_ds_mla_profiles,
         primary_aliases=primary_aliases,
         aux_aliases=aux_aliases,
     )

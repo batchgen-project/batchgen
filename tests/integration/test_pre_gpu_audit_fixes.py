@@ -573,23 +573,39 @@ def test_p0_5_empty_full_target_runs_every_moe_layer(family):
 
 @pytest.mark.parametrize("model", [
     "openai/gpt-oss-120b", "zai-org/GLM-5-FP8", "tencent/Hy4",
-    "moonshotai/Kimi-K3.1-Pro", "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    "moonshotai/Kimi-K3.1-Pro", "deepseek-ai/DeepSeek-V4.1-Flash-1214", "packed_mla",
 ])
 @pytest.mark.parametrize('private_bytes', [0, 1152, 2048, 10240])
 def test_p0_9_live_pool_planner_charges_draft_and_auxiliary(monkeypatch, model, private_bytes):
     import sys
 
+    from contextlib import nullcontext
+    from dataclasses import replace
+
+    from batchgen.contracts.kv_profile import (
+        HostKVCatalogEntry, HostKVModelProfile, build_kv_catalog, override_kv_catalog_for_test,
+    )
     from batchgen.kv_cache import gpu_paged_kv_manager
     from batchgen.models.kv_profiles import ensure_default_kv_catalog
     from batchgen.worker.kv_capacity_engine import KVCapacityEngine
     from batchgen.worker.kv_capacity_state import KVCapacityState
 
-    catalog = ensure_default_kv_catalog()
-    primary, auxiliary = catalog.resolve_primary(model), catalog.resolve_aux(model)
-    budget = 32 * 2**30
-    page_bytes = primary.bytes_per_page() * primary.num_layers
-    if auxiliary is not None:
-        page_bytes += auxiliary.bytes_per_page() * auxiliary.num_layers
+    packed = model == "packed_mla"
+    if packed:
+        mla = HostKVModelProfile(num_layers=42, num_k_heads=1, k_head_dim=576)
+        entry = HostKVCatalogEntry(
+            model, mla, (model,), fp8_ds_mla=replace(mla, k_head_dim=656, kv_dtype="uint8"),
+        )
+        catalog_context = override_kv_catalog_for_test(build_kv_catalog((entry,)))
+        auxiliary = None
+        page_bytes = 42 * 64 * 656
+    else:
+        catalog_context = nullcontext()
+        catalog = ensure_default_kv_catalog()
+        primary, auxiliary = catalog.resolve_primary(model), catalog.resolve_aux(model)
+        page_bytes = primary.bytes_per_page() * primary.num_layers
+        if auxiliary is not None:
+            page_bytes += auxiliary.bytes_per_page() * auxiliary.num_layers
 
     class Pool(NS):
         def initialize(self):
@@ -601,16 +617,20 @@ def test_p0_9_live_pool_planner_charges_draft_and_auxiliary(monkeypatch, model, 
     engine = KVCapacityEngine(KVCapacityState())
     engine._kv_fixed_address_pool_available = lambda **kwargs: False
     engine._calculate_gpu_kv_cache_size = Mock(side_effect=AssertionError("pre-sized budget"))
-    pool = engine._initialize_gpu_kv_manager_fixed_size(
-        rank=1, local_rank=0, huggingface_ckpt_name=model, gpu_kv_cache_size_gb=32,
-        torch_device="cpu", gpu_memory_frac=1.0, draft_bytes_per_token=private_bytes,
-        _with_cuda_graph_page_table_capacity=lambda config: config,
-        _bind_gpu_paged_kv_manager=Mock(),
-    )
+    with catalog_context:
+        pool = engine._initialize_gpu_kv_manager_fixed_size(
+            rank=1, local_rank=0, huggingface_ckpt_name=model, gpu_kv_cache_size_gb=32,
+            kv_dtype="fp8_ds_mla" if packed else "bfloat16",
+            torch_device="cpu", gpu_memory_frac=1.0, draft_bytes_per_token=private_bytes,
+            _with_cuda_graph_page_table_capacity=lambda config: config,
+            _bind_gpu_paged_kv_manager=Mock(),
+        )
+    if auxiliary is not None:
+        assert pool.primary.config.num_pages == pool.auxiliary.config.num_pages
     pages = (pool if auxiliary is None else pool.primary).config.num_pages
+    budget = 32 * 2**30
     assert pages == budget // (page_bytes + private_bytes * 64)
     assert pages * (page_bytes + private_bytes * 64) <= budget
-
 
 
 def test_p1_2_host_count_staging_pins_only_at_setup(monkeypatch):

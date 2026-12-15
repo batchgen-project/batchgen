@@ -117,6 +117,9 @@ class RuntimeContract:
     blackwell: RuntimeContract | None = None
     sm120: RuntimeContract | None = None
     capabilities: tuple[tuple[int, int], ...] = ()
+    # An explicit device list also forbids selecting the default contract
+    # when CUDA is absent or no specialization exists for the device.
+    supported_capabilities: tuple[tuple[int, int], ...] | None = None
 
 
 _COMMON_EXTENSIONS = (
@@ -386,16 +389,35 @@ _CONTRACTS: dict[str, RuntimeContract] = {
     # RMSNorm just like A49B. Require its model package explicitly so a partial
     # install fails before worker startup.
     "hy_v4_flash": RuntimeContract(
+        supported_capabilities=((9, 0), (12, 0)),
         modules=(
             "flash_attn_interface",
             "libucx",
             "batchgen.models.hy.hy_v4_flash.config",
+            # Packed MLA reads and writes use the same Triton module on Hopper.
+            "batchgen_kernels.triton.sm120_sparse_mla",
         ),
         extensions=(
             _COMMON_EXTENSIONS + _DSA_PAGE_SPLIT_INDEXER_EXTENSIONS
             + _ext("common._C_mgn_ops")
         ),
         require_deepgemm=True,
+        sm120=RuntimeContract(
+            modules=(
+                "batchgen_kernels.triton.sm120_fp8_gemm",
+                "batchgen_kernels.triton.sm120_fp8_moe",
+                "batchgen_kernels.triton.sm120_sparse_mla",
+                "batchgen_kernels.triton.sm120_compressed_indexer",
+                "flashinfer",
+                "libucx",
+                "batchgen.models.hy.hy_v4_flash.config",
+            ),
+            extensions=(
+                _BLACKWELL_COMMON_EXTENSIONS + _DSA_PAGE_SPLIT_INDEXER_EXTENSIONS
+                + _ext("common._C_mgn_ops")
+            ),
+            require_deepgemm=False,
+        ),
     ),
 }
 
@@ -444,6 +466,13 @@ _BLACKWELL_CONTRACTS = {
 }
 
 
+_SM120_CONTRACTS = {
+    model_type: contract.sm120
+    for model_type, contract in _CONTRACTS.items()
+    if contract.sm120 is not None
+}
+
+
 def _detect_runtime_capability() -> tuple[tuple[int, int], int | None]:
     """Return one capability snapshot for backend and contract selection."""
     if not torch.cuda.is_available():
@@ -462,7 +491,7 @@ def _decode_backend_for_capability(
     if capability[0] == 10:
         return "flashmla"
     if capability == (12, 0):
-        return "flashinfer"
+        return "sm120"
     raise RuntimePreflightError(
         f"unsupported CUDA compute capability {capability}; no decode backend"
     )
@@ -472,19 +501,25 @@ def _contract_for_capability(
     model_type: str, capability: tuple[int, int]
 ) -> RuntimeContract:
     """Select the exact model contract from the one capability snapshot."""
-    supported = _CONTRACTS[model_type].capabilities
-    if supported and capability not in supported:
+    contract = _CONTRACTS[model_type]
+    if contract.capabilities and capability not in contract.capabilities:
         raise RuntimePreflightError(f"{model_type} unsupported capability {capability}")
+    allowed = contract.supported_capabilities
+    if allowed is not None and capability not in allowed:
+        supported = ", ".join(f"sm{major}{minor}" for major, minor in allowed)
+        raise RuntimePreflightError(
+            f"{model_type} support for sm{capability[0]}{capability[1]} "
+            f"is not yet implemented; supported architectures: {supported}"
+        )
     if capability == (12, 0):
-        contract = _CONTRACTS[model_type].sm120
-        if contract is None:
-            raise RuntimePreflightError(
-                f"model type {model_type!r} has no declared sm_120 runtime contract"
-            )
-        return contract
+        if model_type in _SM120_CONTRACTS:
+            return _SM120_CONTRACTS[model_type]
+        raise RuntimePreflightError(
+            f"model type {model_type!r} has no declared sm_120 runtime contract"
+        )
     if capability[0] == 10 and model_type in _BLACKWELL_CONTRACTS:
         return _BLACKWELL_CONTRACTS[model_type]
-    return _CONTRACTS[model_type]
+    return contract
 
 
 def _site_roots() -> tuple[Path, ...]:
@@ -756,6 +791,8 @@ def run_runtime_preflight(server_args: object) -> str:
     model_type = _resolve_model_type(model)
     capability, sm_count = _detect_runtime_capability()
     contract = _contract_for_capability(model_type, capability)
+    if sm_count is None and _CONTRACTS[model_type].supported_capabilities is not None:
+        raise RuntimePreflightError(f"{model_type} requires a detected CUDA device")
     decode_backend = _decode_backend_for_capability(capability, sm_count)
     _check_tokenizer(model)
 
