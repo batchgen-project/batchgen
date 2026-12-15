@@ -304,6 +304,7 @@ class FlashWorkerModel(nn.Module):
 
     def finish_phase(self):
         if self.phase.layout.phase == "prefill":
+            self.phase.release_stream_buffers()
             if self.device.type == "cuda":
                 torch.cuda.empty_cache()
             return

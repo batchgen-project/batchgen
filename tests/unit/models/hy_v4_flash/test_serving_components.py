@@ -185,6 +185,15 @@ def test_multisequence_packed_state():
         [120002, 120002], [1, 120002], [22, 21], [3, 22], [4, 3]]
 
 
+def _phase_weights(cfg):
+    schema = text_schema(cfg)
+    tensors = {}
+    for name, record in schema.items():
+        path, _, leaf = name.rpartition(".")
+        tensors.setdefault(path, {})[leaf] = torch.zeros(record.shape, dtype=getattr(torch, record.dtype))
+    return SimpleNamespace(get_weights=tensors.__getitem__)
+
+
 @pytest.mark.parametrize("quant", ["fp8", "bf16"])
 def test_phase_binds_attention_and_expert_shards(tiny, monkeypatch, quant):
     from batchgen.models.hy.hy_v4_flash.Parallel_Strategy_Manager import FlashPhase
@@ -192,12 +201,7 @@ def test_phase_binds_attention_and_expert_shards(tiny, monkeypatch, quant):
                   swa_v_head_dim=128, qk_nope_head_dim=192, swa_qk_nope_head_dim=192,
                   engram=dict(tiny.engram, layer_ids=[]))
     # Use block-aligned K and local head widths so TP weight and scale slices match.
-    schema = text_schema(cfg)
-    tensors = {}
-    for name, record in schema.items():
-        path, _, leaf = name.rpartition(".")
-        tensors.setdefault(path, {})[leaf] = torch.zeros(record.shape, dtype=getattr(torch, record.dtype))
-    weights = SimpleNamespace(get_weights=tensors.__getitem__)
+    weights = _phase_weights(cfg)
     layout = plan_layout(SimpleNamespace(world_size=2, decode_attention_tp=2))
     phase = FlashPhase(cfg, layout.decode, 1, weights, "cpu", object(), object())
     assert [l.self_attn.num_heads for l in phase.model.model.layers] == [1, 2, 1, 2]
@@ -342,6 +346,75 @@ def test_prefix_transfer_between_workers(tiny, length):
         dst.restore(1, [1, 2], damaged)
 
 
+@pytest.mark.parametrize("decode_tp,decode_first", [(1, False), (1, True), (2, False), (4, False), (8, False)])
+def test_phase_skeleton_and_stream_buffers(tiny, monkeypatch, decode_tp, decode_first):
+    from batchgen.config.config import EngineConfig
+    from batchgen.models.hy.hy_v4_flash.Parallel_Strategy_Manager import (
+        HyV4FlashParallelStrategyManager,
+    )
+    from batchgen.phase_lifecycle import ExitMode, PhaseEnterContext, PhaseKey
+
+    cfg = replace(tiny, quantization="bf16", num_attention_heads=8, swa_num_attention_heads=8,
+                  n_routed_experts=8, num_local_experts=8, engram=dict(tiny.engram, layer_ids=[]))
+    cfg.parameter_server = _phase_weights(cfg)
+    engine = EngineConfig()
+    engine.Basic_Config.server_layout = plan_layout(SimpleNamespace(world_size=8, decode_attention_tp=decode_tp))
+    pm = HyV4FlashParallelStrategyManager(cfg, engine, local_rank=1, global_rank=1, world_size=8)
+    pm.device = torch.device("cpu")
+    ep = object()
+    monkeypatch.setattr(pm, "_groups", lambda layout: (object(), ep))
+    build = pm.build_phase
+
+    def check_lazy_build(*args):
+        phase = build(*args)
+        if phase.streamed:
+            assert phase._buffers is phase._copy_stream is phase._ready is phase._consumed is None
+        return phase
+
+    monkeypatch.setattr(pm, "build_phase", check_lazy_build)
+    p, d = (PhaseKey(name, "streamed") for name in ("prefill", "decode"))
+    ctx = PhaseEnterContext(max_num_seq=4, comm=object())
+    if decode_first:
+        decode = pm.phase_enter(d, ctx)[0].phase
+        pm.phase_exit(d, ExitMode.SUSPEND)
+    worker = pm.phase_enter(p, ctx)[0]
+    prefill = worker.phase
+    buffers = prefill._buffers
+    assert len(buffers) == 2 and buffers[0]["gate_up_proj"] is not buffers[1]["gate_up_proj"]
+    prefill.ensure_stream_buffers()
+    assert prefill._buffers is buffers
+    worker.finish_phase()
+    assert prefill._buffers is None
+    monkeypatch.setattr("batchgen.models.hy.hy_v4_flash.Parallel_Strategy_Manager.forward_packed",
+                        lambda *args, **kwargs: prefill._buffers)
+    assert prefill.forward(None, rows_per_rank=1) is prefill._buffers
+    assert prefill._buffers is not buffers and prefill._buffers is not None
+    pm.phase_exit(p, ExitMode.SUSPEND)
+    assert prefill._buffers is None
+    if not decode_first:
+        decode = pm.phase_enter(d, ctx)[0].phase
+        pm.phase_exit(d, ExitMode.SUSPEND)
+
+    assert (prefill.model is decode.model) == (decode_tp == 1)
+    assert (prefill.embeddings is decode.embeddings) == (decode_tp == 1)
+    assert prefill.streamed and not decode.streamed and prefill.experts is not decode.experts
+    assert prefill.ep_group is None and decode.ep_group is ep
+    assert prefill.expert_start == 0 and decode.expert_start == 1
+    assert prefill.experts[1]["gate_up_proj"].shape[0] == 8
+    assert decode.experts[1]["gate_up_proj"].shape[0] == 1
+
+    assert pm.phase_enter(p, ctx)[0] is worker and prefill._buffers is not None
+    if decode_first:
+        pm.phase_exit(d, ExitMode.RETIRE)
+        assert prefill.model is decode.model and prefill.embeddings is decode.embeddings
+    pm.phase_exit(p, ExitMode.RETIRE)
+    assert prefill._buffers is None
+    if not decode_first:
+        assert pm.phase_enter(d, ctx)[0].phase is decode
+        assert decode.model.model.layers[0].self_attn.num_heads == 8 // decode_tp
+        pm.phase_exit(d, ExitMode.RETIRE)
+
+
 @pytest.fixture
 def worker_manager(tiny, monkeypatch):
     from batchgen.config.config import EngineConfig
@@ -356,7 +429,8 @@ def worker_manager(tiny, monkeypatch):
     def build(phase, weights, tp, ep):
         assert weights is tiny.parameter_server and tp is ep is None
         return SimpleNamespace(config=tiny, device=torch.device("cpu"), tp_group=tp, rank=0,
-                               layout=getattr(pm.layout, phase), model=HyV4FlashForCausalLM(tiny))
+                               layout=getattr(pm.layout, phase), model=HyV4FlashForCausalLM(tiny),
+                               ensure_stream_buffers=lambda: None, release_stream_buffers=lambda: None)
     monkeypatch.setattr(pm, "build_phase", build)
     return pm
 
