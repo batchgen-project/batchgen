@@ -85,6 +85,14 @@ def test_detect_gpu_arch_hopper(fake_cuda):
     assert gpu_arch_module.detect_gpu_arch() == "hopper"
 
 
+def test_sm120_has_a_distinct_planner_architecture(fake_cuda):
+    fake_cuda(12, 0)
+    assert gpu_arch_module.detect_gpu_arch() == "sm120"
+    fake_cuda(12, 1)
+    with pytest.raises(RuntimeError, match="12.1"):
+        gpu_arch_module.detect_gpu_arch()
+
+
 def test_detect_gpu_arch_ampere(fake_cuda):
     fake_cuda(8, 0, "NVIDIA A100")
     assert gpu_arch_module.detect_gpu_arch() == "ampere"

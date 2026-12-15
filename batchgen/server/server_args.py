@@ -595,7 +595,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Number of ports reserved for PyNccl initialization and recovery",
     )
     parser.add_argument(
-        "--kv-dtype", type=str, default="bfloat16", help="KV cache dtype"
+        "--kv-dtype", type=str, default="bfloat16",
+        help="KV cache dtype (default bfloat16, Hy4-Flash also supports fp8_ds_mla)",
     )
     parser.add_argument(
         "--host-kv-cache-size",
