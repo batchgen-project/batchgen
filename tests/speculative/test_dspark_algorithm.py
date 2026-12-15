@@ -118,9 +118,7 @@ def norm(x, layer):
 
 def rotate(x, start, inverse=False):
     pos = torch.arange(start, start + x.size(1))
-    # For eight rotary channels the 1214 correction interval is [2, 5].
     freq = 1.0 / 10000.0 ** (torch.arange(4) / 4)
-    freq[-1] *= (2 + 1 / 16) / 3
     phase = torch.outer(pos.float(), freq)
     if inverse:
         phase = -phase
@@ -237,6 +235,9 @@ def oracle(alg, taps, token):
 @torch.no_grad()
 def test_three_stage_forward():
     alg = setup_draft()
+    assert alg.cfg.routed_scaling_factor == 1.5
+    for layer in alg.head.mtp:
+        assert layer.ffn.route_scale == 1.5
     taps = {i: torch.randn(1, 7, 32) for i in (37, 38, 39)}
     main = alg.head.condition(taps, torch.arange(7)[None])
     ring = F.pad(main, (0, 0, 0, 121))
@@ -253,75 +254,58 @@ def test_three_stage_forward():
 
 
 @torch.no_grad()
-def test_draft_yarn_at_nonzero_positions():
+def test_draft_matches_uncompressed_sliding_window_rope():
     from batchgen.models.deepseek.deepseekv41_flash import (
         BackboneConfig,
         csa2,
     )
 
     cfg = DSparkConfig()
-    # CSA2 selects its YaRN branch and its base with a single flag. DSpark
-    # uses the same ramp with the window base, not the compressor base.
-    ref = replace(BackboneConfig(), compress_rope_theta=cfg.rope_theta)
+    ref = BackboneConfig()
     assert cfg.rope_theta == ref.rope_theta == 10000
-    assert cfg.factor == ref.rope_factor == 16
-    assert cfg.beta_fast == ref.beta_fast == 32
-    assert cfg.beta_slow == ref.beta_slow == 1
-    assert cfg.original_max_position_embeddings == ref.original_seq_len == 65536
+    assert cfg.softmax_scale == cfg.head_dim**-0.5
+    rope = cfg.make_rotary(64)
+    assert rope.rope_type == "default" and rope.interleaved
+    assert rope.factor == rope.attention_factor == 1.0
     positions = torch.tensor([1, 7, 128, 65536, 1048575])
     x = torch.randn(1, len(positions), 2, 128)
     for inverse in (False, True):
         actual = rotary(x, positions[None], 64, inverse)
         expected = csa2.rotary(
-            x, positions, ref, compressed=True, inverse=inverse
+            x, positions, ref, compressed=False, inverse=inverse
         )
-        plain = csa2.rotary(x, positions, ref, compressed=False, inverse=inverse)
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-        assert not torch.allclose(actual, plain)
 
     alg = setup_draft()
-    start = torch.tensor([65537])
-    ring = torch.randn(1, 3, 128, 32)
-    args = (
-        torch.tensor([13]), start, ring, alg.target_embed_tokens,
-        alg.target_lm_head, alg._sample,
-    )
-    yarn = alg.head(*args)[1]
     for layer in alg.head.mtp:
         assert layer.attn.softmax_scale == alg.cfg.head_dim**-0.5
-    plain = DSparkDraft(replace(alg.cfg, factor=1))
-    plain.load_state_dict(alg.head.state_dict())
-    assert not torch.allclose(yarn, plain(*args)[1])
+        assert layer.attn.rope.rope_type == "default"
 
 
 def test_draft_scale_matches_csa2_with_sink_and_across_tiles():
     from batchgen.models.deepseek.deepseekv41_flash.csa2 import sparse_attention
 
     c = DSparkConfig()
-    assert (c.mscale, c.mscale_all_dim) == (0.0, 0.0)
     torch.manual_seed(8123)
     q = torch.randn(2, 5, 2, 512).bfloat16()
     values = torch.randn(2, 133, 512).bfloat16()
     starts = torch.tensor([1, 131])
     sink = torch.tensor([-1.0, 0.125])
-    actual = attend(q, values, sink, starts, c.softmax_scale)
+    actual = attend(q, values, sink, starts)
+    explicit = attend(q, values, sink, starts, c.softmax_scale)
+    torch.testing.assert_close(actual, explicit, atol=0, rtol=0)
+    assert not torch.allclose(actual, attend(q, values, sink, starts, 0.0))
     idx = torch.arange(133).expand(2, 5, -1).clone()
     idx[0, :, 1:6] = torch.arange(128, 133)
     idx[0, :, 6:] = -1
     expected = sparse_attention(q, values, sink, idx)
     torch.testing.assert_close(actual.bfloat16(), expected, atol=0, rtol=0)
-    scaled = replace(c, mscale=1.0, mscale_all_dim=1.0)
-    assert scaled.make_rotary(64).attention_factor == 1.0
-    assert scaled.softmax_scale == pytest.approx(
-        (1 + 0.1 * torch.log(torch.tensor(16.0)).item()) ** 2 / 512**0.5
-    )
-    for override in (
-        {"factor": 0}, {"rope_theta": 1}, {"beta_slow": 33},
-        {"original_max_position_embeddings": 0}, {"mscale": -1},
-        {"mscale_all_dim": float("nan")},
-    ):
-        with pytest.raises(ValueError):
-            replace(c, **override)
+
+
+@pytest.mark.parametrize("theta", [1, float("nan")])
+def test_draft_rejects_invalid_rope_theta(theta):
+    with pytest.raises(ValueError):
+        replace(DSparkConfig(), rope_theta=theta)
 
 
 def test_draft_device_ring_keeps_absolute_order_after_suffix_and_partial_commit():

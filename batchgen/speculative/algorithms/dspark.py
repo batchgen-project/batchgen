@@ -24,7 +24,6 @@ from batchgen.speculative.algorithms.common import (
     Rotary,
     preserve_module_shapes,
     project_target_logits,
-    yarn_mscale,
 )
 from batchgen.speculative.algorithms.draft_kv import MLADraftKVCacheStore
 from batchgen_kernels.ue8m0 import BlockLinear, decode_ue8m0, round_fp8_groups
@@ -57,14 +56,6 @@ class DSparkConfig:
     o_groups: int = 8
     qk_rope_head_dim: int = 64
     rope_theta: float = 10000.0
-    factor: float = 16.0
-    beta_fast: float = 32.0
-    beta_slow: float = 1.0
-    original_max_position_embeddings: int = 65536
-    # The 1214 config specifies no magnitude multipliers. CSA2 uses unit
-    # phases and head_dim**-0.5, including on its YaRN-scaled layers.
-    mscale: float = 0.0
-    mscale_all_dim: float = 0.0
     hc_mult: int = 4
     hc_sinkhorn_iters: int = 20
     hc_eps: float = 1e-6
@@ -94,33 +85,24 @@ class DSparkConfig:
 
     @property
     def softmax_scale(self):
-        magnitude = yarn_mscale(self.factor, self.mscale_all_dim)
-        return self.head_dim**-0.5 * magnitude**2
+        return self.head_dim**-0.5
 
     def make_rotary(self, dim):
+        # Official inference/model.py:681-688 disables YaRN for pure sliding
+        # windows. DSparkAttention always has compress_ratio == 0.
         return Rotary(
             dim,
-            self.rope_theta,
-            self.factor,
+            theta=self.rope_theta,
+            factor=1.0,
             interleaved=True,
-            rope_type="yarn",
-            original_context=self.original_max_position_embeddings,
-            beta_fast=self.beta_fast,
-            beta_slow=self.beta_slow,
-            mscale=self.mscale,
-            mscale_all_dim=self.mscale_all_dim,
+            rope_type="default",
+            mscale=0.0,
+            mscale_all_dim=0.0,
         )
 
     def __post_init__(self):
-        if (
-            not math.isfinite(self.rope_theta) or self.rope_theta <= 1
-            or not math.isfinite(self.factor) or self.factor < 1
-            or not 0 < self.beta_slow <= self.beta_fast < math.inf
-            or self.original_max_position_embeddings < 1
-        ):
-            raise ValueError("invalid DSpark YaRN configuration")
-        yarn_mscale(self.factor, self.mscale)
-        yarn_mscale(self.factor, self.mscale_all_dim)
+        if not math.isfinite(self.rope_theta) or self.rope_theta <= 1:
+            raise ValueError("invalid DSpark RoPE theta")
         if (
             self.block_size,
             self.num_nextn_predict_layers,
@@ -251,13 +233,11 @@ class Norm(nn.Module):
 
 
 def rotary(x, positions, dim, inverse=False, *, rope=None):
-    """Apply YaRN to adjacent pairs at the end of each head, as in CSA2."""
+    """Apply plain sliding-window RoPE to the last adjacent pairs of each head."""
     if rope is None:
         rope = DSparkConfig().make_rotary(dim)
     angle = positions.float()[..., None] * rope._inv_freq(x.device)
     phase = torch.polar(torch.ones_like(angle), angle)
-    if rope.attention_factor != 1:
-        phase = phase * rope.attention_factor
     if x.ndim == 4:
         phase = phase.unsqueeze(-2)
     z = torch.view_as_complex(x[..., -dim:].float().unflatten(-1, (-1, 2)))
@@ -267,8 +247,10 @@ def rotary(x, positions, dim, inverse=False, *, rope=None):
     return torch.cat((x[..., :-dim], rotated.to(x.dtype)), -1)
 
 
-def attend(q, kv, sink, lengths, softmax_scale):
+def attend(q, kv, sink, lengths, softmax_scale=None):
     """Online softmax with 64-key tiles and a zero-valued learned sink."""
+    if softmax_scale is None:
+        softmax_scale = q.size(-1) ** -0.5
     # Pack the draft immediately after the live prefix, as in sparse top-k.
     # Gaps would change BF16 rounding at the 64-key softmax tile boundary.
     window = kv.size(1) - q.size(1)
