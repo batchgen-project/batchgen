@@ -19,7 +19,7 @@ routes its worker completion; it coexists with running batches.
 from __future__ import annotations
 
 MODULE_CONTRACT = {
-    "purpose": 'HTTP route registration for per-turn agent API (/v1/turns and /v1/sessions).',
+    "purpose": "HTTP routes for chat completions, agent turns and sessions.",
     "state_lifetime": 'stateless',
     "owned_mutable_state": (),
     "allowed_collaborators": (
@@ -45,7 +45,6 @@ from batchgen.server.io_struct import (
     TurnRequest,
     batchgen_debug_refusal,
 )
-
 
 # Request-size limits of POST /v1/turns (documented in docs/batch-api.md).
 # The batch path has no request-size limit to share; the model's context
@@ -181,8 +180,15 @@ def register_turn_routes(app: FastAPI) -> None:
             "cancelled_turn": cancelled,
         }
 
+    @app.post("/v1/chat/completions")
+    async def chat_completion(request: Request):
+        return await submit_chat(request, standalone=True)
+
     @app.post("/v1/turns")
     async def create_turn(request: Request):
+        return await submit_chat(request, standalone=False)
+
+    async def submit_chat(request: Request, *, standalone: bool):
         # Stamped before the body is read: the receipt -> submit leg includes
         # body parsing, validation and prompt rendering.
         received_at = time.time()
@@ -224,6 +230,10 @@ def register_turn_routes(app: FastAPI) -> None:
             raise HTTPException(
                 status_code=400, detail="request body must be a JSON object"
             )
+        turn_id = f"turn_{uuid.uuid4().hex[:24]}"
+        if standalone:
+            # A single completion has no persistent session or prefix affinity.
+            payload["session"] = {"traj_id": turn_id, "session_id": turn_id}
         try:
             body = TurnRequest(**payload)
         except ValidationError as exc:
@@ -239,20 +249,20 @@ def register_turn_routes(app: FastAPI) -> None:
             raise _http_error(exc) from exc
 
         session = body.session
-        turn_id = f"turn_{uuid.uuid4().hex[:24]}"
-        try:
-            registry.begin_turn(
-                session.traj_id,
-                session.session_id,
-                session.parent_session_id,
-                turn_id,
-            )
-        except TurnError as exc:
-            raise _http_error(exc) from exc
+        if not standalone:
+            try:
+                registry.begin_turn(
+                    session.traj_id,
+                    session.session_id,
+                    session.parent_session_id,
+                    turn_id,
+                )
+            except TurnError as exc:
+                raise _http_error(exc) from exc
         try:
             waiter = scheduler.submit_turn(
                 turn_id, body, received_at,
-                on_routed=lambda: registry.complete_turn(
+                on_routed=None if standalone else lambda: registry.complete_turn(
                     session.session_id, turn_id
                 ),
             )
@@ -263,8 +273,12 @@ def register_turn_routes(app: FastAPI) -> None:
                 # down): the turn must not stay pending.
                 scheduler.cancel_turn(turn_id, "HTTP request cancelled")
                 raise
-            return scheduler.build_turn_response(waiter, result)
+            response = scheduler.build_turn_response(waiter, result)
+            if standalone:
+                response.pop("batchgen", None)
+            return response
         except TurnError as exc:
             raise _http_error(exc) from exc
         finally:
-            registry.end_turn(session.session_id, turn_id)
+            if not standalone:
+                registry.end_turn(session.session_id, turn_id)

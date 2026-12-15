@@ -165,18 +165,12 @@ from batchgen.config.config import detect_gpu_arch, prefill_token_cap_for_mode
 from batchgen.config.decode_strategy import DecodeStrategy, strategy_for
 from batchgen.config.layer_truncation import require_layer_truncation_applied
 from batchgen.config.max_model_len import resolve_max_model_len
-from batchgen.worker.engine.continuous_batching import (
-    AdaptiveChunkSizer,
-    FastBoundaryTimingStats,
-    host_kv_owner_reports,
-)
 from batchgen.contracts import phase_state
 from batchgen.contracts.phase_state import (
     claim_process_phase_state,
 )
 from batchgen.cuda_graph.buckets import check_decode_width_within_buckets
 from batchgen.deprecation import LegacyInferenceDeprecated
-from batchgen.ops.gemm.deepgemm_pdl_policy import apply_deepgemm_pdl
 from batchgen.kv_cache.dual_host_kv_coordinator import DualHostKVCoordinator
 from batchgen.kv_cache.dual_kv_cache_coordinator import DualKVCacheCoordinator
 from batchgen.kv_cache.gpu_paged_kv_manager import GPUPagedKVCacheManager
@@ -186,19 +180,12 @@ from batchgen.kv_cache.host_kv_mananger_config import (
 )
 from batchgen.lifespan import SeqEvent
 from batchgen.native_loader import core_engine
+from batchgen.ops.gemm.deepgemm_pdl_policy import apply_deepgemm_pdl
 from batchgen.phase_lifecycle import (
     PHASES,
     ExitMode,
     PhaseEnterContext,
     PhaseKey,
-)
-from batchgen.worker.state.query_book import (
-    QueryBook,
-    QueryBookPoolCapacityError,
-)
-from batchgen.worker.state.query_slots import (
-    ensure_query_book,
-    reset_query_book,
 )
 from batchgen.sequence import (
     SequenceBatch,
@@ -265,6 +252,11 @@ from batchgen.worker.decode_engine import (
     select_batch_tokens,
 )
 from batchgen.worker.decode_state import DecodeRuntimeState
+from batchgen.worker.engine.continuous_batching import (
+    AdaptiveChunkSizer,
+    FastBoundaryTimingStats,
+    host_kv_owner_reports,
+)
 from batchgen.worker.gpu_residency import GpuResidencySet
 from batchgen.worker.graph_runtime import CapturedGraphOwner, GraphRuntime
 from batchgen.worker.indexing import IndexLookupRequest, IndexManager
@@ -300,10 +292,18 @@ from batchgen.worker.rank_sync_engine import (
     sync_sequence_metadata as _sync_sequence_metadata_collective,
 )
 from batchgen.worker.replica_transport_engine import CrossNodeTransport
+from batchgen.worker.state.query_book import (
+    QueryBook,
+    QueryBookPoolCapacityError,
+)
+from batchgen.worker.state.query_slots import (
+    ensure_query_book,
+    reset_query_book,
+)
 from batchgen.worker.state.sequence_table import SequenceTable
+from batchgen.worker.state.trajectory_store import TrajectoryStore
 from batchgen.worker.step_observability_engine import StepObservabilityEngine
 from batchgen.worker.sync import SyncContext
-from batchgen.worker.state.trajectory_store import TrajectoryStore
 from batchgen.worker.weight_passes import _WeightPasses
 from batchgen.worker.worker_lifecycle_engine import (
     WorkerLifecycleEngine,
@@ -2305,6 +2305,8 @@ class BatchGenWorker:
                         prefill_time = decoding_time = 0.0
                         generation_start_time = time.perf_counter()
                         self._decode_state.update_counters(timing_logged=False)
+                    # Drop the idle-loop broadcast references before decode.
+                    msg_to_take = msg = container = None
                 if self.global_batch.all_completed() and self._worker_lifecycle_engine.shutdown_requested:
                     break
                 if self.global_batch.all_completed():

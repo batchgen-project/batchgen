@@ -25,6 +25,8 @@ from typing import Any
 
 from batchgen.config.model_config import BaseModelConfig
 
+from .vision import IMAGE_TOKEN_ID, VisionConfig
+
 
 @dataclass
 class _TextFields:
@@ -142,7 +144,7 @@ class DeepSeekV41FlashConfig(_TextFields, BaseModelConfig):
     eos_token_id: int = 1
     # The tokenizer pads with EOS. The checkpoint records Engram's pad ID instead.
     pad_token_id: int = 1
-    image_token_id: int = 129264
+    image_token_id: int = IMAGE_TOKEN_ID
 
     attention_type: str = "mla"
     use_attention_sink: bool = True
@@ -165,13 +167,13 @@ class DeepSeekV41FlashConfig(_TextFields, BaseModelConfig):
     vision_config: dict[str, Any] = field(
         default_factory=lambda: {
             "model_type": "deepseek_v41_vision",
-            "num_hidden_layers": 32,
-            "hidden_size": 1024,
-            "num_attention_heads": 16,
-            "intermediate_size": 2816,
-            "patch_size": 14,
-            "rope_theta": 10000,
-            "downsample_ratio": 3,
+            "num_hidden_layers": VisionConfig.vision_n_layers,
+            "hidden_size": VisionConfig.vision_dim,
+            "num_attention_heads": VisionConfig.vision_n_heads,
+            "intermediate_size": VisionConfig.vision_inter_dim,
+            "patch_size": VisionConfig.vision_patch_size,
+            "rope_theta": int(VisionConfig.vision_rope_theta),
+            "downsample_ratio": VisionConfig.vision_downsample_ratio,
             "max_image_tokens": 1024,
             "min_pixels": 295936,
             "max_wh_ratio": None,

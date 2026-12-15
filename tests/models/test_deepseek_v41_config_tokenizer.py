@@ -514,6 +514,19 @@ def test_multimodal_expansion_and_pixels(tokenizer):
     ids, records = tokenizer.apply_chat_template(messages, tokenize=True, return_multi_modal_data=True)
     assert records == media and ids.count(129264) == 2
     tokens, types, inputs = vision.prepare_vl_inputs(prompt, media["images"], tokenizer, cfg)
+    prepared, token_types, images = tokenizer.prepare_chat_inputs(messages)
+    with pytest.raises(ValueError, match="Unsupported chat content"):
+        tokenizer.prepare_chat_inputs([{"role": "user", "content": [block, {"type": "audio"}]}])
+    assert prepared == tokens and token_types.tolist() == types
+    assert token_types.dtype == torch.long and token_types.device.type == "cpu"
+    for actual, expected_image in zip(images, inputs, strict=True):
+        assert actual.start == expected_image.start
+        assert torch.equal(actual.types, expected_image.types)
+        assert torch.equal(actual.patches, expected_image.patches)
+    text = [{"role": "user", "content": "hello"}]
+    assert tokenizer.prepare_chat_inputs(text) == (
+        tokenizer.apply_chat_template(text, tokenize=True), None, None
+    )
     assert len(inputs) == 2
     h, w, ph, pw = vision.plan_image_grid(*image.size, cfg)
     padded = ImageOps.pad(image, (pw, ph), color=(127, 127, 127))

@@ -28,6 +28,7 @@ from batchgen.config import tokenizer_registry
 from batchgen.config.fast_tokenizer import FastTokenizer
 
 from .assets.encoding import encoding_dsv41 as encoding
+from .config import DeepSeekV41FlashConfig
 
 TOKENIZER_DIR = Path(__file__).parent / "assets"
 
@@ -36,7 +37,7 @@ TOKENIZER_DIR = Path(__file__).parent / "assets"
 class DeepSeekV41Tokenizer(FastTokenizer):
     """Load V4.1 assets from an explicit checkpoint or the model package."""
 
-    image_token_id = 129264
+    image_token_id = DeepSeekV41FlashConfig.image_token_id
     unk_token_id = None
 
     def convert_tokens_to_ids(self, token: str) -> int | None:
@@ -96,6 +97,35 @@ class DeepSeekV41Tokenizer(FastTokenizer):
         # control spans. Plain input is always literal, even in batch mode.
         prompt = text if isinstance(text, encoding._Prompt) else encoding._Prompt(text)
         return encoding.tokenize_prompt(prompt, self)
+
+    def prepare_chat_inputs(self, messages, **kwargs):
+        """Return prompt IDs, optional CPU token types and prompt-relative images."""
+        def validate_parts(content):
+            if isinstance(content, list):
+                for part in content:
+                    kind = part.get("type")
+                    if kind == "tool_result":
+                        validate_parts(part.get("content"))
+                    elif kind not in ("text", "image", "image_url"):
+                        raise ValueError(f"Unsupported chat content part: {kind}")
+
+        for message in messages:
+            validate_parts(message.get("content"))
+        prompt, media = self.apply_chat_template(
+            messages, tokenize=False, return_multi_modal_data=True, **kwargs
+        )
+        images = media["images"]
+        if not images:
+            ids = self.encode(prompt)
+            if self.image_token_id in ids:
+                raise ValueError("Image placeholder without an image")
+            return ids, None, None
+
+        from .image_processor import prepare_vl_inputs
+
+        # The checkpoint config exposes both the tower geometry and resize limits.
+        ids, types, inputs = prepare_vl_inputs(prompt, images, self, DeepSeekV41FlashConfig())
+        return ids, torch.tensor(types, dtype=torch.long, device="cpu"), inputs
 
     def apply_chat_template(
         self,

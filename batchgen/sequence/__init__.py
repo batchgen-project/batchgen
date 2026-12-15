@@ -1,10 +1,11 @@
 """Sequence metadata and exact page-size-aware decode reservations."""
 import itertools
+import math
 from dataclasses import dataclass
 from enum import Enum, IntEnum
 from typing import Dict, List, Optional, Set, Tuple
+
 import torch
-import math
 
 from batchgen.contracts.decode_step import DecodeAdmissionConfig
 
@@ -168,7 +169,7 @@ class SequenceEntry:
         self.decoded_length = 0
         self.current_context_length = prompt_length
         self.input_ids: Optional[torch.Tensor] = None
-        # Prompt metadata survives GPU eviction. Text-only prompts need no mask.
+        # Host metadata survives allocation resets until the prefill wave completes.
         self.multimodal_inputs = multimodal_inputs
         self.token_types = token_types  # -1 for text, nonnegative for image tokens
         self.decoded_tokens: Optional[torch.Tensor] = None
@@ -245,7 +246,13 @@ class SequenceEntry:
     def log_event(self, event: int, rank: int, detail: str = "") -> None:
         """Log a lifespan event. No-op when BATCHGEN_SEQ_LIFESPAN is not set."""
         import logging
-        from batchgen.lifespan import ENABLED, MAX_EVENTS, SeqEvent, SeqEventRecord
+
+        from batchgen.lifespan import (
+            ENABLED,
+            MAX_EVENTS,
+            SeqEvent,
+            SeqEventRecord,
+        )
         if not ENABLED:
             return
         expected_ctx = self.original_prompt_length + self.decoded_length
@@ -459,6 +466,9 @@ class SequenceEntry:
     def status_transition(self, new_status: SequenceStatus) -> None:
         if new_status in self.VALID_TRANSITIONS[self.status]:
             self.status = new_status
+            if new_status == SequenceStatus.PREFILLED:
+                # The transition runs on every rank, including non-owning DP replicas.
+                self.multimodal_inputs = self.token_types = None
         else:
             raise ValueError(
                 f"Invalid status transition from {self.status.name} to {new_status.name} "

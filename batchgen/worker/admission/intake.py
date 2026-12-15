@@ -80,11 +80,11 @@ MODULE_CONTRACT = {
     ),
 }
 
-from dataclasses import dataclass
 import hashlib
 import logging
 import os
 import time
+from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -264,6 +264,8 @@ class IntakePolicy:
                 global_idx=global_idx,
                 prompt_length=0,
                 max_decode_length=max_dec,
+                multimodal_inputs=entry.get("multimodal_inputs"),
+                token_types=entry.get("token_types"),
             )
             new_seq.batch_id = entry.get("batch_id")
             new_seq.priority = entry.get("priority", 0)
@@ -673,7 +675,9 @@ class IntakePolicy:
         from batchgen.prefix_reuse.wave_plan import assign_ranks_for_sharing
 
         if release_slot is None:
-            from batchgen.worker.state.query_slots import release_query_book_slot as release_slot
+            from batchgen.worker.state.query_slots import (
+                release_query_book_slot as release_slot,
+            )
 
         resolved_pool = pool if pool is not None else ctx.pool
         resolved_rank = rank_ctx.rank if rank_ctx is not None else ctx.rank
