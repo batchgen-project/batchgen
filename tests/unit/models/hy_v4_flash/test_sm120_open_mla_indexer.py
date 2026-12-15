@@ -188,15 +188,25 @@ def test_index_reference(prefill):
 
 
 @pytest.mark.parametrize("fmt", ["bf16", "fp8_ds_mla"])
+@pytest.mark.parametrize("heads", [4, 8, 16, 20, 32, 64])
+def test_empty_attention(fmt, heads):
+    qr, qa, cache, slots, lengths = _attention(heads, 64, fmt)
+    out, lse = mla.sm120_sparse_mla_forward(
+        qr[:0], qa[:0], cache, slots[:0], lengths[:0], 0.5, kv_format=fmt,
+    )
+    assert out.shape == (0, 1, heads, 512) and out.dtype == torch.bfloat16
+    assert lse.shape == (0, heads) and lse.dtype == torch.float32
+
+
+@pytest.mark.parametrize("fmt", ["bf16", "fp8_ds_mla"])
 def test_attention_contract(fmt):
     qr, qa, cache, slots, lengths = _attention(32, 64, fmt)
     forward = mla.sm120_sparse_mla_forward
     with pytest.raises(ValueError):
         forward(qr, qa, cache, slots, lengths, 0.5, kv_format=fmt)
     args = [qr[:0], qa[:0], cache, slots[:0], lengths[:0]]
-    out, lse = forward(*args, 0.5, kv_format=fmt)
-    assert out.shape == (0, 1, 32, 512) and out.dtype == torch.bfloat16
-    assert lse.shape == (0, 32) and lse.dtype == torch.float32
+    with pytest.raises(ValueError, match="head count must be positive"):
+        forward(qr[:0, :, :0], qa[:0, :, :0], *args[2:], 0.5, kv_format=fmt)
     with pytest.raises(ValueError):
         forward(*args, 0.5, kv_format="invalid")
     for index, bad in [
@@ -283,14 +293,16 @@ def test_cuda_pack_and_stage(cuda, paged):
 
 
 @pytest.mark.parametrize("fmt", ["bf16", "fp8_ds_mla"])
-@pytest.mark.parametrize("heads,topk", [(32, 2048), (64, 512), (16, 31)])
+@pytest.mark.parametrize("heads,topk", [(4, 31), (8, 512), (16, 31), (20, 128), (32, 2048), (64, 512)])
 def test_cuda_attention(cuda, fmt, heads, topk):
     args = _attention(heads, topk, fmt)
     expected, expected_lse = ref_sparse_mla(*args, 1 / 24, fmt)
     qr, qa, cache, slots, lengths = (x.to(cuda) for x in args)
-    if topk == 31:
-        cache = cache.flatten(0, 1)
     out, lse = mla.sm120_sparse_mla_forward(qr, qa, cache, slots, lengths, 1 / 24, kv_format=fmt)
+    for view in (cache.flatten(0, 1), cache.unsqueeze(2)):
+        actual, actual_lse = mla.sm120_sparse_mla_forward(qr, qa, view, slots, lengths, 1 / 24, kv_format=fmt)
+        assert torch.equal(actual, out)
+        assert torch.equal(actual_lse, lse)
     assert out.dtype == torch.bfloat16 and out.shape == expected.shape
     torch.testing.assert_close(lse.cpu(), expected_lse, atol=1e-4, rtol=1e-4)
     assert out[2:].eq(0).all()
@@ -306,9 +318,9 @@ def test_cuda_index(cuda, prefill):
     torch.testing.assert_close(actual.cpu(), expected, atol=2e-4, rtol=1e-4)
 
 
-@pytest.mark.parametrize("heads,topk", [(32, 2048), (64, 512)])
+@pytest.mark.parametrize("heads,topk", [(4, 512), (8, 512), (20, 512), (32, 2048), (64, 512)])
 def test_split_schedule(heads, topk):
-    threshold = 220 // (heads // 16)
+    threshold = mla.triton.cdiv(220, mla.triton.cdiv(heads, 16))
     assert mla._num_splits(threshold, heads, topk, 32) == 1
     assert mla._num_splits(1, heads, topk, 32) == 16
     for n in range(1, threshold):
