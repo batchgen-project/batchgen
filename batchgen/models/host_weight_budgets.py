@@ -20,10 +20,21 @@ MODULE_CONTRACT = {
     "allowed_collaborators": ["batchgen/models/glm/glm5/releases.py"],
 }
 
+# Release checkpoint bytes plus the separate authoritative Engram copy
+# (one exponent per 32 values) and net FP8+scale -> BF16 growth for
+# every backbone and DSpark grouped output projection.
+V41_CHECKPOINT_BYTES = 510_310_000_000
+V41_ENGRAM_BYTES = (384_006_168 + 384_016_682) * (256 + 256 // 32)
+_V41_WO_A_ELEMENTS = (40 + 3) * (8 * 1024) * (64 * 512 // 8)
+V41_WO_A_EXPANSION_BYTES = _V41_WO_A_ELEMENTS - _V41_WO_A_ELEMENTS // (32 * 32)
+V41_HOST_WEIGHT_BYTES = V41_CHECKPOINT_BYTES + V41_ENGRAM_BYTES + V41_WO_A_EXPANSION_BYTES
+
 MODEL_BYTE_SIZES: dict[str, int] = {
     # GPT-OSS-120B: ~65GB total (61GB MXFP4 experts + 4GB BF16 attn/embed)
     "openai/gpt-oss-120b": 70 * 1024**3,
     # DeepSeek models
+    "deepseek-ai/DeepSeek-V4.1-Flash-1214": V41_HOST_WEIGHT_BYTES,
+    "deepseek_v41": V41_HOST_WEIGHT_BYTES,
     "deepseek-ai/DeepSeek-V2-Lite": 32 * 1024**3,
     "deepseek-ai/DeepSeek-V2": 472 * 1024**3,
     "deepseek-ai/DeepSeek-V3": 675 * 1024**3,

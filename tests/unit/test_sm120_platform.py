@@ -24,11 +24,11 @@ def test_sm120_detection(monkeypatch):
 
 
 def test_sm120_requires_its_own_contract(monkeypatch):
-    sm120 = preflight.RuntimeContract(modules=("hpc",))
+    sm120 = preflight.RuntimeContract(modules=("flashinfer",))
     base = preflight.RuntimeContract(blackwell=preflight.RuntimeContract(), sm120=sm120)
     monkeypatch.setitem(preflight._CONTRACTS, "example", base)
     assert preflight._contract_for_capability("example", (12, 0)) is sm120
-    assert preflight._decode_backend_for_capability((12, 0), 110) == "hpc"
+    assert preflight._decode_backend_for_capability((12, 0), 110) == "flashinfer"
     monkeypatch.setitem(preflight._CONTRACTS, "example", preflight.RuntimeContract(blackwell=base.blackwell))
     with pytest.raises(preflight.RuntimePreflightError, match="sm_120"):
         preflight._contract_for_capability("example", (12, 0))

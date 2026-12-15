@@ -68,6 +68,7 @@ CONFIG_REGISTRY: Dict[str, Type["BaseModelConfig"]] = {}
 
 # Architecture name patterns for fallback detection
 ARCH_PATTERNS: Dict[str, str] = {
+    "DeepseekV41": "deepseek_v41",
     "DeepseekV4": "deepseek_v4",
     "DeepseekV3": "deepseek_v3",
     "DeepseekV2": "deepseek_v2",
@@ -207,6 +208,11 @@ def _import_model_configs():
         from batchgen.models.openai.gpt_oss_120b import config as _  # noqa: F401
     except ImportError as exc:
         logger.error("Model config module for gpt_oss unavailable: %s", exc)
+
+    from batchgen.models.deepseek.deepseekv41_flash.set_basic_config import (
+        DeepSeekV41FlashConfig,
+    )
+    register_config("deepseek_v41")(DeepSeekV41FlashConfig)
 
     try:
         from batchgen.models.deepseek.deepseekv4_flash import config as _  # noqa: F401

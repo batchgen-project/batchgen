@@ -154,6 +154,16 @@ def _warn_if_unlisted_glm5_variant(model_identifier: str, matched_pattern: str) 
         )
 
 
+def is_deepseek_v41_flash(identifier: str) -> bool:
+    """Keep the V4.1 release out of the broad legacy V4 dispatch."""
+    name = Path(identifier.strip()).name.lower()
+    if name in ("deepseek_v41", "deepseek-v4.1-flash", "deepseek-v4.1-flash-1214"):
+        return True
+    if name.startswith(("deepseek-v4.1", "deepseek_v41")):
+        raise ValueError(f"Unsupported DeepSeek V4.1 release {identifier!r}")
+    return False
+
+
 def detect_model_type_from_identifier(model_identifier: str) -> Optional[str]:
     """Detect model type from HuggingFace model identifier.
 
@@ -163,6 +173,8 @@ def detect_model_type_from_identifier(model_identifier: str) -> Optional[str]:
     Returns:
         model_type string if detected, None otherwise
     """
+    if is_deepseek_v41_flash(model_identifier):
+        return "deepseek_v41"
     hy4_type = resolve_hy4_model_type(model_identifier)
     if hy4_type is not None:
         return hy4_type

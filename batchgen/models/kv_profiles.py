@@ -8,6 +8,8 @@ process start via ``batchgen.composition_root.ensure_kv_catalog_initialized()``.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 from batchgen.contracts.kv_profile import (
     PAGE_FORMAT_FP8_PAGE_SPLIT,
     PAGE_SPLIT_SCALE_BYTES_PER_TOKEN,
@@ -17,11 +19,13 @@ from batchgen.contracts.kv_profile import (
     build_kv_catalog,
     install_kv_catalog,
 )
-from batchgen.models.hy import FLASH_MODEL_NAMES
 from batchgen.models.glm.glm5.releases import (
     GLM5_PRIMARY_HOST_KV_PROFILE,
+)
+from batchgen.models.glm.glm5.releases import (
     indexer_host_kv_aliases as _glm5_indexer_host_kv_aliases,
 )
+from batchgen.models.hy import FLASH_MODEL_NAMES
 
 MODULE_CONTRACT = {
     "purpose": "Declare immutable model-family Host/GPU KV profiles (primary + optional aux) and build the frozen default HostKVCatalog.",
@@ -41,6 +45,36 @@ DEEPSEEK_MLA_PROFILE = HostKVModelProfile(
     num_v_heads=0,
     v_head_dim=0,
     kv_dtype="bfloat16",
+)
+
+
+@dataclass(frozen=True)
+class DeepSeekV41KVProfile(HostKVModelProfile):
+    """The generic pages hold the window. CSA2 owns the other pools."""
+
+    window_tokens = 128
+    compressed_bytes_per_token = 3 * (288 // 2) + 288
+    indexer_bytes_per_token = 3 * (68 // 2) + 68
+    # K and score states per source, two FP32 rows of width 512 each.
+    compressor_tail_bytes = 3 * 2 * 2 * 512 * 4
+
+    @property
+    def window_bytes(self):
+        return self.num_layers * self.window_tokens * self.k_head_dim
+
+    def bytes_per_sequence(self, tokens: int) -> int:
+        if type(tokens) is not int or tokens < 0:
+            raise ValueError(f"invalid V4.1 sequence length {tokens!r}")
+        return self.window_bytes + self.compressor_tail_bytes + tokens * (
+            self.compressed_bytes_per_token + self.indexer_bytes_per_token
+        )
+
+
+DEEPSEEK_V41_FLASH_PROFILE = DeepSeekV41KVProfile(
+    num_layers=40,
+    num_k_heads=1,
+    k_head_dim=512 + 512 // 32,
+    kv_dtype="float8_e4m3fn",
 )
 
 DEEPSEEK_V4_FLASH_PROFILE = HostKVModelProfile(
@@ -243,6 +277,11 @@ DEFAULT_KV_CATALOG_ENTRIES: tuple[HostKVCatalogEntry, ...] = (
         ),
         aux_name="deepseek_v3_2_indexer",
         aux=DEEPSEEK_V3_2_INDEXER_PROFILE,
+    ),
+    HostKVCatalogEntry(
+        primary_name="deepseek_v41_flash",
+        primary=DEEPSEEK_V41_FLASH_PROFILE,
+        aliases=("deepseek-ai/deepseek-v4.1-flash-1214", "deepseek-v4.1-flash", "deepseek_v41"),
     ),
     HostKVCatalogEntry(
         primary_name="deepseek_v4_flash",

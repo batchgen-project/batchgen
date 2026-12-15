@@ -22,7 +22,10 @@ from typing import Iterable
 
 import torch
 
-from batchgen.kernel_compat import check_flashinfer_version, check_kernels_version
+from batchgen.kernel_compat import (
+    check_flashinfer_version,
+    check_kernels_version,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +104,7 @@ class RuntimeContract:
     deepgemm_symbols: tuple[str, ...] = ()
     blackwell: RuntimeContract | None = None
     sm120: RuntimeContract | None = None
+    capabilities: tuple[tuple[int, int], ...] = ()
 
 
 _COMMON_EXTENSIONS = (
@@ -281,6 +285,12 @@ _CONTRACTS: dict[str, RuntimeContract] = {
         ),
         hopper_extensions=_ext("attention._C_fused_q_split"),
     ),
+    "deepseek_v41": RuntimeContract(
+        capabilities=((9, 0), (10, 0), (12, 0)),
+        modules=("flash_attn", "libucx"),
+        blackwell=RuntimeContract(modules=("flashinfer", "libucx")),
+        sm120=RuntimeContract(modules=("flashinfer", "libucx")),
+    ),
     "deepseek_v4": RuntimeContract(
         modules=("flash_attn", "libucx"),
         extensions=_COMMON_EXTENSIONS,
@@ -433,7 +443,7 @@ def _decode_backend_for_capability(
     if capability[0] == 10:
         return "flashmla"
     if capability == (12, 0):
-        return "hpc"
+        return "flashinfer"
     raise RuntimePreflightError(
         f"unsupported CUDA compute capability {capability}; no decode backend"
     )
@@ -443,6 +453,9 @@ def _contract_for_capability(
     model_type: str, capability: tuple[int, int]
 ) -> RuntimeContract:
     """Select the exact model contract from the one capability snapshot."""
+    supported = _CONTRACTS[model_type].capabilities
+    if supported and capability not in supported:
+        raise RuntimePreflightError(f"{model_type} unsupported capability {capability}")
     if capability == (12, 0):
         contract = _CONTRACTS[model_type].sm120
         if contract is None:

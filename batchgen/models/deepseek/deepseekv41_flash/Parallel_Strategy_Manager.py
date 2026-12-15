@@ -1,0 +1,383 @@
+"""Single-node V4.1 Flash worker layout, phase bindings and graph declaration."""
+
+from batchgen.hardware.machine_family import MachineFamily
+from batchgen.parallel_declaration import (
+    DecodeGraphDeclaration,
+    LayoutSupport,
+    ModuleSupport,
+    UnsupportedLayoutError,
+    check_planned_server_layout,
+    check_requested_group_sizes,
+    replicated_prefill_world_ep_decode_layout,
+)
+from batchgen.phase_lifecycle import ExitMode
+
+from .tensor_contract import BackboneConfig, build_v41_weight_contract
+from .wrappers import bind_layer_weights
+
+MODULE_CONTRACT = {
+    "purpose": "Resolve V4.1 DP prefill and resident EP decode, then bind rank-local phase weights.",
+    "state_lifetime": "process",
+    "owned_mutable_state": (
+        "DeepSeekV41FlashParallelStrategyManager._instances",
+        "DeepSeekV41FlashParallelStrategyManager._active",
+        "DeepSeekV41FlashParallelStrategyManager._graph",
+        "DeepSeekV41FlashParallelStrategyManager._sealed",
+        "DeepSeekV41FlashParallelStrategyManager._comm",
+        "DeepSeekV41FlashParallelStrategyManager.model",
+    ),
+    "allowed_collaborators": (
+        "batchgen.hardware.machine_family",
+        "batchgen.parallel_declaration",
+        "batchgen.phase_lifecycle",
+        "batchgen.models.deepseek.deepseekv41_flash.deepseekv41_flash_parameter_server",
+        "batchgen.models.deepseek.deepseekv41_flash.tensor_contract",
+        "batchgen.models.deepseek.deepseekv41_flash.wrappers",
+    ),
+}
+
+
+def plan_layout(args, machine_family):
+    """Check launch overrides before a worker publishes or allocates any tensors."""
+    layout = DeepSeekV41FlashParallelStrategyManager.resolve_layout(
+        machine_family, args.world_size
+    )
+    if getattr(args, "nnodes", 1) != 1 or getattr(
+        args, "distributed_weight_config", None
+    ):
+        raise UnsupportedLayoutError(
+            "deepseek_v41 requires a single node without distributed weights"
+        )
+    if getattr(args, "prefill_moe_mode", None) not in (None, "streamed"):
+        raise UnsupportedLayoutError(
+            f"deepseek_v41 prefill_moe_mode={args.prefill_moe_mode!r}"
+        )
+    if getattr(args, "enable_ep_with_offloading", False) or getattr(
+        args, "ep_offloading_ratio", 0
+    ):
+        raise UnsupportedLayoutError(
+            "deepseek_v41 decode EP8 must be resident, offloading is unsupported"
+        )
+    if getattr(args, "decode_eplb_mode", "off") != "off" or getattr(
+        args, "decode_eplb_map", None
+    ):
+        raise UnsupportedLayoutError(
+            "deepseek_v41 requires contiguous EP8, decode_eplb is unsupported"
+        )
+    check_requested_group_sizes(
+        "deepseek_v41",
+        layout,
+        {
+            (phase, module): getattr(args, f"{phase}_{flag}", None)
+            for phase in ("prefill", "decode")
+            for module, flag in (
+                ("attention", "attention_tp"),
+                ("moe", "moe_ep"),
+            )
+        },
+    )
+    return layout
+
+
+def _rank_weights(config, layout, rank, weights):
+    """Replicate DP projections, keep global expert names and shard only routed experts."""
+    layers = [{"attn": {}, "ffn": {}} for _ in range(config.num_hidden_layers)]
+    other = {}
+    ep = layout.moe.group_size
+    for name, spec in build_v41_weight_contract(config).items():
+        if spec.codec == "wo_a_scale":
+            continue
+        if spec.expert_id is not None:
+            count = (
+                config.dspark_n_routed_experts
+                if name.startswith("mtp.")
+                else config.n_routed_experts
+            )
+            if count % ep:
+                raise UnsupportedLayoutError(
+                    f"{count} experts cannot be split across EP{ep}"
+                )
+            if spec.expert_id // (count // ep) != rank % ep:
+                continue
+        if name.startswith("layers."):
+            _, i, suffix = name.split(".", 2)
+            module, _, leaf = suffix.partition(".")
+            if module in ("attn", "ffn"):
+                layers[int(i)][module][leaf] = weights[name]
+                continue
+        other[name] = weights[name]
+    return layers, other
+
+
+class DeepSeekV41FlashParallelStrategyManager:
+    SUPPORTED_FAMILIES = (MachineFamily.H200, MachineFamily.PRO5000)
+    SUPPORTED_LAYOUTS = {
+        "prefill": (
+            LayoutSupport(
+                ModuleSupport("dp", ("streamed",)),
+                ModuleSupport("dp", ("streamed",)),
+            ),
+        ),
+        "decode": (
+            LayoutSupport(
+                ModuleSupport("dp", ("resident",)),
+                ModuleSupport("ep", ("resident",), 8),
+            ),
+        ),
+    }
+    decode_prewarm_compiles_kernels = True
+
+    @classmethod
+    def _validate_machine(cls, machine_family, world_size):
+        if machine_family not in cls.SUPPORTED_FAMILIES:
+            raise UnsupportedLayoutError(
+                f"deepseek_v41 unsupported machine family {machine_family!r}"
+            )
+        if type(world_size) is not int or world_size != 8:
+            raise UnsupportedLayoutError(
+                f"deepseek_v41 DP8/EP8 requires world_size=8, got {world_size!r}"
+            )
+
+    @classmethod
+    def resolve_layout(cls, machine_family, world_size=8):
+        cls._validate_machine(machine_family, world_size)
+        layout = replicated_prefill_world_ep_decode_layout(
+            world_size, decode_moe_fully_resident=True
+        )
+        check_planned_server_layout(cls, layout, world_size)
+        return layout
+
+    def __init__(
+        self,
+        loaded_model_config,
+        engine_config,
+        model_config,
+        core_engine,
+        skeleton_state_dict,
+        local_rank,
+        global_rank,
+        world_size,
+    ):
+        basic = engine_config.Basic_Config
+        self.server_layout = basic.server_layout
+        check_planned_server_layout(type(self), self.server_layout, world_size)
+        self._validate_machine(basic.machine_family, world_size)
+        if local_rank != global_rank or not 0 <= global_rank < world_size:
+            raise UnsupportedLayoutError(
+                f"deepseek_v41 single-node ranks {local_rank=}, {global_rank=}"
+            )
+        if not basic.enable_cuda_graphs:
+            raise UnsupportedLayoutError(
+                "deepseek_v41 requires CUDA graphs for resident EP8 decode"
+            )
+        self.config = loaded_model_config
+        self.device = basic.device_torch
+        self.rank = global_rank
+        self.world_size = world_size
+        self._instances = {}
+        self._active = None
+        self._graph = DecodeGraphDeclaration.off()
+        self.model = None
+        self._comm = None
+        self._sealed = False
+
+    def set_comm(self, comm):
+        if self.holds_instance("decode") and self._comm is not comm:
+            raise RuntimeError(
+                "cannot change the communicator of a held EP8 decode phase"
+            )
+        self._comm = comm
+
+    def parallel_declaration(self, decode_graph_state=None):
+        graph = self._graph
+        if (
+            decode_graph_state is not None
+            and decode_graph_state != DecodeGraphDeclaration.off()
+        ):
+            if graph.mode != "off" and graph != decode_graph_state:
+                raise UnsupportedLayoutError(
+                    "deepseek_v41 conflicting decode graph declarations"
+                )
+            graph = decode_graph_state
+        return self.server_layout.declaration(graph)
+
+    def default_prefill_moe_mode(self):
+        return self.server_layout.prefill.moe.residency
+
+    def set_prefill_moe_mode(self, mode):
+        if mode != self.default_prefill_moe_mode():
+            raise UnsupportedLayoutError(
+                f"deepseek_v41 prefill_moe_mode={mode!r}"
+            )
+
+    def _build(self, layout, ctx):
+        # The eager CPU reference cannot execute grouped MoE or paged CSA2.
+        factory = getattr(self.config, "serving_model_factory", None)
+        if not callable(factory):
+            raise RuntimeError(
+                "deepseek_v41 requires a serving_model_factory for paged CSA2 and grouped MoE"
+            )
+        from .deepseekv41_flash_parameter_server import published_weights
+
+        layers, other = _rank_weights(
+            BackboneConfig.from_config(self.config),
+            layout,
+            self.rank,
+            published_weights(self.config.parameter_server),
+        )
+        model = factory(
+            config=self.config,
+            layout=layout,
+            rank=self.rank,
+            device=self.device,
+            comm=ctx.comm,
+            max_num_seq=ctx.max_num_seq,
+            weights=other,
+        )
+        bind_layer_weights(model, layers, layout, self.device)
+        return model.eval()
+
+    def phase_enter(self, key, ctx):
+        layout = self.server_layout.phase(key.phase)
+        if key.prefill_moe_mode is not None:
+            self.set_prefill_moe_mode(key.prefill_moe_mode)
+        if self._active is not None and self._active != key:
+            raise RuntimeError("exit the active V4.1 phase before switching")
+        if key.phase == "decode":
+            if (
+                ctx.comm is None
+                or type(ctx.max_num_seq) is not int
+                or ctx.max_num_seq < 1
+            ):
+                raise ValueError(
+                    "deepseek_v41 decode requires comm and positive max_num_seq"
+                )
+            self.set_comm(ctx.comm)
+            if self._sealed and not self.holds_instance("decode"):
+                raise RuntimeError(
+                    "cannot rebuild captured EP8 decode after readiness"
+                )
+        if key.phase not in self._instances:
+            self._instances[key.phase] = (
+                key,
+                ctx.max_num_seq,
+                self._build(layout, ctx),
+            )
+        held, width, model = self._instances[key.phase]
+        if held != key or (key.phase == "decode" and ctx.max_num_seq > width):
+            raise UnsupportedLayoutError(
+                f"deepseek_v41 incompatible held phase {held!r}, width={width}"
+            )
+        self._active = key
+        self.model = model
+        # Wrappers own the copy stream, so no native weight-pass tasks are queued.
+        return model, {}
+
+    def holds_instance(self, phase: str) -> bool:
+        self.server_layout.phase(phase)
+        return phase in self._instances
+
+    def phase_exit(self, key, mode):
+        if (
+            not self.holds_instance(key.phase)
+            or self._instances[key.phase][0] != key
+        ):
+            raise ValueError(f"deepseek_v41 unknown phase key {key!r}")
+        if mode not in (ExitMode.RETIRE, ExitMode.SUSPEND) or (
+            mode is ExitMode.SUSPEND and key != self._active
+        ):
+            raise ValueError(f"deepseek_v41 invalid exit {mode!r} for {key!r}")
+        if key == self._active:
+            self._active = self.model = None
+        if mode is ExitMode.RETIRE:
+            del self._instances[key.phase]
+            if key.phase == "decode":
+                self._graph = DecodeGraphDeclaration.off()
+
+    def admit(self, key, ctx):
+        if key != self._active:
+            raise ValueError("deepseek_v41 admission requires the active phase")
+        self.model.admit(ctx)
+
+    def prewarm_decode_graphs(self, gpu_manager, decode_buckets=None):
+        if self._active is None or self._active.phase != "decode":
+            raise RuntimeError("deepseek_v41 capture requires active decode")
+        if self._graph.mode == "graph" and decode_buckets is not None:
+            if self._graph.buckets != tuple(decode_buckets):
+                raise UnsupportedLayoutError(
+                    "deepseek_v41 cannot replace the captured graph buckets"
+                )
+        if self._graph.mode == "off":
+            buckets = self.model.prewarm_decode_graphs(
+                gpu_manager, decode_buckets
+            )
+            declaration = DecodeGraphDeclaration("graph", tuple(buckets))
+            if declaration.buckets[-1] < self._instances["decode"][1]:
+                raise UnsupportedLayoutError(
+                    "deepseek_v41 graph buckets do not cover max_num_seq"
+                )
+            self._graph = declaration
+
+    def arm_late_compile_guard(self):
+        if self._graph.mode != "graph":
+            raise RuntimeError(
+                "deepseek_v41 decode graphs must be captured before readiness"
+            )
+        self._sealed = True
+
+    @property
+    def decode_graphs_persist_across_suspend(self):
+        return self._graph.mode == "graph"
+
+    @property
+    def decode_experts_resident(self):
+        return self.holds_instance("decode")
+
+    def prepare_model_attention_for_phase(self, model, phase):
+        if (
+            model is not self.model
+            or self._active is None
+            or self._active.phase != phase
+        ):
+            raise RuntimeError(
+                f"deepseek_v41 mismatched attention phase {phase!r}"
+            )
+
+    def on_decode_step_metadata(self, cache_seqlens, index_topk):
+        self.model.on_decode_step_metadata(cache_seqlens, index_topk)
+
+    def on_decode_step_empty(self):
+        self.model.on_decode_step_empty()
+
+    def on_decode_round_cleanup(self):
+        self.model.on_decode_round_cleanup()
+
+    # Required worker diagnostics. No class-level buffers or optional trace producers.
+    def configure_decode_dispatch_trace(self, debug, batch_sequences, rank):
+        return None
+
+    def flush_decode_dispatch_trace(self, reason, rank):
+        return None
+
+    def release_class_level_buffers(self):
+        return None
+
+    def prefill_profile_debug_key(self):
+        return None
+
+    def prefill_lmhead_fp32_debug_key(self):
+        return None
+
+    def reset_prefill_profile(self, enabled):
+        return None
+
+    def emit_prefill_profile_log(
+        self, profile_topk, rank, local_rank, core_engine, weight_passes
+    ):
+        return None
+
+    def log_prefill_timing(self):
+        return None
+
+    def log_decode_timing(self):
+        return None

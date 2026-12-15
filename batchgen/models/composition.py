@@ -293,6 +293,17 @@ def create_local_parameter_server(
     model_name = request.model_name
     model_lower = model_name.lower()
 
+    from batchgen.models.model_identifiers import is_deepseek_v41_flash
+
+    if is_deepseek_v41_flash(model_name):
+        from batchgen.models.deepseek.deepseekv41_flash.deepseekv41_flash_parameter_server import (
+            DeepSeekV41FlashParameterServer,
+        )
+
+        return DeepSeekV41FlashParameterServer(
+            model_name, request.cache_dir, request.converted_ckpt_dir,
+            enable_hugetlbfs=request.enable_hugetlbfs, enable_thp=request.enable_thp,
+        )
     if "deepseek-v4" in model_lower:
         from batchgen.models.deepseek.deepseekv4_flash.deepseekv4_flash_parameter_server import (
             DeepSeekV4Flash_Parameter_Server,
