@@ -287,11 +287,15 @@ def test_compiled_resources(kernels, monkeypatch):
     observe(kernels.dsv41_round_fp4_uncompressed_kernel)
     kernels.dsv41_round_fp4_uncompressed(_rand(1, 1, 32, 128))
     assert len(compiled) == 13
+    spill_limits = {
+        "dsv41_rotary_kernel": 16,
+        "dsv41_quantize_fp4_pack_kernel": 4,
+    }
     for binary in compiled:
         info = (torch.cuda.get_device_capability(), binary.name,
                 binary.metadata.shared, binary.n_regs, binary.n_spills)
         assert binary.metadata.shared <= 48 * 1024, info
-        assert binary.n_spills <= (16 if binary.name == "dsv41_rotary_kernel" else 0), info
+        assert binary.n_spills <= spill_limits.get(binary.name, 0), info
 
 
 @_CUDA

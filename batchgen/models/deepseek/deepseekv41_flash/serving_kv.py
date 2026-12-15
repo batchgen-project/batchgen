@@ -27,7 +27,10 @@ MODULE_CONTRACT = {
         "PagedKV.pages",
         "PagedKV.arena",
     ),
-    "allowed_collaborators": ("batchgen.cuda_graph.vmm_arena",),
+    "allowed_collaborators": (
+        "batchgen.cuda_graph.vmm_arena",
+        "batchgen_kernels.triton.dsv41_microops",
+    ),
 }
 
 
@@ -199,6 +202,12 @@ class PagedKV:
                 raise ValueError("V4.1 requires contiguous [pages,64,1,528] E4M3 K")
             self.window.append(k.view(torch.uint8).flatten(0, 2))
         self.window_ptrs = None
+        if self.window[0].is_cuda:
+            from batchgen_kernels.triton.dsv41_microops import (
+                dsv41_window_pool_ptrs,
+            )
+
+            self.window_ptrs = dsv41_window_pool_ptrs(self.window)
         self.num_pages = self.window[0].size(0) // p
         if not self.num_pages or any(k.shape != self.window[0].shape for k in self.window):
             raise ValueError("inconsistent V4.1 layer page counts")

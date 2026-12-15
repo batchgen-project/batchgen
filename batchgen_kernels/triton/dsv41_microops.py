@@ -332,6 +332,16 @@ def _window_args(ptrs, rows, mask, layers, width):
         raise ValueError("expected contiguous window metadata")
 
 
+def dsv41_window_pool_ptrs(pools):
+    """Build a contiguous int64 device table of window pool base addresses."""
+    if not pools or not pools[0].is_cuda:
+        return None
+    device = pools[0].device
+    return torch.tensor(
+        [pool.data_ptr() for pool in pools], dtype=torch.int64, device=device
+    )
+
+
 def dsv41_window_commit_all(window_ptrs, staged_window, dst_rows, live_mask):
     """Live destinations must be unique and in bounds in every layer."""
     layers, b, q, width = staged_window.shape
