@@ -424,7 +424,9 @@ class KVCapacityEngine:
         *,
         seq_table: Optional[Any] = None,
         async_dma: Optional[Any] = None,
+        kv_dtype: str = "bfloat16",
     ) -> None:
+        self._kv_dtype = kv_dtype
         self._kv_state = kv_state
         self._seq_table = seq_table
         self._async_dma = async_dma
@@ -595,7 +597,7 @@ class KVCapacityEngine:
             from batchgen.kv_cache.host_kv_mananger_config import (
                 _resolve_profile,
             )
-            primary_profile = _resolve_profile(huggingface_ckpt_name)
+            primary_profile = _resolve_profile(huggingface_ckpt_name, kv_dtype=self._kv_dtype)
             aux_profile = _resolve_indexer_profile(huggingface_ckpt_name)
 
             primary_bytes_per_page = primary_profile.bytes_per_page() * primary_profile.num_layers
@@ -674,6 +676,7 @@ class KVCapacityEngine:
         else:
             config = build_gpu_kv_config_fixed_size(
                 model_name=huggingface_ckpt_name,
+                kv_dtype=self._kv_dtype,
                 gpu_kv_cache_size_gb=gpu_kv_cache_size_gb,
             )
             if draft_bytes_per_token:
@@ -3949,7 +3952,7 @@ class KVCapacityEngine:
         )
 
         state = self._require_kv_state()
-        profiles = [_resolve_profile(huggingface_ckpt_name)]
+        profiles = [_resolve_profile(huggingface_ckpt_name, kv_dtype=self._kv_dtype)]
         if is_dsa_model(huggingface_ckpt_name):
             profiles.append(_resolve_indexer_profile(huggingface_ckpt_name))
         page_bytes = [p.bytes_per_page() * p.num_layers for p in profiles]

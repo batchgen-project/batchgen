@@ -337,6 +337,7 @@ class PrefillDeploymentConfig:
     prefix_integrity: bool = False
     prefix_rank_assignment_mode: str = "packing_v2"
     prefix_rank_cost_profile: str = "on"
+    kv_dtype: str = "bfloat16"
 
 
 class PrefillModelStateBinder(Protocol):
@@ -917,7 +918,9 @@ class PrefillEngine:
         )
 
         return temporary_gpu_kv_config(
-            build_gpu_kv_config(self._config.huggingface_ckpt_name, full_seq_lengths),
+            build_gpu_kv_config(
+                self._config.huggingface_ckpt_name, full_seq_lengths, kv_dtype=self._config.kv_dtype,
+            ),
             full_seq_lengths,
         )
 
@@ -1591,7 +1594,7 @@ class PrefillEngine:
             prefix_reuse.prefix_cache_runtime_config.group_specs[0].raw_page_tokens
         )
         geometry = build_gpu_kv_config(
-            self._config.huggingface_ckpt_name, [page_tokens]
+            self._config.huggingface_ckpt_name, [page_tokens], kv_dtype=self._config.kv_dtype,
         )
         with_v, indexer_layers, indexer_dim = self._prefill_pool_layout(
             geometry, host_view_is_dual=host_view_is_dual
@@ -1834,7 +1837,7 @@ class PrefillEngine:
         prefix_runtime = self._require_prefix_reuse().prefix_cache_runtime_config
         page_tokens = int(prefix_runtime.group_specs[0].raw_page_tokens)
         geometry = build_gpu_kv_config(
-            self._config.huggingface_ckpt_name, [page_tokens]
+            self._config.huggingface_ckpt_name, [page_tokens], kv_dtype=self._config.kv_dtype,
         )
         element = torch.empty((), dtype=geometry.kv_dtype).element_size()
         with_v, indexer_layers, indexer_dim = self._prefill_pool_layout(
@@ -1968,7 +1971,7 @@ class PrefillEngine:
             host_view_is_dual=host_view_is_dual
         )
         geometry = build_gpu_kv_config(
-            self._config.huggingface_ckpt_name, [wave.page_tokens]
+            self._config.huggingface_ckpt_name, [wave.page_tokens], kv_dtype=self._config.kv_dtype,
         )
         with_v, indexer_layers, indexer_dim = self._prefill_pool_layout(
             geometry, host_view_is_dual=host_view_is_dual
@@ -2264,7 +2267,7 @@ class PrefillEngine:
                 f"this model has groups {sorted(views)}"
             )
         geometry = build_gpu_kv_config(
-            self._config.huggingface_ckpt_name, [int(wave.page_tokens)]
+            self._config.huggingface_ckpt_name, [int(wave.page_tokens)], kv_dtype=self._config.kv_dtype,
         )
         primary = MaterializedSegmentLoader(
             worker_view=views[0],

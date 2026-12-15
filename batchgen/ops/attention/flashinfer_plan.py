@@ -26,7 +26,7 @@ _WORKSPACE_BYTES = 128 * 1024 * 1024
 
 
 def is_blackwell() -> bool:
-    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] in (10, 12)
 
 
 def workspace(device: torch.device) -> torch.Tensor:

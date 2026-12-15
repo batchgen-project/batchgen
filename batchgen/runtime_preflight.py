@@ -100,6 +100,7 @@ class RuntimeContract:
     require_deepgemm: bool = False
     deepgemm_symbols: tuple[str, ...] = ()
     blackwell: RuntimeContract | None = None
+    sm120: RuntimeContract | None = None
 
 
 _COMMON_EXTENSIONS = (
@@ -366,6 +367,22 @@ _CONTRACTS: dict[str, RuntimeContract] = {
             + _ext("common._C_mgn_ops")
         ),
         require_deepgemm=True,
+        sm120=RuntimeContract(
+            modules=(
+                "batchgen_kernels.triton.sm120_fp8_gemm",
+                "batchgen_kernels.triton.sm120_fp8_moe",
+                "batchgen_kernels.triton.sm120_sparse_mla",
+                "batchgen_kernels.triton.sm120_compressed_indexer",
+                "flashinfer",
+                "libucx",
+                "batchgen.models.hy.hy_v4_flash.config",
+            ),
+            extensions=(
+                _BLACKWELL_COMMON_EXTENSIONS + _DSA_PAGE_SPLIT_INDEXER_EXTENSIONS
+                + _ext("common._C_mgn_ops")
+            ),
+            require_deepgemm=False,
+        ),
     ),
 }
 
@@ -414,6 +431,13 @@ _BLACKWELL_CONTRACTS = {
 }
 
 
+_SM120_CONTRACTS = {
+    model_type: contract.sm120
+    for model_type, contract in _CONTRACTS.items()
+    if contract.sm120 is not None
+}
+
+
 def _detect_runtime_capability() -> tuple[tuple[int, int], int | None]:
     """Return one capability snapshot for backend and contract selection."""
     if not torch.cuda.is_available():
@@ -431,6 +455,8 @@ def _decode_backend_for_capability(
         return "wgmma" if sm_count == 78 else "fa3"
     if capability[0] == 10:
         return "flashmla"
+    if capability[0] == 12:
+        return "sm120"
     raise RuntimePreflightError(
         f"unsupported CUDA compute capability {capability}; no decode backend"
     )
@@ -440,6 +466,12 @@ def _contract_for_capability(
     model_type: str, capability: tuple[int, int]
 ) -> RuntimeContract:
     """Select the exact model contract from the one capability snapshot."""
+    if capability[0] == 12:
+        if model_type in _SM120_CONTRACTS:
+            return _SM120_CONTRACTS[model_type]
+        raise RuntimePreflightError(
+            f"model type {model_type!r} has no declared sm_120 runtime contract"
+        )
     if capability[0] == 10 and model_type in _BLACKWELL_CONTRACTS:
         return _BLACKWELL_CONTRACTS[model_type]
     return _CONTRACTS[model_type]

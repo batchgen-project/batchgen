@@ -28,7 +28,8 @@ Backends (resolved once per process from the device capability):
             prefill: ``flash_mla.flash_mla_sparse_fwd`` on its legacy SM10x
             kernels (``d_qk`` 576), query heads zero-padded to the kernel's
             64/128 head tile, ``topk_length`` = the active length.
-On Blackwell, requests for LSE use the sparse BF16 FlashMLA kernel in both
+    12.x -> SM120 Triton sparse MLA over BF16 or packed fp8_ds_mla rows.
+On SM10x, requests for LSE use the sparse BF16 FlashMLA kernel in both
 phases. Decode passes a flat view of the same paged KV storage; natural-log
 statistics are returned as [N, H, 1] without scaling.
 Anything else fails loud.
@@ -65,6 +66,7 @@ SITE_SYMBOLS: Dict[str, Dict[str, Tuple[str, ...]]] = {
         **trtllm_gen_mla.SITE_SYMBOLS,
         "flash_mla": ("flash_mla_sparse_fwd",),
     },
+    "sm120": {"batchgen_kernels.triton.sm120_sparse_mla": ("sm120_sparse_mla_forward",)},
 }
 
 #: An input the selected sparse MLA kernel cannot run (the error the shared
@@ -80,6 +82,8 @@ def _backend() -> str:
             _BACKEND = "fa3"
         elif major == 10:
             _BACKEND = "blackwell"
+        elif major == 12:
+            _BACKEND = "sm120"
         else:
             raise RuntimeError(
                 f"no sparse MLA attention backend for compute capability {major}.x"
@@ -103,7 +107,7 @@ def graph_capturable() -> bool:
     (``paged_decode.graph_capturable``) runs the same launch
     (``trtllm_gen_mla``); the planner requires both.
     """
-    return _backend() in ("fa3", "blackwell")
+    return _backend() in ("fa3", "blackwell", "sm120")
 
 
 # --------------------------------------------------------------------------- #
@@ -242,6 +246,21 @@ def _flashmla_sparse_prefill(q_pe, q_latent, kv_rows, token_rows, lengths, softm
 
 
 # --------------------------------------------------------------------------- #
+#  SM120 sparse attention
+# --------------------------------------------------------------------------- #
+
+
+def _sm120_sparse(q_pe, q_latent, kv, token_rows, lengths, softmax_scale, return_lse):
+    from batchgen_kernels.triton.sm120_sparse_mla import sm120_sparse_mla_forward
+
+    result = sm120_sparse_mla_forward(
+        q_pe, q_latent, kv, token_rows, lengths, softmax_scale,
+        kv_format="fp8_ds_mla" if kv.dtype == torch.uint8 else "bf16",
+    )
+    return result if return_lse else result[0]
+
+
+# --------------------------------------------------------------------------- #
 #  The op                                                                      #
 # --------------------------------------------------------------------------- #
 
@@ -289,7 +308,12 @@ def sparse_mla_decode(
 ):
     """Decode: one query token per row over the paged latent cache."""
     _announce("decode", q_latent, token_rows)
-    if _backend() == "fa3":
+    backend = _backend()
+    if backend == "sm120":
+        return _sm120_sparse(q_pe, q_latent, blocked_k, token_rows, lengths, softmax_scale, return_lse)
+    if blocked_k.dtype == torch.uint8:
+        raise SparseMlaShapeError("fp8_ds_mla requires SM120")
+    if backend == "fa3":
         flat_kv = blocked_k.view(-1, 1, 1, blocked_k.shape[-1])
         return _fa3_sparse(
             q_pe, q_latent, flat_kv, token_rows, lengths, softmax_scale,
@@ -316,7 +340,12 @@ def sparse_mla_prefill(
 ):
     """Prefill: every query token its own row over flat latent rows."""
     _announce("prefill", q_latent, token_rows)
-    if _backend() == "fa3":
+    backend = _backend()
+    if backend == "sm120":
+        return _sm120_sparse(q_pe, q_latent, kv_rows, token_rows, lengths, softmax_scale, return_lse)
+    if kv_rows.dtype == torch.uint8:
+        raise SparseMlaShapeError("fp8_ds_mla requires SM120")
+    if backend == "fa3":
         flat_kv = kv_rows.view(-1, 1, 1, kv_rows.shape[-1])
         return _fa3_sparse(
             q_pe, q_latent, flat_kv, token_rows, lengths, softmax_scale,

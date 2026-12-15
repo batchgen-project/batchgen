@@ -699,7 +699,7 @@ class BatchGenWorker:
         from batchgen.composition_root import ensure_kv_catalog_initialized
 
         kv_catalog = ensure_kv_catalog_initialized()
-        self.page_size = kv_catalog.resolve_primary(args.model_name).page_size
+        self.page_size = kv_catalog.resolve_primary(args.model_name, kv_dtype=args.kv_dtype).page_size
 
         from batchgen.composition_root import (
             create_decode_admission_config,
@@ -819,7 +819,7 @@ class BatchGenWorker:
         )
         self._step_observability_engine = StepObservabilityEngine()
         self._kv_capacity_engine = KVCapacityEngine(
-            self._kv_state, seq_table=self.seq_table, async_dma=self._async_dma
+            self._kv_state, seq_table=self.seq_table, async_dma=self._async_dma, kv_dtype=self.kv_dtype
         )
         self._rank_sync_engine.bind_runtime(rank=self.rank, world_size=self.world_size)
         self._kv_capacity_engine.bind_runtime(
@@ -893,7 +893,8 @@ class BatchGenWorker:
             )
         else:
             worker_kv_config = build_host_kv_config(
-                model_name=args.model_name, host_kv_cache_size=host_budget_bytes, shm_name=args.host_kv_shm_name
+                model_name=args.model_name, host_kv_cache_size=host_budget_bytes,
+                shm_name=args.host_kv_shm_name, kv_dtype=args.kv_dtype,
             )
             worker_kv_config.enable_thp = args.fast_init
             worker_kv_config.memfd_creator_pid = args.kv_memfd_pid
@@ -975,6 +976,7 @@ class BatchGenWorker:
 
     def _prefill_deployment_config(self) -> PrefillDeploymentConfig:
         return PrefillDeploymentConfig(
+            kv_dtype=self.kv_dtype,
             huggingface_ckpt_name=self.huggingface_ckpt_name, model_name=self.model_name,
             torch_device=self.torch_device, enable_prefix_cache=self.enable_prefix_cache,
             enable_prepack=self.enable_prepack, enable_host_kv_eviction=self.enable_host_kv_eviction,

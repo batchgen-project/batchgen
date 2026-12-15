@@ -33,7 +33,7 @@ def _capability(monkeypatch, capability):
 
 @pytest.mark.parametrize(
     "capability, expected",
-    [((9, 0), "fa3"), ((10, 0), "blackwell"), ((10, 3), "blackwell")],
+    [((9, 0), "fa3"), ((10, 0), "blackwell"), ((10, 3), "blackwell"), ((12, 0), "sm120")],
 )
 def test_backend_by_capability(monkeypatch, capability, expected):
     _capability(monkeypatch, capability)
@@ -42,7 +42,7 @@ def test_backend_by_capability(monkeypatch, capability, expected):
     assert sd.graph_capturable()
 
 
-@pytest.mark.parametrize("capability", [(8, 0), (12, 0)])
+@pytest.mark.parametrize("capability", [(8, 0), (11, 0)])
 def test_unknown_capability_fails_loud(monkeypatch, capability):
     _capability(monkeypatch, capability)
     with pytest.raises(RuntimeError, match="no sparse MLA attention backend"):

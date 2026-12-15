@@ -32,7 +32,8 @@ inline std::size_t ResolveElementSizeBytes(std::string_view kv_dtype) {
     if (dtype == "float32") {
         return 4;
     }
-    if (dtype == "float8_e4m3fn" || dtype == "float8_e5m2") {
+    if (dtype == "float8_e4m3fn" || dtype == "float8_e5m2" ||
+        dtype == "uint8" || dtype == "fp8_ds_mla") {
         return 1;
     }
     std::ostringstream oss;
