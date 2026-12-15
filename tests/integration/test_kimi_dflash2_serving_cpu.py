@@ -87,8 +87,8 @@ def setup(tmp_path, checkpoint_tokens, *, cli_budget=None, monkeypatch=None):
                 return result
             self.interface.verify_multi_token = verify
 
-        def bind_rows(self, entries, lengths, device):
-            pass
+        def bind_rows(self, entries, lengths, device, *, retain_selection_history):
+            assert retain_selection_history
 
         def metadata(self, view, inputs):
             return dict(slot_indices=manager.get_prepared_state_slots(), checkpoint_budget_bytes=settings.kda_checkpoint_budget_bytes,
@@ -130,6 +130,7 @@ def setup(tmp_path, checkpoint_tokens, *, cli_budget=None, monkeypatch=None):
 @pytest.mark.parametrize('k', [0, 4])
 def test_live_dflash2_retirement_both_kda_tiers_and_fixed_memory(tmp_path, checkpoint_tokens, k):
     settings, model, manager, runtime, store, seqs, records, transactions = setup(tmp_path, checkpoint_tokens)
+    assert runtime.algorithm.capability.prefill_history_mode == "hidden_history"
     assert runtime.linear and runtime.algorithm.capability.capture_spec == settings.capture_spec
     assert runtime.draft_bytes_per_token == 2 * (4 + 4) * 2
     assert runtime.draft_pool_bytes_per_token == runtime.draft_headroom_tokens == 0

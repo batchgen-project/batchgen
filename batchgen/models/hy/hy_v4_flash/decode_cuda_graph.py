@@ -1,9 +1,13 @@
 """Whole-decoder segment for the shared pre-readiness CUDA graph manager."""
+import logging
+import time
+
 import torch
 
 from batchgen.cuda_graph.graph_manager import BatchSizeBucketing, CUDAGraphManager, TensorSpec
 
 
+logger = logging.getLogger(__name__)
 DECODE_REGIMES = ("dense", "sparse")
 
 
@@ -19,6 +23,7 @@ class FlashDecodeGraphs:
             raise RuntimeError("hy_v4_flash refuses CUDA graph capture after readiness")
         if not examples:
             raise ValueError("No Flash decode buckets were supplied")
+        start = time.perf_counter()
         device = next(iter(examples.values()))["input_ids"].device
         specs = {}
         for size, buffers in examples.items():
@@ -51,6 +56,20 @@ class FlashDecodeGraphs:
         if not all(manager.has_graph(regime, n) for regime in DECODE_REGIMES for n in examples):
             raise RuntimeError("Flash whole-model graph ladder is incomplete")
         self.manager, self.device, self._specs = manager, device, specs
+        rank = (
+            torch.distributed.get_rank()
+            if torch.distributed.is_available() and torch.distributed.is_initialized()
+            else 0
+        )
+        if rank == 0:
+            logger.info(
+                "[HY4_FLASH_DECODE_GRAPH] rank=%d captured whole-model decode ladder "
+                "(buckets=%s regimes=%s) in %.2fs",
+                rank,
+                sorted(examples),
+                "+".join(DECODE_REGIMES),
+                time.perf_counter() - start,
+            )
 
     def replay(self, *, regime, **inputs):
         size = inputs["input_ids"].numel()

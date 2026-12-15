@@ -64,6 +64,17 @@ class ServingSpecSettings:
     kda_checkpoint_budget_bytes: int = 0
 
     @property
+    def tap_retention(self):
+        # Native weights may load after the first capture. Only providers that
+        # can declare reduced storage before loading may opt out of history.
+        if self.algorithm == "dfly":
+            from batchgen.speculative.algorithms.mtp import HyV4DflyAlgorithm
+            cap = HyV4DflyAlgorithm.capture_capability(self.num_tokens, self.capture_layer_indices)
+            return dict(retain_hidden_history=cap.retains_hidden_history,
+                        retain_selection_history=cap.retains_selection_history)
+        return dict(retain_hidden_history=True, retain_selection_history=True)
+
+    @property
     def capture_spec(self):
         return (self.config.capture_spec if hasattr(self.config, "capture_spec")
                 else CaptureSpec(self.capture_layer_indices))
@@ -318,8 +329,12 @@ class ServingSpecRuntime:
         if self.algorithm.capability.requires_draft_parallel_layout:
             logging.info("Speculative draft parallel layout: %s", engine.draft_parallel_layout)
         self.algorithm.load(engine, settings.draft_path)
-        if not self.algorithm.capability.has_draft_kv and hasattr(self.store, "retain_selection_history"):
-            self.store.retain_selection_history = False
+        cap = self.algorithm.capability
+        if hasattr(self.store, "configure_retention"):
+            self.store.configure_retention(
+                retain_hidden_history=cap.retains_hidden_history,
+                retain_selection_history=cap.retains_selection_history,
+            )
         self.native_resources, native_bytes = native_resources_factory(
             settings=settings, model=model, max_rows=max_rows,
             max_cache_tokens=max_cache_tokens + settings.num_tokens, device=self.device)
@@ -456,40 +471,50 @@ class ServingSpecRuntime:
             taps, self.eos_token_ids,
             torch.tensor([not seq.ignore_eos for seq in sequences], dtype=torch.bool, device=self.device),
         )
-        if self.algorithm.capability.has_draft_kv:
+        cap = self.algorithm.capability
+        if cap.has_draft_kv:
             page = 64
             capacities = {sid: min(self.algorithm.cache.max_tokens,
                 ((length + page + 2 * (self.settings.num_tokens + 1) + page - 1) // page) * page)
                 for sid, length in zip(batch_key, lengths)}
             self.algorithm.cache.prepare_rows(capacities, token_budget=self.draft_token_budget)
 
-        # Restore/prime only newly admitted rows. Every rank agrees on this
-        # cohort's width so an empty local subset still enters native MoE calls.
-        new_uuids = tuple(uuids[row] for row in new_rows)
-        host_taps, ids = self.store.restore(new_uuids, device="cpu")
-        history_width = ids.shape[1]
-        prefill_rows = max(1, len(new_rows))
-        if self.control is not None:
-            self.control.bind_rows(len(new_rows), deadline_check=deadline_check, shutdown_probe=shutdown_probe)
-            history_width = self.control.history_width(history_width,
-                deadline_check=deadline_check, shutdown_probe=shutdown_probe)
-            prefill_rows = self.control.history_width(prefill_rows,
-                deadline_check=deadline_check, shutdown_probe=shutdown_probe)
+        new_lengths = [lengths[row] for row in new_rows]
+        history_width = max(new_lengths, default=0)
+        prefill_rows = len(new_rows)
+        if cap.retains_hidden_history:
+            new_uuids = tuple(uuids[row] for row in new_rows)
+            host_taps, ids = self.store.restore(
+                new_uuids, device="cpu", include_ids=cap.retains_token_history,
+            )
+            # Empty peers must replay the same native MoE tiles as active peers.
+            prefill_rows = max(1, prefill_rows)
+            if self.control is not None:
+                hooks = dict(deadline_check=deadline_check, shutdown_probe=shutdown_probe)
+                self.control.bind_rows(len(new_rows), **hooks)
+                history_width = self.control.history_width(history_width, **hooks)
+                prefill_rows = self.control.history_width(prefill_rows, **hooks)
         if history_width:
             permutation = torch.tensor(new_rows, dtype=torch.int64, device=self.device)
             prefill_state = compact_state(
                 state, permutation, batch_key=tuple(batch_key[row] for row in new_rows),
                 row_epochs=tuple(row_epochs[row] for row in new_rows),
             )
-            self.contexts.bind_rows([entries[row] for row in new_rows],
-                                    [lengths[row] for row in new_rows], self.device)
-            if self.native_resources is not None:
-                self.native_resources.bind_slots(prefill_state.batch_key)
-            prefill = SimpleNamespace(state=prefill_state, input_ids=ids, host_hidden_taps=host_taps,
-                host_lengths=tuple(lengths[row] for row in new_rows),
-                history_width=history_width, prefill_rows=prefill_rows)
+            prefill = SimpleNamespace(state=prefill_state, anchor_only_taps=True,
+                                      history_width=history_width, prefill_rows=prefill_rows)
+            if cap.retains_hidden_history:
+                self.contexts.bind_rows(
+                    [entries[row] for row in new_rows], new_lengths, self.device,
+                    retain_selection_history=cap.retains_selection_history,
+                )
+                if self.native_resources is not None:
+                    self.native_resources.bind_slots(prefill_state.batch_key)
+                prefill.input_ids = ids
+                prefill.host_hidden_taps = host_taps
+                prefill.host_lengths = tuple(new_lengths)
             self.algorithm.on_prefill(prefill, prefill_state.hidden_taps, prefill_state.last_tokens)
-        self.contexts.bind_rows(entries, lengths, self.device)
+        self.contexts.bind_rows(entries, lengths, self.device,
+                                retain_selection_history=cap.retains_selection_history)
         if self.native_resources is not None:
             self.native_resources.bind_slots(batch_key)
         if self.control is not None:

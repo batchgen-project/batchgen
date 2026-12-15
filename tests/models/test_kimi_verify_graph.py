@@ -1609,7 +1609,11 @@ def test_startup_divergent_ladders_release_before_capture(
 
 
 @pytest.mark.parametrize("borrowed", [False, True])
-def test_release_frees_only_owned_scratch_slot(monkeypatch, borrowed):
+@pytest.mark.parametrize("teardown", ["direct", "retire", "shutdown"])
+def test_release_frees_only_owned_scratch_slot(monkeypatch, borrowed, teardown):
+    from batchgen.speculative.serving import ServingSpecRuntime
+    from batchgen.worker.graph_runtime import CapturedGraphOwner, GraphRuntime
+
     f = graph_fixture(monkeypatch)
     runner = f.runner
     if borrowed:
@@ -1617,8 +1621,24 @@ def test_release_frees_only_owned_scratch_slot(monkeypatch, borrowed):
             metadata=f.runner.metadata, capture_spec=f.capture_spec,
             context_factory=spec_target._VerifyContext)
     assert runner._owns_scratch_slot is not borrowed
-    runner.release()
-    runner.release()
+    if teardown == "direct":
+        runner.release()
+        runner.release()
+    else:
+        with torch.no_grad():
+            capture_graph(runner)
+        runtime = ServingSpecRuntime.__new__(ServingSpecRuntime)
+        runtime.interface = f.interface
+        f.interface.verify_graph = runner
+        graphs = GraphRuntime()
+        graphs.record_capture(CapturedGraphOwner.verify("spec_runtime.verify", runtime))
+        graphs.assert_state_kept("decode->prefill", rank=0)
+        release = graphs.release_decode_instance if teardown == "retire" else graphs.drop_refs_for_shutdown
+        release()
+        release()
+        assert runner.graphs is None
+        assert f.interface.verify_graph is None
+        graphs.assert_no_live_graphs(teardown, rank=0)
     assert f.mgr.has_sequence_state_item(graph.GRAPH_SCRATCH_SEQ_ID) is borrowed
 
 
@@ -1633,6 +1653,7 @@ def test_graph_rejects_hidden_and_state_dtype_mismatch(monkeypatch):
 
 def test_serving_runtime_tracks_captured_spec_verify_graphs(monkeypatch):
     from batchgen.speculative.serving import ServingSpecRuntime
+    from batchgen.worker.graph_runtime import CapturedGraphOwner, GraphRuntime
 
     f = graph_fixture(monkeypatch)
     runtime = ServingSpecRuntime.__new__(ServingSpecRuntime)
@@ -1643,7 +1664,15 @@ def test_serving_runtime_tracks_captured_spec_verify_graphs(monkeypatch):
     f.interface.verify_graph = f.runner
     assert f.interface.has_captured_verify_graphs is True
     assert runtime.has_captured_verify_graphs is True
+    graphs = GraphRuntime()
+    graphs.record_capture(CapturedGraphOwner.verify("spec_runtime.verify", runtime))
+    graphs.assert_state_kept("prefill->decode", rank=0)
 
+    f.runner.release()
+    assert f.interface.verify_graph is f.runner
+    assert not graphs.state_present()
+    with pytest.raises(RuntimeError, match="spec_runtime.verify"):
+        graphs.assert_state_kept("decode->prefill", rank=0)
     runtime.release_verify_graphs()
     assert f.interface.has_captured_verify_graphs is False
     assert runtime.has_captured_verify_graphs is False

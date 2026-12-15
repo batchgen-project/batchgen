@@ -172,6 +172,7 @@ class DFlashAlgorithm(AlgorithmBase):
     def capability(self):
         cfg = self.cfg
         return SpecCapability(
+            prefill_history_mode="hidden_history",
             max_draft_k=cfg.block_size - 1,
             requires_hidden_states=True,
             hidden_state_layers=cfg.hidden_state_layers,
@@ -524,6 +525,7 @@ class DFlash2Algorithm(DFlashAlgorithm):
     @property
     def capability(self):
         return SpecCapability(
+            prefill_history_mode="hidden_history",
             max_draft_k=self.cfg.block_size - 1, requires_hidden_states=True,
             hidden_state_layers=self.cfg.hidden_state_layers, capture_spec=self.cfg.capture_spec,
             requires_target_embed_ref=True, requires_target_lm_head_ref=True,

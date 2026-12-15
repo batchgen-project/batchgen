@@ -790,6 +790,19 @@ class HyV4ParallelStrategyManager(HyV4WorkerDiagnostics):
             self._decode_graph is not None and self.holds_instance(PHASE_DECODE)
         )
 
+    @property
+    def verify_graphs_requested(self) -> bool:
+        return self._decode_graph is not None and self._decode_graph.verify_enabled
+
+    @property
+    def has_captured_verify_graphs(self) -> bool:
+        return self.verify_graphs_requested and self._decode_graph.ladder_captured
+
+    def release_verify_graphs(self) -> None:
+        if self._decode_graph is not None:
+            self._decode_graph.release()
+            self._decode_graph = None
+
     def decode_step_graph(self):
         return self._decode_graph
 
@@ -1003,9 +1016,8 @@ class HyV4ParallelStrategyManager(HyV4WorkerDiagnostics):
             raise ValueError(
                 f"HyV4ParallelStrategyManager.phase_exit: {key!r} differs from live {instance.key!r}"
             )
-        if key.phase == PHASE_DECODE and self._decode_graph is not None:
-            self._decode_graph.release()
-            self._decode_graph = None
+        if key.phase == PHASE_DECODE:
+            self.release_verify_graphs()
         setattr(self, f"{key.phase}_instance", None)
         self.model = None
         self.weight_copy_task = {}

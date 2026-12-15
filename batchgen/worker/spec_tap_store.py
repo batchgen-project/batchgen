@@ -37,6 +37,15 @@ def _copy_host_bytes(destination, source):
     )
 
 
+def _update_anchor(history, layer, latest):
+    """Keep one owned row independent of the reusable staging slot."""
+    existing = history.get(layer)
+    if existing is not None and existing.shape == latest.shape and existing.dtype == latest.dtype:
+        _copy_host_bytes(existing, latest)
+    else:
+        history[layer] = latest.clone()
+
+
 @dataclass
 class SpecTapEntry:
     # History is necessary to rebuild disposable autoregressive draft KV.
@@ -84,11 +93,12 @@ class SpecTapEntry:
 
 class SpecHiddenTapStore:
     def __init__(self, capture_layer_indices=(), *, capture_spec=None, prefix_capacity_bytes=256 << 20,
-                 retain_selection_history=True):
+                 retain_hidden_history: bool = True, retain_selection_history: bool = True):
         self.capture_spec = capture_spec or CaptureSpec(tuple(capture_layer_indices))
         if capture_layer_indices and tuple(capture_layer_indices) != self.capture_spec.target_layer_ids:
             raise ValueError("store capture layer order differs from capture spec")
         self.capture_layer_indices = self.capture_spec.target_layer_ids
+        self.retain_hidden_history = bool(retain_hidden_history)
         self.retain_selection_history = bool(retain_selection_history)
         self.entries: dict[str, SpecTapEntry] = {}
         self.staging = None
@@ -101,6 +111,15 @@ class SpecHiddenTapStore:
         self.prefixes = OrderedDict()
         self.prefix_capacity_bytes = prefix_capacity_bytes
 
+    def configure_retention(self, *, retain_hidden_history: bool, retain_selection_history: bool):
+        if (self.retain_hidden_history == retain_hidden_history
+                and self.retain_selection_history == retain_selection_history):
+            return
+        if self.entries or self.prefixes or self.staging is not None or self._staging_signature is not None:
+            raise RuntimeError("cannot change retention with stored entries, prefixes, or reserved staging")
+        self.retain_hidden_history = retain_hidden_history
+        self.retain_selection_history = retain_selection_history
+
     def _validate_spec(self, supplied):
         if supplied is None and self.capture_spec == CaptureSpec(self.capture_layer_indices):
             return
@@ -111,6 +130,8 @@ class SpecHiddenTapStore:
         self._validate_spec(getattr(taps, "capture_spec", None))
         if set(taps) != set(self.capture_layer_indices):
             raise ValueError("hidden taps must cover every configured target layer")
+        if any(t.ndim < 2 for t in taps.values()):
+            raise ValueError("hidden taps require token and feature dimensions")
         if self.capture_spec.hidden_width is not None and any(t.shape[-1] != self.capture_spec.hidden_width for t in taps.values()):
             raise ValueError("hidden tap width differs from capture spec")
 
@@ -118,8 +139,21 @@ class SpecHiddenTapStore:
         self._validate_spec(entry.capture_spec)
         if set(entry.hidden_history) != set(self.capture_layer_indices):
             raise ValueError("stored capture layers differ from capture spec")
+        length = entry.input_ids.numel()
+        if entry.input_ids.ndim != 1 or not length:
+            raise ValueError("stored input IDs must be a nonempty vector")
+        for t in entry.hidden_history.values():
+            if t.ndim < 2 or not t.shape[0]:
+                raise ValueError("stored hidden taps require nonempty token and feature dimensions")
+            if t.shape[0] != length and (self.retain_hidden_history or t.shape[0] != 1):
+                raise ValueError("stored hidden history length disagrees with tokens and retention policy")
         if self.capture_spec.hidden_width is not None and any(t.shape[-1] != self.capture_spec.hidden_width for t in entry.hidden_history.values()):
             raise ValueError("stored hidden width differs from capture spec")
+        for sel in entry.selections.values():
+            if sel.ndim != 2 or not sel.shape[0] or not sel.shape[1]:
+                raise ValueError("stored selections require nonempty 2D token-by-topk shape")
+            if sel.shape[0] != length and (self.retain_selection_history or sel.shape[0] != 1):
+                raise ValueError("stored selection history length disagrees with tokens and retention policy")
 
     def remember_prefix(self, seq_uuid):
         entry = self.entries[seq_uuid]
@@ -151,6 +185,10 @@ class SpecHiddenTapStore:
             length = min(prompt.numel(), entry.input_ids.numel())
             different = (prompt[:length] != entry.input_ids[:length]).nonzero()
             common = int(different[0, 0]) if different.numel() else length
+            # A single tap represents only the final position of this entry.
+            if (not self.retain_hidden_history and common < entry.input_ids.numel()
+                    and any(t.shape[0] == 1 for t in entry.hidden_history.values())):
+                continue
             if common > best_length:
                 best, best_length = entry, common
         if best_length:
@@ -160,8 +198,16 @@ class SpecHiddenTapStore:
                 else ({layer: values[:best_length].clone() for layer, values in best.selections.items()}
                       if self.retain_selection_history else {})
             )
+            taps = {}
+            for layer, values in best.hidden_history.items():
+                if self.retain_hidden_history:
+                    taps[layer] = values[:best_length].clone()
+                elif values.shape[0] == 1:
+                    taps[layer] = values.clone()
+                else:
+                    taps[layer] = values[best_length - 1:best_length].clone()
             self.entries[seq_uuid] = SpecTapEntry(
-                {layer: values[:best_length].clone() for layer, values in best.hidden_history.items()},
+                taps,
                 best.input_ids[:best_length].clone(), int(prompt[best_length - 1]),
                 sel,
                 best.capture_spec,
@@ -189,18 +235,21 @@ class SpecHiddenTapStore:
             return
         self._validate_taps(hidden_taps)
         ids = input_ids.detach().to(device="cpu", dtype=torch.int64).clone().reshape(-1)
-        taps = {layer: tensor.detach().to(device="cpu").clone()
-                for layer, tensor in hidden_taps.items()}
-        if not ids.numel() or any(t.shape[0] != ids.numel() for t in taps.values()):
+        if not ids.numel() or any(t.shape[0] != ids.numel() for t in hidden_taps.values()):
             raise ValueError("prefill features and tokens must have matching nonempty lengths")
+        taps = {layer: (tensor if self.retain_hidden_history else tensor[-1:]).detach().to(device="cpu").clone()
+                for layer, tensor in hidden_taps.items()}
         if start:
             old = self.entries[seq_uuid]
             self._validate_entry(old)
-            if old.input_ids.numel() < start:
+            if start < 0 or old.input_ids.numel() < start or (
+                self.retain_hidden_history and any(t.shape[0] < start for t in old.hidden_history.values())
+            ):
                 raise ValueError("prefill capture leaves a gap in host target history")
             ids = torch.cat((old.input_ids[:start], ids))
-            taps = {layer: torch.cat((old.hidden_history[layer][:start], tensor))
-                    for layer, tensor in taps.items()}
+            if self.retain_hidden_history:
+                taps = {layer: torch.cat((old.hidden_history[layer][:start], tensor))
+                        for layer, tensor in taps.items()}
         self.entries[seq_uuid] = SpecTapEntry(taps, ids, int(last_token), capture_spec=self.capture_spec)
 
     def set_last_token(self, seq_uuid, token):
@@ -276,26 +325,36 @@ class SpecHiddenTapStore:
                     selected = torch.cat((prefix[:start], selected))
                 self.entries[uuid].selections[layer] = selected
 
-    def restore(self, seq_uuids, *, device):
+    def restore(self, seq_uuids, *, device, include_ids=True):
         """Rebuild padded history only at a retired membership boundary."""
+        if not self.retain_hidden_history:
+            raise RuntimeError("cannot restore full hidden history when store retains anchor taps only")
         entries = [self.entries[uuid] for uuid in seq_uuids]
         if not entries:
-            return {}, torch.empty((0, 0), dtype=torch.int64, device=device)
+            return {}, torch.empty((0, 0), dtype=torch.int64, device=device) if include_ids else None
         for entry in entries:
             self._validate_entry(entry)
         width = max(e.input_ids.numel() for e in entries)
-        ids = torch.zeros((len(entries), width), dtype=torch.int64)
-        taps = {layer: torch.zeros((len(entries), width, *entries[0].hidden_history[layer].shape[1:]),
+        ids = torch.empty((len(entries), width), dtype=torch.int64) if include_ids else None
+        taps = {layer: torch.empty((len(entries), width, *entries[0].hidden_history[layer].shape[1:]),
                                   dtype=entries[0].hidden_history[layer].dtype)
                 for layer in self.capture_layer_indices}
-        for row, (uuid, entry) in enumerate(zip(seq_uuids, entries)):
+        for row, entry in enumerate(entries):
             n = entry.input_ids.numel()
-            ids[row, :n] = entry.input_ids
-            for layer in taps:
-                taps[layer][row, :n] = entry.hidden_history[layer]
+            if ids is not None:
+                _copy_host_bytes(ids[row, :n], entry.input_ids.to(dtype=ids.dtype))
+                if n < width:
+                    ids[row, n:].numpy().fill(0)
+            for layer, values in taps.items():
+                source = entry.hidden_history[layer]
+                if source.dtype != values.dtype or source.shape[1:] != values.shape[2:]:
+                    raise ValueError("restored hidden taps must agree on dtype and shape")
+                _copy_host_bytes(values[row, :n], source)
+                if n < width:
+                    values[row, n:].unsqueeze(-1).view(torch.uint8).numpy().fill(0)
         restored = CapturedHiddenStates({layer: values.to(device=device) for layer, values in taps.items()},
                                         capture_spec=self.capture_spec)
-        return restored, ids.to(device=device)
+        return restored, ids.to(device=device) if ids is not None else None
 
     def reserve_staging(self, *, max_rows, max_width, tap_shapes, selection_widths, pin_memory):
         """Allocate the two in-flight decode slots at a retired membership boundary."""
@@ -388,10 +447,11 @@ class SpecHiddenTapStore:
             if not count:
                 continue
             prev_len = old.input_ids.numel()
-            old.hidden_history = {
-                layer: old.append(("tap", layer), old.hidden_history[layer], tensor[row, :count])
-                for layer, tensor in taps.items()
-            }
+            for layer, tensor in taps.items():
+                if self.retain_hidden_history:
+                    old.hidden_history[layer] = old.append(("tap", layer), old.hidden_history[layer], tensor[row, :count])
+                else:
+                    _update_anchor(old.hidden_history, layer, tensor[row, count - 1:count])
             old.input_ids = old.append("ids", old.input_ids, ids[row, :count])
             old.last_token = int(token_rows[row][count - 1])
             if not self.retain_selection_history and shortened:
@@ -399,11 +459,7 @@ class SpecHiddenTapStore:
             for layer, values in selections.items():
                 if not self.retain_selection_history:
                     latest = values[row, -1:] if values.shape[1] == 1 else values[row, count - 1:count]
-                    existing = old.selections.get(layer)
-                    if existing is not None and existing.shape == latest.shape and existing.dtype == latest.dtype:
-                        _copy_host_bytes(existing, latest)
-                    else:
-                        old.selections[layer] = latest.clone()
+                    _update_anchor(old.selections, layer, latest)
                     continue
                 prefix = old.selections.get(layer)
                 suffix = values[row, :count]
