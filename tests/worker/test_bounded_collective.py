@@ -491,7 +491,7 @@ def test_pending_load_task_is_polled_before_barrier(transport, abort):
 @pytest.mark.parametrize("phase", [1, 2, 3, 4])
 @pytest.mark.parametrize("abort", [None, "deadline", "shutdown"])
 def test_boundary_admission_broadcasts_are_bounded(transport, phase, abort):
-    poll = load_engine_method("../batchgen_worker.py", "BatchGenWorker", "_poll_admissions")
+    poll = load_engine_method("engine/batchgen_worker.py", "BatchGenWorker", "_poll_admissions")
     received = Mock(return_value=True)
     message = {"type": "admit"}
     worker = NS(rank=0, torch_device="cpu", _worker_lifecycle_engine=NS(shutdown_requested=False, set_shutdown_requested=Mock()),

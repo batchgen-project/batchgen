@@ -343,7 +343,8 @@ def test_every_family_with_an_implemented_table_plans_its_layout():
         for path in MODELS.rglob("Parallel_Strategy_Manager.py")
         if "SUPPORTED_LAYOUTS" in path.read_text()
     )
-    assert len(families) == 8
+    assert len(families) == 9
+    assert MODELS / "hy/hy_v4_flash" in families
     missing = [
         str(family.relative_to(MODELS))
         for family in families

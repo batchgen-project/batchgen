@@ -73,10 +73,9 @@ def test_model_seam_releases_through_the_buffer_reset():
 
 
 def test_every_serving_loop_that_seeds_also_releases():
-    # Step 4 of the three-step extraction: the two prefill drivers share ONE
-    # model pass, so exactly one function seeds the buffer -- and it is the
-    # one that releases it, unconditionally on both the tail and the
-    # segments-only arm.
+    # Both prefill drivers enter the capture wrapper and share one model
+    # pass. That pass must release the buffer it seeds on both tail and
+    # segments-only calls.
     tree = ast.parse(ENGINE.read_text())
     seeding = [
         node for node in ast.walk(tree)
@@ -89,7 +88,7 @@ def test_every_serving_loop_that_seeds_also_releases():
             for inner in ast.walk(node)
         )
     ]
-    assert [node.name for node in seeding] == ["_prefill_model_pass"]
+    assert [node.name for node in seeding] == ["_run_prefill_model_pass"]
     for function in seeding:
         seeds = _attr_calls(function, "_new_block_residual")
         releases = _attr_calls(function, "_release_block_residual")

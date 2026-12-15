@@ -19,9 +19,6 @@ from pathlib import Path
 WORKER = Path(__file__).resolve().parents[2] / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 SOURCE = WORKER.read_text()
 TREE = ast.parse(SOURCE)
-# S5b: prefill_prepacked's body moved verbatim to PrefillEngine; the flag key
-# literal stays in the worker behind _glm5_lmhead_fp32_flag_name (spec F3), so
-# no model-name literal enters batchgen/worker/.
 ENGINE = (
     Path(__file__).resolve().parents[2] / "batchgen" / "worker" / "prefill_engine.py"
 )
@@ -32,15 +29,9 @@ FLAG = "glm5_lmhead_fp32"
 LOCAL = "_lmhead_fp32"
 
 
-_ENGINE_METHODS = {
-    "prefill_prepacked", "_prefill_prepacked_pool", "_prefill_model_pass",
-}
-
-
 def _method(name: str) -> ast.FunctionDef:
-    tree = ENGINE_TREE if name in _ENGINE_METHODS else TREE
     return next(
-        node for node in ast.walk(tree)
+        node for node in ast.walk(ENGINE_TREE)
         if isinstance(node, ast.FunctionDef) and node.name == name
     )
 
@@ -60,13 +51,14 @@ def test_the_flag_is_read_once_per_prefill_from_the_batch_debug_dict():
     # via ``_prefill_lmhead_fp32_debug_key`` instead of a GLM-5 literal on the
     # worker. The invariant -- ONE read, in the function body, before the
     # micro-batch loop -- is unchanged.
-    assert "_prefill_lmhead_fp32_debug_key" in {
-        arg.arg for arg in _method("prefill_prepacked").args.kwonlyargs
-    }
-    assert "_debug_flag_enabled" in {
-        arg.arg for arg in _method("prefill_prepacked").args.kwonlyargs
-    }
-    assert "_debug_flag_enabled(prefill_debug.get(_lmhead_fp32_key))" in ast.unparse(
+    key_reads = [
+        node for node in _method("prefill_prepacked").body
+        if isinstance(node, ast.Assign)
+        and ast.unparse(node) == "_lmhead_fp32_key = self._prefill_lmhead_fp32_debug_key()"
+    ]
+    assert len(key_reads) == 1
+    assert key_reads[0].lineno < body_assigns[0].lineno
+    assert "self._debug_flag_enabled(prefill_debug.get(_lmhead_fp32_key))" in ast.unparse(
         body_assigns[0].value
     )
     glm5_psm = (
@@ -97,10 +89,18 @@ def test_the_flag_is_read_once_per_prefill_from_the_batch_debug_dict():
 
 
 def test_the_fp32_cast_branches_on_the_passed_flag_in_the_one_model_pass():
-    """Step 4: the lm_head epilogue lives once, in ``_prefill_model_pass``;
+    """The lm_head epilogue lives once, in ``_run_prefill_model_pass``;
     the cast branches on its ``lmhead_fp32`` parameter."""
 
-    model_pass = _method("_prefill_model_pass")
+    wrapper = _method("_prefill_model_pass")
+    assert "lmhead_fp32" in {arg.arg for arg in wrapper.args.kwonlyargs}
+    calls = [
+        node for node in ast.walk(wrapper)
+        if isinstance(node, ast.Call) and ast.unparse(node.func) == "self._run_prefill_model_pass"
+    ]
+    assert len(calls) == 1
+    assert {kw.arg: ast.unparse(kw.value) for kw in calls[0].keywords}["lmhead_fp32"] == "lmhead_fp32"
+    model_pass = _method("_run_prefill_model_pass")
     params = [arg.arg for arg in (
         model_pass.args.args + model_pass.args.kwonlyargs
     )]

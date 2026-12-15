@@ -1,15 +1,12 @@
 """Exercise vanilla decode sampling with the real resident sampling methods on CPU."""
 
-import logging
-from dataclasses import replace
 from types import SimpleNamespace as NS
-from typing import Optional
 from unittest.mock import Mock
 
 import pytest
 import torch
 
-from batchgen.worker.decode_engine import execute_decode_step_forward_and_sample
+from batchgen.worker import decode_engine
 from batchgen.worker.sampling_residency import DecodeSamplingResidency
 from tests.test_sampling_residency import FakeWorker
 from tests.worker.test_decode_forward_sample_direct_params import _base_kwargs
@@ -45,8 +42,9 @@ def test_vanilla_decode_reuses_sampling_residency(monkeypatch, path, mixed, dtyp
         expected.append(worker._select_tokens(logits[:, -1, :], sequences))
 
     rebuild = Mock(side_effect=AssertionError("decode rebuilt sampling tensors"))
-    monkeypatch.setattr(worker, "_build_sampling_tensors", rebuild)
-    select = Mock(wraps=worker._select_tokens)
+    monkeypatch.setattr(decode_engine, "_build_sampling_tensors_for_model", rebuild)
+    select = Mock(wraps=decode_engine.select_batch_tokens)
+    monkeypatch.setattr(decode_engine, "select_batch_tokens", select)
     sample = Mock(wraps=sampling.sample_tokens)
     monkeypatch.setattr(sampling, "sample_tokens", sample)
     residency = DecodeSamplingResidency(len(rows), "cpu")
@@ -66,10 +64,10 @@ def test_vanilla_decode_reuses_sampling_residency(monkeypatch, path, mixed, dtyp
             max_bs=4, all_rank_counts=[4], local_iteration=iteration,
             nsys_forward_idx=None, gpu_manager=NS(), weight_passes=weights,
             decode_step_graph=step_graph, sampling_residency=residency,
-            decode_model_forward=forward,
+            model=forward,
         )
-        kwargs["deps"] = replace(kwargs["deps"], select_decode_tokens=select)
-        outcome = execute_decode_step_forward_and_sample(**kwargs)
+        deps = kwargs["deps"]
+        outcome = decode_engine.execute_decode_step_forward_and_sample(**kwargs)
         assert outcome.new_tokens.shape == (4, 1)
         assert torch.equal(outcome.new_tokens, reference)
         args, kwargs = select.call_args
@@ -79,8 +77,8 @@ def test_vanilla_decode_reuses_sampling_residency(monkeypatch, path, mixed, dtyp
         assert kwargs["residency"] is residency
         assert kwargs["batch_rows"] is rows
         plan = residency.plan(
-            sequences, logits=logits[:, -1, :], membership_epoch=1,
-            row_epoch=1, batch_rows=rows,
+            sequences, logits=logits[:, -1, :], membership_epoch=deps.global_batch.composition_epoch,
+            row_epoch=deps.seq_table.row_epoch, batch_rows=rows,
         )
         if first_plan is None:
             first_plan = plan

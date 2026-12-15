@@ -645,7 +645,7 @@ def test_capacity_due_requires_growth_before_crossing_an_unreserved_page():
 
 
 def _owner_growth_pages(seq, chunk):
-    # Run the REAL owner (sequence.py) on a duck-typed entry.
+    # Run the REAL owner (batchgen.sequence) on a duck-typed entry.
     from batchgen.sequence import SequenceEntry
 
     return SequenceEntry.get_host_growth_pages(seq, chunk)

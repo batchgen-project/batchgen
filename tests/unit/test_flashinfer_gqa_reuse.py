@@ -5,11 +5,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from batchgen.other_kernels import flashinfer_plan as fi
+from batchgen.ops.attention import flashinfer_plan as fi
 from tests.unit.test_flashinfer_gqa_blackwell import (
     _forbid_host_reads,
     flashinfer_mock as flashinfer_mock,
-    model_planning as model_planning,
 )
 
 
@@ -153,6 +152,29 @@ def test_upload_pins_each_cpu_source_before_nonblocking_transfer(monkeypatch):
     source = torch.tensor([1, 2], dtype=torch.int32)
     a, b = fi._upload(source, torch.device("cuda:0")), fi._upload(source, torch.device("cuda:0"))
     assert sources == [source, source] and a is not b
+
+
+@pytest.fixture
+def model_planning(flashinfer_mock):
+    from batchgen.models import attention_plans
+
+    manager = SimpleNamespace(config=SimpleNamespace(page_size_tokens=4))
+    ps = SimpleNamespace(gpu_paged_kv_manager=manager, flashinfer_plans=None)
+
+    class Attention:
+        num_heads, num_kv_heads, head_dim, scale = 4, 2, 8, 0.25
+
+        def __init__(self, window):
+            self.sliding_window = window
+
+        def current_phase_state(self):
+            return ps
+
+        def bind_step_state(self, *, flashinfer_plans):
+            ps.flashinfer_plans = flashinfer_plans
+
+    layers = [SimpleNamespace(self_attn=Attention(window)) for window in (None, 128)]
+    return attention_plans, SimpleNamespace(layers=layers), ps, manager
 
 
 def configure_decode(ps, manager, *, batch, width, max_pages, verify, device="cpu"):

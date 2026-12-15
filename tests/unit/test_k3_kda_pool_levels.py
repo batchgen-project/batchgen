@@ -480,12 +480,18 @@ def _plan_harness():
 def _planned(monkeypatch, *, declares):
     group = _plan_harness()
     group._stub_heavy_modules(monkeypatch, free_state_slots=32)
-    worker = group._plan_worker(
-        free_pages=20, fake_dist=group.FakeDist(peer_budget=[16, 32]),
-    )
-    if not declares:
-        del worker.parallel_manager.supports_group_pool_prefill
-    wave = worker._plan_prefill_pool_wave(group.UUIDS, {})
+    # The group module's autouse fixture does not run for tests in this file.
+    engine = group.prefill_engine_module
+    saved_torch, saved_dist = engine.torch, engine.dist
+    try:
+        worker = group._plan_worker(
+            free_pages=20, fake_dist=group.FakeDist(peer_budget=[16, 32]),
+        )
+        if not declares:
+            del worker.engine._parallel_manager.supports_group_pool_prefill
+        wave = worker._plan_prefill_pool_wave(group.UUIDS, {})
+    finally:
+        engine.torch, engine.dist = saved_torch, saved_dist
     assert wave is not None
     return wave.plan
 

@@ -20,7 +20,7 @@ from batchgen.worker.step_observability_engine import StepObservabilityEngine
 
 
 ROOT = Path(__file__).resolve().parents[1]
-WORKER = ROOT / "batchgen" / "batchgen_worker.py"
+WORKER = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 
 
 def _isolated_worker_method(name):
@@ -414,7 +414,7 @@ def test_prefill_nsys_window_wraps_the_only_prefill_dispatch():
     # Both prefill forwards (per-batch and the in-wave pool, which
     # prefill_prepacked dispatches to) are entered from one place; the window
     # must bracket it, and no second caller may bypass the bracket.
-    source = (ROOT / "batchgen" / "batchgen_worker.py").read_text()
+    source = (ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py").read_text()
     begin = source.index("self._step_observability_engine._nsys_prefill_profile_begin(")
     dispatch = source.index("self.prefill_prepacked(local_prefill_indices)")
     end = source.index("self._step_observability_engine._nsys_prefill_profile_end(decode_ctx, prefill_profile_active)")

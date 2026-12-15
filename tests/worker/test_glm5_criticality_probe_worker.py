@@ -421,7 +421,7 @@ def test_every_decode_graph_capture_is_guarded_then_counted():
             assert guards[0] < capture < records[0]
     assert "record_decode_graph_capture" not in _warmup_setup_call()
     counter = ast.unparse(_graph_runtime_method("record_capture"))
-    assert "self.decode_graph_captures = " in counter
+    assert "self.decode_graph_captures += 1" in counter
 
 
 def _find_all(text, needle):

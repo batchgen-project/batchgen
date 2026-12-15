@@ -427,7 +427,7 @@ def test_the_worker_hands_the_trace_the_logits_select_tokens_consumed():
     # The logits handed over are the ones _select_tokens consumed, built by
     # the one model pass (step 4) from the vocab-parallel head when it is
     # sharded.
-    model_pass = source.split("    def _prefill_model_pass(")[1]
+    model_pass = source.split("    def _run_prefill_model_pass(")[1]
     model_pass = model_pass.split("\n    def ")[0]
     # D7.5 converted the pass: the model it drives is the declared context's
     # field now, and the vocab-parallel branch is otherwise unchanged.
@@ -436,11 +436,12 @@ def test_the_worker_hands_the_trace_the_logits_select_tokens_consumed():
     )
     pool = source.split("    def _prefill_prepacked_pool(")[1]
     pool = pool.split("\n    def ")[0]
-    # The pooled driver calls sibling _prefill_model_pass directly on self and
-    # invokes the injected select_tokens callable; the ORDER (select, then emit
-    # the logits it consumed) is the claim, and it is unchanged.
+    # Token selection and tracing must consume the same model-pass logits.
     block = pool.split("logits = self._prefill_model_pass(")[1]
-    assert block.index("select_tokens(") < block.index("logits=logits")
+    compact = "".join(block.split())
+    assert compact.index("selected=self._select_prefill_tokens(logits,") < compact.index(
+        "epilogue_trace.emit("
+    ) < compact.index("logits=logits")
 
 
 def test_the_vocab_parallel_head_returns_the_full_vocabulary():
@@ -492,9 +493,6 @@ def test_every_line_says_which_prefill_wrote_it():
 
 
 def test_the_unpooled_prefill_traces_the_logits_its_token_choice_consumed():
-    # S5b: prefill_prepacked's body moved verbatim to PrefillEngine. D7.6
-    # converted it, so the signature is multi-line and the calls it makes are
-    # bare collaborator names; the trace ordering claims are unchanged.
     source = _ROOT.joinpath("batchgen", "worker", "prefill_engine.py").read_text()
     body = source.split("    def prefill_prepacked(")[1]
     body = body.split("\n    def ")[0]
@@ -508,7 +506,8 @@ def test_the_unpooled_prefill_traces_the_logits_its_token_choice_consumed():
     assert 'path="unpooled"' in body[arm:arm + 600]
     # The pooled wave still takes its own branch first.
     assert body.index("return self._prefill_prepacked_pool(") < arm
-    select = body.index("batch_new_tokens = select_tokens(logits, batch_sequences)")
+    select = body.index("batch_new_tokens = self._select_prefill_tokens(")
+    assert "logits, batch_sequences," in " ".join(body[select:].split(")", 1)[0].split())
     emit = body.index("unpooled_trace.emit(")
     assert select < emit
     assert "logits=logits," in body[emit:emit + 900]
@@ -522,7 +521,7 @@ def test_the_unpooled_prefill_traces_the_logits_its_token_choice_consumed():
     # D7.6 finished the transitional call: the pass is a collaborator and the
     # inline context construction is gone from this driver.
     assert "PrefillModelPassContext(" not in body
-    model_pass = source.split("    def _prefill_model_pass(")[1]
+    model_pass = source.split("    def _run_prefill_model_pass(")[1]
     model_pass = model_pass.split("\n    def ")[0]
     assert "last_token_hidden = gather_last_token_hidden(" in model_pass
 
