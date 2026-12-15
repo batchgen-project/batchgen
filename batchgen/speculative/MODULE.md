@@ -63,7 +63,7 @@ they never advance a successful durability watermark.
 ## Algorithm providers
 
 The composition root exposes `create_spec_algorithm(name, cfg=...)` for `eagle3`,
-`dflash`, `mtp` and `dfly`. Registry discovery remains independent of PyTorch;
+`dflash`, `mtp`, `dfly` and `dspark`. Registry discovery remains independent of PyTorch;
 providers import lazily when constructed. Unknown names fail immediately. Pass
 an already loaded algorithm to `create_decode_step_executor`. Each algorithm
 honors the selected depth, including zero and empty batches. CPU tests use small
@@ -279,3 +279,14 @@ each proposal on the preceding selected token. It returns the realized condition
 proposal distribution, including point masses for greedy rows, to rejection
 sampling. Only accepted target features become conditioning KV. Draft depth zero
 still verifies and commits the anchor through the same target transaction.
+
+## DSpark
+
+The eager CPU provider borrows global embedding and logit callables and binds
+the target's `mtp_state_dict` (three `mtp.*` stages). It concatenates pre-layer
+HC means in capture order. Prefill and resume seed a 128-position latent ring
+from the last window of target history. All five draft slots attend to one
+another and the ring, even when policy requests a shorter proposal. They never
+enter persistent state. Verification projects a separate K+1 buffer. Only the
+prefix selected by the final counts, including the anchor input, replaces ring
+slots. Eviction drops the sequence's ring.
