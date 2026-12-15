@@ -8,7 +8,7 @@ taking one worker in the middle of warmup -- after which the cohort died in a
 NCCL/TCPStore cascade that names nothing about host memory (2026-11-03,
 8-GPU 2 TiB node, host KV 796 GiB).
 
-This module runs at the same stage as :mod:`batchgen.runtime_preflight`,
+This module runs at the same stage as :mod:`batchgen.runtime.runtime_preflight`,
 before any memfd, SHM region or weight byte exists, and keeps the same
 contract: it prints every number it used, it refuses a plan that cannot fit,
 and it has no bypass.  The refusal names the largest
@@ -23,6 +23,13 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Tuple
+
+MODULE_CONTRACT = {
+    "purpose": "Validate host memory budgets for weights and host KV pools before server launch.",
+    "state_lifetime": "stateless",
+    "owned_mutable_state": (),
+    "allowed_collaborators": ("batchgen.hardware.meminfo", "batchgen.server.process_utils"),
+}
 
 logger = logging.getLogger(__name__)
 

@@ -7,11 +7,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from batchgen.get_initializer import get_initializer
+from batchgen.models.get_initializer import get_initializer
 from batchgen.models.hy.hy_v4.model import HyV4ForCausalLM
 from batchgen.models.hy.hy_v4.wrappers import HyV4AttnWrapper, HyV4ExpertWrapper
 from batchgen.models.wrappers import AttnWrapperBase
-from batchgen.phase_lifecycle import (
+from batchgen.contracts.phase_lifecycle import (
     AdmitContext,
     ExitMode,
     PhaseEnterContext,

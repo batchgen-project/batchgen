@@ -10,6 +10,13 @@ from __future__ import annotations
 import ctypes
 import os
 
+MODULE_CONTRACT = {
+    "purpose": "Create close-on-exec anonymous Linux memfd descriptors for cross-process shared memory.",
+    "state_lifetime": "stateless",
+    "owned_mutable_state": (),
+    "allowed_collaborators": (),
+}
+
 # memfd_create(2) flag; identical on every Linux architecture.
 _MFD_CLOEXEC = 1
 

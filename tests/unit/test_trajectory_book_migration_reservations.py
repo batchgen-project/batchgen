@@ -29,14 +29,14 @@ install_triton_cpu_stub()
 
 
 def _install_native_loader_stub() -> None:
-    if "batchgen.native_loader" in sys.modules:
+    if "batchgen.runtime.native_loader" in sys.modules:
         return
     try:
-        importlib.import_module("batchgen.native_loader")
+        importlib.import_module("batchgen.runtime.native_loader")
     except Exception:
-        stub = types.ModuleType("batchgen.native_loader")
+        stub = types.ModuleType("batchgen.runtime.native_loader")
         stub.core_engine = SimpleNamespace()
-        sys.modules["batchgen.native_loader"] = stub
+        sys.modules["batchgen.runtime.native_loader"] = stub
 
 
 _install_native_loader_stub()

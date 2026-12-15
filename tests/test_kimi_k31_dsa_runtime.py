@@ -215,7 +215,7 @@ def test_the_k31_contract_covers_the_model_declared_dsa_extensions():
     """The model package declares what its DSA path loads
     (``kimi_linear/dsa_runtime.py``); the startup contract must check all of
     it, or a partial build passes preflight and fails at the first DSA layer."""
-    from batchgen import runtime_preflight
+    from batchgen.runtime import runtime_preflight
 
     extensions = runtime_preflight._CONTRACTS["kimi_k31"].extensions
     for name in dsa_runtime.K31_DSA_AOT_EXTENSIONS:
@@ -227,7 +227,7 @@ def test_the_k31_contract_covers_the_model_declared_dsa_extensions():
 def test_the_blackwell_k31_contract_carries_the_dsa_runtime():
     """On 10.x the K3.1 contract swaps FA3 for the Blackwell sparse kernels
     but keeps every DSA extension and DeepGEMM."""
-    from batchgen import runtime_preflight
+    from batchgen.runtime import runtime_preflight
 
     contract = runtime_preflight._contract_for_capability("kimi_k31", (10, 3))
     for name in dsa_runtime.K31_DSA_AOT_EXTENSIONS:

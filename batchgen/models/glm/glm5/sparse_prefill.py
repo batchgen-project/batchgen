@@ -768,7 +768,7 @@ def glm52_sparse_prefill_prepacked(
     # RoPE tables must cover absolute positions, which run past the query
     # length when a row continues a pooled prefix.
     rope_seqlen = max_seqlen if pool is None else pool.max_cache_seqlen
-    from batchgen.timing import get_prefill_timer
+    from batchgen.profiling.timing import get_prefill_timer
 
     timer = get_prefill_timer()
 

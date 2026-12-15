@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import torch
 
 from batchgen.models.glm.glm5.releases import speculative_model_algorithms
-from batchgen.sampling import resolve_request_sampling_params
+from batchgen.ops.sampling import resolve_request_sampling_params
 
 from batchgen.contracts.spec_algorithm import CaptureSpec
 from batchgen.speculative.composition import (
@@ -30,7 +30,7 @@ MODULE_CONTRACT = {
                             "ServingSpecRuntime.sequences"),
     "allowed_collaborators": (
         "batchgen.models.glm.glm5.releases",
-        "batchgen.sampling",
+        "batchgen.ops.sampling",
         "batchgen.contracts.spec_algorithm", "batchgen.speculative.composition", "batchgen.speculative.spec_adapter",
         "batchgen.speculative.vanilla_adapter", "batchgen.speculative.algorithms.eagle3",
         "batchgen.speculative.algorithms.dflash", "batchgen.speculative.algorithms.mtp",

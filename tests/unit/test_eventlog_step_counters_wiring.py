@@ -170,7 +170,7 @@ def test_no_eventlog_log_event_in_the_decode_loop():
     """The event is built only inside ``StepCounters.maybe_emit``.
 
     ``seq.log_event`` is the per-sequence lifespan trace
-    (``batchgen.lifespan``), a different API that predates the event log.
+    (``batchgen.sequence.lifespan``), a different API that predates the event log.
     """
     names = {
         ast.unparse(node.func)

@@ -107,8 +107,8 @@ def test_routing_sources_include_kimi_k26():
     helper_paths = [
         REPO_ROOT / "batchgen" / "models" / "model_identifiers.py",
         REPO_ROOT / "batchgen" / "config" / "tokenizer_registry.py",
-        REPO_ROOT / "batchgen" / "get_initializer.py",
-        REPO_ROOT / "batchgen" / "get_parallel_strategy_manager.py",
+        REPO_ROOT / "batchgen" / "models" / "get_initializer.py",
+        REPO_ROOT / "batchgen" / "models" / "get_parallel_strategy_manager.py",
         REPO_ROOT / "batchgen" / "models" / "composition.py",
     ]
     for path in helper_paths:

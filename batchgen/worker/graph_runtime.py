@@ -47,7 +47,7 @@ MODULE_CONTRACT = {
         "GraphRuntime.decode_graph_ladder_logged",
     ),
     "allowed_collaborators": (
-        "batchgen.phase_lifecycle",
+        "batchgen.contracts.phase_lifecycle",
         "batchgen.cuda_graph",
         "batchgen.cuda_graph.adapter",
         "batchgen.cuda_graph.buckets",
@@ -93,7 +93,7 @@ from batchgen.cuda_graph.buckets import (
     decode_graph_bucket_sizes,
 )
 from batchgen.eventlog import process as eventlog_process
-from batchgen.phase_lifecycle import ExitMode, PhaseKey
+from batchgen.contracts.phase_lifecycle import ExitMode, PhaseKey
 from batchgen.worker.decode_state import DecodeRuntimeState
 
 _UNSET: Any = object()

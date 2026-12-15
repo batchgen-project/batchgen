@@ -8,7 +8,7 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from batchgen.get_initializer import get_initializer
+from batchgen.models.get_initializer import get_initializer
 from batchgen.models.hy.hy_v4 import hy_v4_parameter_server as ps_module
 from batchgen.models.hy.hy_v4.config import HyV4Config
 from batchgen.models.hy.hy_v4.hy_v4_initializer import HyV4Initializer

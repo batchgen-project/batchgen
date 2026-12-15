@@ -1,7 +1,7 @@
 """Model-layer provider wiring owned by the L4 model package.
 
 All concrete model-family imports live here inside ``batchgen/models/`` and are
-exposed to server/worker entrypoints solely through ``batchgen.composition_root``.
+exposed to server/worker entrypoints solely through ``batchgen.worker.engine.composition_root``.
 """
 
 from __future__ import annotations
@@ -59,7 +59,7 @@ from batchgen.models.kv_profiles import ensure_default_kv_catalog
 from batchgen.models.prefix_reuse_profiles import (
     install_default_prefix_reuse_catalog,
 )
-from batchgen.server_debug_state import Registry
+from batchgen.contracts.server_debug_state import Registry
 
 logger = logging.getLogger(__name__)
 
@@ -70,10 +70,10 @@ MODULE_CONTRACT = {
     "allowed_collaborators": [
         "batchgen/models/",
         "batchgen/contracts/worker_model.py",
-        "batchgen/server_debug_state.py",
+        "batchgen/contracts/server_debug_state.py",
         "batchgen/config/tokenizer_registry.py",
-        "batchgen/get_initializer.py",
-        "batchgen/get_parallel_strategy_manager.py",
+        "batchgen/models/get_initializer.py",
+        "batchgen/models/get_parallel_strategy_manager.py",
         "batchgen/config/model_name_utils.py",
         "batchgen/config/model_registry.py",
         "batchgen/config/cuda_graph_flag_policy.py",
@@ -456,13 +456,13 @@ def load_model_tokenizer(model_name: str) -> Any:
 
 
 def get_model_initializer(model_name: str) -> type:
-    from batchgen.get_initializer import get_initializer
+    from batchgen.models.get_initializer import get_initializer
 
     return get_initializer(model_name)
 
 
 def get_model_parallel_strategy_manager(model_name: str) -> type:
-    from batchgen.get_parallel_strategy_manager import (
+    from batchgen.models.get_parallel_strategy_manager import (
         get_parallel_strategy_manager,
     )
 

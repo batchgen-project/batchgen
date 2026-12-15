@@ -331,7 +331,7 @@ def test_preconverted_native_init_and_leases(full_publication, tmp_path, monkeyp
 
     monkeypatch.setattr(ps, "safe_open", forbidden)
     monkeypatch.setattr("batchgen.models.hy.hy_v4.convert_checkpoint.convert_checkpoint", forbidden)
-    monkeypatch.setitem(sys.modules, "batchgen.native_loader", SimpleNamespace(
+    monkeypatch.setitem(sys.modules, "batchgen.runtime.native_loader", SimpleNamespace(
         core_engine=SimpleNamespace(Parameter_Server=Owner),
     ))
     server = ps.HyV4NativeParameterServer("tencent/Hy4", directory, converted, False, False, load_dfly=load_dfly)

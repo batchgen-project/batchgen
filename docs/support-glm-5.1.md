@@ -28,8 +28,9 @@ same `glm_moe_dsa` path as `GLM-5` / `GLM-5-FP8`:
 | `batchgen/kv_cache/host_kv_mananger_config.py` | Both `glm5_mla` and `glm5_indexer` alias tuples extended with `zai-org/glm-5.1-fp8`, `zai-org/glm-5.1`, `glm-5.1-fp8`, `glm-5.1` |
 | `batchgen/server/process_utils.py` | `MODEL_BYTE_SIZES`: `"zai-org/GLM-5.1-FP8"` → 760 GB, `"zai-org/GLM-5.1"` → 1400 GB (same as GLM-5 — identical param count) |
 
-No changes were needed in `get_initializer.py`, `get_parallel_strategy_manager.py`,
-or the parameter-server dispatch in `server/worker_manager.py` — those branches
+No changes were needed in `batchgen/models/get_initializer.py`,
+`batchgen/models/get_parallel_strategy_manager.py`, or the parameter-server
+dispatch in `server/worker_manager.py` — those branches
 already substring-match `"glm-5"` (case-insensitive), which `GLM-5.1-FP8`
 satisfies.
 

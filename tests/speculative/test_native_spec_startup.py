@@ -8,7 +8,7 @@ import pytest
 import torch
 from torch import nn
 
-from batchgen.composition_root import native_spec_manager_options
+from batchgen.worker.engine.composition_root import native_spec_manager_options
 from batchgen.speculative.serving import native_config, resolve_serving_spec_settings
 from batchgen.speculative.algorithms.mtp import HyV4DflyHead, HyV4DflyAlgorithm
 

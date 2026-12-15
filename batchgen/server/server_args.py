@@ -5,8 +5,8 @@ MODULE_CONTRACT = {
     "state_lifetime": 'process',
     "owned_mutable_state": (),
     "allowed_collaborators": (
-        'batchgen.composition_root',
-        'batchgen.deprecation',
+        'batchgen.worker.engine.composition_root',
+        'batchgen.contracts.deprecation',
         'batchgen.prefix_reuse.config',
         'batchgen.server.runtime_identity',
     ),
@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-from batchgen.composition_root import (
+from batchgen.worker.engine.composition_root import (
     ensure_kv_catalog_initialized,
     get_model_launch_capabilities,
     list_spec_algorithms,
@@ -31,7 +31,7 @@ from batchgen.composition_root import (
 from batchgen.contracts.server_launch import (
     DistributedWeightStorePreflightRequest,
 )
-from batchgen.deprecation import reject_legacy_decode_options
+from batchgen.contracts.deprecation import reject_legacy_decode_options
 from batchgen.eventlog.process import (
     DEFAULT_LOG_LEVEL,
     add_logging_args,

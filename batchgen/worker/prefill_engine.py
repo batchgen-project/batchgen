@@ -36,9 +36,9 @@ MODULE_CONTRACT = {
     ),
     "allowed_collaborators": (
         "batchgen.kv_cache.host_kv_mananger_config",
-        "batchgen.lifespan",
-        "batchgen.native_loader",
-        "batchgen.phase_lifecycle",
+        "batchgen.sequence.lifespan",
+        "batchgen.runtime.native_loader",
+        "batchgen.contracts.phase_lifecycle",
         "batchgen.prefill.batch_order",
         "batchgen.prefill.prepack",
         "batchgen.prefix_reuse.config",
@@ -185,8 +185,8 @@ import torch
 import torch.distributed as dist
 from tqdm import tqdm
 
-from batchgen.lifespan import SeqEvent
-from batchgen.phase_lifecycle import AdmitContext
+from batchgen.sequence.lifespan import SeqEvent
+from batchgen.contracts.phase_lifecycle import AdmitContext
 from batchgen.prefill.batch_order import (
     build_prefill_sequence_spans,
     prefill_sequence_spans_to_cu_seqlens,
@@ -4271,7 +4271,7 @@ class PrefillEngine:
                     if required:
                         _core_mod = native_core_engine
                         if _core_mod is None:
-                            from batchgen.native_loader import (
+                            from batchgen.runtime.native_loader import (
                                 core_engine as _core_mod,
                             )
                         released = reclaim_prefix_pages_for_host_admission(

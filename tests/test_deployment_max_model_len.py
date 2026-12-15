@@ -371,7 +371,7 @@ def test_pre_readiness_sizing_freezes_the_pool_in_every_mode(persistent):
 
 @pytest.mark.parametrize("capture", [False, True])
 def test_persistent_builder_checks_the_provisional_pool_before_capture(capture):
-    from batchgen.phase_lifecycle import PhaseKey
+    from batchgen.contracts.phase_lifecycle import PhaseKey
 
     events = []
     methods = _load_worker_methods([

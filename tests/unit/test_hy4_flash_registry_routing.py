@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from batchgen import runtime_preflight
+from batchgen.runtime import runtime_preflight
 from batchgen.config.model_registry import detect_model_type_from_identifier
 from batchgen.config.tokenizer_registry import resolve_tokenizer_type
 from batchgen.prefix_reuse.config import (
@@ -17,7 +17,7 @@ from batchgen.prefix_reuse.config import (
 
 
 def setup_module():
-    from batchgen.composition_root import ensure_kv_catalog_initialized
+    from batchgen.worker.engine.composition_root import ensure_kv_catalog_initialized
 
     ensure_kv_catalog_initialized()
 

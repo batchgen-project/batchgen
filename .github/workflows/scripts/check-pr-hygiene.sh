@@ -22,13 +22,13 @@ ENFORCE="${HYGIENE_ENFORCE:-0}"
 # Importable / shipped code. A scratch script or stray test here is a violation.
 PROD_RE='^(batchgen|batchgen_kernels|core|server|op_builder)/'
 # Files exempt from the env-flag advisory (sanctioned env-flag modules).
-ALLOWLIST=("batchgen/timing.py")
+ALLOWLIST=("batchgen/profiling/timing.py")
 
 # §2.6 scaffolding layer — only a `core` PR may modify these.
-SCAFFOLD_FILE_RE='^batchgen/(batchgen_worker|server_worker_main_loop|continuous_batching|scheduler|task_scheduler|decode|decode_task|prefill|prefill_task|sampling|sequence|migration|pd_orchestrator|query_book|query_manager|parameter_server|parameter_server_client|node_manager|inference_runtime|batch_inference|batch_order|batchgen_client|client_optimized|launch_server|launch_http_server|entrypoint|lifespan|generate|model_instance)\.py$'
+SCAFFOLD_FILE_RE='^batchgen/(batchgen_client|launch_http_server|ops/sampling)\.py$'
 SCAFFOLD_DIR_RE='^batchgen/(scheduler|server|kv_cache|worker|sequence|sequence_manager|distributed|planner|cuda_graph|core)/'
 # §2.5 per-type allowlists — a `model`/`kernel` PR may touch ONLY these paths.
-MODEL_ALLOW_RE='^(batchgen/models/|batchgen/get_initializer\.py$|batchgen/get_parallel_strategy_manager\.py$|batchgen_kernels/|configurations/|tests/|docs/)'
+MODEL_ALLOW_RE='^(batchgen/models/|batchgen/models/get_initializer\.py$|batchgen/models/get_parallel_strategy_manager\.py$|batchgen_kernels/|configurations/|tests/|docs/)'
 KERNEL_ALLOW_RE='^(batchgen_kernels/|batchgen/ops/|op_builder/|batchgen/op_builder/|tests/|docs/)'
 
 merge_base="$(git merge-base "$BASE_REF" HEAD 2>/dev/null || echo "$BASE_REF")"
@@ -161,10 +161,10 @@ else
     while IFS= read -r _f; do [[ -n "$_f" ]] && CHANGED_ALL+=("$_f"); done \
       < <(git diff --name-only "$merge_base"...HEAD)
     for f in ${CHANGED_ALL[@]+"${CHANGED_ALL[@]}"}; do
-      [[ "$f" =~ $allow ]] && continue
+      # Core-only files take precedence even under an allowed directory.
       if [[ "$f" =~ $SCAFFOLD_FILE_RE || "$f" =~ $SCAFFOLD_DIR_RE ]]; then
         block "§2.6 scaffolding edit in a $ptype PR (only a core PR may touch it): $f"
-      else
+      elif [[ ! "$f" =~ $allow ]]; then
         block "§2.5 file outside the $ptype allowlist (split it into its own PR): $f"
       fi
     done

@@ -7,7 +7,7 @@ the layer grammar yields None, and the caller forms single-member groups.
 
 import pytest
 
-from batchgen.weight_replica_group import (
+from batchgen.distributed.weight_replica_group import (
     derive_frame_plan,
     derive_owner_map,
     install_record_kinds,
@@ -127,7 +127,7 @@ def test_record_kinds_group_of_two():
 
 
 def test_stagger_puts_own_block_first_and_rotates():
-    from batchgen.weight_replica_group import stagger_task_for_member
+    from batchgen.distributed.weight_replica_group import stagger_task_for_member
 
     task = _glm_task(layers=2, experts=8)
     plan = derive_frame_plan(task)
@@ -165,7 +165,7 @@ def test_stagger_puts_own_block_first_and_rotates():
 
 
 def test_stagger_leaves_single_record_layers_alone():
-    from batchgen.weight_replica_group import stagger_task_for_member
+    from batchgen.distributed.weight_replica_group import stagger_task_for_member
 
     task = _glm_task(layers=3, experts=8)
     plan = derive_frame_plan(task)

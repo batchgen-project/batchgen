@@ -5,12 +5,12 @@ from types import SimpleNamespace
 import torch
 from torch import nn
 
-from batchgen.parallel_declaration import (
+from batchgen.contracts.parallel_declaration import (
     DecodeGraphDeclaration, GROUP_DIVISOR, GROUP_WORLD, LayoutSupport, ModuleSupport,
     SCHEME_DP, SCHEME_EP, SCHEME_TP, RESIDENCY_RESIDENT, RESIDENCY_STREAMED,
     UnsupportedLayoutError, check_planned_server_layout,
 )
-from batchgen.phase_lifecycle import ExitMode
+from batchgen.contracts.phase_lifecycle import ExitMode
 from ..hy_v4.Parallel_Strategy_Manager import HyV4WorkerDiagnostics
 from ..hy_v4.hy_v4_parameter_server import _true_module_shapes
 from ..hy_v4.model import HyV4RotaryEmbedding

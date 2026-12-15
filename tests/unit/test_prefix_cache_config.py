@@ -25,7 +25,7 @@ _SHM = "batchgen_lane_0123.prefix_cache"
 
 
 def setup_module():
-    from batchgen.composition_root import ensure_kv_catalog_initialized
+    from batchgen.worker.engine.composition_root import ensure_kv_catalog_initialized
 
     ensure_kv_catalog_initialized()
 

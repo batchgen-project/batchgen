@@ -38,7 +38,7 @@ from .gpt_oss_parameter_server import GptOss_Parameter_Server
 try:
     from batchgen.core_engine import batchgen as core_engine
 except ImportError:
-    from batchgen.native_loader import core_engine as loader_module
+    from batchgen.runtime.native_loader import core_engine as loader_module
     core_engine = loader_module.batchgen
 
 

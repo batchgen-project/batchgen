@@ -3,7 +3,7 @@
 All model-specific KV geometries and alias tables live in
 ``batchgen/models/kv_profiles.py`` (L4) as immutable ``HostKVCatalogEntry``
 declarations and are frozen once at process startup via
-``batchgen.composition_root.ensure_kv_catalog_initialized()``. This module
+``batchgen.worker.engine.composition_root.ensure_kv_catalog_initialized()``. This module
 remains model-agnostic and consumes only the validated ``HostKVCatalog``
 contract from ``batchgen/contracts/kv_profile.py`` (X).
 """
@@ -24,7 +24,7 @@ from batchgen.contracts.kv_profile import (
 )
 from batchgen.eventlog.process import native_log_level
 from batchgen.kv_cache.gpu_paged_kv_manager import GPUPagedKVConfig
-from batchgen.native_loader import core_engine as bg_lib
+from batchgen.runtime.native_loader import core_engine as bg_lib
 
 MODULE_CONTRACT = {
     "purpose": "Build native HostPagedKVConfig, worker views, and GPUPagedKVConfig from validated HostKVModelProfile entries without embedding model-specific tables.",
@@ -34,7 +34,7 @@ MODULE_CONTRACT = {
         "batchgen/contracts/kv_profile.py",
         "batchgen/eventlog/process.py",
         "batchgen/kv_cache/gpu_paged_kv_manager.py",
-        "batchgen/native_loader.py",
+        "batchgen/runtime/native_loader.py",
     ],
 }
 

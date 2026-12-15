@@ -3,7 +3,7 @@
 Pure declarative data — imports neither ``torch`` nor native extensions.
 Every model family declares its primary and optional auxiliary (DSA indexer)
 KV profiles atomically here, validated into an immutable ``HostKVCatalog`` at
-process start via ``batchgen.composition_root.ensure_kv_catalog_initialized()``.
+process start via ``batchgen.worker.engine.composition_root.ensure_kv_catalog_initialized()``.
 """
 
 from __future__ import annotations

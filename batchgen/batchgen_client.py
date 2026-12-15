@@ -2,7 +2,7 @@ import time
 import logging
 from typing import List, Optional, Dict, Any
 
-from batchgen.deprecation import LegacyInferenceDeprecated
+from batchgen.contracts.deprecation import LegacyInferenceDeprecated
 
 try:
     import requests

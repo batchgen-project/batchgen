@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from batchgen.parallel_declaration import (
+from batchgen.contracts.parallel_declaration import (
     GROUP_WORLD,
     LayoutSupport,
     ModuleSupport,
@@ -20,7 +20,7 @@ from batchgen.parallel_declaration import (
     resolve_server_layout,
     server_layout_from_declaration,
 )
-from batchgen.parallel_declaration import (
+from batchgen.contracts.parallel_declaration import (
     planned_resident_experts,
     replicated_prefill_world_ep_decode_layout,
 )
@@ -265,7 +265,7 @@ def test_a_manager_built_for_another_layout_is_refused_with_both_named():
 # The worker's `_check_planned_server_layout` / `_check_requested_group_sizes`
 # / `_resolve_server_layout` shells are retired with the Wave 3/4 strip. The
 # construction seam they composed is pinned here on its real owners instead:
-# `batchgen.parallel_declaration` performs every check, and the adopted layout
+# `batchgen.contracts.parallel_declaration` performs every check, and the adopted layout
 # lives on `PhaseRuntime.server_layout` (the one object every later group-width
 # reader takes it from).
 

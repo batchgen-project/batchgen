@@ -164,7 +164,7 @@ def test_gpt_oss_tokenizer_builds_from_the_staged_encoding(tmp_path, monkeypatch
 
 
 def test_runtime_preflight_reports_the_staging_step(tmp_path, monkeypatch, no_network):
-    import batchgen.runtime_preflight as preflight
+    import batchgen.runtime.runtime_preflight as preflight
 
     monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(tmp_path / "empty-cache"))
     monkeypatch.setattr(ta, "assets_dir", lambda: tmp_path / "assets")

@@ -1,5 +1,5 @@
-from batchgen.weight_replica_group import derive_frame_plan
-from batchgen.weight_replica_transport import (
+from batchgen.distributed.weight_replica_group import derive_frame_plan
+from batchgen.distributed.weight_replica_transport import (
     CrossReplicaLandingBook,
     plan_broadcast_frames,
     submit_broadcast_frames,
@@ -114,7 +114,7 @@ def _slot_task(layers=2, experts_per_rank=2, local_world=4):
 
 
 def test_build_cross_node_plan_source_root_off_node_zero():
-    from batchgen.weight_replica_transport import build_cross_node_plan
+    from batchgen.distributed.weight_replica_transport import build_cross_node_plan
 
     # N=4 nodes x G=8 slots: local slot 2's source root is rank 10 (node 1).
     task = _slot_task(layers=2, experts_per_rank=2, local_world=8)
@@ -148,7 +148,7 @@ def test_build_cross_node_plan_source_root_off_node_zero():
 
 def test_build_cross_node_plan_rejects_bad_grammar():
     import pytest
-    from batchgen.weight_replica_transport import build_cross_node_plan
+    from batchgen.distributed.weight_replica_transport import build_cross_node_plan
 
     with pytest.raises(ValueError, match="layer grammar"):
         build_cross_node_plan(
@@ -158,7 +158,7 @@ def test_build_cross_node_plan_rejects_bad_grammar():
 
 def test_broadcast_driver_sequences_frames_across_passes():
     import pytest
-    from batchgen.weight_replica_transport import BroadcastDriver
+    from batchgen.distributed.weight_replica_transport import BroadcastDriver
 
     task = _task()
     plan = derive_frame_plan(task)
@@ -193,7 +193,7 @@ def test_broadcast_driver_sequences_frames_across_passes():
 
 def test_broadcast_driver_rejects_short_pass_span():
     import pytest
-    from batchgen.weight_replica_transport import BroadcastDriver
+    from batchgen.distributed.weight_replica_transport import BroadcastDriver
 
     task = _task()
     plan = derive_frame_plan(task)
@@ -204,7 +204,7 @@ def test_broadcast_driver_rejects_short_pass_span():
 
 def test_build_cross_node_plan_slot_shard_uses_global_expert_count():
     import pytest
-    from batchgen.weight_replica_transport import build_cross_node_plan
+    from batchgen.distributed.weight_replica_transport import build_cross_node_plan
 
     # A slot-2 shard of a 16-expert, 8-slot model: global experts 4..5 only.
     task = {
@@ -223,8 +223,8 @@ def test_build_cross_node_plan_slot_shard_uses_global_expert_count():
 
 
 def test_cross_plan_covers_only_routed_experts_on_full_task_numbering():
-    from batchgen.weight_replica_group import derive_frame_plan
-    from batchgen.weight_replica_transport import build_cross_node_plan
+    from batchgen.distributed.weight_replica_group import derive_frame_plan
+    from batchgen.distributed.weight_replica_transport import build_cross_node_plan
 
     # Layer 0 is dense (attention only); routed experts start at layer 1.
     task = {
@@ -254,8 +254,8 @@ def test_cross_plan_covers_only_routed_experts_on_full_task_numbering():
 
 
 def test_in_frame_positions_contiguous_and_global_blocks():
-    from batchgen.weight_replica_group import derive_frame_plan
-    from batchgen.weight_replica_transport import in_frame_positions
+    from batchgen.distributed.weight_replica_group import derive_frame_plan
+    from batchgen.distributed.weight_replica_transport import in_frame_positions
 
     contiguous = {"routed_expert": [f"routed_expert_{l}_{e}" for l in (0, 1) for e in range(4)]}
     pos = in_frame_positions(contiguous, derive_frame_plan(contiguous))

@@ -1778,7 +1778,7 @@ def test_collective_capture_notifies_worker_supervisor_with_paused_handler(monke
     monkeypatch.setattr(c10d, "_get_default_store", lambda: store)
     monkeypatch.setattr(loop.dist, "is_initialized", lambda: True)
     monkeypatch.setattr(loop.eventlog_process, "exit_process", exit_process)
-    from batchgen import composition_root
+    from batchgen.worker.engine import composition_root
     monkeypatch.setattr(composition_root, "ensure_kv_catalog_initialized", lambda: None)
 
     root.addHandler(handler)

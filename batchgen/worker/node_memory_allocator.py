@@ -19,7 +19,7 @@ MODULE_CONTRACT = {
         "NodeSharedMemfd.mapping",
     ),
     "allowed_collaborators": (
-        "batchgen.memfd",
+        "batchgen.runtime.memfd",
         "batchgen.worker.state.query_book",
     ),
 }
@@ -31,7 +31,7 @@ from typing import Callable, Tuple
 
 import torch
 
-from batchgen.memfd import create_memfd
+from batchgen.runtime.memfd import create_memfd
 from batchgen.worker.state.query_book import QueryBookPoolCapacityError
 
 

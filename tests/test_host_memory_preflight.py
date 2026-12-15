@@ -20,8 +20,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-import batchgen.host_memory_preflight as preflight  # noqa: E402
-from batchgen.host_memory_preflight import (  # noqa: E402
+import batchgen.runtime.host_memory_preflight as preflight  # noqa: E402
+from batchgen.runtime.host_memory_preflight import (  # noqa: E402
     GIB,
     HostMemoryPlanError,
     build_plan,

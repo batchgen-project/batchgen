@@ -18,7 +18,7 @@ MODULE_CONTRACT = {
     "state_lifetime": "stateless",
     "owned_mutable_state": (),
     "allowed_collaborators": (
-        "batchgen.decode_dp_group",
+        "batchgen.distributed.decode_dp_group",
         "batchgen.sequence",
         "batchgen.worker.admission.intake",
         "batchgen.worker.decode",
@@ -345,7 +345,7 @@ def assign_decode_dp_groups(
     G = resolved_group_size
     if G <= 1 or not uuids:
         return
-    from batchgen.decode_dp_group import (
+    from batchgen.distributed.decode_dp_group import (
         assign_decode_dp_groups as balance_groups,
         count_rows_per_group,
         format_decode_group_plan_line,
@@ -488,7 +488,7 @@ def check_decode_dp_group_plan_identical(
 
     if resolved_group_size <= 1 or resolved_world_size <= 1:
         return
-    from batchgen.decode_dp_group import (
+    from batchgen.distributed.decode_dp_group import (
         decode_group_plan_digest,
         first_group_disagreement,
     )

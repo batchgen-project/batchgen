@@ -267,7 +267,7 @@ def kimi_linear_layout(
     ``resident_ep`` partitions them over the world with the shard resident.
     An unknown mode fails by name.
     """
-    from batchgen.parallel_declaration import (
+    from batchgen.contracts.parallel_declaration import (
         ModuleParallelism,
         PHASE_DECODE,
         PHASE_PREFILL,
@@ -326,7 +326,7 @@ def kimi_linear_layout(
 def prefill_moe_path(prefill_moe) -> str:
     """The prefill MoE execution path (``PREFILL_MOE_MODES``) of a planned
     layout's prefill MoE slot: the inverse of ``kimi_linear_layout``."""
-    from batchgen.parallel_declaration import (
+    from batchgen.contracts.parallel_declaration import (
         ParallelDeclarationError,
         RESIDENCY_RESIDENT,
         RESIDENCY_STREAMED,

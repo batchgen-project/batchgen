@@ -19,7 +19,7 @@ from types import SimpleNamespace
 
 import pytest
 
-import batchgen.runtime_preflight as preflight
+import batchgen.runtime.runtime_preflight as preflight
 
 REPO = Path(__file__).resolve().parents[1]
 _EXT = re.compile(r"^batchgen_kernels\.\w+\._C_\w+$")

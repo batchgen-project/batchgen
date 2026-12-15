@@ -33,7 +33,7 @@ from typing import Any, Callable, Optional, Tuple
 import torch
 
 from batchgen.eventlog.process import native_log_level
-from batchgen.native_loader import core_engine as bg_lib
+from batchgen.runtime.native_loader import core_engine as bg_lib
 
 logger = logging.getLogger(__name__)
 

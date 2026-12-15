@@ -16,7 +16,7 @@ MODULE_CONTRACT = {
     "owned_mutable_state": (),
     "allowed_collaborators": (
         'batchgen.worker.engine.continuous_batching',
-        'batchgen.decode_dp_group',
+        'batchgen.distributed.decode_dp_group',
         'batchgen.worker.decode',
     ),
 }
@@ -182,7 +182,7 @@ class BoundaryHandler:
                         f"sequence {uuid} has no decode_dp_group for "
                         f"attn_tp_size={group_size}"
                     )
-                from batchgen.decode_dp_group import host_kv_owner_rank
+                from batchgen.distributed.decode_dp_group import host_kv_owner_rank
 
                 return host_kv_owner_rank(group, group_size)
             rank = state.get("assigned_rank")

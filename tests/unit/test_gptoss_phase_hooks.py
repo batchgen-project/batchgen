@@ -15,7 +15,7 @@ import pytest
 from batchgen.models.openai.gpt_oss_120b.Parallel_Strategy_Manager import (
     GptOssParallelStrategyManager,
 )
-from batchgen.phase_lifecycle import (
+from batchgen.contracts.phase_lifecycle import (
     AdmitContext,
     ExitMode,
     PhaseEnterContext,

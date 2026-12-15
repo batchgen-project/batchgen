@@ -174,7 +174,7 @@ def test_select_tokens_is_greedy_for_all_none_param_dicts():
 
 
 def test_select_tokens_still_samples_a_request_with_temperature(monkeypatch):
-    import batchgen.sampling as sampling
+    import batchgen.ops.sampling as sampling
 
     calls = []
     monkeypatch.setattr(

@@ -24,7 +24,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from batchgen.phase_lifecycle import ExitMode, PhaseKey
+from batchgen.contracts.phase_lifecycle import ExitMode, PhaseKey
 
 
 ROOT = Path(__file__).resolve().parents[2]

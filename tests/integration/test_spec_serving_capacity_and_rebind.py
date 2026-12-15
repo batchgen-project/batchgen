@@ -104,7 +104,7 @@ def test_native_empty_admission_clears_table_and_preserves_collective_schedule(m
     assert cache.slot_indices(()).shape == (0,)
     cache.allocate(())
     assert cache.lengths(()).numel() == 0
-    from batchgen import composition_root
+    from batchgen.worker.engine import composition_root
     from batchgen.worker.spec_tap_store import SpecHiddenTapStore
     from tests.integration.test_live_serving_worker_spec_wiring import DevicePool
     config = glm_seam.tiny_config()
@@ -245,7 +245,7 @@ def test_dense_draft_growth_copies_existing_kv_without_priming():
 
 
 def test_native_runtime_rebind_skips_history_and_new_subset_uses_its_slot(glm_model_ns, monkeypatch):
-    from batchgen import composition_root
+    from batchgen.worker.engine import composition_root
     from batchgen.worker.spec_tap_store import SpecHiddenTapStore
     from tests.integration.test_live_serving_worker_spec_wiring import DevicePool
     from tests.worker.test_stage3_per_step_decode_loop import sequence

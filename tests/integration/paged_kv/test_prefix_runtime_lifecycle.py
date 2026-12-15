@@ -8,7 +8,7 @@ import pytest
 if sys.platform != "linux":
     pytest.skip("host paged KV backend is Linux-only", allow_module_level=True)
 
-from batchgen.native_loader import core_engine as bg
+from batchgen.runtime.native_loader import core_engine as bg
 from batchgen.prefix_reuse.commit import (
     build_prefix_commit_request,
     collect_group_pages_for_commit,
@@ -23,7 +23,7 @@ from batchgen.prefix_reuse.prefill import lookup_prefix_cache_for_prefill
 
 
 def setup_module():
-    from batchgen.composition_root import ensure_kv_catalog_initialized
+    from batchgen.worker.engine.composition_root import ensure_kv_catalog_initialized
 
     ensure_kv_catalog_initialized()
 

@@ -33,7 +33,7 @@ from batchgen.models.kv_profiles import ensure_default_kv_catalog
 try:
     from batchgen.core_engine import batchgen as core_engine
 except ImportError:
-    from batchgen.native_loader import core_engine as loader_module
+    from batchgen.runtime.native_loader import core_engine as loader_module
     core_engine = loader_module.batchgen
 
 

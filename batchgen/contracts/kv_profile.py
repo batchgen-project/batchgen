@@ -8,7 +8,7 @@ Out of scope: Declaring model profiles or allocating KV pages.
 This module imports neither ``torch`` nor
 native extensions. Model-layer modules declare immutable ``HostKVCatalogEntry``
 records; process startup wires the validated ``HostKVCatalog`` once via
-``batchgen.composition_root.ensure_kv_catalog_initialized()``.
+``batchgen.worker.engine.composition_root.ensure_kv_catalog_initialized()``.
 """
 
 from __future__ import annotations
@@ -338,7 +338,7 @@ def get_installed_kv_catalog() -> HostKVCatalog:
     if _INSTALLED_CATALOG is None:
         raise RuntimeError(
             "Host KV profile catalog has not been initialized; call "
-            "batchgen.composition_root.ensure_kv_catalog_initialized() at "
+            "batchgen.worker.engine.composition_root.ensure_kv_catalog_initialized() at "
             "process startup"
         )
     return _INSTALLED_CATALOG

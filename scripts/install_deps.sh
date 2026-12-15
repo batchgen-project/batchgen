@@ -506,14 +506,14 @@ if not module_path or not any(
 
 # An older wheel may provide all the native extensions but lack the Triton
 # modules used by this checkout. BatchGen itself is installed in the next step.
-compat = os.path.join(sys.argv[1], "batchgen", "kernel_compat.py")
+compat = os.path.join(sys.argv[1], "batchgen", "runtime", "kernel_compat.py")
 runpy.run_path(compat)["check_kernels_version"]()
 
 # The extension names come from the runtime contract file in the checked-out
 # tree, read with ast so nothing in batchgen has to be importable yet. A
 # hand-copied list here silently drifts from the contract, which is how a
 # partial build passed this check and failed later in decode.
-contract = os.path.join(sys.argv[1], "batchgen", "runtime_preflight.py")
+contract = os.path.join(sys.argv[1], "batchgen", "runtime", "runtime_preflight.py")
 tree = ast.parse(open(contract).read())
 declared = {}
 for node in tree.body:
@@ -594,7 +594,7 @@ import importlib
 from pathlib import Path
 
 # core_engine links against Torch's libraries; the runtime always imports
-# torch before batchgen.native_loader, so the check must do the same.
+# torch before batchgen.runtime.native_loader, so the check must do the same.
 import torch  # noqa: F401
 
 module = importlib.import_module("batchgen.core_engine")

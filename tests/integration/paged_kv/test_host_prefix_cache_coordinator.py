@@ -1,12 +1,14 @@
 import os
 import random
 import string
+import sys
 
 import pytest
 
-from batchgen.native_loader import core_engine as bg
+if sys.platform != "linux":
+    pytest.skip("host paged KV backend is Linux-only", allow_module_level=True)
 
-
+from batchgen.runtime.native_loader import core_engine as bg
 
 
 def _random_shm_name() -> str:

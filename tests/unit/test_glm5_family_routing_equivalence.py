@@ -104,11 +104,11 @@ def _real_module(fqname, relpath):
 def _host_kv_stubs():
     gpu = types.ModuleType("batchgen.kv_cache.gpu_paged_kv_manager")
     gpu.GPUPagedKVConfig = object
-    native = types.ModuleType("batchgen.native_loader")
+    native = types.ModuleType("batchgen.runtime.native_loader")
     native.core_engine = SimpleNamespace()
     return {
         "batchgen.kv_cache.gpu_paged_kv_manager": gpu,
-        "batchgen.native_loader": native,
+        "batchgen.runtime.native_loader": native,
     }
 
 
@@ -137,8 +137,8 @@ TR = _real_module(
 BMC = _real_module(
     "batchgen.config.batchgen_model_config", "batchgen/config/batchgen_model_config.py"
 )
-RP = _real_module("batchgen.runtime_preflight", "batchgen/runtime_preflight.py")
-from batchgen.composition_root import ensure_kv_catalog_initialized
+RP = _real_module("batchgen.runtime.runtime_preflight", "batchgen/runtime/runtime_preflight.py")
+from batchgen.worker.engine.composition_root import ensure_kv_catalog_initialized
 from batchgen.contracts.prefix_reuse import get_installed_prefix_reuse_catalog
 
 KV_CATALOG = ensure_kv_catalog_initialized()
@@ -446,7 +446,7 @@ GUARDED_COPY_FILES = frozenset({
     # These sit below or above the model layer (L4) and cannot import the
     # release registry under the layer boundary rule, so their tables stay
     # literal until their respective model registration seams land.
-    "batchgen/runtime_preflight.py",
+    "batchgen/runtime/runtime_preflight.py",
     # The tokenizer registry must load without any model package: its CPU
     # tests (test_kimi_k3_tokenizer.py, test_glm52_tokenizer.py) load it
     # against an empty batchgen.models, so it cannot import the registry.

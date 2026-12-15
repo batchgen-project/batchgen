@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from batchgen.model_hooks import MODEL_HOOK_SIGNATURES, verify_model_hooks
+from batchgen.contracts.model_hooks import MODEL_HOOK_SIGNATURES, verify_model_hooks
 from batchgen.worker.worker_lifecycle_engine import verify_manager_model_hooks
 
 REPO = Path(__file__).resolve().parents[2]

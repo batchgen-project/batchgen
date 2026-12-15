@@ -9,10 +9,10 @@ from torch import nn
 from torch.nn import functional as F
 from torch.utils._python_dispatch import TorchDispatchMode
 
-import batchgen.sampling as sampling_module
-from batchgen.composition_root import create_decode_step_executor
+import batchgen.ops.sampling as sampling_module
+from batchgen.worker.engine.composition_root import create_decode_step_executor
 from batchgen.contracts.spec_algorithm import SpecDraftPlan, SpecVerifyResult
-from batchgen.sampling import SamplingHostDecisions, compute_filtered_sampling_probs, sample_tokens
+from batchgen.ops.sampling import SamplingHostDecisions, compute_filtered_sampling_probs, sample_tokens
 from batchgen.speculative.accept import greedy_chain_accept, stochastic_chain_accept
 from batchgen.speculative.algorithms.common import AlgorithmBase
 from batchgen.speculative.algorithms.dflash import DFlash2CandidateSelector

@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-import batchgen.decode_dp_group as _dp_group
+import batchgen.distributed.decode_dp_group as _dp_group
 import batchgen.worker.kv_capacity_engine as kce
 from batchgen.sequence import SequenceEntry
 from batchgen.worker.admission.context import (
@@ -177,7 +177,7 @@ class FakeDist:
 def _stub_prefix_modules(monkeypatch):
     """Serve the two ``batchgen`` imports the worker methods do lazily."""
     monkeypatch.setitem(
-        sys.modules, "batchgen.decode_dp_group",
+        sys.modules, "batchgen.distributed.decode_dp_group",
         SimpleNamespace(
             host_kv_owner_rank=lambda group, size: int(group) * size,
             # The mirror's page-table halves are the real shared helpers.
@@ -615,7 +615,7 @@ def test_mirror_is_reached_outside_the_leader_gate():
 
 def _selection_request(attn_tp_size, monkeypatch):
     monkeypatch.setitem(
-        sys.modules, "batchgen.decode_dp_group",
+        sys.modules, "batchgen.distributed.decode_dp_group",
         SimpleNamespace(host_kv_owner_rank=lambda group, size: int(group) * size),
     )
     seq = SimpleNamespace(

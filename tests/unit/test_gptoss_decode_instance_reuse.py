@@ -34,7 +34,7 @@ from batchgen.models.openai.gpt_oss_120b.Parallel_Strategy_Manager import (
 )
 from typing import Optional
 
-from batchgen.phase_lifecycle import PHASES, ExitMode, PhaseEnterContext, PhaseKey
+from batchgen.contracts.phase_lifecycle import PHASES, ExitMode, PhaseEnterContext, PhaseKey
 from batchgen.worker.phase_runtime import PhaseRuntime
 from batchgen.worker.prefill_state import PrefillRuntimeState
 from batchgen.worker.worker_lifecycle_engine import release_decode_graph_state

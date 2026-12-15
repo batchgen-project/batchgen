@@ -13,7 +13,7 @@ from typing import List, Optional, Tuple
 import pytest
 
 from batchgen.config.config import prefill_token_cap_for_mode
-from batchgen.phase_lifecycle import (
+from batchgen.contracts.phase_lifecycle import (
     PHASES,
     ExitMode,
     PhaseEnterContext,

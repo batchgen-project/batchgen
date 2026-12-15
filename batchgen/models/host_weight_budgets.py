@@ -2,7 +2,7 @@
 
 Owned by the model layer (L4) and consumed by:
   - model parameter servers/initializers directly (L4 -> L4), and
-  - ``batchgen.server.process_utils`` via ``batchgen.composition_root`` for
+  - ``batchgen.server.process_utils`` via ``batchgen.worker.engine.composition_root`` for
     launch-time hugepage and host-memory preflight sizing.
 """
 

@@ -331,7 +331,7 @@ def test_fixed_eplb_refuses_non_persistent_layout(tmp_path):
         HyV4ParallelStrategyManager,
     )
     from batchgen.models.hy.hy_v4.hy_v4_native import PublishedWeights
-    from batchgen.parallel_declaration import (
+    from batchgen.contracts.parallel_declaration import (
         ModuleParallelism,
         PHASE_DECODE,
         PHASE_PREFILL,
@@ -722,7 +722,7 @@ def test_eager_decode_fallback_preserves_fixed_eplb_over_bucket_and_empty_dp(mon
     from batchgen.cuda_graph.graph_manager import BatchSizeBucketing
     from batchgen.models.hy.hy_v4.decode_cuda_graph import HyV4DecodeStepGraph
     from batchgen.models.hy.hy_v4.Parallel_Strategy_Manager import _PhaseMoE
-    from batchgen.parallel_declaration import PHASE_DECODE
+    from batchgen.contracts.parallel_declaration import PHASE_DECODE
 
     captured_slot_counts = []
 
@@ -984,7 +984,7 @@ def test_fixed_eplb_distributed_nccl_e2e():
     from batchgen.models.hy.hy_v4.model import HyV4MoEGate
     from batchgen.models.hy.hy_v4.Parallel_Strategy_Manager import _PhaseMoE
     from batchgen.ops.moe import fused_moe_bf16_resident as res_mod
-    from batchgen.parallel_declaration import PHASE_DECODE
+    from batchgen.contracts.parallel_declaration import PHASE_DECODE
 
     created_pg = False
     if not dist.is_initialized():

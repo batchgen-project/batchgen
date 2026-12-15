@@ -20,9 +20,21 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
+MODULE_CONTRACT = {
+    "purpose": "Run fail-closed runtime dependency and worktree alignment checks before server startup.",
+    "state_lifetime": "stateless",
+    "owned_mutable_state": (),
+    "allowed_collaborators": (
+        "batchgen.config.model_registry",
+        "batchgen.config.tokenizer_registry",
+        "batchgen.runtime.kernel_compat",
+        "batchgen_kernels.jit_site_registry",
+    ),
+}
+
 import torch
 
-from batchgen.kernel_compat import check_flashinfer_version, check_kernels_version
+from batchgen.runtime.kernel_compat import check_flashinfer_version, check_kernels_version
 
 logger = logging.getLogger(__name__)
 

@@ -14,8 +14,8 @@ import pathlib
 import pytest
 
 from batchgen.models.hy.hy_v4 import HyV4Config
-from batchgen.get_initializer import get_initializer
-from batchgen.get_parallel_strategy_manager import get_parallel_strategy_manager
+from batchgen.models.get_initializer import get_initializer
+from batchgen.models.get_parallel_strategy_manager import get_parallel_strategy_manager
 
 _HF = json.loads(
     (pathlib.Path(__file__).parent / "hf_config_tencent_hy4.json").read_text())
@@ -81,7 +81,7 @@ def test_dispatch_exact_names_resolve_and_stub_refuses():
 
     from batchgen.config.config import EngineConfig, ModelConfig
     from batchgen.models.hy.hy_v4.hy_v4_parameter_server import HyV4ParameterServer
-    from batchgen.parallel_declaration import (
+    from batchgen.contracts.parallel_declaration import (
         replicated_prefill_world_ep_decode_layout, resolve_server_layout,
     )
 
@@ -450,7 +450,7 @@ def test_e9_layout_declaration_readable():
     from batchgen.models.hy.hy_v4.Parallel_Strategy_Manager import (
         HyV4ParallelStrategyManager,
     )
-    from batchgen.parallel_declaration import (
+    from batchgen.contracts.parallel_declaration import (
         PHASE_DECODE,
         PHASE_PREFILL,
         RESIDENCY_RESIDENT,

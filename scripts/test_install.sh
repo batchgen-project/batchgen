@@ -405,7 +405,7 @@ from pathlib import Path
 import runpy
 import sys
 
-compat = Path(sys.argv[1]) / "batchgen" / "kernel_compat.py"
+compat = Path(sys.argv[1]) / "batchgen" / "runtime" / "kernel_compat.py"
 runpy.run_path(str(compat))["check_kernels_version"]()
 for module_name in (
     "batchgen_kernels.attention._C_fused_ops",
@@ -455,7 +455,7 @@ import importlib
 from pathlib import Path
 
 # core_engine links against Torch's libraries; the runtime always imports
-# torch before batchgen.native_loader, so the check must do the same.
+# torch before batchgen.runtime.native_loader, so the check must do the same.
 import torch  # noqa: F401
 
 module = importlib.import_module("batchgen.core_engine")

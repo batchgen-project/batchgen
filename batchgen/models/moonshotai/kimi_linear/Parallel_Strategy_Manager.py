@@ -46,7 +46,7 @@ from dataclasses import dataclass
 import torch
 
 from batchgen.models.wrappers import AttnWrapperBase, phase_state
-from batchgen.phase_lifecycle import (
+from batchgen.contracts.phase_lifecycle import (
     AdmitContext,
     ExitMode,
     PhaseEnterContext,
@@ -79,7 +79,7 @@ from .wrappers import (
     KimiLinearExpertWrapper,
     KimiLinearKDAWrapper,
 )
-from batchgen.parallel_declaration import (
+from batchgen.contracts.parallel_declaration import (
     GROUP_ATTENTION,
     GROUP_DIVISOR,
     GROUP_WORLD,
@@ -219,7 +219,7 @@ class KimiLinearParallelStrategyManager:
 
     rank_token_counts_on_cpu = True
 
-    # The layouts this family implements (batchgen.parallel_declaration); a
+    # The layouts this family implements (batchgen.contracts.parallel_declaration); a
     # resolved layout outside this table is refused at start-up by name. Attention
     # is replicated at group size 1 and head-parallel over the attention group
     # otherwise; the MoE follows the planner-resolved mode (``streamed``,
@@ -2442,7 +2442,7 @@ class KimiLinearParallelStrategyManager:
                 dtype=torch.long,
                 device=device,
             )
-            from batchgen.sampling import sample_tokens
+            from batchgen.ops.sampling import sample_tokens
 
             @torch.inference_mode()
             def run_step():
@@ -2812,7 +2812,7 @@ class KimiLinearParallelStrategyManager:
         return True
 
     def parallel_declaration(self, decode_graph_state=None):
-        """Kimi-Linear's parallel layout (batchgen.parallel_declaration).
+        """Kimi-Linear's parallel layout (batchgen.contracts.parallel_declaration).
 
         The layout of the facts this manager was built with, through the
         planner's one mapping (``planner.kimi_linear_layout``): the attention
@@ -2821,7 +2821,7 @@ class KimiLinearParallelStrategyManager:
         this manager exists; the worker refuses a start whose built manager
         declares another one.
         """
-        from batchgen.parallel_declaration import (
+        from batchgen.contracts.parallel_declaration import (
             DecodeGraphDeclaration,
             GRAPH_MODE_COMPARE,
             GRAPH_MODE_GRAPH,

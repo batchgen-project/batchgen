@@ -1748,9 +1748,9 @@ else:
         patch.setitem(sys.modules, name, module)
 
     stub("torch")
-    stub("batchgen.kernel_compat", check_kernels_version=lambda: None,
+    stub("batchgen.runtime.kernel_compat", check_kernels_version=lambda: None,
          check_flashinfer_version=lambda: None)
-    stub("batchgen.composition_root", ensure_kv_catalog_initialized=lambda: None)
+    stub("batchgen.worker.engine.composition_root", ensure_kv_catalog_initialized=lambda: None)
     sys.modules["batchgen.server.server_args"].prepare_server_args = lambda: args
     entry = importlib.import_module("batchgen.launch_http_server")
     entry.run_launch_readiness = lambda _: None
@@ -1874,9 +1874,9 @@ def check_kernels_version():
         (markers / "injected").write_text(failure)
         raise RuntimeError("stale kernels")
 
-stub("batchgen.kernel_compat", check_kernels_version=check_kernels_version,
+stub("batchgen.runtime.kernel_compat", check_kernels_version=check_kernels_version,
      check_flashinfer_version=lambda: None)
-stub("batchgen.composition_root", ensure_kv_catalog_initialized=lambda: None,
+stub("batchgen.worker.engine.composition_root", ensure_kv_catalog_initialized=lambda: None,
      list_spec_algorithms=lambda: (), get_model_launch_capabilities=lambda _: None,
      require_cuda_graph_flag_supported=lambda *a: None,
      resolve_serving_spec_settings=lambda *a: None,
@@ -2038,11 +2038,11 @@ elif failure == "argparse":
         (markers / "body-code").write_text(str(exc.code))
         raise
 elif failure.startswith("readiness_"):
-    assert entry.run_launch_readiness.__module__ == "batchgen.launch_readiness"
+    assert entry.run_launch_readiness.__module__ == "batchgen.runtime.launch_readiness"
     # No GPUs or nvidia-smi are needed; the real probe reports the missing
     # executable, while a missing checkpoint path guarantees a refusal.
     os.environ["PATH"] = str(markers)
-    readiness = sys.modules["batchgen.launch_readiness"]
+    readiness = sys.modules["batchgen.runtime.launch_readiness"]
     original_logger = readiness.logger
     if failure.startswith("readiness_logging_lock_"):
         # Keep the launcher's earlier INFO emissions healthy, with a warm
@@ -2071,7 +2071,7 @@ elif failure.startswith("readiness_"):
 
             entry.bound_logger_emissions = bound_then_hold
     else:
-        name = "batchgen.launch_readiness" if failure.endswith("local") else ""
+        name = "batchgen.runtime.launch_readiness" if failure.endswith("local") else ""
         hold_handler(name)
     fill_stderr()
     (markers / "sink-ready").write_text("held handler and full stderr")

@@ -7,8 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from batchgen import phase_lifecycle
-from batchgen.phase_lifecycle import (
+from batchgen.contracts import phase_lifecycle
+from batchgen.contracts.phase_lifecycle import (
     AdmitContext,
     ExitMode,
     PhaseEnterContext,

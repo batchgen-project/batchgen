@@ -6,7 +6,7 @@ import string
 import pytest
 import torch
 
-_libc = ctypes.CDLL("libc.so.6", use_errno=True)
+_libc = ctypes.CDLL(None, use_errno=True)
 
 PAGE_TOKENS = 4
 NUM_PHYSICAL_LAYERS = 2
@@ -26,7 +26,7 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture(scope="module")
 def bg():
-    from batchgen.native_loader import core_engine as bg_module
+    from batchgen.runtime.native_loader import core_engine as bg_module
 
     return bg_module
 

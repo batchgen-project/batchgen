@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import ctypes
 import errno
 import logging
@@ -11,6 +13,7 @@ from concurrent.futures import ProcessPoolExecutor
 from typing import Union
 from unittest import SkipTest
 
+import pytest
 import torch
 from tqdm import tqdm
 
@@ -19,7 +22,7 @@ from batchgen.kv_cache.gpu_paged_kv_manager import (
     GPUPagedKVCacheManager,
     GPUPagedKVConfig,
 )
-from batchgen.native_loader import core_engine as bg
+from batchgen.runtime.native_loader import core_engine as bg
 
 logging.basicConfig(
     level=logging.INFO,  # Set to the lowest level to capture all messages
@@ -27,7 +30,7 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",  # Customize timestamp format
 )
 
-_libc = ctypes.CDLL("libc.so.6", use_errno=True)
+_libc = ctypes.CDLL(None, use_errno=True)
 
 
 def _random_shm_name() -> str:
@@ -173,6 +176,17 @@ def _assert_token_block_equal(
 # ---------------------------------------------------------------------------
 # Test: allocate pages
 # ---------------------------------------------------------------------------
+@pytest.fixture
+def shm_name():
+    if not torch.cuda.is_available():
+        pytest.skip("GPU paged KV tests require CUDA")
+    name = _random_shm_name()
+    try:
+        yield name
+    finally:
+        _shm_unlink(name)
+
+
 def test_alloc_page(shm_name):
     engine_cfg, model_cfg = _make_deepseek_r1_config(shm_name)
     kv_manager = GPUPagedKVCacheManager(

@@ -15,6 +15,14 @@ from multiprocessing import shared_memory
 import numpy as np
 import torch
 
+MODULE_CONTRACT = {
+    "purpose": "Send model loading and metadata requests to the parameter server.",
+    "state_lifetime": "process",
+    "owned_mutable_state": ("ParameterServerClient.socket",),
+    "allowed_collaborators": (),
+}
+
+
 class ParameterServerClient:
     def __init__(self, host='localhost', port=10900, timeout=60):
         """

@@ -33,7 +33,7 @@ import torch.distributed as dist
 from batchgen.models.glm.glm5.releases import SPARSE_PREFILL_MODEL_TYPES
 from batchgen.models.skeleton_sharing import share_state_dict_on_device
 from batchgen.models.wrappers import AttnWrapperBase, phase_state
-from batchgen.phase_lifecycle import (
+from batchgen.contracts.phase_lifecycle import (
     AdmitContext,
     ExitMode,
     PhaseEnterContext,
@@ -51,7 +51,7 @@ from .wrappers import (
     GLM5AttnWrapper,
     _required_dsa_kernel_import_failures,
 )
-from batchgen.parallel_declaration import replicated_prefill_world_ep_decode
+from batchgen.contracts.parallel_declaration import replicated_prefill_world_ep_decode
 
 
 def _synchronize_prefill_preloads():
@@ -159,7 +159,7 @@ def uniform_expert_assignment(
 
 class GLM5ParallelStrategyManager:
 
-    # The layouts this family implements (batchgen.parallel_declaration); a
+    # The layouts this family implements (batchgen.contracts.parallel_declaration); a
     # resolved layout outside this table is refused at start-up by name.
     SUPPORTED_LAYOUTS = replicated_prefill_world_ep_decode()
     # ``prewarm_decode_graphs`` compiles the decode kernels keyed on the KV
@@ -1558,7 +1558,7 @@ class GLM5ParallelStrategyManager:
                 dtype=torch.long,
                 device=device,
             )
-            from batchgen.sampling import sample_tokens
+            from batchgen.ops.sampling import sample_tokens
 
             @torch.inference_mode()
             def run_step():
@@ -1781,14 +1781,14 @@ class GLM5ParallelStrategyManager:
         return resident == self.NUM_TOTAL_EXPERTS // self.world_size
 
     def parallel_declaration(self, decode_graph_state=None):
-        """GLM-5's parallel layout (batchgen.parallel_declaration).
+        """GLM-5's parallel layout (batchgen.contracts.parallel_declaration).
 
         The layout is the planner's (``planner.glm5_server_layout``): the one
         the initializer resolved before this manager was built, from the same
         deployment constants ``configure_decoding`` assigns from, so the
         declaration and the configure can never disagree.
         """
-        from batchgen.parallel_declaration import DecodeGraphDeclaration
+        from batchgen.contracts.parallel_declaration import DecodeGraphDeclaration
 
         from batchgen.models.glm.glm5.planner import glm5_server_layout
 
@@ -1806,7 +1806,7 @@ class GLM5ParallelStrategyManager:
         """
         # The rule lives with the planner, which resolves the server layout
         # from it before this manager is built.
-        from batchgen.parallel_declaration import planned_resident_experts
+        from batchgen.contracts.parallel_declaration import planned_resident_experts
 
         return planned_resident_experts(
             self.engine_config.EP_Config, self.world_size, self.NUM_TOTAL_EXPERTS

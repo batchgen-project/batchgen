@@ -60,7 +60,7 @@ def _read_module_contract(rel_path: str) -> dict:
 
 
 def test_every_control_plane_module_declares_valid_k15_contract() -> None:
-    """Every non-__init__ file under worker/, server/, kv_cache/ + model_hooks.py has a valid K15 contract."""
+    """Every non-__init__ file under worker/, server/, kv_cache/ + contracts/model_hooks.py has a valid K15 contract."""
     forbidden_roots = {
         "batchgen",
         "batchgen.worker",
@@ -86,7 +86,7 @@ def test_every_control_plane_module_declares_valid_k15_contract() -> None:
             if sub == "batchgen/worker":
                 assert (FACADE in contract["allowed_collaborators"]) == (rel_path == ENTRYPOINT), rel_path
             checked += 1
-    mh_contract = _read_module_contract("batchgen/model_hooks.py")
+    mh_contract = _read_module_contract("batchgen/contracts/model_hooks.py")
     assert mh_contract["state_lifetime"] in VALID_LIFETIMES
     assert checked >= 78
 

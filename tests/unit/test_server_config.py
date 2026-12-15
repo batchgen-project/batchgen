@@ -235,7 +235,7 @@ class _SnapshotWorker:
 
 
 def _snapshot_worker(**overrides):
-    from batchgen.parallel_declaration import (
+    from batchgen.contracts.parallel_declaration import (
         ModuleParallelism,
         check_built_layout_is_planned,
         check_planned_server_layout,
@@ -340,7 +340,7 @@ def test_snapshot_reads_the_owners_and_renders_the_layout():
 
 
 def test_snapshot_reports_the_declaration_and_the_captured_ladder():
-    from batchgen.parallel_declaration import ModuleParallelism, ParallelDeclaration
+    from batchgen.contracts.parallel_declaration import ModuleParallelism, ParallelDeclaration
 
     declared = ParallelDeclaration(
         prefill_attention=ModuleParallelism("dp", "streamed"),
@@ -372,7 +372,7 @@ def test_snapshot_reports_the_declaration_and_the_captured_ladder():
 
 
 def test_snapshot_uses_the_manager_graph_declaration_over_worker_graph_fields():
-    from batchgen.parallel_declaration import (
+    from batchgen.contracts.parallel_declaration import (
         DecodeGraphDeclaration,
         ModuleParallelism,
         ParallelDeclaration,
@@ -432,7 +432,7 @@ def test_snapshot_refuses_to_run_after_the_pool_is_retired():
 
 
 def _layout_manager(prefill_attention, attn_tp_size=1):
-    from batchgen.parallel_declaration import (
+    from batchgen.contracts.parallel_declaration import (
         ModuleParallelism,
         ParallelDeclaration,
         replicated_prefill_world_ep_decode,
@@ -452,7 +452,7 @@ def _layout_manager(prefill_attention, attn_tp_size=1):
 
 
 def test_the_layout_is_resolved_at_construction_and_the_report_is_rendered_from_it():
-    from batchgen.parallel_declaration import ModuleParallelism
+    from batchgen.contracts.parallel_declaration import ModuleParallelism
 
     worker, snapshot = _snapshot_worker(
         parallel_manager=_layout_manager(ModuleParallelism("dp", "streamed"))
@@ -468,7 +468,7 @@ def test_the_layout_is_resolved_at_construction_and_the_report_is_rendered_from_
 
 
 def test_an_unimplemented_layout_is_refused_at_construction_before_any_build():
-    from batchgen.parallel_declaration import ModuleParallelism, UnsupportedLayoutError
+    from batchgen.contracts.parallel_declaration import ModuleParallelism, UnsupportedLayoutError
 
     with pytest.raises(UnsupportedLayoutError, match="prefill attention=tp2:resident"):
         _snapshot_worker(
@@ -479,7 +479,7 @@ def test_an_unimplemented_layout_is_refused_at_construction_before_any_build():
 
 
 def test_the_snapshot_refuses_a_built_model_that_declares_another_layout():
-    from batchgen.parallel_declaration import ModuleParallelism
+    from batchgen.contracts.parallel_declaration import ModuleParallelism
 
     worker, snapshot = _snapshot_worker(
         parallel_manager=_layout_manager(ModuleParallelism("dp", "streamed"))
@@ -501,7 +501,7 @@ def test_the_snapshot_refuses_a_built_model_that_declares_another_layout():
 
 
 def test_a_launch_flag_is_honoured_or_refused_at_construction():
-    from batchgen.parallel_declaration import ModuleParallelism, UnsupportedLayoutError
+    from batchgen.contracts.parallel_declaration import ModuleParallelism, UnsupportedLayoutError
 
     def args(**flags):
         base = dict(prefill_attention_tp=None, prefill_moe_ep=None,
@@ -516,14 +516,14 @@ def test_a_launch_flag_is_honoured_or_refused_at_construction():
 
 
 def test_a_model_without_a_planned_layout_is_refused_before_the_build():
-    from batchgen.parallel_declaration import ParallelDeclarationError
+    from batchgen.contracts.parallel_declaration import ParallelDeclarationError
 
     with pytest.raises(ParallelDeclarationError, match="has no planned layout"):
         _snapshot_worker(parallel_manager=SimpleNamespace())
 
 
 def test_a_manager_that_declares_no_layout_is_refused_after_the_build():
-    from batchgen.parallel_declaration import (
+    from batchgen.contracts.parallel_declaration import (
         ModuleParallelism,
         ParallelDeclarationError,
         server_layout_from_declaration,
@@ -544,7 +544,7 @@ def test_a_manager_that_declares_no_layout_is_refused_after_the_build():
 
 
 def _attention_group_layout(group_size, world_size=8):
-    from batchgen.parallel_declaration import ModuleParallelism, PhaseLayout, ServerLayout
+    from batchgen.contracts.parallel_declaration import ModuleParallelism, PhaseLayout, ServerLayout
 
     attention = (
         ModuleParallelism("dp", "resident")
@@ -569,7 +569,7 @@ def test_the_group_width_is_read_from_the_layout():
 
 
 def test_each_phase_reads_its_own_attention_group_width():
-    from batchgen.parallel_declaration import ModuleParallelism, PhaseLayout, ServerLayout
+    from batchgen.contracts.parallel_declaration import ModuleParallelism, PhaseLayout, ServerLayout
     from batchgen.worker.phase_runtime import PhaseRuntime
 
     none = ModuleParallelism("none", None)

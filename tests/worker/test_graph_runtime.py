@@ -32,7 +32,7 @@ import inspect
 
 from batchgen.cuda_graph.adapter import GraphMode, ModelCudaGraphAdapter
 from batchgen.cuda_graph.buckets import generate_bucket_sizes
-from batchgen.phase_lifecycle import PHASES
+from batchgen.contracts.phase_lifecycle import PHASES
 from batchgen.worker.graph_runtime import CapturedGraphOwner, GraphRuntime
 from batchgen.worker.phase_runtime import PhaseRuntime
 from batchgen.worker.worker_lifecycle_engine import release_decode_graph_state

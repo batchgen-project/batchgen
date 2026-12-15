@@ -16,7 +16,7 @@ Usage: scripts/build_source_runtime.sh [options]
 
   --pyroot DIR     Create DIR/batchgen and DIR/batchgen_kernels symlinks to this
                    worktree. Fails if DIR already links to a different worktree.
-  --model ID       Run `python -m batchgen.runtime_preflight --model ID` after the
+  --model ID       Run `python -m batchgen.runtime.runtime_preflight --model ID` after the
                    build (uses --pyroot, or this worktree, as PYTHONPATH).
   --skip-core      Do not rebuild batchgen.core_engine.
   --skip-kernels   Do not rebuild batchgen_kernels.
@@ -57,7 +57,7 @@ import torch
 channel = sys.argv[1]
 cuda = f"{channel[2:-1]}.{channel[-1]}"
 # Pinned Torch per CUDA channel. Keep in sync with
-# batchgen/runtime_preflight.py::_TORCH_PINS.
+# batchgen/runtime/runtime_preflight.py::_TORCH_PINS.
 pins = {"cu128": "2.9.0", "cu130": "2.13.0", "cu132": "2.15.0"}
 pin = pins.get(channel)
 print(f"[build-source-runtime] python={sys.executable} torch={torch.__version__} cuda={torch.version.cuda}")
@@ -123,6 +123,6 @@ fi
 if [[ -n "$MODEL" ]]; then
     PP="${PYROOT:-$ROOT}"
     log "runtime preflight model=$MODEL PYTHONPATH=$PP"
-    (cd / && PYTHONPATH="$PP" python -m batchgen.runtime_preflight --model "$MODEL")
+    (cd / && PYTHONPATH="$PP" python -m batchgen.runtime.runtime_preflight --model "$MODEL")
 fi
 log "done"

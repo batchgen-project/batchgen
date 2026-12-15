@@ -8,7 +8,7 @@ import pytest
 import torch
 
 
-_libc = ctypes.CDLL("libc.so.6", use_errno=True)
+_libc = ctypes.CDLL(None, use_errno=True)
 
 PAGE_TOKENS = 64
 NUM_PHYSICAL_LAYERS = 4
@@ -31,7 +31,7 @@ pytestmark = pytest.mark.skipif(
 def bg():
     if not torch.cuda.is_available():
         pytest.skip("mapped HostKV tests require CUDA")
-    from batchgen.native_loader import core_engine as bg_module
+    from batchgen.runtime.native_loader import core_engine as bg_module
 
     return bg_module
 

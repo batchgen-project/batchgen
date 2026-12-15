@@ -12,14 +12,14 @@ from torch import nn
 from torch.nn import functional as F
 
 from batchgen.contracts.spec_algorithm import SpecDraftPlan
-from batchgen.sampling import compute_filtered_sampling_probs
+from batchgen.ops.sampling import compute_filtered_sampling_probs
 from batchgen.speculative.accept import (
     assert_valid_logits,
     greedy_chain_accept,
     stochastic_chain_accept,
 )
 from batchgen.speculative.algorithms.draft_kv import DraftKVCacheStore
-from batchgen.utils import preserve_module_shapes as preserve_module_shapes
+from batchgen.runtime.utils import preserve_module_shapes as preserve_module_shapes
 
 MODULE_CONTRACT = {
     "purpose": "Supply tensor reference layers, strict loading and private sequence lifecycle.",
@@ -35,10 +35,10 @@ MODULE_CONTRACT = {
     ),
     "allowed_collaborators": (
         "batchgen.contracts.spec_algorithm",
-        "batchgen.sampling",
+        "batchgen.ops.sampling",
         "batchgen.speculative.accept",
         "batchgen.speculative.algorithms.draft_kv",
-        "batchgen.utils",
+        "batchgen.runtime.utils",
     ),
 }
 

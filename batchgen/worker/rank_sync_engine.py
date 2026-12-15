@@ -33,7 +33,7 @@ MODULE_CONTRACT = {
     ),
     "allowed_collaborators": (
         "batchgen.worker.bounded_collective",
-        "batchgen.decode_dp_group",
+        "batchgen.distributed.decode_dp_group",
         "batchgen.distributed.device_communicators.pynccl",
         "batchgen.distributed.utils",
         "batchgen.worker.admission.context",
@@ -41,7 +41,7 @@ MODULE_CONTRACT = {
         "batchgen.worker.decode_state",
         "batchgen.worker.quiesce_types",
         "batchgen.worker.sync",
-        "batchgen.lifespan",
+        "batchgen.sequence.lifespan",
         "batchgen.eventlog.process",
     ),
     "reads": (
@@ -775,7 +775,7 @@ class RankSyncEngine:
             # before the DP-32 resident MoE, so the padded all_gather/all_reduce
             # layout is sized by the POST-scatter share ceil(B_grp/G), not B_grp.
             # G==1 -> ceil(max/1)==max, byte-identical to the pure-DP path.
-            from batchgen.decode_dp_group import (
+            from batchgen.distributed.decode_dp_group import (
                 decode_group_rows,
                 decode_groups_log_due,
                 format_decode_groups_line,
@@ -842,7 +842,7 @@ class RankSyncEngine:
                     f"each TP group; ranks {start}:{start + G} reported {group}"
                 )
         max_group_tokens = max(counts_list)
-        from batchgen.decode_dp_group import moe_ntp_from_group_max
+        from batchgen.distributed.decode_dp_group import moe_ntp_from_group_max
         moe_ntp = moe_ntp_from_group_max(max_group_tokens, G)
         parallel_manager.set_num_tokens_per_rank(moe_ntp)
         if rank == 0:
@@ -863,7 +863,7 @@ def sync_sequence_metadata(
     deadline_check=None, shutdown_probe=None, device=None,
 ):
     """Exchange sequence metadata and reconcile host counters from their owning rank."""
-    from batchgen.lifespan import SeqEvent
+    from batchgen.sequence.lifespan import SeqEvent
 
     if not decode_uuids:
         return

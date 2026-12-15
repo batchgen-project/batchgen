@@ -15,6 +15,7 @@ from tests.unit.test_flashinfer_gqa_blackwell import flashinfer_mock as flashinf
 from batchgen.models.openai.gpt_oss_120b.Parallel_Strategy_Manager import GptOssParallelStrategyManager
 from batchgen.models.openai.gpt_oss_120b.cuda_graph_segments import GroupedBF16MoESegment, SharedMoEBufferPool
 from batchgen.worker.decode_engine import resolve_decode_step_rank_batch_size
+from batchgen.worker.decode_state import DecodeRuntimeState
 from batchgen.worker.rank_sync_engine import RankSyncEngine
 from batchgen.ops.attention.gqa.batchgen_gqa_decode_bf16 import batchgen_gqa_decode_bf16
 
@@ -73,7 +74,16 @@ def test_eight_ranks_retire_asymmetrically_without_collective_divergence(monkeyp
         pool.setup([3 * width, 4 * width])
         segments.append(GroupedBF16MoESegment(layer, pool, layer.comm, 8, rank, 'cpu', compute_only=mode == 'layer'))
     pointers = [(m._all_tokens_storage.data_ptr(), m._global_results_storage.data_ptr()) for m in layers]
-    previous = [None] * 8
+    rank_deps = [
+        NS(
+            decode_state=DecodeRuntimeState(),
+            phase_ctx=NS(
+                facts=NS(rank=rank, world_size=8, device='cpu', max_step_tokens=width),
+                parallel_manager=manager,
+            ),
+        )
+        for rank, manager in enumerate(managers)
+    ]
     engine = RankSyncEngine()
     # The count collective occurs only at the coordinated membership boundary.
     for counts in (
@@ -82,20 +92,14 @@ def test_eight_ranks_retire_asymmetrically_without_collective_divergence(monkeyp
     ):
         boundary_counts = torch.tensor(counts)
         monkeypatch.setattr(dist, 'all_gather_into_tensor', lambda out, local, values=boundary_counts: out.copy_(values))
-        outcomes = []
-        for rank, manager in enumerate(managers):
-            old = previous[rank]
-            outcome = engine._sync_decode_moe_rank_counts(
-                NS(facts=NS(rank=rank, world_size=8, device='cpu'), parallel_manager=manager),
-                list(range(counts[rank])), reason='page_boundary',
-                decode_local_count_tensor=None if old is None else old.local_count_tensor,
-                decode_all_rank_counts=None if old is None else old.all_rank_counts,
-                previous_max=0 if old is None else old.max_batch_size,
+        for rank, deps in enumerate(rank_deps):
+            maximum = engine.sync_decode_moe_rank_counts(
+                deps.phase_ctx, list(range(counts[rank])), reason='page_boundary',
+                decode_state=deps.decode_state,
             )
+            assert maximum == max(counts)
             # Verify uses the same agreed rows with a flattened query width.
-            manager.set_num_tokens_per_rank(outcome.max_batch_size * width)
-            outcomes.append(outcome)
-        previous = outcomes
+            deps.phase_ctx.parallel_manager.set_num_tokens_per_rank(maximum * width)
         inputs = [torch.randn(n * width, 8).bfloat16() for n in counts]
         padded_rows = max(counts) * width
         padded = [torch.nn.functional.pad(x, (0, 0, 0, padded_rows - x.shape[0])) for x in inputs]
@@ -104,21 +108,16 @@ def test_eight_ranks_retire_asymmetrically_without_collective_divergence(monkeyp
         expected = torch.stack([layer._grouped_forward_bf16(global_inputs, indices, weights, rank, 1)
                                 for rank, layer in enumerate(layers)]).sum(0)
 
-        def forward(rank, outcomes=outcomes, counts=counts, padded_rows=padded_rows,
-                    inputs=inputs, padded=padded):
-            layer, outcome = layers[rank], outcomes[rank]
+        def forward(rank, counts=counts, padded_rows=padded_rows, inputs=inputs, padded=padded):
+            layer, deps = layers[rank], rank_deps[rank]
             maximum, device_counts, refreshed = resolve_decode_step_rank_batch_size(
-                batch=list(range(counts[rank])), whole_model_graph=mode != 'eager',
-                whole_model_graph_requested=mode != 'eager',
-                current_decode_rank_token_counts=outcome.rank_token_counts,
-                current_decode_local_batch_size=counts[rank],
-                current_decode_max_rank_batch_size=outcome.max_batch_size, max_step_tokens=width,
+                deps, batch=list(range(counts[rank])),
             )
             assert maximum == padded_rows and not refreshed
             if width == 1:
-                assert device_counts is outcome.rank_token_counts
+                assert device_counts is deps.decode_state.current_decode_rank_token_counts
             if mode == 'eager':
-                return layer(inputs[rank])
+                return layer(inputs[rank]), device_counts
             segment = segments[rank]
             if mode == 'whole':
                 output = segment.forward(padded[rank])['moe_output']
@@ -126,11 +125,12 @@ def test_eight_ranks_retire_asymmetrically_without_collective_divergence(monkeyp
                 output = segment.forward(padded=padded[rank])['moe_output']
                 layer.comm.all_reduce(output, op=dist.ReduceOp.SUM, stream='compute')
                 output = output[rank * padded_rows:(rank + 1) * padded_rows]
-            return output[:inputs[rank].shape[0]]
+            return output[:inputs[rank].shape[0]], device_counts
 
         with ThreadPoolExecutor(max_workers=8) as executor, no_host_reads(monkeypatch):
             actual = list(executor.map(forward, range(8)))
-        for rank, output in enumerate(actual):
+        for rank, (output, device_counts) in enumerate(actual):
+            torch.testing.assert_close(device_counts, boundary_counts * width)
             torch.testing.assert_close(output, expected[rank * padded_rows:rank * padded_rows + counts[rank] * width])
         assert all(calls == group.calls[0] for calls in group.calls)
         assert group.calls[0][-2:] == [
@@ -142,12 +142,16 @@ def test_eight_ranks_retire_asymmetrically_without_collective_divergence(monkeyp
 
 @pytest.mark.parametrize('graph', [False, True])
 def test_uncoordinated_local_retirement_fails_without_a_collective(graph):
+    state = DecodeRuntimeState()
+    state.record_rank_counts(local_count=4, max_batch_size=4, all_rank_counts=torch.tensor([4] * 8))
+    deps = NS(
+        decode_state=state,
+        phase_ctx=NS(facts=NS(max_step_tokens=1)),
+        graph_runtime=NS(whole_model_graph=graph),
+        whole_model_graphs_requested=graph,
+    )
     with pytest.raises(RuntimeError, match='coordinated rank-count agreement'):
-        resolve_decode_step_rank_batch_size(
-            batch=[0, 1, 2], whole_model_graph=graph, whole_model_graph_requested=graph,
-            current_decode_rank_token_counts=torch.tensor([4] * 8),
-            current_decode_local_batch_size=4, current_decode_max_rank_batch_size=4,
-        )
+        resolve_decode_step_rank_batch_size(deps, batch=[0, 1, 2])
 
 
 @pytest.mark.parametrize('depth', [0, 3, 9])

@@ -3,7 +3,7 @@
 The Wave 1-4 engine migration imports the real ``batchgen.worker`` engines
 directly instead of lifting methods out of the AST, so the import chain now
 reaches ``batchgen.kv_cache`` (Triton kernels at import time) and
-``batchgen.native_loader`` (UCX preflight + AOT ``core_engine``). On a
+``batchgen.runtime.native_loader`` (UCX preflight + AOT ``core_engine``). On a
 CPU-only box without those runtimes the stand-ins below keep the imports
 loadable; no kernel body and no native call ever runs in a unit test.
 
@@ -23,15 +23,15 @@ install_triton_cpu_stub()
 
 def _install_native_loader_stub() -> None:
     try:
-        from batchgen.native_loader import core_engine  # noqa: F401
+        from batchgen.runtime.native_loader import core_engine  # noqa: F401
 
         return
     except Exception:
         pass
-    stub = types.ModuleType("batchgen.native_loader")
+    stub = types.ModuleType("batchgen.runtime.native_loader")
     stub.core_engine = types.SimpleNamespace()
     stub.__batchgen_cpu_stub__ = True
-    sys.modules["batchgen.native_loader"] = stub
+    sys.modules["batchgen.runtime.native_loader"] = stub
 
 
 _install_native_loader_stub()

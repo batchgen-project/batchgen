@@ -36,7 +36,7 @@ def _core_engine():
         # friends), which are only on the loader path once torch is imported.
         import torch  # noqa: F401
 
-        from batchgen.native_loader import core_engine
+        from batchgen.runtime.native_loader import core_engine
     except Exception as exc:  # noqa: BLE001
         pytest.skip(f"compiled extension unavailable: {exc}")
     if not hasattr(core_engine, "plan_host_registration_segments"):

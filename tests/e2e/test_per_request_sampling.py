@@ -9,7 +9,7 @@ NOTE: Performance tests require GPU and should be run on remote machines only.
 
 import torch
 import pytest
-from batchgen.sampling import sample_tokens, greedy_decode
+from batchgen.ops.sampling import sample_tokens, greedy_decode
 
 
 # ---------------------------------------------------------------------------

@@ -12,7 +12,7 @@ dimension (batch size).  This Triton persistent kernel uses a fixed tiling
 no matter how many other rows share the batch.
 
 Usage:
-    from batchgen.batch_invariant_matmul import matmul_persistent
+    from batchgen_kernels.triton.batch_invariant_matmul import matmul_persistent
     c = matmul_persistent(a, b)       # a: [M, K], b: [K, N] -> c: [M, N]
     c = matmul_persistent(a, b, bias) # with 1-D bias [N]
 """

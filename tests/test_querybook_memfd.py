@@ -393,10 +393,10 @@ def test_attacher_refuses_an_unpublished_creator():
 
 
 def _create_memfd():
-    """Load create_memfd from batchgen/memfd.py without importing batchgen."""
+    """Load create_memfd from batchgen/runtime/memfd.py without importing batchgen."""
     import importlib.util
 
-    path = Path(__file__).resolve().parents[1] / "batchgen" / "memfd.py"
+    path = Path(__file__).resolve().parents[1] / "batchgen" / "runtime" / "memfd.py"
     spec = importlib.util.spec_from_file_location("_batchgen_memfd", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

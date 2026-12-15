@@ -77,11 +77,11 @@ def _load_host_kv_config(monkeypatch):
         pass
 
     gpu_config.GPUPagedKVConfig = _GPUPagedKVConfig
-    native_loader = types.ModuleType("batchgen.native_loader")
+    native_loader = types.ModuleType("batchgen.runtime.native_loader")
     native_loader.core_engine = SimpleNamespace()
     monkeypatch.setitem(
         sys.modules, "batchgen.kv_cache.gpu_paged_kv_manager", gpu_config)
-    monkeypatch.setitem(sys.modules, "batchgen.native_loader", native_loader)
+    monkeypatch.setitem(sys.modules, "batchgen.runtime.native_loader", native_loader)
 
     module_name = "_k31_host_kv_config_for_test"
     spec = importlib.util.spec_from_file_location(module_name, HOST_KV_CONFIG)
@@ -195,10 +195,10 @@ def _load_dual_coordinator(monkeypatch, host_kv_config):
     ``host_kv_mananger_config`` so both see the same profile tables."""
     eventlog = types.ModuleType("batchgen.eventlog.process")
     eventlog.native_log_level = lambda *a, **k: 0
-    native_loader = types.ModuleType("batchgen.native_loader")
+    native_loader = types.ModuleType("batchgen.runtime.native_loader")
     native_loader.core_engine = SimpleNamespace()
     monkeypatch.setitem(sys.modules, "batchgen.eventlog.process", eventlog)
-    monkeypatch.setitem(sys.modules, "batchgen.native_loader", native_loader)
+    monkeypatch.setitem(sys.modules, "batchgen.runtime.native_loader", native_loader)
     monkeypatch.setitem(
         sys.modules, "batchgen.kv_cache.host_kv_mananger_config", host_kv_config)
 

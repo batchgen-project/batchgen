@@ -19,7 +19,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from batchgen.decode_dp_group import (
+from batchgen.distributed.decode_dp_group import (
     decode_group_plan_digest,
     first_group_disagreement,
 )

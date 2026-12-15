@@ -5,7 +5,7 @@ from pathlib import Path
 import torch
 
 from batchgen.config.config import EngineConfig, ModelConfig
-from batchgen.parallel_declaration import (
+from batchgen.contracts.parallel_declaration import (
     PHASE_DECODE,
     PHASE_PREFILL,
     RESIDENCY_PARTIAL,

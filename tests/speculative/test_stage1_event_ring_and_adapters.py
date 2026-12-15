@@ -770,7 +770,7 @@ def test_multistep_variable_acceptance_page_accounting_and_dual_retirement(
 
 
 def test_composition_factories_unknown_algorithm_and_capability(monkeypatch):
-    from batchgen import composition_root
+    from batchgen.worker.engine import composition_root
 
     assert (
         composition_root.create_decode_step_executor
@@ -848,12 +848,24 @@ def test_speculative_modules_declare_contracts_and_no_forbidden_imports_or_sync(
                     "cpu",
                     "numpy",
                 }
+    # Only the composition root wires speculative providers into the worker.
+    provider_imports = set()
     for path in (root / "worker").rglob("*.py"):
         for node in ast.walk(ast.parse(path.read_text())):
             if isinstance(node, ast.ImportFrom):
-                assert not (node.module or "").startswith(
-                    "batchgen.speculative"
-                )
+                modules = (node.module or "",)
+            elif isinstance(node, ast.Import):
+                modules = (alias.name for alias in node.names)
+            else:
+                continue
+            for module in modules:
+                if module.startswith("batchgen.speculative"):
+                    provider_imports.add((path, module))
+    composition_root = root / "worker" / "engine" / "composition_root.py"
+    assert provider_imports == {
+        (composition_root, "batchgen.speculative.composition"),
+        (composition_root, "batchgen.speculative.serving"),
+    }
 
 
 @pytest.mark.parametrize(
@@ -1016,7 +1028,7 @@ def guarded(name, *args, **kwargs):
         raise AssertionError('factory discovery must not import torch')
     return original(name, *args, **kwargs)
 builtins.__import__ = guarded
-from batchgen.composition_root import list_spec_algorithms, create_spec_scheduling_policy, create_decode_step_executor
+from batchgen.worker.engine.composition_root import list_spec_algorithms, create_spec_scheduling_policy, create_decode_step_executor
 assert list_spec_algorithms() == ('dflash', 'dfly', 'eagle3', 'mtp')
 create_spec_scheduling_policy()
 try:

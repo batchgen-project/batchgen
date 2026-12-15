@@ -35,7 +35,7 @@ from batchgen.worker.state.trajectory_store import TrajectoryStore
 
 
 def setup_module():
-    from batchgen.composition_root import ensure_kv_catalog_initialized
+    from batchgen.worker.engine.composition_root import ensure_kv_catalog_initialized
 
     ensure_kv_catalog_initialized()
 

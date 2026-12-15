@@ -74,5 +74,5 @@ def test_no_source_imports_the_legacy_scheduler_package():
 def test_the_meminfo_reader_has_its_generic_home():
     # The replacement the host-memory preflight leans on.
     assert (PACKAGE / "hardware" / "meminfo.py").exists()
-    source = (PACKAGE / "host_memory_preflight.py").read_text(encoding="utf-8")
+    source = (PACKAGE / "runtime" / "host_memory_preflight.py").read_text(encoding="utf-8")
     assert "from batchgen.hardware.meminfo import get_physical_memory_info" in source

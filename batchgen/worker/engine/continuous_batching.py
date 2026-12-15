@@ -19,7 +19,7 @@ from enum import Enum
 from fractions import Fraction
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from batchgen.decode_dp_group import host_kv_owner_rank
+from batchgen.distributed.decode_dp_group import host_kv_owner_rank
 
 MODULE_CONTRACT = {
     "purpose": "Plan page-boundary loading and eviction and validate rank reports.",
@@ -29,7 +29,7 @@ MODULE_CONTRACT = {
         "AdaptiveChunkSizer.completed_count",
         "AdaptiveChunkSizer.ema_decode_length",
     ),
-    "allowed_collaborators": ("batchgen.decode_dp_group",),
+    "allowed_collaborators": ("batchgen.distributed.decode_dp_group",),
 }
 
 logger = logging.getLogger(__name__)

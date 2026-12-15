@@ -20,7 +20,7 @@ MODULE_CONTRACT = {
     "owned_mutable_state": (),
     "allowed_collaborators": (
         "batchgen.worker.bounded_collective",
-        "batchgen.lifespan",
+        "batchgen.sequence.lifespan",
         "batchgen.sequence",
         "batchgen.worker.boundary",
         "batchgen.worker.decode",
@@ -102,7 +102,7 @@ from typing import Any, Callable, List, Optional
 
 import torch.distributed as dist
 
-from batchgen.lifespan import SeqEvent
+from batchgen.sequence.lifespan import SeqEvent
 from batchgen.sequence import SequenceStatus
 from batchgen.worker.boundary import (
     BoundaryDecisions,

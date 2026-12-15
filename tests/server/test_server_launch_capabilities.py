@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from batchgen.composition_root import (
+from batchgen.worker.engine.composition_root import (
     get_declared_host_weight_budgets,
     get_model_launch_capabilities,
 )

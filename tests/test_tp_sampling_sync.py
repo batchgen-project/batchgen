@@ -94,7 +94,7 @@ def _make_fake_worker(*, rank: int, prefill_tp: int, decode_tp: int, tp_group):
 
 def test_select_tokens_broadcasts_across_tp_group_and_stages_broadcast_token(monkeypatch):
     import torch.distributed as dist
-    import batchgen.sampling as sampling
+    import batchgen.ops.sampling as sampling
 
     sentinel_group = object()
     broadcast_calls = []

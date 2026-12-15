@@ -54,7 +54,7 @@ try:
     _diag("core_engine (prebuilt) done")
 except ImportError:
     _diag("core_engine ImportError -> native_loader")
-    from batchgen.native_loader import core_engine
+    from batchgen.runtime.native_loader import core_engine
     Parameter_Server = core_engine.Parameter_Server
     _diag("native_loader done")
 

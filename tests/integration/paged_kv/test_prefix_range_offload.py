@@ -5,7 +5,7 @@ import uuid
 import pytest
 import torch
 
-from batchgen.native_loader import core_engine as bg
+from batchgen.runtime.native_loader import core_engine as bg
 
 
 pytestmark = pytest.mark.skipif(

@@ -173,7 +173,7 @@ def test_rank_facts_use_resolved_profile_and_repetition_interval_is_independent(
     catalog = build_kv_catalog(
         [HostKVCatalogEntry("test-model", profile, ("test-model",))]
     )
-    root = types.ModuleType("batchgen.composition_root")
+    root = types.ModuleType("batchgen.worker.engine.composition_root")
     root.ensure_kv_catalog_initialized = lambda: catalog
     monkeypatch.setitem(sys.modules, root.__name__, root)
     methods = {

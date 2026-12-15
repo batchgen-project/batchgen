@@ -32,7 +32,7 @@ from batchgen.models.hy.hy_v4.model import (
     hy4_hc_post,
     hy4_layer_body,
 )
-from batchgen.parallel_declaration import UnsupportedLayoutError
+from batchgen.contracts.parallel_declaration import UnsupportedLayoutError
 from batchgen.prefix_reuse.pool import pool_pages_from_budget
 
 _WORKER_PATH = Path(__file__).resolve().parents[4] / "batchgen/worker/engine/batchgen_worker.py"

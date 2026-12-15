@@ -132,10 +132,10 @@ pip install . --no-build-isolation
 cd ..
 ```
 
-This release needs `batchgen_kernels` 0.7.1 or newer for the Triton modules
-used by `batchgen.ops` and the AOT CUDA extensions. Rebuild an older package
-from the matching checkout with the command above. Startup rejects older
-versions and missing extensions. Use a non-editable installation.
+This release needs `batchgen_kernels` 0.7.2 or newer for its Triton modules
+and AOT CUDA extensions. Rebuild an older package from the matching checkout
+with the command above. Startup rejects older versions and missing extensions.
+Use a non-editable installation.
 
 ---
 

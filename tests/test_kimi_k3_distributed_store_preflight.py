@@ -310,7 +310,7 @@ def test_replicated_weights_outside_multinode_k3_is_refused(tmp_path, model, nno
 
 
 def test_k3_is_the_registered_identity_not_a_substring(tmp_path):
-    from batchgen.composition_root import get_model_launch_capabilities
+    from batchgen.worker.engine.composition_root import get_model_launch_capabilities
 
     is_k3 = lambda m: get_model_launch_capabilities(m).supports_distributed_weight_store
     assert is_k3("moonshotai/Kimi-K3")

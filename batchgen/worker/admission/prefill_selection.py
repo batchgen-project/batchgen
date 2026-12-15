@@ -36,7 +36,7 @@ MODULE_CONTRACT = {
     "state_lifetime": "stateless",
     "owned_mutable_state": (),
     "allowed_collaborators": (
-        "batchgen.decode_dp_group",
+        "batchgen.distributed.decode_dp_group",
         "batchgen.worker.state.query_slots",
         "batchgen.sequence",
         "batchgen.worker.prefill",
@@ -213,7 +213,7 @@ def _make_prefill_selection_request(
                     f"sequence {uuid[:8]} has no decode_dp_group before "
                     "TP prefill selection"
                 )
-            from batchgen.decode_dp_group import host_kv_owner_rank
+            from batchgen.distributed.decode_dp_group import host_kv_owner_rank
             seq_node = resolved_rank_ctx.node_of(
                 host_kv_owner_rank(seq.decode_dp_group, G)
             )

@@ -8,11 +8,11 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from batchgen.get_initializer import get_initializer
-from batchgen.get_parallel_strategy_manager import get_parallel_strategy_manager
+from batchgen.models.get_initializer import get_initializer
+from batchgen.models.get_parallel_strategy_manager import get_parallel_strategy_manager
 from batchgen.models.hy.hy_v4 import hy_v4_initializer
 from batchgen.models.hy.hy_v4.hy_v4_parameter_server import HyV4ParameterServer
-from batchgen.parallel_declaration import (
+from batchgen.contracts.parallel_declaration import (
     SCHEME_TP,
     DecodeGraphDeclaration,
     ParallelDeclarationError,
@@ -21,7 +21,7 @@ from batchgen.parallel_declaration import (
     check_planned_server_layout,
     resolve_server_layout,
 )
-from batchgen.phase_lifecycle import (
+from batchgen.contracts.phase_lifecycle import (
     AdmitContext,
     ExitMode,
     PhaseEnterContext,
@@ -249,7 +249,7 @@ def test_native_init_passes_the_worker_storage_to_core_before_initializing(full_
         }
         return core
 
-    monkeypatch.setitem(sys.modules, "batchgen.native_loader", SimpleNamespace(
+    monkeypatch.setitem(sys.modules, "batchgen.runtime.native_loader", SimpleNamespace(
         core_engine=SimpleNamespace(batchgen=construct),
     ))
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)

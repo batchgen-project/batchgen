@@ -12,6 +12,13 @@ validated once, before any caller touches it:
   compilation during server startup is refused.
 """
 
+MODULE_CONTRACT = {
+    "purpose": "Preload UCX libraries and enforce AOT-only loading of the native core_engine extension.",
+    "state_lifetime": "process",
+    "owned_mutable_state": (),
+    "allowed_collaborators": (),
+}
+
 try:
     import libucx
 

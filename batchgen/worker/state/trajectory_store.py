@@ -53,7 +53,7 @@ MODULE_CONTRACT = {
     ),
     "allowed_collaborators": (
         "batchgen.kv_cache.dual_host_kv_coordinator",
-        "batchgen.parallel_declaration",
+        "batchgen.contracts.parallel_declaration",
         "batchgen.prefix_reuse.kda_record_map",
         "batchgen.prefix_reuse.kda_record_store",
         "batchgen.prefix_reuse.trajectory_commit",
@@ -550,7 +550,7 @@ class TrajectoryStore:
 
     def record_unit_count(self, *, rank_ctx, parallel_manager=None) -> int:
         """Resolve U: the head-unit count every trajectory/KDA record splits into."""
-        from batchgen.parallel_declaration import (
+        from batchgen.contracts.parallel_declaration import (
             max_supported_attention_group_size,
             read_supported_layouts,
         )

@@ -61,14 +61,15 @@ fail-closed startup rules.
 
 ### Upgrading from an earlier release
 
-This release requires `batchgen_kernels` 0.7.1 or newer. Its Triton package
-now provides the kernels used by `batchgen.ops`. An older wheel can contain
-all the required CUDA extensions and still lack these Python modules.
+This release requires `batchgen_kernels` 0.7.2 or newer. Its Triton package
+provides the kernels used by `batchgen.ops` and the batch-invariant matrix
+multiplication used by Kimi K2.5. An older wheel can contain all the required
+CUDA extensions and still lack these Python modules.
 
 Run `./scripts/install_deps.sh --all` from the new checkout. The installer
 checks the kernel package version and AOT extensions before reusing a wheel.
 If the version check fails at startup, the server reports
-`batchgen requires batchgen_kernels >= 0.7.1`.
+`batchgen requires batchgen_kernels >= 0.7.2`.
 
 BatchGen does not compile its own C++/CUDA code at server startup or on the
 first request, so `TORCH_EXTENSIONS_DIR` and a warm torch-extensions cache play
@@ -203,7 +204,7 @@ This does not apply to Docker (Option A), where the source is the install target
 | **batchgen_kernels** | Must use `--no-build-isolation` (needs installed PyTorch headers) |
 | **H20 GPUs** | Set `TORCH_CUDA_ARCH_LIST=9.0a` before building kernels |
 | **Core engine** | AOT-built during installation (`BUILD_OPS=1`); the server refuses a missing or non-AOT `core_engine` instead of compiling it |
-| **No JIT for compute kernels** | Every BatchGen CUDA extension is AOT-compiled in `batchgen_kernels` (0.7.1 or newer) |
+| **No JIT for compute kernels** | Every BatchGen CUDA extension is AOT-compiled in `batchgen_kernels` (0.7.2 or newer) |
 
 ## Verification
 

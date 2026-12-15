@@ -15,7 +15,7 @@ MODULE_CONTRACT = {
     "state_lifetime": "phase",
     "owned_mutable_state": (),
     "allowed_collaborators": (
-        "batchgen.decode_dp_group",
+        "batchgen.distributed.decode_dp_group",
         "batchgen.prefix_reuse.prefill",
         "batchgen.prefix_reuse.wave_runtime",
         "batchgen.worker.prefill_state",
@@ -78,7 +78,7 @@ def mirror_group_host_kv(
     if dist_module is None:
         import torch.distributed as dist_module
 
-    from batchgen.decode_dp_group import (
+    from batchgen.distributed.decode_dp_group import (
         host_kv_owner_rank,
         host_page_table_payload,
         install_host_page_tables,

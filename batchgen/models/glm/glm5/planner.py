@@ -9,7 +9,7 @@ import logging
 
 import torch
 
-from batchgen.parallel_declaration import (
+from batchgen.contracts.parallel_declaration import (
     planned_resident_experts,
     replicated_prefill_world_ep_decode_layout,
 )

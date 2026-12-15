@@ -17,9 +17,9 @@ changes afterwards. It is the single owner of three terms:
   the sequence into their local maps) and ``owns_host_kv`` (the single rank
   that drives the per-node shared host-KV region). The decode-group geometry
   itself (``rank_in_decode_group``, ``host_kv_owner_rank``) is owned by
-  ``batchgen.decode_dp_group`` and is called, not re-implemented, here.
+  ``batchgen.distributed.decode_dp_group`` and is called, not re-implemented, here.
 
-Imports: stdlib plus ``batchgen.decode_dp_group`` (a torch-free term-owner
+Imports: stdlib plus ``batchgen.distributed.decode_dp_group`` (a torch-free term-owner
 module). Nothing else.
 """
 
@@ -32,13 +32,13 @@ MODULE_CONTRACT = {
     ),
     "state_lifetime": "process",
     "owned_mutable_state": (),
-    "allowed_collaborators": ("batchgen.decode_dp_group",),
+    "allowed_collaborators": ("batchgen.distributed.decode_dp_group",),
 }
 
 import math
 from dataclasses import dataclass
 
-from batchgen.decode_dp_group import host_kv_owner_rank, rank_in_decode_group
+from batchgen.distributed.decode_dp_group import host_kv_owner_rank, rank_in_decode_group
 
 
 def node_of_rank(rank: int, local_world_size: int) -> int:

@@ -60,7 +60,7 @@ deleted — on their own PRs.)
    cold start). Any env-guard added while developing **must be removed before the PR is
    merged**. A genuinely-needed **new environment variable** is a deliberate config change —
    introduce it in its **own dedicated PR**, never bundled into a feature/fix. (The only
-   sanctioned env-flag module is `batchgen/timing.py`.)
+   sanctioned env-flag module is `batchgen/profiling/timing.py`.)
 4. **Raw `print()` left in production paths** (decode, prefill, tokenize, MoE, attention,
    scheduler, server loops) — use a named logger instead. `logging.getLogger(__name__).debug(...)`
    is fine; it is a gated logger, not stray output. Remove any `print()` debugging before the PR
@@ -123,7 +123,7 @@ scaffolding change should be split out).
 
 | Type | May touch — and nothing else | Notable off-limits |
 |------|------------------------------|--------------------|
-| `model`  | `batchgen/models/**`; the **registration seam** `batchgen/get_initializer.py`, `batchgen/get_parallel_strategy_manager.py`, `batchgen/models/__init__.py`; model-specific kernels under `batchgen_kernels/**`; `configurations/**`; `tests/**`; `docs/**` | the scaffolding layer (§2.6); **shared** in-tree kernels (`batchgen/ops/moe/`, `batchgen/ops/attention/`, …) — split into a `kernel` PR |
+| `model`  | `batchgen/models/**`; the **registration seam** `batchgen/models/get_initializer.py`, `batchgen/models/get_parallel_strategy_manager.py`, `batchgen/models/__init__.py`; model-specific kernels under `batchgen_kernels/**`; `configurations/**`; `tests/**`; `docs/**` | the scaffolding layer (§2.6); **shared** in-tree kernels (`batchgen/ops/moe/`, `batchgen/ops/attention/`, …) — split into a `kernel` PR |
 | `kernel` | `batchgen_kernels/**`; shared operator packages `batchgen/ops/**`; `op_builder/`, `batchgen/op_builder/`; `tests/**`; `docs/**` | the scaffolding layer (§2.6); `batchgen/models/**` forward logic — split into a `model` PR |
 | `core`   | the scaffolding layer (§2.6) and whatever it requires — **the only type that may** | still bound by §1 hygiene and §3 single-concern |
 | `fix`    | the files implicated by the bug **plus a regression test** under `tests/**` | unrelated subsystems; a fix that rewrites scaffolding is a `core` PR |
@@ -135,20 +135,15 @@ scaffolding change should be split out).
 The **scaffolding layer** is the scheduling / serving / runtime core. **Only a `core` PR may
 modify it.** A `model` or `kernel` PR that touches any of it fails (§7).
 
-- Top-level `batchgen/*.py` runtime modules: `scheduler.py`, `task_scheduler.py`, `decode.py`, `decode_task.py`,
-  `prefill.py`, `prefill_task.py`, `sampling.py`, `migration.py`,
-  `pd_orchestrator.py`, `query_manager.py`, `parameter_server.py`,
-  `parameter_server_client.py`, `node_manager.py`, `inference_runtime.py`, `batch_inference.py`,
-  `batch_order.py`, `batchgen_client.py`,
-  `client_optimized.py`, `launch_server.py`, `launch_http_server.py`, `entrypoint.py`,
-  `lifespan.py`, `generate.py`, `model_instance.py`.
+- Client and server entry points `batchgen/batchgen_client.py` and `batchgen/launch_http_server.py`.
+- Sampling policy in `batchgen/ops/sampling.py`.
 - Subpackages: `batchgen/scheduler/`, `batchgen/server/`, `batchgen/kv_cache/`,
   `batchgen/worker/`, `batchgen/sequence/`, `batchgen/sequence_manager/`, `batchgen/distributed/`,
   `batchgen/planner/`, `batchgen/cuda_graph/`, `batchgen/core/`.
 
-The **registration seam** (`batchgen/get_initializer.py`, `batchgen/get_parallel_strategy_manager.py`,
+The **registration seam** (`batchgen/models/get_initializer.py`, `batchgen/models/get_parallel_strategy_manager.py`,
 `batchgen/models/__init__.py`) is **not** scaffolding — a `model` PR adds its dispatch branch
-there, and that is the only top-level `batchgen/` edit a new model needs.
+there without editing the top-level package.
 
 > The reviewer checks the declared type and the full diff (§6). The §8 hygiene check also
 > checks changed paths for declared `model` and `kernel` PRs. Any §9 override requires Tier-B
@@ -301,15 +296,15 @@ current head SHA and must be re-verified live at merge time.
 **Eligible scope by change type (§2.4).** The Tier-B exclusions below apply to every type.
 
 - **`model`** — Only the new model's own package, its model-specific kernels, its tests,
-  and the registration seam (`batchgen/get_initializer.py`,
-  `batchgen/get_parallel_strategy_manager.py`, `batchgen/models/__init__.py`). Edits to
+  and the registration seam (`batchgen/models/get_initializer.py`,
+  `batchgen/models/get_parallel_strategy_manager.py`, `batchgen/models/__init__.py`). Edits to
   another released model or any shared kernel directory are ineligible.
 - **`kernel`** — Only new, versioned kernels that coexist with existing implementations and
   preserve shared defaults for released models. Require numerical parity and a measured
   non-regression or speedup.
 - **`fix`** — Only narrow fixes isolated to the new model or to config and registry routing
   (`batchgen/config/model_registry.py`, `batchgen/config/tokenizer_registry.py`,
-  `batchgen/runtime_preflight.py`, `batchgen/prefix_reuse/config.py`). Each fix requires
+  `batchgen/runtime/runtime_preflight.py`, `batchgen/prefix_reuse/config.py`). Each fix requires
   regression tests. Any change to §2.6 scaffolding or cross-model shared inference semantics
   is ineligible.
 - **`docs`** — Routine model documentation, deployment guides, and ledger-backed benchmark
@@ -399,7 +394,7 @@ bash .github/workflows/scripts/check-pr-hygiene.sh origin/main
 
 **Sanctioned per-line exceptions.** A genuinely-needed line that trips an advisory check may
 carry a trailing `# noqa: hygiene` comment; the file allowlist at the top of
-`check-pr-hygiene.sh` (currently `batchgen/timing.py`) exempts sanctioned env-flag modules.
+`check-pr-hygiene.sh` (currently `batchgen/profiling/timing.py`) exempts sanctioned env-flag modules.
 Exceptions are reviewer-approved, not author-asserted.
 
 ---
@@ -412,7 +407,7 @@ authority is **strictly ranked** and every use is **logged**:
 
 | Layer | Who | Mechanism | When |
 |-------|-----|-----------|------|
-| Per-line | Author, reviewer-approved | `# noqa: hygiene` / file allowlist in `check-pr-hygiene.sh` | A single sanctioned line (e.g. a `timing.py` env flag) |
+| Per-line | Author, reviewer-approved | `# noqa: hygiene` / file allowlist in `check-pr-hygiene.sh` | A single sanctioned line (e.g. a `batchgen/profiling/timing.py` env flag) |
 | Whole-PR | **Maintainer** (`batchgen-core`) | Apply the `ci:skip-hygiene` label; the workflow then passes the hygiene check | An urgent PR where the hygiene finding is known and accepted |
 | Hard backstop | **Owner only** (`@Andrewxu313`) | Repo-admin branch-protection bypass (merge despite a failing required check) | True emergency; no time to relabel or amend |
 

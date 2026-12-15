@@ -50,7 +50,7 @@ import inspect
 import types
 from dataclasses import dataclass
 
-from batchgen.model_hooks import verify_sync_bound_hook
+from batchgen.contracts.model_hooks import verify_sync_bound_hook
 
 PHASES = ("prefill", "decode")
 

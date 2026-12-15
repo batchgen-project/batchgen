@@ -11,9 +11,16 @@ from packaging.version import InvalidVersion, Version
 
 logger = logging.getLogger(__name__)
 
+MODULE_CONTRACT = {
+    "purpose": "Verify minimum compatible batchgen_kernels and FlashInfer runtime versions at startup.",
+    "state_lifetime": "stateless",
+    "owned_mutable_state": (),
+    "allowed_collaborators": ("batchgen_kernels",),
+}
+
 # Minimum batchgen_kernels version required by this batchgen release.
 # Bump this when batchgen starts using new kernel APIs.
-MIN_KERNELS_VERSION = (0, 7, 1)
+MIN_KERNELS_VERSION = (0, 7, 2)
 
 # First stable release containing FlashInfer #5176 in both the FA2 planner
 # and paged launch. 0.7.0.post1 still omits the padding mask without split KV.

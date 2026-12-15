@@ -446,7 +446,7 @@ def test_prewarm_seals_both_regimes_and_never_reduces_ladder(monkeypatch, oom):
 def test_manager_derives_verify_ladder_without_changing_vanilla(monkeypatch, dfly, tap):
     import importlib
 
-    from batchgen.phase_lifecycle import PhaseEnterContext, PhaseKey
+    from batchgen.contracts.phase_lifecycle import PhaseEnterContext, PhaseKey
     from batchgen.speculative.algorithms.mtp import HyV4DflyConfig
     from batchgen.speculative.serving import native_config
     module = importlib.import_module("batchgen.models.hy.hy_v4.Parallel_Strategy_Manager")
