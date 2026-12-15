@@ -15,7 +15,7 @@ Environment variables:
                       With `build_ext --parallel N`, N extensions build at once, each
                       with up to MAX_JOBS ninja jobs; lower MAX_JOBS accordingly.
     NVCC_THREADS    — parallelism within a single .cu file (default: 4)
-    BUILD_ARCH      — "sm90a" (default), "sm100", "sm103a", or "all". Controls which arch kernels to build
+    BUILD_ARCH      — "sm90a" (default), "sm100", "sm103a", "sm120", or "all". Controls which arch kernels to build
     BATCHGEN_KERNELS_DEV — "1" enables JIT fallback at runtime (not build-time)
 """
 
@@ -88,12 +88,13 @@ _cache_tool = _setup_ccache()
 
 
 # ── Architecture build gating ──
-# BUILD_ARCH: "sm90a" (default), "sm100", "sm103a", "all"
+# BUILD_ARCH: "sm90a" (default), "sm100", "sm103a", "sm120", "all"
 
 _build_arch = os.environ.get("BUILD_ARCH", "sm90a")
 _build_sm90a = _build_arch in ("sm90a", "all")
 _build_sm100 = _build_arch in ("sm100", "all")
 _build_sm103a = _build_arch == "sm103a"
+_build_sm120 = _build_arch == "sm120"
 
 # ── Architecture flag sets ──
 
@@ -115,6 +116,8 @@ elif _build_arch == "sm100":
     _sm80_gencode = ["-gencode", "arch=compute_100,code=sm_100"]
 elif _build_arch == "sm103a":
     _sm80_gencode = ["-gencode", "arch=compute_103,code=sm_103"]
+elif _build_arch == "sm120":
+    _sm80_gencode = ["-gencode", "arch=compute_120,code=sm_120"]
 elif _build_arch == "all":
     _sm80_gencode = [
         "-gencode", "arch=compute_80,code=sm_80",
@@ -128,7 +131,7 @@ elif _build_arch == "all":
             _sm80_gencode += ["-gencode", "arch=compute_100,code=sm_100"]
 else:
     raise RuntimeError(
-        f"Unsupported BUILD_ARCH={_build_arch!r}; expected sm90a, sm100, sm103a, or all"
+        f"Unsupported BUILD_ARCH={_build_arch!r}; expected sm90a, sm100, sm103a, sm120, or all"
     )
 
 
@@ -596,7 +599,7 @@ _sm80_extensions = [
 ]
 
 # The generic CUDA extensions that historically lived in the SM90a list are
-# also valid for Blackwell. Clone their declarations so the sm103a lane can
+# also valid for Blackwell. Clone their declarations so sm103a and sm120 can
 # retarget only their gencode without changing the Hopper build.
 _SM103A_GENERIC_NAMES = frozenset({
     "batchgen_kernels.moe._C_fp8_blockwise_ops",
@@ -612,7 +615,7 @@ _SM103A_GENERIC_NAMES = frozenset({
 })
 
 
-def _clone_for_sm103a(extension):
+def _clone_for_blackwell(extension, gencode):
     clone = copy.copy(extension)
     clone.sources = list(extension.sources)
     clone.extra_compile_args = {
@@ -626,7 +629,7 @@ def _clone_for_sm103a(extension):
         flag = nvcc[index]
         if (flag == "-gencode" and index + 1 < len(nvcc)
                 and nvcc[index + 1] == "arch=compute_90a,code=sm_90a"):
-            retargeted.extend(["-gencode", "arch=compute_103,code=sm_103"])
+            retargeted.extend(gencode)
             index += 2
             continue
         retargeted.append(flag)
@@ -637,18 +640,16 @@ def _clone_for_sm103a(extension):
     return clone
 
 
-_sm103a_extensions = [
-    _clone_for_sm103a(extension)
-    for extension in _sm90a_extensions
-    if extension.name in _SM103A_GENERIC_NAMES
-]
-
 # Assemble final extension list based on build flags
 _ext_modules = []
 if _build_sm90a:
     _ext_modules.extend(_sm90a_extensions)
-elif _build_sm103a:
-    _ext_modules.extend(_sm103a_extensions)
+elif _build_sm103a or _build_sm120:
+    _ext_modules.extend(
+        _clone_for_blackwell(extension, _sm80_gencode)
+        for extension in _sm90a_extensions
+        if extension.name in _SM103A_GENERIC_NAMES
+    )
 else:
     print(f"[batchgen_kernels] BUILD_ARCH={_build_arch}: skipping SM90a-only kernels")
 _ext_modules.extend(_sm80_extensions)

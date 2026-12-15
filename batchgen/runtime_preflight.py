@@ -100,6 +100,7 @@ class RuntimeContract:
     require_deepgemm: bool = False
     deepgemm_symbols: tuple[str, ...] = ()
     blackwell: RuntimeContract | None = None
+    sm120: RuntimeContract | None = None
 
 
 _COMMON_EXTENSIONS = (
@@ -431,6 +432,8 @@ def _decode_backend_for_capability(
         return "wgmma" if sm_count == 78 else "fa3"
     if capability[0] == 10:
         return "flashmla"
+    if capability == (12, 0):
+        return "hpc"
     raise RuntimePreflightError(
         f"unsupported CUDA compute capability {capability}; no decode backend"
     )
@@ -440,6 +443,13 @@ def _contract_for_capability(
     model_type: str, capability: tuple[int, int]
 ) -> RuntimeContract:
     """Select the exact model contract from the one capability snapshot."""
+    if capability == (12, 0):
+        contract = _CONTRACTS[model_type].sm120
+        if contract is None:
+            raise RuntimePreflightError(
+                f"model type {model_type!r} has no declared sm_120 runtime contract"
+            )
+        return contract
     if capability[0] == 10 and model_type in _BLACKWELL_CONTRACTS:
         return _BLACKWELL_CONTRACTS[model_type]
     return _CONTRACTS[model_type]

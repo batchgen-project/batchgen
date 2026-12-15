@@ -102,7 +102,9 @@ def get_device_arch() -> str:
     if not torch.cuda.is_available():
         raise RuntimeError("batchgen_kernels requires CUDA")
     cc = torch.cuda.get_device_capability()
-    if cc == (10, 3):
+    if cc == (12, 0):
+        return "sm120"
+    elif cc == (10, 3):
         return "sm103"
     elif cc == (10, 0):
         return "sm100"

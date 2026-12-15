@@ -29,7 +29,7 @@ def detect_gpu_arch() -> str:
         raise RuntimeError("No CUDA devices available for GPU architecture detection")
 
     major, minor = torch.cuda.get_device_capability(0)
-    if major == 10:
+    if major in (10, 12):
         arch = "blackwell"
     elif major == 9:
         arch = "hopper"

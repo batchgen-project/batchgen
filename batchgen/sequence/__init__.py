@@ -72,7 +72,7 @@ class SequenceEntry:
     __slots__ = (
         'uuid', 'global_idx', 'prompt_length', 'max_decode_length',
         'status', 'decoded_length', 'current_context_length',
-        'input_ids', 'decoded_tokens',
+        'input_ids', 'decoded_tokens', 'multimodal_inputs', 'token_types',
         'kv_token_budget', 'assigned_rank', 'eos_reached', 'completion_delivered',
         # Prefix-grouped admission order, the default assignment; a wave on
         # prefix_rank_assignment_mode 'global_idx' leaves this unset.
@@ -156,6 +156,9 @@ class SequenceEntry:
         global_idx: int,
         prompt_length: int,
         max_decode_length: int,
+        *,
+        multimodal_inputs: Optional[object] = None,
+        token_types: Optional[torch.Tensor] = None,
     ):
         self.uuid = uuid
         self.global_idx = global_idx
@@ -165,6 +168,9 @@ class SequenceEntry:
         self.decoded_length = 0
         self.current_context_length = prompt_length
         self.input_ids: Optional[torch.Tensor] = None
+        # Prompt metadata survives GPU eviction. Text-only prompts need no mask.
+        self.multimodal_inputs = multimodal_inputs
+        self.token_types = token_types  # -1 for text, nonnegative for image tokens
         self.decoded_tokens: Optional[torch.Tensor] = None
         self.kv_token_budget: int = prompt_length + max_decode_length
         self.assigned_rank: Optional[int] = None

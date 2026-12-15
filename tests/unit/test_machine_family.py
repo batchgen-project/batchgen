@@ -25,6 +25,7 @@ OBSERVED = {
     MachineFamily.H200: [DeviceFacts((9, 0), 132, int(139.81 * GIB), "x86_64")],
     MachineFamily.B200: [DeviceFacts((10, 0), 148, 182_640 * MIB, "x86_64")],
     MachineFamily.B300: [DeviceFacts((10, 3), 148, int(267.68 * GIB), "x86_64")],
+    MachineFamily.PRO5000: [DeviceFacts((12, 0), 110, 73_415 * MIB, "x86_64")],
     MachineFamily.GB300: [DeviceFacts((10, 3), 152, 283_270 * MIB, "aarch64")],
 }
 
@@ -42,6 +43,7 @@ def test_every_family_has_exactly_one_signature():
         family.value for family in MachineFamily
     )
     assert signature_for(MachineFamily.GB300).gpus_per_node == 4
+    assert signature_for(MachineFamily.PRO5000).gpus_per_node == 8
     assert signature_for(MachineFamily.B300).gpus_per_node == 8
 
 
@@ -60,6 +62,11 @@ def test_every_family_has_exactly_one_signature():
         DeviceFacts((10, 3), 148, int(267.68 * GIB), "aarch64"),
         # Blackwell 10.0 with B300 memory
         DeviceFacts((10, 0), 148, int(267.68 * GIB), "x86_64"),
+        # Near misses for RTX PRO 5000
+        DeviceFacts((12, 0), 111, 73_415 * MIB, "x86_64"),
+        DeviceFacts((12, 0), 110, 69_999 * MIB, "x86_64"),
+        DeviceFacts((12, 0), 110, 78_001 * MIB, "x86_64"),
+        DeviceFacts((12, 0), 110, 73_415 * MIB, "aarch64"),
         # an Ampere part
         DeviceFacts((8, 0), 108, 80 * GIB, "x86_64"),
         # a memory total outside every band

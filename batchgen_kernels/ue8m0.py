@@ -1,6 +1,6 @@
 """UE8M0 scale helpers for Blackwell FP8 block quantization.
 
-Blackwell (SM100/SM103) FP8 GEMM paths consume per-block scales in UE8M0:
+Blackwell (SM100/SM103/SM120) FP8 GEMM paths consume per-block scales in UE8M0:
 an unsigned power of two whose FP32 encoding has a clear sign bit and a zero
 mantissa. Hopper/Ada/Ampere keep the legacy arbitrary-FP32 scale layout.
 This module decides which layout a device needs and rounds/validates scale
@@ -26,8 +26,8 @@ _UE8M0_MAX = 2.0 ** 127
 def uses_ue8m0(device):
     """Return whether ``device`` requires UE8M0 FP8 scales.
 
-    CPU returns False without initializing CUDA. CUDA major 10 (SM100/SM103)
-    returns True; majors 8 and 9 keep the legacy scale layout and return
+    CPU returns False without initializing CUDA. CUDA majors 10 and 12
+    return True; majors 8 and 9 keep the legacy scale layout and return
     False. Any other architecture raises: the scale layout is part of the
     kernel ABI and must be decided explicitly, never guessed.
     """
@@ -39,7 +39,7 @@ def uses_ue8m0(device):
             f"UE8M0 scale policy is undefined for device type {device.type!r}"
         )
     major, minor = torch.cuda.get_device_capability(device)
-    if major == 10:
+    if major in (10, 12):
         return True
     if major in (8, 9):
         return False

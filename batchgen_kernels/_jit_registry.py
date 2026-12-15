@@ -10,7 +10,7 @@ setup.py, add a corresponding entry here for JIT dev mode support.
 import torch
 
 # Every capability the JIT dev lane supports, mapped to its exact SASS-only
-# gencode target. The SM103 generic set mirrors the AOT lane; the SM100
+# gencode target. The SM103/SM120 generic set mirrors the AOT lane; the SM100
 # JIT lane also offers these portable kernels, beyond its smaller AOT wheel.
 # Hopper compiles the 90a variant; Blackwell
 # compiles the plain capability: architecture-specific targets are reserved
@@ -20,6 +20,7 @@ _GENCODE_TARGETS = {
     (9, 0): "arch=compute_90a,code=sm_90a",
     (10, 0): "arch=compute_100,code=sm_100",
     (10, 3): "arch=compute_103,code=sm_103",
+    (12, 0): "arch=compute_120,code=sm_120",
 }
 
 
@@ -33,7 +34,7 @@ def _active_capability():
     if capability not in _GENCODE_TARGETS:
         raise RuntimeError(
             f"Unsupported CUDA compute capability {capability}; "
-            "expected 9.0, 10.0, or 10.3"
+            "expected 9.0, 10.0, 10.3, or 12.0"
         )
     return capability
 
@@ -52,7 +53,7 @@ _SM90A_GENCODE = ["-gencode", "arch=compute_90a,code=sm_90a"]
 # and its _SM103A_GENERIC_NAMES; everything else is Hopper-only.
 _GENERIC_GENCODE = ["-gencode", _GENCODE_TARGETS[_CAPABILITY]]
 
-# The Marlin v3 kernel path is Hopper-only; setup.py's sm103a lane disables it
+# The Marlin v3 kernel path is Hopper-only; setup.py's sm103a and sm120 lanes disable it
 # with this macro, and the JIT lane mirrors that on every non-Hopper device.
 _MARLIN_V3_MACRO = (
     [] if _CAPABILITY == (9, 0) else ["-DBATCHGEN_DISABLE_MARLIN_V3"]

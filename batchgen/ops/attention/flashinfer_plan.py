@@ -1,4 +1,4 @@
-"""FlashInfer attention planning primitives for capability 10.x devices.
+"""FlashInfer attention planning primitives for Blackwell devices.
 
 Each wrapper owns its workspace for its full lifetime, including graph replay.
 Page metadata has a shape-derived capacity: unused indices after the
@@ -26,7 +26,7 @@ _WORKSPACE_BYTES = 128 * 1024 * 1024
 
 
 def is_blackwell() -> bool:
-    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] in (10, 12)
 
 
 def workspace(device: torch.device) -> torch.Tensor:

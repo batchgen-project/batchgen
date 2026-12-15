@@ -33,6 +33,9 @@ class UnsupportedSpecModelError(RuntimeError):
 class CaptureSpec:
     """Ordered target feature identity, including the stream before normalization.
 
+    ``pre_layer_hc_mean`` captures ``h.mean(dim=2)`` immediately before each
+    selected backbone layer.
+
     Width may be unspecified for legacy post-layer callers. Released draft
     configurations always bind it, along with checkpoint provenance.
     """
@@ -47,7 +50,7 @@ class CaptureSpec:
                 or any(type(i) is not int or i < 0 for i in self.target_layer_ids)
                 or len(set(self.target_layer_ids)) != len(self.target_layer_ids)):
             raise ValueError("capture layers must be ordered unique nonnegative integers")
-        if self.stream_kind not in ("post_layer_partial_sum", "attn_res"):
+        if self.stream_kind not in ("post_layer_partial_sum", "attn_res", "pre_layer_hc_mean"):
             raise ValueError(f"unsupported capture stream: {self.stream_kind}")
         if self.hidden_width is not None and (type(self.hidden_width) is not int or self.hidden_width < 1):
             raise ValueError("capture hidden width must be positive")
