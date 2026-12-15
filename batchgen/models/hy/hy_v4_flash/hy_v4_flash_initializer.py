@@ -2,6 +2,8 @@
 from dataclasses import dataclass
 import torch
 
+from batchgen.contracts.kv_profile import FP8_DS_MLA_BYTES_PER_TOKEN
+
 from batchgen.config.config import EngineConfig, ModelConfig, prefill_token_cap_for_mode
 from ..hy_v4.hy_v4_native import PublishedWeights, initialize_engine
 
@@ -13,14 +15,18 @@ from batchgen.contracts.parallel_declaration import (
 from .config import load_serving_config
 from .hy_v4_flash_publication import text_schema
 from .weight_map import DSA
+from .serving_arch import device_arch, layout_arch
 from .serving_attn import _PREFILL_ATTN_TILE_ROWS
 from .serving_compressed_indexer import SCORE_QUERY_ROWS
 from .serving_moe import EXPERT_CHUNK_ROWS
 
 
 def plan_layout(args):
-    if getattr(args, "gpu_arch", "hopper") != "hopper":
-        raise UnsupportedLayoutError(f"hy_v4_flash gpu_arch={args.gpu_arch!r}; requires Hopper")
+    return _plan_layout(args)[1]
+
+
+def _plan_layout(args):
+    arch = layout_arch(args)
     world = args.world_size
     if (type(world) is not int or world not in (1, 2, 4, 8) or getattr(args, "nnodes", 1) != 1
             or getattr(args, "distributed_weight_config", None)):
@@ -56,7 +62,7 @@ def plan_layout(args):
             "hy_v4_flash resident_ep prefill requires matching prefill_attention_tp and decode_attention_tp "
             f"(got prefill={phases[0].attention.group_size}, decode={phases[1].attention.group_size})"
         )
-    return ServerLayout(*phases)
+    return arch, ServerLayout(*phases)
 
 
 @dataclass(frozen=True)
@@ -67,13 +73,14 @@ class CacheBytes:
     raw_history: int
 
 
-def cache_bytes(config, *, kv_pages, page_tokens, index_pages, slots):
+def cache_bytes(config, *, kv_pages, page_tokens, index_pages, slots, kv_dtype="bfloat16"):
     """Physical capacity, including page padding. Each index page holds 64 complete groups."""
     if min(kv_pages, index_pages, slots) < 0 or page_tokens <= 0:
         raise ValueError("Invalid HY4 Flash cache dimensions")
     layers = len(config.layer_types)
     dsa = config.layer_types.count(DSA)
-    return CacheBytes(layers * kv_pages * page_tokens * config.compressed_kv_dim * 2,
+    row_bytes = FP8_DS_MLA_BYTES_PER_TOKEN if kv_dtype == "fp8_ds_mla" else config.compressed_kv_dim * 2
+    return CacheBytes(layers * kv_pages * page_tokens * row_bytes,
                       dsa * index_pages * 64 * (config.index_head_dim + 4),
                       dsa * slots * 4 * (config.index_head_dim + 3) * 4, slots * 2 * 8)
 
@@ -165,9 +172,10 @@ class HyV4FlashInitializer:
     def __init__(self, input_arguments):
         if input_arguments is None:
             raise NotImplementedError("hy_v4_flash requires a checkpoint and single-node layout")
-        self.server_layout = plan_layout(input_arguments)
-        if getattr(input_arguments, "kv_dtype", "bfloat16") not in ("bf16", "bfloat16"):
-            raise ValueError("hy_v4_flash MLA cache requires BF16")
+        arch, self.server_layout = _plan_layout(input_arguments)
+        kv_dtype = getattr(input_arguments, "kv_dtype", "bfloat16")
+        if kv_dtype not in ("bf16", "bfloat16", "fp8_ds_mla"):
+            raise ValueError(f"Unsupported hy_v4_flash kv_dtype {kv_dtype!r}, expected BF16 or fp8_ds_mla")
         if getattr(input_arguments, "debug_num_layers", None) is not None:
             raise ValueError("hy_v4_flash does not support layer truncation")
         self.loaded_model_config = load_serving_config(input_arguments.cache_dir)
@@ -182,7 +190,7 @@ class HyV4FlashInitializer:
         self.engine_config = EngineConfig()
         basic = self.engine_config.Basic_Config
         basic.server_layout = self.server_layout
-        basic.gpu_arch = "hopper"
+        basic.gpu_arch = arch
         # Model-owned graphs are the default. The worker applies its explicit
         # --disable-cuda-graphs override before constructing the manager.
         basic.enable_cuda_graphs = True
@@ -196,6 +204,11 @@ class HyV4FlashInitializer:
                                   else "resident_ep")
         basic.weight_dtype = basic.kv_dtype = basic.attention_dtype = basic.activation_dtype = "bfloat16"
         basic.kv_dtype_torch = basic.activation_dtype_torch = basic.weight_dtype_torch = torch.bfloat16
+        row_width = rich.compressed_kv_dim
+        if kv_dtype == "fp8_ds_mla":
+            basic.kv_dtype = kv_dtype
+            basic.kv_dtype_torch = torch.uint8
+            row_width = FP8_DS_MLA_BYTES_PER_TOKEN
         batching = self.engine_config.Module_Batching_Config
         batching.prefill_prefix_pool_workspace_bytes = hy4_flash_prefill_prefix_pool_workspace_bytes(
             rich, self.server_layout.prefill.attention.group_size,
@@ -205,7 +218,8 @@ class HyV4FlashInitializer:
         self.engine_config.EP_Config.enable = True
         self.engine_config.EP_Config.num_local_expert_per_layer = rich.n_routed_experts // basic.world_size
         for kv in (self.engine_config.Host_Paged_KV_Config, self.engine_config.Device_Paged_KV_Config):
-            kv.num_layers, kv.num_k_heads, kv.k_head_dim = rich.num_hidden_layers, 1, rich.compressed_kv_dim
+            kv.num_layers, kv.num_k_heads, kv.k_head_dim = rich.num_hidden_layers, 1, row_width
+            kv.kv_dtype = "uint8" if kv_dtype == "fp8_ds_mla" else "bfloat16"
         buffers = self.engine_config.GPU_Buffer_Config
         buffers.num_prefill_module_buffer = {}
         buffers.num_decoding_module_buffer = {}
@@ -227,6 +241,11 @@ class HyV4FlashInitializer:
                 raise ValueError("hy_v4_flash requires the published skeleton_state_dict")
             basic = self.engine_config.Basic_Config
             basic.device_torch = torch.device("cuda", basic.device)
+            actual = device_arch(basic.device_torch)
+            if basic.gpu_arch != actual:
+                raise UnsupportedLayoutError(
+                    f"hy_v4_flash planned gpu_arch={basic.gpu_arch}, device reports {actual}"
+                )
             torch.cuda.set_device(basic.device_torch)
             self.loaded_model_config.parameter_server = PublishedWeights(weights_storage, skeleton)
             core = initialize_engine(self.engine_config, self.model_config, weights_storage)

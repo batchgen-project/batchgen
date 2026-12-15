@@ -231,7 +231,8 @@ def test_strided_moe_kernel_bodies_cpu(mode, cpu_triton_loader, monkeypatch):
         wave1._install_dual_moe_cpu(kernel, tl, monkeypatch)
         m, k, n, h, e = 384, 64, 128, 128, 8
     else:
-        for name in ("_align_compact_kernel", "_persistent_moe_stage1_swiglu_kernel",
+        for name in ("_align_compact_kernel", "_moe_align_block_size_small_kernel",
+                     "_persistent_moe_stage1_swiglu_kernel",
                      "_persistent_moe_stage2_kernel", "_fused_moe_gemm",
                      "_silu_and_mul_kernel", "_compact_weighted_sum_kernel"):
             body = getattr(kernel, name)
@@ -307,7 +308,7 @@ def test_strided_attention_kernel_bodies_cpu(cpu_triton_loader, monkeypatch):
     spec = importlib.util.spec_from_file_location("_wave4_fused_ops", Path(fused_ops.__file__))
     ops = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(ops)
-    for name in ("_interleaved_rope_q_and_kv_kernel", "_sink_sigmoid_gate_kernel"):
+    for name in ("_interleaved_rope_q_and_kv_kernel", "_sink_sigmoid_gate_kernel", "_sigmoid_gate_kernel"):
         body = getattr(ops, name)
         monkeypatch.setattr(ops, name, _KernelLaunch(
             lambda grid, args, kw, body=body: _cpu_launch(body, tl, grid, args, kw)))
@@ -331,6 +332,8 @@ def test_strided_attention_kernel_bodies_cpu(cpu_triton_loader, monkeypatch):
     ref = (ov.float() * torch.sigmoid(lse.unsqueeze(-1) - sink[None, :, None])
            * torch.sigmoid(gate.float().reshape(7, 3, 16))).to(ov.dtype).reshape(7, 48)
     assert torch.equal(actual, ref)
+    gated = ops.fused_sigmoid_gate(ov, gate)
+    assert torch.equal(gated, (ov.float().flatten(1) * torch.sigmoid(gate.float())).to(ov.dtype))
 
 
 def test_router_fixed_tile_reduction_cpu(cpu_triton_loader, monkeypatch):

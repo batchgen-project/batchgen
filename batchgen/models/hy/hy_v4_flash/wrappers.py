@@ -3,9 +3,11 @@ from dataclasses import dataclass
 
 import torch
 
+from batchgen.contracts.kv_profile import FP8_DS_MLA_BYTES_PER_TOKEN
+
 from ..hy_v4.fused_ops import fused_ihc_post_and_pre_rmsnorm, fused_ihc_pre_rmsnorm
 from ..hy_v4.model import hy4_hc_post, project_lm_head
-from .serving_attn import attention
+from .serving_attn import attention, prepare_dense_tiles
 from .serving_engram import packed_hash, update_carrier
 from .serving_moe import latent_moe
 from .serving_swa import swa_rows
@@ -36,26 +38,38 @@ def _ihc_post_and_pre(sub_out, carrier, prev_gate, hc, norm, use_fused):
 
 def forward_packed(model, input_ids, positions, slots, block_table, kv_slots, *,
                    predecessors, external, kv_stores, index_rows, embeddings, moe_weights,
-                   decode, dense_cu_seqlens=None, max_fresh_length=None, logit_rows=None, offload=None,
-                   layer_probe=None, dense_dsa_cached=None, kv_staging=None, stage_kv_slots=None):
+                   decode, dense_cu_seqlens=None, max_fresh_length=None, dense_bounds=None,
+                   logit_rows=None, offload=None, layer_probe=None, dense_dsa_cached=None, kv_staging=None, stage_kv_slots=None):
     """moe_weights(layer) is a context manager leasing the expert shard for this phase."""
     carrier = model.model.embed_tokens(input_ids)[:, None].expand(-1, 4, -1).contiguous()
     live_mask = positions >= 0 if decode else None
     use_fused_ihc = carrier.is_cuda and carrier.dtype in (torch.bfloat16, torch.float16) and len(carrier) > 0
     # Hoist step-invariant rotary tables (two unique rope_thetas: DSA vs SWA)
     # and SWA physical row maps across all 42 layers.
+    if dense_cu_seqlens is not None:
+        if decode or max_fresh_length is None:
+            raise ValueError("Dense prefill requires fresh sequence lengths")
+        if dense_bounds is None:
+            dense_bounds = dense_cu_seqlens.tolist()
+    swa_dense_tiles = dsa_dense_tiles = None
     rotary_dsa = None
     rotary_swa = None
     for layer in model.model.layers:
         if layer.self_attn.compressed_indexer is not None:
             if rotary_dsa is None:
                 rotary_dsa = layer.self_attn.rotary_emb(positions)
+                dsa_dense_tiles = prepare_dense_tiles(
+                    layer.self_attn, dense_cu_seqlens, max_fresh_length, dense_bounds, carrier,
+                )
         elif rotary_swa is None:
             rotary_swa = layer.self_attn.rotary_emb(positions)
+            swa_dense_tiles = prepare_dense_tiles(
+                layer.self_attn, dense_cu_seqlens, max_fresh_length, dense_bounds, carrier,
+            )
         if rotary_dsa is not None and rotary_swa is not None:
             break
     swa_cached = None
-    if decode and rotary_swa is not None and len(kv_stores):
+    if rotary_swa is not None and len(kv_stores) and swa_dense_tiles is None:
         swa_cached = swa_rows(positions, slots, block_table, kv_stores[0].size(1))
     pending_out = None
     pending_gate = None
@@ -79,7 +93,7 @@ def forward_packed(model, input_ids, positions, slots, block_table, kv_slots, *,
         is_dsa = layer.self_attn.compressed_indexer is not None
         out = attention(layer.self_attn, x, positions, slots, block_table,
                         kv_slots, kv_stores[i], decode=decode, index_rows=index_rows.get(i),
-                        dense_cu_seqlens=dense_cu_seqlens, max_fresh_length=max_fresh_length,
+                        dense_tiles=dsa_dense_tiles if is_dsa else swa_dense_tiles,
                         rotary_pair=rotary_dsa if is_dsa else rotary_swa,
                         swa_cached=None if is_dsa else swa_cached,
                         dense_dsa_cached=dense_dsa_cached if is_dsa else None,
@@ -128,8 +142,10 @@ class PagedFlashBatch:
         from .serving_engram import TokenHistory
         from .weight_map import DSA
 
+        widths = {torch.bfloat16: config.compressed_kv_dim, torch.uint8: FP8_DS_MLA_BYTES_PER_TOKEN}
         if (len(kv_stores) != config.num_hidden_layers or any(
-                x.shape[-1] != config.compressed_kv_dim or x.dtype != torch.bfloat16
+                x.ndim not in (3, 4) or (x.ndim == 4 and x.size(2) != 1)
+                or x.shape[-1] != widths.get(x.dtype) or x.dtype != kv_stores[0].dtype
                 or not x.is_contiguous() for x in kv_stores)):
             raise ValueError("Invalid Flash MLA pool shape or precision")
         self.kv_stores = kv_stores
@@ -193,13 +209,14 @@ class PagedFlashBatch:
                 logit_rows=None, dense_cu_seqlens=None, max_fresh_length=None, offload=None, layer_probe=None):
         if phase.layout.phase != "prefill":
             raise ValueError("Packed prefill requires a prefill phase")
+        bounds = [0, *(end for _, end, _, _ in plan.sequences)] if dense_cu_seqlens is not None else None
         rows = {i: plan.bind(pool) for i, pool in self.pools.items()}
         return phase.forward(input_ids, positions=plan.positions, slots=plan.slots,
                              predecessors=plan.predecessors(input_ids, self.history), external=plan.external,
                              kv_stores=self.kv_stores, index_rows=rows, kv_slots=kv_slots,
                              block_table=block_table, rows_per_rank=rows_per_rank, logit_rows=logit_rows,
-                             dense_cu_seqlens=dense_cu_seqlens, max_fresh_length=max_fresh_length, offload=offload,
-                             layer_probe=layer_probe)
+                             dense_bounds=bounds, dense_cu_seqlens=dense_cu_seqlens,
+                             max_fresh_length=max_fresh_length, offload=offload, layer_probe=layer_probe)
 
     def decode(self, phase, *, input_ids, positions, slots, block_table, group_table, kv_slots, regime,
                state_slots=None, host_pages=None, stage_kv_slots=None):
