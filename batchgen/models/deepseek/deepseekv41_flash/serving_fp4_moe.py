@@ -387,10 +387,14 @@ class DeepSeekV41FP4MoEBackend:
             )
             pair = self._project(x, routes, layout, self._gate_up, swiglu=False)
             if live is not None:
+                if len(pair) != layout[3]:
+                    raise RuntimeError("gate/up projection changed grouped row capacity")
                 unused = torch.arange(len(pair), device=x.device) >= layout[0][-1]
                 pair.masked_fill_(unused[:, None], 0)
             down = self._project(pair, routes, layout, self._down, swiglu=True)
             if live is not None:
+                if len(down) != layout[3]:
+                    raise RuntimeError("down projection changed grouped row capacity")
                 down.masked_fill_(unused[:, None], 0)
             if return_lanes:
                 return down.index_select(0, layout[1]).view(

@@ -82,13 +82,21 @@ def combine(returned, ids, local_experts):
 
 
 def routed_rows(x, ids, scales, backend, comm):
+    """Accumulate in FP32 until the shared expert is added."""
+    total = torch.zeros_like(x, dtype=torch.float32)
     if backend.experts in (384, 128):
-        return backend(x, ids, scales, return_lanes=True)
+        lanes = backend(x, ids, scales, return_lanes=True)
+        for contribution in lanes.unbind(1):
+            total.add_(contribution)
+        return total
     inbound = _all_to_all(comm, dispatch(x, ids, scales, backend.experts))
     activations, local, weights = unpack(inbound, x.size(-1))
-    lanes = backend(activations, local, weights, return_lanes=True)
-    returned = _all_to_all(comm, lanes.unflatten(0, (8, len(x))))
-    return combine(returned, ids, backend.experts)
+    # Each peer owns a contiguous expert range and rounds its subtotal to BF16.
+    peer_sums = backend(activations, local, weights, return_lanes=False)
+    returned = _all_to_all(comm, peer_sums.unflatten(0, (8, len(x))))
+    for peer_out in returned.unbind(0):
+        total.add_(peer_out)
+    return total
 
 
 def shared_expert(x, weights, limit):
@@ -129,9 +137,6 @@ class ServingMoE(nn.Module):
             8 if backend.experts in (48, 16) else 1
         ):
             raise ValueError("router and expert layout disagree")
-        lanes = routed_rows(x, ids, scales, backend, self.comm)
-        total = torch.zeros_like(x, dtype=torch.float32)
-        for contribution in lanes.unbind(1):
-            total.add_(contribution)
+        total = routed_rows(x, ids, scales, backend, self.comm)
         total.add_(shared_expert(x, weights, self.limit))
         return total.bfloat16().view(original)

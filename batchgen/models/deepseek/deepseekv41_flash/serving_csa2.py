@@ -31,6 +31,7 @@ MODULE_CONTRACT = {
         "batchgen.models.deepseek.deepseekv41_flash.csa2",
         "batchgen.models.deepseek.deepseekv41_flash.serving_kv",
         "batchgen.models.deepseek.deepseekv41_flash.serving_mxfp8",
+        "batchgen_kernels.triton.dsv41_csa2",
         "batchgen_kernels.ue8m0",
     ),
 }
@@ -266,7 +267,7 @@ def _publish_source(x, batch, w, layer, ratio):
     batch.source = layer
 
 
-def rank_keys(scores, lengths, c, layer, candidates):
+def rank_keys(scores, lengths, c, layer, candidates, *, premasked=False):
     """Keep the newest reachable block. Filtering begins after the source."""
     width = scores.size(-1)
     device = scores.device
@@ -282,7 +283,7 @@ def rank_keys(scores, lengths, c, layer, candidates):
         )
         # Retain block IDs instead of a quadratic boolean mask across layers.
         candidates = blocks.topk(min(c.candidate_topk_blocks, blocks.size(-1)), -1).indices
-    elif 0 <= c.candidate_source_layer_id < layer:
+    elif not premasked and 0 <= c.candidate_source_layer_id < layer:
         if candidates is None:
             raise RuntimeError("missing CSA2 candidate source")
         keep = torch.zeros(
@@ -294,6 +295,27 @@ def rank_keys(scores, lengths, c, layer, candidates):
     k = min(c.index_topk, width)
     idx = scores.topk(k, dim=-1, sorted=False).indices.sort(-1).values
     return idx.masked_fill(idx >= lengths, -1), candidates
+
+
+def _paged_tiles(batch):
+    # Delta offsets are relative to starts. Never split the private Q interval.
+    for first in range(0, len(batch.starts), 128):
+        sl = slice(first, first + 128)
+        yield sl, (
+            batch.table[sl].contiguous(), batch.starts[sl].contiguous(),
+            batch.widths[sl].contiguous(), batch.positions[sl].contiguous(),
+        )
+
+
+def _paged_supported(x, batch):
+    return (
+        x.is_cuda and 1 <= batch.width <= 6 and batch.context <= 16384
+        and batch.pages.page_size == 64
+    )
+
+
+def _join_tiles(parts):
+    return parts[0] if len(parts) == 1 else torch.cat(parts, 0)
 
 
 def _index(x, qr, batch, weights, layer, ratio):
@@ -314,6 +336,45 @@ def _index(x, qr, batch, weights, layer, ratio):
     history = None if batch.prefill and batch.primary is None else (
         batch.pages.indexer[source].flatten(0, 1)
     )
+    if (
+        _paged_supported(x, batch) and ratio in (1, 2)
+        and (c.index_n_heads, c.index_head_dim) == (32, 128)
+        and c.candidate_block_size == 8
+    ):
+        from batchgen_kernels.triton.dsv41_csa2 import (
+            dsv41_paged_fp4_indexer_candidate_scores,
+            dsv41_paged_fp4_indexer_scores,
+        )
+
+        filtered = 0 <= c.candidate_source_layer_id < layer
+        if filtered and batch.candidates is None:
+            raise RuntimeError("missing CSA2 candidate source")
+        if history is not None:
+            history = history.contiguous()
+        results, candidates = [], []
+        for sl, metadata in _paged_tiles(batch):
+            previous = batch.candidates[sl].contiguous() if filtered else None
+            args = (
+                q[sl].bfloat16().contiguous(), coeff[sl].contiguous(), history,
+                batch.keys[source][sl].contiguous(), *metadata, width, ratio,
+            )
+            if filtered:
+                scores = dsv41_paged_fp4_indexer_candidate_scores(
+                    *args, candidate_blocks=previous
+                )
+            else:
+                scores = dsv41_paged_fp4_indexer_scores(*args)
+            lengths = (batch.positions[sl, :, None] + 1) // ratio
+            selected, keep = rank_keys(
+                scores, lengths, c, layer, previous, premasked=filtered
+            )
+            results.append(selected)
+            if layer == c.candidate_source_layer_id:
+                candidates.append(keep)
+        batch.indices = _join_tiles(results)
+        if candidates:
+            batch.candidates = _join_tiles(candidates)
+        return
     # Fixed tile sizes bound score scratch. Neither the live length nor
     # the selected token count is materialized on the host.
     results, candidates = [], []
@@ -343,6 +404,31 @@ def _index(x, qr, batch, weights, layer, ratio):
 def _attend(q, current, batch, layer, ratio, sink):
     c = batch.config
     old = None if batch.primary is None else batch.primary[layer]
+    if (
+        _paged_supported(q, batch) and ratio in (0, 1, 2)
+        and (c.num_attention_heads, c.head_dim) == (64, 512)
+        and 1 <= c.sliding_window <= 128
+        and (not ratio or batch.indices is None or batch.indices.size(-1) <= 512)
+    ):
+        from batchgen_kernels.triton.dsv41_csa2 import dsv41_paged_csa2_attend
+
+        previous = delta = indices = None
+        if old is not None:
+            old = old.contiguous()
+        if ratio and batch.indices is not None and batch.indices.size(-1):
+            indices = batch.indices
+            delta = batch.compressed[batch.source]
+            if old is not None:
+                previous = batch.pages.compressed[batch.source].flatten(0, 1).contiguous()
+        outputs = []
+        for sl, metadata in _paged_tiles(batch):
+            outputs.append(dsv41_paged_csa2_attend(
+                q[sl].contiguous(), old, current[sl].contiguous(), previous,
+                None if delta is None else delta[sl].contiguous(),
+                None if indices is None else indices[sl].contiguous(),
+                *metadata, sink.contiguous(), ratio, sliding_window=c.sliding_window,
+            ))
+        return _join_tiles(outputs)
     win = min(c.sliding_window, batch.width) if batch.prefill and old is None else c.sliding_window
     offsets = torch.arange(win, device=q.device)
     outputs = []
