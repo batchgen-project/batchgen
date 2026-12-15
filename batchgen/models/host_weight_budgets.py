@@ -58,6 +58,14 @@ MODEL_BYTE_SIZES: dict[str, int] = {
     "moonshotai/Kimi-K3.1-Pro": 1_561_217_377_280 + 96 * 4096,
     # MiniMax-M2.5: ~225GB FP8 experts + ~8GB BF16 (attn/embed/router) ~= 233GB
     "MiniMaxAI/MiniMax-M2.5": 250 * 1024**3,
+    # HY4 Flash BF16 text_schema (1,436 tensors, including Engram):
+    # 218,929,671,168 BF16 + 8,731,725 FP32 + 483,272 int32 elements.
+    # PublicationManifest rounds each shard to 4 KiB, then the region to 2 MiB.
+    # One tensor per shard maximizes padding over all possible shardings.
+    # Native reads go directly to the region, so no staging buffer is needed.
+    "tencent/Hy4-flash": 437_896_202_324 + 2_021_292 + 1_794_048,
+    # HY4 Flash FP8: ~270GB total (FP8 experts/linears + BF16 attn/embed + Engram)
+    "tencent/Hy4-flash-FP8": 280 * 1024**3,
     # GLM-5 family envelopes generated from the single GLM-5 release registry.
     **_glm5_model_byte_sizes(),
 }

@@ -10,6 +10,7 @@ reference:
   - ``fused_interleaved_rope_q_and_kv``: interleaved RoPE on ``q_rope`` and
     ``k_rope`` fused with ``kv_a_layernorm`` and contiguous ``[c_kv, k_rope]``
     packing.
+  - ``fused_sigmoid_gate``: FP32 sigmoid gating when attention already applied the sink.
   - ``fused_sink_sigmoid_gate``: FP32 learnable-sink softmax rescaling fused
     with pre-``o_proj`` elementwise sigmoid gating.
   - ``fused_silu_mul_packed``: FP32 SiLU * up activation over a packed
@@ -466,6 +467,24 @@ if HAS_TRITON:
         kr2 = (k2 * c + k1 * s).to(new_kv_ptr.dtype.element_ty)
         tl.store(out_kv_row + KV_LORA + even_offs, kr1)
         tl.store(out_kv_row + KV_LORA + odd_offs, kr2)
+
+    @triton.jit
+    def _sigmoid_gate_kernel(
+        ov_ptr, gate_ptr, out_ptr,
+        stride_on, stride_oh, stride_ov, stride_gn, stride_gv, stride_outn,
+        V_DIM: tl.constexpr, BLOCK_V: tl.constexpr,
+    ):
+        n = tl.program_id(0).to(tl.int64)
+        h = tl.program_id(1).to(tl.int64)
+        v = tl.arange(0, BLOCK_V)
+        mask = v < V_DIM
+        col = h * V_DIM + v
+        ov = tl.load(ov_ptr + n * stride_on + h * stride_oh + v * stride_ov,
+                     mask=mask, other=0.0).to(tl.float32)
+        gate = tl.load(gate_ptr + n * stride_gn + col * stride_gv,
+                       mask=mask, other=0.0).to(tl.float32)
+        gated = (ov * tl.sigmoid(gate)).to(out_ptr.dtype.element_ty)
+        tl.store(out_ptr + n * stride_outn + col, gated, mask=mask)
 
     @triton.jit
     def _sink_sigmoid_gate_kernel(
@@ -1092,6 +1111,23 @@ def fused_interleaved_rope_q_and_kv(
         num_warps=4,
     )
     return q_out, new_kv
+
+
+def fused_sigmoid_gate(o_v: torch.Tensor, gate_logits: torch.Tensor) -> torch.Tensor:
+    """Gate strided [N, H, V] attention values directly into contiguous [N, H * V]."""
+    n, h_local, v_dim = o_v.shape
+    if gate_logits.shape != (n, h_local * v_dim) or gate_logits.device != o_v.device:
+        raise ValueError("Gate logits must have shape (N, H * V) on the attention device")
+    if not HAS_TRITON or not o_v.is_cuda:
+        gate = torch.sigmoid(gate_logits.float()).reshape(o_v.shape)
+        return (o_v.float() * gate).to(o_v.dtype).reshape(n, h_local * v_dim)
+    out = torch.empty(gate_logits.shape, dtype=o_v.dtype, device=o_v.device)
+    if out.numel():
+        _sigmoid_gate_kernel[(n, h_local)](
+            o_v, gate_logits, out, *o_v.stride(), *gate_logits.stride(), out.stride(0),
+            V_DIM=v_dim, BLOCK_V=max(16, triton.next_power_of_2(v_dim)), num_warps=4,
+        )
+    return out
 
 
 def fused_sink_sigmoid_gate(

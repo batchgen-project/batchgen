@@ -199,15 +199,20 @@ def verify_sparse_mla(
 
 def _project(x, projection, out=None):
     """Run a serving projection at its bound precision."""
+    if hasattr(projection, "weight_scale_inv"):
+        return native_linear(x, projection, out)
+    if not isinstance(projection, torch.nn.Linear) and callable(projection):
+        res = projection(x)
+        if out is not None:
+            out.copy_(res)
+            return out
+        return res
     weight = projection.weight
-    if not hasattr(projection, "weight_scale_inv"):
-        if weight.dtype == torch.float8_e4m3fn:
-            raise ValueError("HY4 FP8 projection is missing weight_scale_inv")
-        if out is None:
-            return F.linear(x, weight)
-        return torch.matmul(x, weight.t(), out=out)
-
-    return native_linear(x, projection, out)
+    if weight.dtype == torch.float8_e4m3fn:
+        raise ValueError("HY4 FP8 projection is missing weight_scale_inv")
+    if out is None:
+        return F.linear(x, weight)
+    return torch.matmul(x, weight.t(), out=out)
 
 
 def bind_absorbed_kv_weights(module) -> None:
@@ -375,13 +380,14 @@ def absorb_q(module, q_nope: torch.Tensor) -> torch.Tensor:
 def finish_absorbed_with_sink(
     module,
     o_latent: torch.Tensor,
-    lse: torch.Tensor,
+    lse: Optional[torch.Tensor],
     hidden_2d: torch.Tensor,
     *,
     gate_logits=None,
     tp_comm=None,
     tp_allreduce_fn=None,
     out_buf=None,
+    sink_applied: bool = False,
 ) -> torch.Tensor:
     """Out-absorb ``o_latent``, apply FP32 learnable sink + sigmoid gate, ``o_proj``, TP reduce.
 
@@ -389,10 +395,12 @@ def finish_absorbed_with_sink(
         o_latent: ``[N, 1, H_local, 512]`` or ``[N, H_local, 512]`` absorbed MLA output.
         lse: natural-log softmax LSE from FlashMLA or FA3, shaped ``[N, H_local, 1]``,
             ``[N, H_local]``, or ``[H_local, N]`` (caller normalizes to ``[N, H_local]``).
+            May be ``None`` only when ``sink_applied=True`` (kernel applied sink natively).
         hidden_2d: ``[N, hidden]`` pre-attention normalized hidden states.
         gate_logits: optional precomputed linear-gate projection, before sigmoid.
         tp_allreduce_fn: optional callable reducing and returning the output tensor.
         out_buf: optional ``[N, hidden]`` projection destination, used without a copy.
+        sink_applied: True when the attention kernel already applied ``learnable_sink_param``.
     """
     n = hidden_2d.shape[0]
     h_local = module.num_heads
@@ -407,27 +415,40 @@ def finish_absorbed_with_sink(
     o_v = torch.bmm(o_latent.transpose(0, 1), w_uv_t).transpose(0, 1)
     del o_latent
 
-    lse_nh = _normalize_lse_nh(lse, n, h_local)
     if gate_logits is None:
         if getattr(module, "linear_gate", None) is None:
             raise ValueError("HY4 attention requires linear_gate or precomputed gate_logits")
         gate_logits = _project(hidden_2d, module.linear_gate)
-    if o_v.is_cuda and o_v.dtype in (torch.bfloat16, torch.float16):
-        from batchgen.models.hy.hy_v4.fused_ops import fused_sink_sigmoid_gate
+    if sink_applied:
+        if o_v.is_cuda and o_v.dtype in (torch.bfloat16, torch.float16):
+            from batchgen.models.hy.hy_v4.fused_ops import fused_sigmoid_gate
 
-        gated = fused_sink_sigmoid_gate(
-            o_v, lse_nh, module.learnable_sink_param, gate_logits
-        )
+            gated = fused_sigmoid_gate(o_v, gate_logits)
+        else:
+            gate = torch.sigmoid(gate_logits.float()).view(n, h_local, module.v_head_dim)
+            gated = (o_v.float() * gate).to(hidden_2d.dtype).reshape(n, h_local * module.v_head_dim)
+            del gate
+        del o_v, gate_logits
     else:
-        sink = module.learnable_sink_param.float().view(1, h_local, 1)
-        sink_scale = torch.sigmoid(lse_nh.unsqueeze(-1) - sink)
-        gate = torch.sigmoid(gate_logits.float()).view(
-            n, h_local, module.v_head_dim
-        )
-        gated = (o_v.float() * sink_scale * gate).to(hidden_2d.dtype).reshape(
-            n, h_local * module.v_head_dim
-        )
-    del o_v, gate_logits, lse_nh
+        if lse is None:
+            raise ValueError("HY4 attention requires LSE when sink_applied=False")
+        lse_nh = _normalize_lse_nh(lse, n, h_local)
+        if o_v.is_cuda and o_v.dtype in (torch.bfloat16, torch.float16):
+            from batchgen.models.hy.hy_v4.fused_ops import fused_sink_sigmoid_gate
+
+            gated = fused_sink_sigmoid_gate(
+                o_v, lse_nh, module.learnable_sink_param, gate_logits
+            )
+        else:
+            sink = module.learnable_sink_param.float().view(1, h_local, 1)
+            sink_scale = torch.sigmoid(lse_nh.unsqueeze(-1) - sink)
+            gate = torch.sigmoid(gate_logits.float()).view(
+                n, h_local, module.v_head_dim
+            )
+            gated = (o_v.float() * sink_scale * gate).to(hidden_2d.dtype).reshape(
+                n, h_local * module.v_head_dim
+            )
+        del o_v, gate_logits, lse_nh
     if out_buf is None:
         out = _project(gated, module.o_proj)
     else:
@@ -605,9 +626,20 @@ def prefill_dense_varlen_mla(
     new_kv: torch.Tensor,
     cu_seqlens: torch.Tensor,
     max_seqlen: int,
-    *, flashinfer_plan=None,
+    *,
+    sliding_window: Optional[int] = None,
+    flashinfer_plan=None,
 ) -> torch.Tensor:
-    """Packed dense causal prefill (``max_seqlen <= index_topk``) via FA3 varlen."""
+    """Packed causal prefill via FlashInfer (including SWA) or full-context FA3."""
+    from batchgen.ops.attention.gqa.flashinfer_gqa import (
+        is_blackwell,
+        prepare_ragged,
+        ragged_attention,
+    )
+
+    blackwell = is_blackwell()
+    if not blackwell and sliding_window is not None and max_seqlen > sliding_window:
+        raise ValueError("HY4 dense FA3 prefill cannot enforce sliding_window")
 
     t = hidden_2d.shape[0]
     h_local = module.num_heads
@@ -623,11 +655,24 @@ def prefill_dense_varlen_mla(
         dim=-1,
     ).contiguous()
     v = v.contiguous()
-    from batchgen.ops.attention.gqa.flashinfer_gqa import is_blackwell, ragged_attention
-    if is_blackwell():
+    if blackwell:
+        if flashinfer_plan is None:
+            cu_cpu = cu_seqlens.detach().cpu().to(torch.int32)
+            flashinfer_plan = prepare_ragged(
+                cu_cpu,
+                cu_cpu,
+                num_q_heads=h_local,
+                num_kv_heads=h_local,
+                head_dim_qk=q.shape[-1],
+                head_dim_vo=v.shape[-1],
+                dtype=q.dtype,
+                device=q.device,
+                softmax_scale=float(module.softmax_scale),
+                sliding_window=sliding_window,
+            )
         out, lse = ragged_attention(
             q, k, v, flashinfer_plan=flashinfer_plan,
-            softmax_scale=float(module.softmax_scale), return_lse=True,
+            softmax_scale=float(module.softmax_scale), sliding_window=sliding_window, return_lse=True,
         )
     else:
         from flash_attn_interface import _flash_attn_forward
