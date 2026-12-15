@@ -100,29 +100,123 @@ def dsv41_act_quant_fp8_ue8m0(x):
     return y, scales.view(torch.float8_e8m0fnu)
 
 
+def _select_fp8_gemm_config(m: int, n: int, k: int):
+    """Return mode, M/N tile sizes, split count, warps and stages."""
+    blocks = k // 32
+    if m == 1:
+        bm, bn = 1, 32
+        target, limit = 128, 16
+    elif m <= 64:
+        bm = 16 if m <= 16 else 32
+        bn = 128 if m > 32 and (n + 127) // 128 >= 16 else 64
+        target, limit = (256 if blocks >= 64 else 128), 8
+    else:
+        bm, bn = 64, 128
+        target, limit = 128, 2
+
+    # Stop at the first power of two filling the target grid. In particular,
+    # 160 GEMV tiles already cover SM90 without a second launch.
+    tiles = ((m + bm - 1) // bm) * ((n + bn - 1) // bn)
+    split = 1
+    while 0 < tiles * split < target and split * 2 <= min(limit, blocks):
+        split *= 2
+    mode = "gemv" if m == 1 else "gemm"
+    return mode, bm, bn, split, 4, 4 if blocks >= 4 else 2
+
+
+@triton.jit
+def dsv41_fp8_block32_gemv_splitk_kernel(
+    A, AS, W, WS, DST, N: tl.constexpr, K: tl.constexpr, SPLIT_K: tl.constexpr,
+):
+    tile = tl.program_id(0).to(tl.int64)
+    split = tl.program_id(1)
+    n = tile * 32 + tl.arange(0, 32)
+    acc = tl.zeros((32,), tl.float32)
+    # Each aligned 32-row tile shares a single weight exponent per block.
+    for block in range(split, K // 32, SPLIT_K):
+        k = block * 32 + tl.arange(0, 32)
+        a = tl.load(A + k).to(tl.float32)
+        w = tl.load(W + n[:, None] * K + k[None, :]).to(tl.float32)
+        sa = decode_ue8m0_bytes(tl.load(AS + block))
+        sw = decode_ue8m0_bytes(tl.load(WS + tile * (K // 32) + block))
+        acc += tl.sum(w * a[None, :], axis=1) * sa * sw
+    if SPLIT_K == 1:
+        tl.store(DST + n, acc.to(tl.bfloat16))
+    else:
+        tl.store(DST + n + split.to(tl.int64) * N, acc)
+
+
+@triton.jit
+def dsv41_fp8_block32_gemm_splitk_kernel(
+    A, AS, W, WS, DST, M,
+    N: tl.constexpr, K: tl.constexpr, BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr, SPLIT_K: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    split = tl.program_id(1)
+    tiles = tl.cdiv(N, BLOCK_N)
+    m = (pid // tiles) * BLOCK_M + tl.arange(0, BLOCK_M)
+    n = (pid % tiles) * BLOCK_N + tl.arange(0, BLOCK_N)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
+    for block in range(split, K // 32, SPLIT_K):
+        k = block * 32 + tl.arange(0, 32)
+        a = tl.load(A + m[:, None] * K + k[None, :], m[:, None] < M, 0.0)
+        w = tl.load(W + n[:, None] * K + k[None, :], n[:, None] < N, 0.0)
+        sa = tl.load(AS + m * (K // 32) + block, m < M, 127)
+        sw = tl.load(WS + (n // 32) * (K // 32) + block, n < N, 127)
+        dot = tl.dot(a, tl.trans(w), out_dtype=tl.float32)
+        acc += (
+            dot
+            * decode_ue8m0_bytes(sa)[:, None]
+            * decode_ue8m0_bytes(sw)[None, :]
+        )
+    mask = (m[:, None] < M) & (n[None, :] < N)
+    dst = DST + m[:, None] * N + n[None, :]
+    if SPLIT_K == 1:
+        tl.store(dst, acc.to(tl.bfloat16), mask)
+    else:
+        tl.store(dst + split.to(tl.int64) * M * N, acc, mask)
+
+
+@triton.jit
+def dsv41_fp8_splitk_reduce_kernel(
+    PARTIALS, OUT, size, SPLIT_K: tl.constexpr, BLOCK_SIZE: tl.constexpr,
+):
+    i = tl.program_id(0).to(tl.int64) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    acc = tl.zeros((BLOCK_SIZE,), tl.float32)
+    for split in tl.static_range(SPLIT_K):
+        acc += tl.load(PARTIALS + i + split * size.to(tl.int64), i < size, 0.0)
+    tl.store(OUT + i, acc.to(tl.bfloat16), i < size)
+
+
 def dsv41_fp8_block32_gemm(a, a_scale, weight, weight_scale):
     """Launch on validated contiguous [M,K] and [N,K] E4M3FN operands."""
     m, k = a.shape
     n = weight.size(0)
     out = a.new_empty((m, n), dtype=torch.bfloat16)
-    if m:
-        bm, bn = 32, 128
-        grid = (triton.cdiv(m, bm) * triton.cdiv(n, bn),)
+    if m and n:
+        mode, bm, bn, split, warps, stages = _select_fp8_gemm_config(m, n, k)
+        grid = (triton.cdiv(m, bm) * triton.cdiv(n, bn), split)
         with torch.cuda.device(a.device):
-            dsv41_fp8_block32_gemm_kernel[grid](
-                a,
-                a_scale.view(torch.uint8),
-                weight,
-                weight_scale.view(torch.uint8),
-                out,
-                m,
-                n,
-                k,
-                bm,
-                bn,
-                num_warps=4,
-                num_stages=2,
-            )
+            dst = out
+            if split > 1:
+                dst = out.new_empty((split, m, n), dtype=torch.float32)
+            sa = a_scale.view(torch.uint8)
+            sw = weight_scale.view(torch.uint8)
+            if mode == "gemv":
+                dsv41_fp8_block32_gemv_splitk_kernel[grid](
+                    a, sa, weight, sw, dst, n, k, split,
+                    num_warps=warps, num_stages=stages,
+                )
+            else:
+                dsv41_fp8_block32_gemm_splitk_kernel[grid](
+                    a, sa, weight, sw, dst, m, n, k, bm, bn, split,
+                    num_warps=warps, num_stages=stages,
+                )
+            if split > 1:
+                dsv41_fp8_splitk_reduce_kernel[(triton.cdiv(m * n, 256),)](
+                    dst, out, m * n, split, 256, num_warps=4,
+                )
     return out
 
 

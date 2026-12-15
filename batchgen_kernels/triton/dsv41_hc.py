@@ -70,6 +70,77 @@ def dsv41_hc_mixes_sinkhorn_kernel(
     tl.store(COMB + token * 16 + pair, tl.reshape(comb, (16,)))
 
 
+def _hc_mixes_split_k(m: int) -> int:
+    # Above 64 tokens keep the single-launch projection and Sinkhorn.
+    if 1 <= m <= 4:
+        return 64
+    return 32 if 5 <= m <= 64 else 1
+
+
+@triton.jit
+def dsv41_hc_mixes_splitk_partial_kernel(
+    X, FN, PARTIALS, stride_token, stride_copy,
+    D: tl.constexpr, SPLIT_K: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    split = tl.program_id(1)
+    width: tl.constexpr = 4 * D // SPLIT_K
+    row = tl.arange(0, 4)
+    pair = tl.arange(0, 16)
+    sq = tl.zeros((BLOCK_K,), tl.float32)
+    a = tl.zeros((4, BLOCK_K), tl.float32)
+    b = tl.zeros((4, BLOCK_K), tl.float32)
+    c = tl.zeros((16, BLOCK_K), tl.float32)
+    # Both configurations cover a split in exactly five tiles.
+    for start in range(0, width, BLOCK_K):
+        k = split * width + start + tl.arange(0, BLOCK_K)
+        x = tl.load(X + token * stride_token + k // D * stride_copy + k % D)
+        x = x.to(tl.float32)
+        sq += x * x
+        p = FN + row[:, None] * (4 * D) + k[None, :]
+        q = FN + (pair[:, None] + 8) * (4 * D) + k[None, :]
+        a += tl.load(p) * x[None, :]
+        b += tl.load(p + 4 * (4 * D)) * x[None, :]
+        c += tl.load(q) * x[None, :]
+    dst = PARTIALS + (token * SPLIT_K + split) * 25
+    tl.store(dst, tl.sum(sq, axis=0))
+    tl.store(dst + 1 + row, tl.sum(a, axis=1))
+    tl.store(dst + 5 + row, tl.sum(b, axis=1))
+    tl.store(dst + 9 + pair, tl.sum(c, axis=1))
+
+
+@triton.jit
+def dsv41_hc_mixes_splitk_sinkhorn_kernel(
+    PARTIALS, SCALE, BASE, PRE, POST, COMB,
+    D: tl.constexpr, SPLIT_K: tl.constexpr,
+    NORM_EPS: tl.constexpr, HC_EPS: tl.constexpr, ITERS: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    row = tl.arange(0, 4)
+    pair = tl.arange(0, 16)
+    src = PARTIALS + token * SPLIT_K * 25
+    offsets = tl.arange(0, SPLIT_K) * 25
+    sq = tl.sum(tl.load(src + offsets), axis=0)
+    inv = tl.rsqrt(sq / (4 * D) + NORM_EPS)
+    p = src + offsets[:, None] + row[None, :]
+    a = tl.sum(tl.load(p + 1), axis=0)
+    b = tl.sum(tl.load(p + 5), axis=0)
+    c = tl.sum(tl.load(src + offsets[:, None] + 9 + pair[None, :]), axis=0)
+    pre = a * inv * tl.load(SCALE) + tl.load(BASE + row)
+    post = b * inv * tl.load(SCALE + 1) + tl.load(BASE + 4 + row)
+    raw = c * inv * tl.load(SCALE + 2) + tl.load(BASE + 8 + pair)
+    tl.store(PRE + token * 4 + row, tl.sigmoid(pre) + HC_EPS)
+    tl.store(POST + token * 4 + row, 2.0 * tl.sigmoid(post))
+    comb = tl.reshape(raw, (4, 4))
+    comb = tl.exp(comb - tl.max(comb, axis=1)[:, None])
+    comb = comb / tl.sum(comb, axis=1)[:, None] + HC_EPS
+    comb = comb / (tl.sum(comb, axis=0)[None, :] + HC_EPS)
+    for _ in range(ITERS - 1):
+        comb = comb / (tl.sum(comb, axis=1)[:, None] + HC_EPS)
+        comb = comb / (tl.sum(comb, axis=0)[None, :] + HC_EPS)
+    tl.store(COMB + token * 16 + pair, tl.reshape(comb, (16,)))
+
+
 @triton.jit
 def dsv41_hc_pre_kernel(
     X, PRE, OUT, stride_token, stride_copy, D: tl.constexpr, BLOCK: tl.constexpr
@@ -149,7 +220,22 @@ def dsv41_hc_mixes(x, hc_fn, hc_scale, hc_base):
     pre = x.new_empty(x.shape[:-1], dtype=torch.float32)
     post = torch.empty_like(pre)
     comb = pre.new_empty((*pre.shape, 4))
-    if len(stream):
+    m = len(stream)
+    split = _hc_mixes_split_k(m)
+    if split > 1:
+        with torch.cuda.device(x.device):
+            partials = pre.new_empty((m, split, 25))
+            dsv41_hc_mixes_splitk_partial_kernel[(m, split)](
+                stream, hc_fn, partials, stream.stride(0), stream.stride(1),
+                D=_D, SPLIT_K=split, BLOCK_K=64 if split == 64 else 128,
+                num_warps=4,
+            )
+            dsv41_hc_mixes_splitk_sinkhorn_kernel[(m,)](
+                partials, hc_scale, hc_base, pre, post, comb,
+                D=_D, SPLIT_K=split, NORM_EPS=1e-20, HC_EPS=1e-6,
+                ITERS=20, num_warps=1,
+            )
+    elif m:
         with torch.cuda.device(x.device):
             dsv41_hc_mixes_sinkhorn_kernel[(len(stream),)](
                 stream,
