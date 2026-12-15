@@ -1082,3 +1082,12 @@ def test_preserve_module_shapes_protects_embed_and_vision_under_archer_init(monk
         emb = nn.Embedding.from_pretrained(w, freeze=True)
     assert emb.weight.shape == (32, 16)
     assert emb(torch.tensor([[0, 1]])).shape == (1, 2, 16)
+
+
+def test_bf16_head_returns_float_logits():
+    weight = torch.randn(13, 16)
+    hidden = torch.randn(2, 3, 16)
+    head = serving_model._Head(weight, torch.device("cpu"))
+    assert head.weight.dtype == torch.bfloat16
+    expected = F.linear(hidden.bfloat16(), weight.bfloat16()).float()
+    torch.testing.assert_close(head(hidden), expected, rtol=0, atol=0)

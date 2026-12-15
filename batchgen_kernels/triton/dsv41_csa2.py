@@ -138,14 +138,21 @@ def dsv41_paged_csa2_attend_kernel(
     Query, Window, Current, Pool, Delta, Ids, Table, Starts, Widths, Positions, Sink, Out,
     Q: tl.constexpr, PAGES: tl.constexpr, PAGE: tl.constexpr, R: tl.constexpr,
     WROWS: tl.constexpr, CROWS: tl.constexpr, WIN: tl.constexpr, K: tl.constexpr,
-    BLOCK_H: tl.constexpr, BLOCK_N: tl.constexpr,
+    BLOCK_H: tl.constexpr, BLOCK_N: tl.constexpr, SPLIT_N: tl.constexpr,
 ):
     t = tl.program_id(0).to(tl.int64)
     b = t // Q
     h = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
     offsets = (t * 64 + h[:, None]) * 512 + tl.arange(0, 256)[None, :]
     width = tl.load(Widths + b).to(tl.int64)
+    part = tl.program_id(2)
+    if SPLIT_N > 1:
+        base = ((t * 64 + h) * SPLIT_N + part) * 516
+        offsets = base[:, None] + tl.arange(0, 256)[None, :]
     if width == 0:
+        if SPLIT_N > 1:
+            tl.store(Out + base + 512, -1.e30)
+            tl.store(Out + base + 513, 0.)
         zero = tl.zeros((BLOCK_H, 256), tl.bfloat16)
         tl.store(Out + offsets, zero)
         tl.store(Out + offsets + 256, zero)
@@ -158,14 +165,14 @@ def dsv41_paged_csa2_attend_kernel(
     l = tl.zeros((BLOCK_H,), tl.float32)
     a0 = tl.zeros((BLOCK_H, 256), tl.float32)
     a1 = tl.zeros((BLOCK_H, 256), tl.float32)
-    for i in range(0, WIN, BLOCK_N):
+    for i in range(part * BLOCK_N, WIN, SPLIT_N * BLOCK_N):
         pos = end + 1 - WIN + i + tl.arange(0, BLOCK_N)
         wp, wvalid = _rows(Window, Current, Table, b, pos, start, width, pos <= end,
                            Q, PAGES, PAGE, 1, 528, WROWS)
         if tl.sum(wvalid.to(tl.int32), 0) > 0:
             m, l, a0, a1 = _update(q0, q1, wp, wvalid, m, l, a0, a1, False)
     if K > 0:
-        for j in range(0, K, BLOCK_N):
+        for j in range(part * BLOCK_N, K, SPLIT_N * BLOCK_N):
             slot = j + tl.arange(0, BLOCK_N)
             idx = tl.load(Ids + t * K + slot, slot < K, -1).to(tl.int64)
             last = (idx + 1) * R - 1
@@ -174,10 +181,32 @@ def dsv41_paged_csa2_attend_kernel(
                 cp, cvalid = _rows(Pool, Delta, Table, b, last, start, width, active,
                                    Q, PAGES, PAGE, R, 288, CROWS)
                 m, l, a0, a1 = _update(q0, q1, cp, cvalid, m, l, a0, a1, True)
+    if SPLIT_N > 1:
+        tl.store(Out + offsets, a0)
+        tl.store(Out + offsets + 256, a1)
+        tl.store(Out + base + 512, m)
+        tl.store(Out + base + 513, l)
+        return
     sink = tl.load(Sink + h).to(tl.float32)
     denom = tl.where(l > 0., l + tl.exp(sink - m), 1.)
     tl.store(Out + offsets, (a0 / denom[:, None]).to(tl.bfloat16))
     tl.store(Out + offsets + 256, (a1 / denom[:, None]).to(tl.bfloat16))
+
+
+@triton.jit
+def dsv41_csa2_reduce_kernel(Partial, Sink, Out, SPLIT_N: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    base = (row * SPLIT_N + tl.arange(0, SPLIT_N)) * 516
+    m = tl.load(Partial + base + 512)
+    l = tl.load(Partial + base + 513)
+    sink = tl.load(Sink + row % 64).to(tl.float32)
+    peak = tl.maximum(tl.max(m, 0), sink)
+    scale = tl.exp(m - peak)
+    denom = tl.sum(l * scale, 0) + tl.exp(sink - peak)
+    d = tl.arange(0, 512)
+    acc = tl.load(Partial + base[:, None] + d[None, :])
+    result = tl.sum(acc * scale[:, None], 0)
+    tl.store(Out + row * 512 + d, result / tl.where(denom > 0., denom, 1.))
 
 
 _INT = (torch.int32, torch.int64)
@@ -296,10 +325,20 @@ def dsv41_paged_csa2_attend(
         raise ValueError("expected CUDA tensors")
     out = torch.empty_like(q)
     with torch.cuda.device(q.device):
-        dsv41_paged_csa2_attend_kernel[(b * n, 4)](
+        # Stripe both sources across CTAs. Merge FP32 numerators and
+        # softmax statistics per head, adding the sink only once.
+        splits = 1
+        if k > 0 and b * n * 4 < 128:
+            tiles = triton.cdiv(max(k, sliding_window), 32)
+            splits = min(8, triton.next_power_of_2(triton.cdiv(128, b * n * 4)),
+                         triton.next_power_of_2(max(2, tiles)))
+        partial = out if splits == 1 else q.new_empty((b * n, 64, splits, 516), dtype=torch.float32)
+        dsv41_paged_csa2_attend_kernel[(b * n, 4, splits)](
             q, primary_window, current_window, compressed_pool, current_compressed,
-            indices, table, starts, widths, positions, attn_sink, out,
+            indices, table, starts, widths, positions, attn_sink, partial,
             n, table.size(1), page_size, ratio, wrows, crows, sliding_window, k,
-            16, 32, num_warps=8, num_stages=1,
+            16, 32, splits, num_warps=8, num_stages=1,
         )
+        if splits > 1:
+            dsv41_csa2_reduce_kernel[(b * n * 64,)](partial, attn_sink, out, splits)
     return out

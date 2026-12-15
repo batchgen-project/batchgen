@@ -115,7 +115,7 @@ def _flashinfer_gemm(a, a_scale, weight, weight_scale):
         interleave_mx_scales(weight_scale, block_rows=32),
         out_dtype=torch.bfloat16,
         use_8x4_sf_layout=False,
-        backend="cutlass",
+        backend="auto",
     )
 
 

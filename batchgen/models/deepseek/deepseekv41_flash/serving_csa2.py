@@ -10,7 +10,8 @@ from torch.nn import functional as F
 
 from batchgen_kernels.ue8m0 import round_fp8_groups
 
-from .csa2 import QuantizedKV, fp32_linear, rotary, sparse_attention
+from .csa2 import QuantizedKV, fp32_linear, sparse_attention
+from .csa2 import rotary as reference_rotary
 from .serving_mxfp8 import mxfp8_linear
 
 MODULE_CONTRACT = {
@@ -18,6 +19,7 @@ MODULE_CONTRACT = {
     "state_lifetime": ("phase", "round"),
     "owned_mutable_state": (
         "CSA2Batch.window",
+        "CSA2Batch.staged_window",
         "CSA2Batch.compressed",
         "CSA2Batch.keys",
         "CSA2Batch.tails",
@@ -32,14 +34,32 @@ MODULE_CONTRACT = {
         "batchgen.models.deepseek.deepseekv41_flash.serving_kv",
         "batchgen.models.deepseek.deepseekv41_flash.serving_mxfp8",
         "batchgen_kernels.triton.dsv41_csa2",
+        "batchgen_kernels.triton.dsv41_microops",
         "batchgen_kernels.ue8m0",
     ),
 }
 
 
 def rms(x, weight, eps):
+    if x.is_cuda:
+        from batchgen_kernels.triton.dsv41_microops import dsv41_rms_norm
+
+        return dsv41_rms_norm(x.contiguous(), weight, eps)
     h = x.float()
     return (h * torch.rsqrt(h.square().mean(-1, True) + eps) * weight.float()).to(x.dtype)
+
+
+def rotary(x, positions, c, *, compressed, inverse=False):
+    if not x.is_cuda:
+        return reference_rotary(x, positions, c, compressed=compressed, inverse=inverse)
+    from batchgen_kernels.triton.dsv41_microops import dsv41_rotary
+
+    return dsv41_rotary(
+        x.contiguous(), positions, compressed=compressed, inverse=inverse,
+        base=c.compress_rope_theta if compressed else c.rope_theta,
+        original_seq_len=c.original_seq_len, rope_factor=c.rope_factor,
+        beta_fast=c.beta_fast, beta_slow=c.beta_slow, rotary_dim=c.qk_rope_head_dim,
+    )
 
 
 def linear(x, weights, name):
@@ -93,6 +113,7 @@ class CSA2Batch:
     host: object
     prefill: bool = False
     offload: object = None
+    window_ptrs: torch.Tensor | None = None
 
     def __post_init__(self):
         if self.width < 1 or self.context < 1 or self.width > self.context:
@@ -133,6 +154,11 @@ class CSA2Batch:
         scratch = self.host.scratch if self.prefill else self.pages.count - 1
         self.heads = self.table[:, 0].long().masked_fill(self.widths == 0, scratch)
         self.window, self.compressed, self.keys, self.tails = {}, {}, {}, {}
+        self.staged_window = None
+        if self.window_ptrs is not None:
+            self.staged_window = self.primary[0].new_empty(
+                (len(self.primary), len(self.starts), self.width, self.primary[0].size(1))
+            )
         self.source = self.indices = self.candidates = self.history = None
         self.resolved = False
 
@@ -198,14 +224,23 @@ class CSA2Batch:
             live = self.lanes < counts[:, None]
             rows = _physical(self.table, self.positions, self.pages.page_size, 1)
             torch._assert_async((~live | (rows >= 0)).all(), "missing V4.1 window page")
-            dst = rows.masked_fill(~live, 0).flatten()
-            for i, raw in self.window.items():
-                # The borrowed primary has no scratch row. A masked delta
-                # adds zero even if a live token owns physical row zero.
-                # Subtraction and addition are modulo 256 on the raw bytes.
-                pool = self.primary[i]
-                diff = raw.flatten(0, 1) - pool.index_select(0, dst)
-                pool.index_add_(0, dst, diff.masked_fill(~live.flatten()[:, None], 0))
+            if self.staged_window is not None:
+                from batchgen_kernels.triton.dsv41_microops import (
+                    dsv41_window_commit_all,
+                )
+
+                if len(self.window) != len(self.primary):
+                    raise RuntimeError("incomplete V4.1 window staging")
+                dsv41_window_commit_all(self.window_ptrs, self.staged_window, rows, live)
+            else:
+                dst = rows.masked_fill(~live, 0).flatten()
+                for i, raw in self.window.items():
+                    # The borrowed primary has no scratch row. A masked delta
+                    # adds zero even if a live token owns physical row zero.
+                    # Subtraction and addition are modulo 256 on the raw bytes.
+                    pool = self.primary[i]
+                    diff = raw.flatten(0, 1) - pool.index_select(0, dst)
+                    pool.index_add_(0, dst, diff.masked_fill(~live.flatten()[:, None], 0))
             self._publish_side(self.pages, self.table, counts, self.pages.count - 1)
         self._publish_side(self.host.mapped, self.host_table, counts, self.host.scratch)
         self.resolved = True
@@ -225,6 +260,14 @@ class CSA2Batch:
         torch._assert_async(
             (~active | ((rows >= 0) & (rows < limit))).all(), "missing decode offload page"
         )
+        if self.window_ptrs is not None:
+            from batchgen_kernels.triton.dsv41_microops import (
+                dsv41_decode_window_gather,
+            )
+
+            return dsv41_decode_window_gather(
+                self.window_ptrs, rows, active, len(self.primary), self.primary[0].size(1)
+            )
         rows = rows.masked_fill(~active, 0)
         snapshot = torch.stack([pool.index_select(0, rows) for pool in self.primary], 1)
         return snapshot.masked_fill_(~active[:, None, None], 0)
@@ -262,8 +305,16 @@ def _publish_source(x, batch, w, layer, ratio):
     pos = (batch.positions - ratio + 1).clamp_min(0)
     keys = rotary(k, pos, c, compressed=True)
     values = rotary(latent, pos, c, compressed=True)
-    batch.compressed[layer] = pack(QuantizedKV.fp4(values, compressed=True))
-    batch.keys[layer] = pack(QuantizedKV.fp4(keys, compressed=False))
+    if x.is_cuda:
+        from batchgen_kernels.triton.dsv41_microops import (
+            dsv41_quantize_fp4_pack,
+        )
+
+        batch.compressed[layer] = dsv41_quantize_fp4_pack(values, compressed=True)
+        batch.keys[layer] = dsv41_quantize_fp4_pack(keys, compressed=False)
+    else:
+        batch.compressed[layer] = pack(QuantizedKV.fp4(values, compressed=True))
+        batch.keys[layer] = pack(QuantizedKV.fp4(keys, compressed=False))
     batch.source = layer
 
 
@@ -324,7 +375,14 @@ def _index(x, qr, batch, weights, layer, ratio):
         -1, (c.index_n_heads, c.index_head_dim)
     )
     q = rotary(q, batch.positions, c, compressed=True)
-    q = QuantizedKV.fp4(q, compressed=False).dequantize()
+    if q.is_cuda and q.shape[-1] == 128 and q.dtype == torch.bfloat16:
+        from batchgen_kernels.triton.dsv41_microops import (
+            dsv41_round_fp4_uncompressed,
+        )
+
+        q = dsv41_round_fp4_uncompressed(q)
+    else:
+        q = QuantizedKV.fp4(q, compressed=False).dequantize()
     coeff = F.linear(x, weights["indexer.weights_proj.weight"]) * (
         c.index_head_dim**-0.5 * c.index_n_heads**-0.5
     )
@@ -478,7 +536,16 @@ class ServingCSA2Attention(nn.Module):
         kv = rms(linear(x, weights, "wkv"), weights["kv_norm.weight"], c.rms_norm_eps)
         q = rotary(q, batch.positions, c, compressed=bool(ratio))
         kv = rotary(kv, batch.positions, c, compressed=bool(ratio))
-        current = pack(QuantizedKV.window(kv))
+        if kv.is_cuda:
+            from batchgen_kernels.triton.dsv41_microops import (
+                dsv41_quantize_window_pack,
+                dsv41_round_fp8_groups,
+            )
+
+            dst = None if batch.staged_window is None else batch.staged_window[i]
+            current = dsv41_quantize_window_pack(kv, out=dst)
+        else:
+            current = pack(QuantizedKV.window(kv))
         if i in c.kv_source_layer_ids:
             _publish_source(x, batch, weights, i, ratio)
         if i in c.index_source_layer_ids:
@@ -491,7 +558,8 @@ class ServingCSA2Attention(nn.Module):
         out = rotary(out, batch.positions, c, compressed=bool(ratio), inverse=True)
         grouped = out.reshape(*x.shape[:2], c.o_groups, -1)
         wo = weights["wo_a.weight"].view(c.o_groups, c.o_lora_rank, -1)
-        out = torch.einsum("bsgd,grd->bsgr", round_fp8_groups(grouped), wo)
+        rounded = dsv41_round_fp8_groups(grouped) if grouped.is_cuda else round_fp8_groups(grouped)
+        out = torch.einsum("bsgd,grd->bsgr", rounded, wo)
         return linear(out.flatten(2), weights, "wo_b")
 
     def forward(self, x, batches, *, weights):

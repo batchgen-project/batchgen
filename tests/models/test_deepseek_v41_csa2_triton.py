@@ -3,6 +3,7 @@
 import ast
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -50,7 +51,8 @@ def test_jit_signatures_and_bodies():
         "_kv": "COMPRESSED",
         "_update": "COMPRESSED",
         _NAMES[0] + "_kernel": "Q PAGES PAGE R ROWS MAX_K C BLOCK_K BLOCK_SIZE",
-        _NAMES[2] + "_kernel": "Q PAGES PAGE R WROWS CROWS WIN K BLOCK_H BLOCK_N",
+        _NAMES[2] + "_kernel": "Q PAGES PAGE R WROWS CROWS WIN K BLOCK_H BLOCK_N SPLIT_N",
+        "dsv41_csa2_reduce_kernel": "SPLIT_N",
     }
     assert {f.name for f in functions.values() if f.decorator_list} == constants.keys()
     for name, suffix in constants.items():
@@ -206,7 +208,8 @@ def _check_attention(c, actual):
                                                            else c.pool.view(-1, 64 // c.ratio, 288)])
     batch.compressed, batch.source, batch.indices = [c.extra], 0, c.ids
     batch.prefill = False
-    expected = ref._attend(c.q, c.current, batch, 0, c.ratio, c.sink)
+    with patch.object(ref, "_paged_supported", return_value=False):
+        expected = ref._attend(c.q, c.current, batch, 0, c.ratio, c.sink)
     active = c.widths > 0
     assert actual.shape == c.q.shape and actual.dtype == torch.bfloat16
     assert (actual[~active] == 0).all()
@@ -257,10 +260,11 @@ def test_compiled_resources(kernels, monkeypatch):
 
     observe(kernels.dsv41_paged_fp4_indexer_scores_kernel)
     observe(kernels.dsv41_paged_csa2_attend_kernel)
+    observe(kernels.dsv41_csa2_reduce_kernel)
     c = _case(1, 1, 1024, 2)
     _scores(kernels, c)
     _attend(kernels, c)
-    assert len(compiled) == 4
+    assert len(compiled) == 5
     for binary in compiled:
         resources = (torch.cuda.get_device_capability(), binary.name,
                      binary.metadata.shared, binary.n_regs, binary.n_spills)
@@ -286,8 +290,9 @@ def test_missing_pages_and_empty_selection(kernels):
 
 
 @_CUDA
-def test_graph_replay(kernels):
-    c = _case(8, 4, 1024, 2)
+@pytest.mark.parametrize("b", (4, 8))
+def test_graph_replay(kernels, b):
+    c = _case(b, 4, 1024, 2)
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
@@ -301,9 +306,9 @@ def test_graph_replay(kernels):
     for step, start in enumerate((37, 1023, 64)):
         c.q.normal_()
         c.qi.normal_()
-        c.delta.copy_(_packed("index", 8, 4))
-        c.current.copy_(_packed("window", 8, 4))
-        c.extra.copy_(_packed("compressed", 8, 4))
+        c.delta.copy_(_packed("index", b, 4))
+        c.current.copy_(_packed("window", b, 4))
+        c.extra.copy_(_packed("compressed", b, 4))
         c.starts.fill_(start)
         c.widths.fill_(4)
         c.widths[-1] = 0

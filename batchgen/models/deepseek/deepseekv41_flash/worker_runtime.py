@@ -312,7 +312,7 @@ class WorkerRuntime:
         widths = widths.masked_fill(~active, 0)
         return CSA2Batch(
             self.config, starts, widths, width, self.max_length, table, pool.pages,
-            pool.window, remote, self.host,
+            pool.window, remote, self.host, window_ptrs=pool.window_ptrs,
         )
 
     def _graph_forward(self, input_ids, positions, slots, active):

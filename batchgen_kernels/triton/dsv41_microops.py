@@ -9,7 +9,7 @@ import triton.language as tl
 from .ue8m0 import ue8m0_scale
 
 MODULE_CONTRACT = {
-    "purpose": "Normalize, rotate and quantize V4.1 activation rows.",
+    "purpose": "Normalize, rotate and quantize V4.1 rows and transfer packed windows.",
     "state_lifetime": "process",
     "owned_mutable_state": ("_INV_FREQ_CACHE",),
     "allowed_collaborators": ("batchgen_kernels.triton.ue8m0",),
@@ -105,6 +105,26 @@ def _e2m1(v):
 
 
 @triton.jit
+def _fp4_scale(amax):
+    raw = tl.div_rn(tl.maximum(amax, 6. * 2. ** -126), 6.)
+    bits = tl.maximum(raw.to(tl.uint32, bitcast=True), 0x00800000)
+    return ((bits + 0x007fffff) & 0x7f800000).to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def dsv41_round_fp4_uncompressed_kernel(X, Y):
+    i = tl.program_id(0).to(tl.int64) * 128 + tl.arange(0, 128)
+    x = tl.reshape(tl.load(X + i).to(tl.float32), (4, 32))
+    scale = _fp4_scale(tl.max(tl.abs(x), 1))[:, None]
+    code = _e2m1(tl.div_rn(x, scale))
+    mag = (code & 7).to(tl.float32)
+    level = tl.where(mag < 4, mag * 0.5, tl.where(mag == 7, 6., mag - 2.))
+    # Preserve negative zero when small negative values round to zero.
+    bits = (level * scale).to(tl.uint32, bitcast=True) | ((code.to(tl.uint32) & 8) << 28)
+    tl.store(Y + i, tl.reshape(bits.to(tl.float32, bitcast=True), (128,)))
+
+
+@triton.jit
 def dsv41_quantize_fp4_pack_kernel(X, Y, D: tl.constexpr, GROUP: tl.constexpr):
     pid = tl.program_id(0).to(tl.int64)
     row = pid // tl.cdiv(D, GROUP * 8)
@@ -122,9 +142,7 @@ def dsv41_quantize_fp4_pack_kernel(X, Y, D: tl.constexpr, GROUP: tl.constexpr):
         scale = f8.to(tl.float32)
         byte = f8.to(tl.uint8, bitcast=True)
     else:
-        raw = tl.div_rn(tl.maximum(amax, 6. * 2. ** -126), 6.)
-        bits = tl.maximum(raw.to(tl.uint32, bitcast=True), 0x00800000)
-        scale = ((bits + 0x007fffff) & 0x7f800000).to(tl.float32, bitcast=True)
+        scale = _fp4_scale(amax)
         byte = (scale.to(tl.uint32, bitcast=True) >> 23).to(tl.uint8)
     code = _e2m1(tl.div_rn(x, scale[:, None]))
     lo, hi = tl.split(tl.reshape(code, (8, GROUP // 2, 2)))
@@ -268,4 +286,75 @@ def dsv41_quantize_fp4_pack(
         grid = (x.numel() // d * triton.cdiv(d, group * 8),)
         with torch.cuda.device(x.device):
             dsv41_quantize_fp4_pack_kernel[grid](x, out, d, group, num_warps=4)
+    return out
+
+
+def dsv41_round_fp4_uncompressed(x):
+    if _width(x) != 128 or x.dtype != torch.bfloat16:
+        raise ValueError("expected BF16 index queries of width 128")
+    out = _output(x, None, 128, x.dtype)
+    if x.numel():
+        with torch.cuda.device(x.device):
+            dsv41_round_fp4_uncompressed_kernel[(x.numel() // 128,)](x, out, num_warps=4)
+    return out
+
+
+@triton.jit
+def dsv41_window_commit_all_kernel(Ptrs, Stage, Rows, Live, WIDTH: tl.constexpr):
+    token = tl.program_id(0).to(tl.int64)
+    layer = tl.program_id(1)
+    if tl.load(Live + token):
+        pool = tl.load(Ptrs + layer).to(tl.pointer_type(tl.uint8))
+        row = tl.load(Rows + token).to(tl.int64)
+        d = tl.arange(0, 1024)
+        data = tl.load(Stage + (layer * tl.num_programs(0).to(tl.int64) + token) * WIDTH + d, d < WIDTH, 0)
+        tl.store(pool + row * WIDTH + d, data, d < WIDTH)
+
+
+@triton.jit
+def dsv41_decode_window_gather_kernel(Ptrs, Rows, Active, Out, LAYERS: tl.constexpr, WIDTH: tl.constexpr):
+    b = tl.program_id(0).to(tl.int64)
+    layer = tl.program_id(1)
+    pool = tl.load(Ptrs + layer).to(tl.pointer_type(tl.uint8))
+    row = tl.load(Rows + b).to(tl.int64)
+    d = tl.arange(0, 1024)
+    data = tl.load(pool + row * WIDTH + d, tl.load(Active + b) & (d < WIDTH), 0)
+    tl.store(Out + (b * LAYERS + layer) * WIDTH + d, data, d < WIDTH)
+
+
+def _window_args(ptrs, rows, mask, layers, width):
+    if not ptrs.is_cuda or not 0 < width <= 1024 or layers < 1:
+        raise ValueError("invalid CUDA window geometry")
+    _check(ptrs, "window_ptrs", ptrs.device, (layers,), (torch.int64,))
+    _check(rows, "rows", ptrs.device, mask.shape, (torch.int32, torch.int64))
+    _check(mask, "mask", ptrs.device, rows.shape, (torch.bool,))
+    if not all(t.is_contiguous() for t in (ptrs, rows, mask)):
+        raise ValueError("expected contiguous window metadata")
+
+
+def dsv41_window_commit_all(window_ptrs, staged_window, dst_rows, live_mask):
+    """Live destinations must be unique and in bounds in every layer."""
+    layers, b, q, width = staged_window.shape
+    _window_args(window_ptrs, dst_rows, live_mask, layers, width)
+    _check(staged_window, "staged_window", window_ptrs.device, (layers, b, q, width), (torch.uint8,))
+    if not staged_window.is_contiguous() or dst_rows.shape != (b, q):
+        raise ValueError("expected contiguous staging and [B,Q] rows")
+    if b * q:
+        with torch.cuda.device(window_ptrs.device):
+            dsv41_window_commit_all_kernel[(b * q, layers)](
+                window_ptrs, staged_window, dst_rows, live_mask, width,
+            )
+
+
+def dsv41_decode_window_gather(window_ptrs, rows, active, num_layers=40, width=528):
+    """Read active rows from contiguous byte pools, zeroing inactive lanes."""
+    _window_args(window_ptrs, rows, active, num_layers, width)
+    if rows.ndim != 1:
+        raise ValueError("expected [B] rows")
+    out = rows.new_empty((rows.numel(), num_layers, width), dtype=torch.uint8)
+    if rows.numel():
+        with torch.cuda.device(rows.device):
+            dsv41_decode_window_gather_kernel[(rows.numel(), num_layers)](
+                window_ptrs, rows, active, out, num_layers, width,
+            )
     return out

@@ -194,7 +194,7 @@ def test_fp8_dispatch_and_native_scale_layout(monkeypatch, major):
         assert native.call_args.kwargs == {
             "out_dtype": _BF,
             "use_8x4_sf_layout": False,
-            "backend": "cutlass",
+            "backend": "auto",
         }
         native.side_effect = RuntimeError("native MXFP8 launch failed")
         with pytest.raises(RuntimeError, match="native MXFP8 launch failed"):

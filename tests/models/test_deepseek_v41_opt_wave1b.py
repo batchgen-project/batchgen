@@ -112,7 +112,7 @@ def test_fp8_dispatch(n, k):
             assert split == 1
             continue
         if m == 1:
-            assert (mode, bm, bn) == ("gemv", 1, 32)
+            assert (mode, bm, bn) == ("gemm", 16, 64)
             limit, target = 16, 128
         elif m <= 64:
             assert mode == "gemm"

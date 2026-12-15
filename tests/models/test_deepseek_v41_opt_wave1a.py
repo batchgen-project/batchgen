@@ -76,6 +76,11 @@ def test_short_interval(monkeypatch, b, n, prefill, ratio):
         dsv41_paged_csa2_attend=Mock(side_effect=attend),
     )
     monkeypatch.setitem(sys.modules, "batchgen_kernels.triton.dsv41_csa2", kernels)
+    monkeypatch.setitem(
+        sys.modules,
+        "batchgen_kernels.triton.dsv41_microops",
+        SimpleNamespace(dsv41_round_fp4_uncompressed=lambda q: q),
+    )
     with pytest.raises(RuntimeError, match="missing CSA2"):
         csa._index(x, x, batch, weights, 3, ratio)
     csa._index(x, x, batch, weights, 2, ratio)

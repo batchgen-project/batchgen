@@ -122,10 +122,10 @@ class _Block(nn.Module):
 class _Head(nn.Module):
     def __init__(self, weight, device):
         super().__init__()
-        self.register_buffer("weight", weight.to(device, torch.float32, non_blocking=True))
+        self.register_buffer("weight", weight.to(device, torch.bfloat16, non_blocking=True))
 
     def forward(self, hidden):
-        return F.linear(hidden.float(), self.weight)
+        return F.linear(hidden.to(self.weight.dtype), self.weight).float()
 
 
 class DeepSeekV41FlashServingModel(WorkerRuntime, nn.Module):
