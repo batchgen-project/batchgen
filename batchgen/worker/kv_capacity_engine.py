@@ -1095,7 +1095,7 @@ class KVCapacityEngine:
         ``initialize()`` on a reserved-range pool maps fresh physical memory
         under the SAME virtual addresses, zeroes it the way a freshly built
         pool hands out zeroed pages, and refreshes the page-pointer tables in
-        place. Nothing is allocated, nothing is sized: the page count is the
+        place. The pool is not resized: the page count is the
         one the first decode configure measured.
 
         Called from inside the activation so the pool is live before the
@@ -1126,6 +1126,10 @@ class KVCapacityEngine:
             # reached if a future caller activates an already-active instance.
             return
         start = time.perf_counter()
+        if torch.cuda.is_available():
+            # VMM needs driver memory, including segments cached during prefill.
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
         manager.initialize()
         stats = manager.get_stats()
         logging.info(

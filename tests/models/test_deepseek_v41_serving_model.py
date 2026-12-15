@@ -259,6 +259,60 @@ def test_ep8_grouped_send_recv_and_error_cleanup():
         serving_moe._all_to_all(comm, send)
 
 
+@pytest.mark.parametrize("device,available", [("cuda:1", True), ("cpu", True), ("cuda:1", False)])
+def test_suspend_releases_cached_slots_before_decode(monkeypatch, device, available):
+    device = torch.device(device)
+    events = []
+    copies = wrappers._LayerCopies.__new__(wrappers._LayerCopies)
+    copies.stream = Mock(device=device)
+    copies.stream.synchronize.side_effect = lambda: events.append("stream")
+    copies.consumed = [Mock(), Mock()]
+    for i, event in enumerate(copies.consumed):
+        event.synchronize.side_effect = lambda i=i: events.append(i)
+    copies.buffers, copies.packed = [{}, {}], [object(), object()]
+
+    def empty_cache():
+        assert copies.buffers is None and copies.packed is None
+        events.append("empty")
+
+    select = Mock(return_value=nullcontext())
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: available)
+    monkeypatch.setattr(torch.cuda, "device", select)
+    monkeypatch.setattr(torch.cuda, "empty_cache", empty_cache)
+    copies.suspend()
+    copies.suspend()
+    if available and device.type == "cuda":
+        select.assert_called_once_with(device)
+        assert events == ["stream", 0, 1, "empty"]
+    else:
+        select.assert_not_called()
+        assert events == ["stream", 0, 1]
+
+
+def test_runtime_suspend_releases_cache_after_components(monkeypatch):
+    events = []
+
+    def component(name):
+        return SimpleNamespace(suspend=lambda: events.append(name))
+
+    layer = SimpleNamespace(
+        attn=SimpleNamespace(copies=component("attn")),
+        ffn=SimpleNamespace(copies=component("ffn")),
+    )
+    runtime = SimpleNamespace(
+        device=torch.device("cuda:1"), layout=SimpleNamespace(phase="prefill"),
+        on_decode_round_cleanup=lambda: events.append("cleanup"), layers=[layer],
+        expert_store=component("experts"), pool=component("pool"),
+    )
+    select = Mock(return_value=nullcontext())
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device", select)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append("empty"))
+    worker_runtime.WorkerRuntime.suspend(runtime)
+    select.assert_called_once_with(runtime.device)
+    assert events == ["cleanup", "attn", "ffn", "experts", "pool", "empty"]
+
+
 def test_grouped_copy_destinations_and_streamed_prefill_forward(monkeypatch):
     def source(bias):
         return {

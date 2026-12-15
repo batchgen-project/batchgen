@@ -130,6 +130,9 @@ class WorkerRuntime:
             self.expert_store.suspend()
         if self.pool is not None:
             self.pool.suspend()
+        if torch.cuda.is_available() and self.device.type == "cuda":
+            with torch.cuda.device(self.device):
+                torch.cuda.empty_cache()
 
     def resume(self):
         if self.layout.phase == "prefill":

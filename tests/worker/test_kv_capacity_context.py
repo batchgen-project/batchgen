@@ -147,7 +147,7 @@ def runtime(monkeypatch, *, free=12, total=20, override=None, reduced=None, kv_s
     _patch_dependencies(monkeypatch, {
         "torch": SimpleNamespace(
             cuda=SimpleNamespace(
-                synchronize=lambda device: events.append("sync"),
+                synchronize=lambda device=None: events.append("sync"),
                 empty_cache=lambda: events.append("empty"),
                 mem_get_info=memory, is_available=lambda: True,
             ),
@@ -599,7 +599,7 @@ def test_release_asserts_before_destroy_and_remap_initializes_once(monkeypatch):
     assert events == ["decode->prefill", "destroy"]
     events.clear()
     engine._remap_reused_kv_pool(rank=0)
-    assert events == ["prefill->decode", "initialize"]
+    assert events == ["prefill->decode", "sync", "empty", "initialize"]
     events.clear()
     pool.pool_is_mapped = True
     engine._remap_reused_kv_pool(rank=0)

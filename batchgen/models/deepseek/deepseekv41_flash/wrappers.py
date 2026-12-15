@@ -129,6 +129,10 @@ class _LayerCopies:
             event.synchronize()
         self.buffers = self.packed = None
         self.ready = self.consumed = None
+        if torch.cuda.is_available() and self.stream.device.type == "cuda":
+            # Decode remaps its VMM arenas before the primary KV pool returns.
+            with torch.cuda.device(self.stream.device):
+                torch.cuda.empty_cache()
 
     def resume(self):
         if self.buffers is not None:
