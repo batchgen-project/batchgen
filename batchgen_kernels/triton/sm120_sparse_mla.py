@@ -65,6 +65,7 @@ def _sparse_stage1(q_rope, q_abs, cache, indices, lengths, output, lse,
                    FP8: tl.constexpr, SPLITS: tl.constexpr, BLOCK_N: tl.constexpr):
     n = tl.program_id(0).to(tl.int64)
     h = tl.program_id(1) * 16 + tl.arange(0, 16)
+    h_mask = h < H
     split = tl.program_id(2)
     length = tl.maximum(0, tl.minimum(tl.load(lengths + n), TOPK))
     blocks = tl.cdiv(length, BLOCK_N)
@@ -76,11 +77,11 @@ def _sparse_stage1(q_rope, q_abs, cache, indices, lengths, output, lse,
     r = tl.arange(0, 64)
     rows = n * H + h
     q = q_abs + rows[:, None] * 512 + d[None, :]
-    q0 = tl.load(q)
-    q1 = tl.load(q + 128)
-    q2 = tl.load(q + 256)
-    q3 = tl.load(q + 384)
-    qr = tl.load(q_rope + rows[:, None] * 64 + r[None, :])
+    q0 = tl.load(q, mask=h_mask[:, None], other=0.0)
+    q1 = tl.load(q + 128, mask=h_mask[:, None], other=0.0)
+    q2 = tl.load(q + 256, mask=h_mask[:, None], other=0.0)
+    q3 = tl.load(q + 384, mask=h_mask[:, None], other=0.0)
+    qr = tl.load(q_rope + rows[:, None] * 64 + r[None, :], mask=h_mask[:, None], other=0.0)
     m = tl.full((16,), float("-inf"), tl.float32)
     denom = tl.zeros((16,), tl.float32)
     a0 = tl.zeros((16, 128), tl.float32)
@@ -125,12 +126,12 @@ def _sparse_stage1(q_rope, q_abs, cache, indices, lengths, output, lse,
     safe = tl.where(denom > 0.0, denom, 1.0)
     inv = 1.0 / safe
     result = (n * SPLITS + split) * H + h
-    tl.store(lse + result, m * 0.6931471805599453 + tl.log(safe))
+    tl.store(lse + result, m * 0.6931471805599453 + tl.log(safe), mask=h_mask)
     out = output + result[:, None] * 512 + d[None, :]
-    tl.store(out, a0 * inv[:, None])
-    tl.store(out + 128, a1 * inv[:, None])
-    tl.store(out + 256, a2 * inv[:, None])
-    tl.store(out + 384, a3 * inv[:, None])
+    tl.store(out, a0 * inv[:, None], mask=h_mask[:, None])
+    tl.store(out + 128, a1 * inv[:, None], mask=h_mask[:, None])
+    tl.store(out + 256, a2 * inv[:, None], mask=h_mask[:, None])
+    tl.store(out + 384, a3 * inv[:, None], mask=h_mask[:, None])
 
 
 @triton.jit
@@ -233,7 +234,7 @@ def append_and_stage_mla_fp8_ds_mla(
 
 def _num_splits(n, heads, topk, block_n):
     # Aim for two CTAs per SM, with at least one key tile per split.
-    tiles = n * (heads // 16)
+    tiles = n * triton.cdiv(heads, 16)
     blocks = triton.cdiv(topk, block_n)
     splits = 1
     while tiles * splits < 220 and splits < 16 and splits * 2 <= blocks:
@@ -262,8 +263,8 @@ def sm120_sparse_mla_forward(
         raise ValueError("softmax_scale must be a finite float")
     _check("q_abs", q_abs, (torch.bfloat16,), (None, 1, None, 512))
     n, _, heads, _ = q_abs.shape
-    if heads <= 0 or heads % 16:
-        raise ValueError("head count must be a positive multiple of 16")
+    if heads <= 0:
+        raise ValueError("head count must be positive")
     device = q_abs.device
     _check("q_rope", q_rope, (torch.bfloat16,), (n, 1, heads, 64), device)
     _check("physical_indices", physical_indices, (torch.int32,), (n, None), device)
@@ -284,7 +285,7 @@ def sm120_sparse_mla_forward(
         mid = lse.new_empty((n, splits, heads, 512))
         logs = lse.new_empty((n, splits, heads))
     with torch.cuda.device(device):
-        _sparse_stage1[(n, heads // 16, splits)](
+        _sparse_stage1[(n, triton.cdiv(heads, 16), splits)](
             q_rope, q_abs, kv_cache, physical_indices, valid_lengths, mid, logs,
             capacity, softmax_scale, H=heads, TOPK=topk, FP8=fp8,
             SPLITS=splits, BLOCK_N=block_n, num_warps=4, num_stages=1,
