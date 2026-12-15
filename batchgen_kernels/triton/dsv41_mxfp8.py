@@ -1,0 +1,182 @@
+"""Group-32 activation quantization and Hopper FP8 block GEMM for V4.1."""
+
+import torch
+import triton
+import triton.language as tl
+
+from .ue8m0 import ue8m0_scale
+
+MODULE_CONTRACT = {
+    "purpose": "Quantize V4.1 activations and accumulate scaled FP8 products.",
+    "state_lifetime": "stateless",
+    "owned_mutable_state": (),
+    "allowed_collaborators": ("batchgen_kernels.triton.ue8m0",),
+}
+
+
+@triton.jit
+def _quantize_groups(x):
+    # Clamp before dividing by 448. Keep non-finites for the shared guard.
+    scale = ue8m0_scale(tl.where(tl.abs(x) < 1e-4, 1e-4, x), 1)
+    q = tl.clamp(x / scale[:, None], -448.0, 448.0).to(tl.float8e4nv)
+    return q, scale
+
+
+@triton.jit
+def dsv41_act_quant_fp8_ue8m0_kernel(X, Y, S, groups, BLOCK: tl.constexpr):
+    group = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    offset = group[:, None] * 32 + tl.arange(0, 32)[None, :]
+    valid = group < groups
+    x = tl.load(X + offset, valid[:, None], other=0).to(tl.float32)
+    q, scale = _quantize_groups(x)
+    tl.store(Y + offset, q, valid[:, None])
+    tl.store(S + group, scale.to(tl.uint32, bitcast=True) >> 23, valid)
+
+
+@triton.jit
+def decode_ue8m0_bytes(exp):
+    # The zero byte is 2**-127 (an FP32 subnormal), 255 denotes NaN.
+    bits = tl.where(exp == 0, 0x00400000, exp.to(tl.int32) << 23)
+    return tl.where(exp == 255, 0x7FC00000, bits).to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def dsv41_fp8_block32_gemm_kernel(
+    A,
+    AS,
+    W,
+    WS,
+    OUT,
+    M,
+    N: tl.constexpr,
+    K: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    tiles = tl.cdiv(N, BLOCK_N)
+    m = (pid // tiles) * BLOCK_M + tl.arange(0, BLOCK_M)
+    n = (pid % tiles) * BLOCK_N + tl.arange(0, BLOCK_N)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
+    for block in range(K // 32):
+        k = block * 32 + tl.arange(0, 32)
+        a = tl.load(A + m[:, None] * K + k[None, :], m[:, None] < M, 0.0)
+        w = tl.load(W + n[:, None] * K + k[None, :], n[:, None] < N, 0.0)
+        sa = tl.load(AS + m * (K // 32) + block, m < M, 127)
+        sw = tl.load(WS + (n // 32) * (K // 32) + block, n < N, 127)
+        # Each K tile has its own pair of scales, so scale the partial dot
+        # before adding it to the running FP32 accumulator.
+        dot = tl.dot(a, tl.trans(w), out_dtype=tl.float32)
+        acc += (
+            dot
+            * decode_ue8m0_bytes(sa)[:, None]
+            * decode_ue8m0_bytes(sw)[None, :]
+        )
+    mask = (m[:, None] < M) & (n[None, :] < N)
+    tl.store(OUT + m[:, None] * N + n[None, :], acc.to(tl.bfloat16), mask)
+
+
+def dsv41_act_quant_fp8_ue8m0(x):
+    """Return E4M3FN data and linear UE8M0 scales."""
+    if (
+        not x.is_cuda
+        or x.dtype != torch.bfloat16
+        or x.ndim < 2
+        or x.size(-1) == 0
+        or x.size(-1) % 32
+        or not x.is_contiguous()
+    ):
+        raise ValueError(
+            "expected contiguous CUDA BF16 [..., K] with K divisible by 32"
+        )
+    y = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+    scales = x.new_empty((*x.shape[:-1], x.size(-1) // 32), dtype=torch.uint8)
+    groups = x.numel() // 32
+    if groups:
+        with torch.cuda.device(x.device):
+            dsv41_act_quant_fp8_ue8m0_kernel[(triton.cdiv(groups, 32),)](
+                x, y, scales, groups, BLOCK=32
+            )
+    return y, scales.view(torch.float8_e8m0fnu)
+
+
+def dsv41_fp8_block32_gemm(a, a_scale, weight, weight_scale):
+    """Launch on validated contiguous [M,K] and [N,K] E4M3FN operands."""
+    m, k = a.shape
+    n = weight.size(0)
+    out = a.new_empty((m, n), dtype=torch.bfloat16)
+    if m:
+        bm, bn = 32, 128
+        grid = (triton.cdiv(m, bm) * triton.cdiv(n, bn),)
+        with torch.cuda.device(a.device):
+            dsv41_fp8_block32_gemm_kernel[grid](
+                a,
+                a_scale.view(torch.uint8),
+                weight,
+                weight_scale.view(torch.uint8),
+                out,
+                m,
+                n,
+                k,
+                bm,
+                bn,
+                num_warps=4,
+                num_stages=2,
+            )
+    return out
+
+
+@triton.jit
+def dsv41_moe_quantize_kernel(
+    X,
+    ROWS,
+    SF_ROWS,
+    ROUTES,
+    Y,
+    S,
+    K: tl.constexpr,
+    TOP_K: tl.constexpr,
+    GROUPS: tl.constexpr,
+    SWIGLU: tl.constexpr,
+    NATIVE_MX: tl.constexpr,
+):
+    # One slot is one (token, selected expert) pair. Only live slots read
+    # GEMM output, even when the backend requires padding between experts.
+    slot = tl.program_id(0).to(tl.int64)
+    row = tl.load(ROWS + slot).to(tl.int64)
+    g = tl.program_id(1) * GROUPS + tl.arange(0, GROUPS)
+    col = g[:, None] * 32 + tl.arange(0, 32)[None, :]
+    if SWIGLU:
+        gate = tl.load(X + row * (2 * K) + col).to(tl.float32)
+        up = tl.load(X + row * (2 * K) + K + col).to(tl.float32)
+        gate = tl.minimum(gate, 10.0)
+        weighted = gate * tl.sigmoid(gate) * tl.clamp(up, -10.0, 10.0)
+        weighted *= tl.load(ROUTES + slot)
+        x = weighted.to(tl.bfloat16).to(tl.float32)
+    else:
+        x = tl.load(X + (slot // TOP_K) * K + col).to(tl.float32)
+    q, scale = _quantize_groups(x)
+    if NATIVE_MX:
+        tl.store(Y + row * K + col, q)
+        # FlashInfer 128x4 tiles: [row/128, g/4, row%32, (row/32)%4, g%4].
+        r = tl.load(SF_ROWS + slot).to(tl.int64)
+        tile = (r // 128) * (K // 128) + (g // 4)
+        dst = tile * 512 + (r % 32) * 16 + ((r // 32) % 4) * 4 + g % 4
+        tl.store(S + dst, scale.to(tl.uint32, bitcast=True) >> 23)
+    else:
+        # Hopper WGMMA consumes BF16 activations. Round them through the
+        # released FP8 format before supplying the activation operand.
+        tl.store(Y + row * K + col, q.to(tl.float32) * scale[:, None])
+
+
+@triton.jit
+def dsv41_moe_reduce_kernel(
+    X, ROWS, OUT, H: tl.constexpr, TOP_K: tl.constexpr, BLOCK: tl.constexpr
+):
+    token = tl.program_id(0).to(tl.int64)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    total = tl.zeros((BLOCK,), tl.float32)
+    for lane in tl.static_range(TOP_K):
+        row = tl.load(ROWS + token * TOP_K + lane).to(tl.int64)
+        total += tl.load(X + row * H + col).to(tl.float32)
+    tl.store(OUT + token * H + col, total.to(tl.bfloat16))

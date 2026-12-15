@@ -1,0 +1,162 @@
+"""V4.1 dense FP8 projections. CUDA callers never enter the eager oracles."""
+
+import torch
+import torch.nn.functional as F
+
+from batchgen_kernels.ue8m0 import ceil_to_ue8m0, decode_ue8m0
+
+MODULE_CONTRACT = {
+    "purpose": "Dispatch V4.1 block-32 FP8 projections by CUDA architecture.",
+    "state_lifetime": "stateless",
+    "owned_mutable_state": (),
+    "allowed_collaborators": (
+        "batchgen_kernels.triton.dsv41_mxfp8",
+        "batchgen_kernels.ue8m0",
+    ),
+}
+
+
+def _check_fp8(a, a_scale, weight, weight_scale):
+    if a.ndim < 2 or weight.ndim != 2:
+        raise ValueError("expected activations [..., K] and weight [N, K]")
+    n, k = weight.shape
+    if (
+        not n
+        or not k
+        or n % 32
+        or k % 32
+        or a.size(-1) != k
+        or a_scale.shape != (*a.shape[:-1], k // 32)
+        or weight_scale.shape != (n // 32, k // 32)
+    ):
+        raise ValueError(
+            "expected activation groups of 32 and 32x32 weight blocks"
+        )
+    if a.dtype != torch.float8_e4m3fn or weight.dtype != torch.float8_e4m3fn:
+        raise TypeError("FP8 inputs must be E4M3FN")
+    for scale in (a_scale, weight_scale):
+        if scale.dtype not in (torch.float8_e8m0fnu, torch.uint8):
+            raise TypeError("expected UE8M0 scales")
+    if any(
+        t.device != a.device or not t.is_contiguous()
+        for t in (a, a_scale, weight, weight_scale)
+    ):
+        raise ValueError("expected contiguous FP8 operands on one device")
+
+
+def reference_act_quant_fp8_ue8m0(x):
+    """Eager reference for per-token quantization, including all-zero groups."""
+    if x.ndim < 2 or not x.size(-1) or x.size(-1) % 32:
+        raise ValueError("expected [..., K] with K divisible by 32")
+    groups = x.float().unflatten(-1, (-1, 32))
+    scale = ceil_to_ue8m0(groups.abs().amax(-1).clamp_min(1e-4) / 448.0)
+    q = (groups / scale.unsqueeze(-1)).clamp(-448, 448)
+    return q.flatten(-2).to(torch.float8_e4m3fn), scale.to(torch.float8_e8m0fnu)
+
+
+def reference_block32_dot(a, sa, weight, sw):
+    """FP32 partial dots for unpacked values and decoded per-row scales."""
+    out = a.new_zeros((*a.shape[:-1], weight.size(0)), dtype=torch.float32)
+    for i, (x, w) in enumerate(
+        zip(a.split(32, -1), weight.split(32, -1), strict=True)
+    ):
+        out += F.linear(x.float(), w.float()) * sa[..., i, None] * sw[:, i]
+    return out.bfloat16()
+
+
+def reference_fp8_block32_gemm(a, a_scale, weight, weight_scale):
+    """Eager oracle with an independent FP32 partial dot per K block."""
+    _check_fp8(a, a_scale, weight, weight_scale)
+    sa = decode_ue8m0(a_scale)
+    sw = decode_ue8m0(weight_scale).repeat_interleave(32, 0)
+    return reference_block32_dot(a, sa, weight, sw)
+
+
+def reference_mxfp8_linear(x, weight, weight_scale):
+    """Reference projection from unquantized activations."""
+    return reference_fp8_block32_gemm(
+        *reference_act_quant_fp8_ue8m0(x), weight, weight_scale
+    )
+
+
+def interleave_mx_scales(scale, *, block_rows=1):
+    """Pack UE8M0 bytes into FlashInfer's flat 128x4 scale-factor tiles.
+
+    A dense weight shares a scale across 32 rows. Broadcast those rows into
+    the swizzled layout directly, without materializing a repeated matrix.
+    """
+    raw = scale.view(torch.uint8)
+    rows, groups = raw.shape[-2:]
+    tile_rows = 128 // block_rows
+    if rows % tile_rows or groups % 4:
+        raw = F.pad(raw, (0, -groups % 4, 0, -rows % tile_rows))
+    tiles = raw.reshape(-1, 4, 32 // block_rows, raw.size(-1) // 4, 4)
+    return (
+        tiles.expand(-1, -1, 32, -1, -1)
+        .permute(0, 3, 2, 1, 4)
+        .contiguous()
+        .view(-1)
+    )
+
+
+def _flashinfer_gemm(a, a_scale, weight, weight_scale):
+    try:
+        from flashinfer.gemm import mm_mxfp8
+    except (ImportError, OSError) as exc:
+        raise RuntimeError("Blackwell requires FlashInfer mm_mxfp8") from exc
+    if not callable(mm_mxfp8):
+        raise RuntimeError("Blackwell requires FlashInfer mm_mxfp8")
+    if not len(a):
+        return a.new_empty((0, len(weight)), dtype=torch.bfloat16)
+    return mm_mxfp8(
+        a,
+        weight.t(),
+        interleave_mx_scales(a_scale),
+        interleave_mx_scales(weight_scale, block_rows=32),
+        out_dtype=torch.bfloat16,
+        use_8x4_sf_layout=False,
+        backend="cutlass",
+    )
+
+
+def _fp8_backend(major):
+    if major == 9:
+        from batchgen_kernels.triton.dsv41_mxfp8 import dsv41_fp8_block32_gemm
+
+        return dsv41_fp8_block32_gemm
+    if major >= 10:
+        return _flashinfer_gemm
+    raise RuntimeError(f"unsupported CUDA major {major} for V4.1 FP8")
+
+
+def _cuda_major(x):
+    if not x.is_cuda:
+        raise RuntimeError("V4.1 FP8 serving requires CUDA")
+    return torch.cuda.get_device_capability(x.device)[0]
+
+
+def act_quant_fp8_ue8m0(x):
+    """Quantize a BF16 activation to E4M3FN with one UE8M0 byte per 32 values."""
+    if _cuda_major(x) < 9:
+        raise RuntimeError(
+            "V4.1 FP8 activation quantization requires SM90 or newer"
+        )
+    from batchgen_kernels.triton.dsv41_mxfp8 import dsv41_act_quant_fp8_ue8m0
+
+    return dsv41_act_quant_fp8_ue8m0(x)
+
+
+def fp8_block32_gemm(a, a_scale, weight, weight_scale):
+    """Multiply quantized A by W.T, preserving all token dimensions."""
+    _check_fp8(a, a_scale, weight, weight_scale)
+    backend = _fp8_backend(_cuda_major(a))
+    with torch.cuda.device(a.device):
+        out = backend(
+            a.flatten(0, -2), a_scale.flatten(0, -2), weight, weight_scale
+        )
+    return out.view(*a.shape[:-1], weight.size(0))
+
+
+def mxfp8_linear(x, weight, weight_scale):
+    """BF16 to BF16 projection using V4.1's dynamic block-32 activations."""
+    return fp8_block32_gemm(*act_quant_fp8_ue8m0(x), weight, weight_scale)
