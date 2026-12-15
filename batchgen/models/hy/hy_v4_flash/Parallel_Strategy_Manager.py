@@ -283,7 +283,7 @@ class HyV4FlashParallelStrategyManager(HyV4WorkerDiagnostics):
 
     def prefill_pool_layout(self):
         return dict(num_layers=self.config.num_hidden_layers, num_kv_heads=1,
-                    k_head_dim=self.config.compressed_kv_dim, v_head_dim=0,
+                    k_head_dim=self.engine_config.Device_Paged_KV_Config.k_head_dim, v_head_dim=0,
                     layer_map=tuple(range(self.config.num_hidden_layers)))
 
     def set_num_tokens_per_rank(self, num_tokens_per_rank):

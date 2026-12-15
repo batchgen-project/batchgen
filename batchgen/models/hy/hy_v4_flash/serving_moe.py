@@ -1,4 +1,4 @@
-"""Hopper grouped routed expert execution on the local latent-width expert shard."""
+"""Grouped routed expert execution on the local latent-width expert shard."""
 import torch
 import torch.distributed as dist
 
@@ -124,7 +124,7 @@ def _grouped_fp8_contiguous(x, weights, ids, experts):
     w13, w2 = experts.gate_up_proj, experts.down_proj
     align = deepgemm_m_alignment()
     if align != 128:
-        raise ValueError(f"HY4 Flash planned Hopper grouped FP8 M alignment 128, got {align}")
+        raise ValueError(f"HY4 Flash planned Grouped FP8 M alignment 128, got {align}")
     e_local, h, n = w2.shape
     m, topk = ids.shape
     slots = ids.numel()
@@ -167,6 +167,10 @@ def _grouped_fp8_contiguous(x, weights, ids, experts):
     return _combine_compact(values, positions, weights, out)
 
 
+def _is_sm120(device: torch.device) -> bool:
+    return device.type == "cuda" and torch.cuda.get_device_capability(device)[0] == 12
+
+
 def _grouped_fp8(x, weights, ids, experts):
     if not len(x):
         return x.new_empty((0, x.size(1)))
@@ -174,6 +178,10 @@ def _grouped_fp8(x, weights, ids, experts):
     if (w2.dtype != torch.float8_e4m3fn or experts.gate_up_proj_scale_inv.dtype != torch.float32
             or experts.down_proj_scale_inv.dtype != torch.float32):
         raise ValueError("Grouped Flash experts require E4M3 matrices and FP32 runtime scales")
+    if _is_sm120(x.device):
+        from batchgen_kernels.triton.sm120_fp8_moe import sm120_grouped_fp8_moe
+
+        return sm120_grouped_fp8_moe(x, weights, ids, experts)
     if x.is_cuda and len(x) <= MASKED_FP8_MAX_TOKENS:
         return _grouped_fp8_masked(x, weights, ids, experts)
     return _grouped_fp8_contiguous(x, weights, ids, experts)

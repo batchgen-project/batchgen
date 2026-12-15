@@ -8,7 +8,10 @@ process start via ``batchgen.composition_root.ensure_kv_catalog_initialized()``.
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from batchgen.contracts.kv_profile import (
+    FP8_DS_MLA_BYTES_PER_TOKEN,
     PAGE_FORMAT_FP8_PAGE_SPLIT,
     PAGE_SPLIT_SCALE_BYTES_PER_TOKEN,
     HostKVCatalog,
@@ -211,6 +214,13 @@ KIMI_LINEAR_MLA_PROFILE = HostKVModelProfile(
     kv_dtype="bfloat16",
 )
 
+HY4_FLASH_MLA_PROFILE = HostKVModelProfile(
+    num_layers=42, num_k_heads=1, k_head_dim=576, require_exact_model_name=True,
+)
+HY4_FLASH_FP8_DS_MLA_PROFILE = replace(
+    HY4_FLASH_MLA_PROFILE, k_head_dim=FP8_DS_MLA_BYTES_PER_TOKEN, kv_dtype="uint8",
+)
+
 DEFAULT_KV_CATALOG_ENTRIES: tuple[HostKVCatalogEntry, ...] = (
     HostKVCatalogEntry(
         primary_name="deepseek_mla",
@@ -283,8 +293,8 @@ DEFAULT_KV_CATALOG_ENTRIES: tuple[HostKVCatalogEntry, ...] = (
     # the model. The generic aux region allocates one row per raw token.
     HostKVCatalogEntry(
         primary_name="hy4_flash_mla",
-        primary=HostKVModelProfile(num_layers=42, num_k_heads=1, k_head_dim=576,
-                                   require_exact_model_name=True),
+        primary=HY4_FLASH_MLA_PROFILE,
+        fp8_ds_mla=HY4_FLASH_FP8_DS_MLA_PROFILE,
         aliases=tuple(sorted(FLASH_MODEL_NAMES)),
     ),
     HostKVCatalogEntry(

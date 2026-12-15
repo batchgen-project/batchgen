@@ -55,7 +55,7 @@ def test_single_node_layout(tp, mode):
 
 @pytest.mark.parametrize("key,value", [("world_size", 3), ("nnodes", 2), ("prefill_attention_tp", 3),
                                         ("decode_attention_tp", 16), ("decode_moe_ep", 4),
-                                        ("prefill_moe_mode", "auto"), ("gpu_arch", "blackwell")])
+                                        ("prefill_moe_mode", "auto"), ("gpu_arch", "ampere")])
 def test_layout_refusal(key, value):
     with pytest.raises(Exception, match=key):
         plan_layout(SimpleNamespace(**{"world_size": 8, key: value}))
@@ -212,7 +212,9 @@ def test_phase_binds_attention_and_expert_shards(tiny, monkeypatch, quant):
         assert phase.experts[1]["gate_up_proj_scale_inv"].dtype == torch.float32
 
 
-def test_packed_layer_order(tiny, monkeypatch):
+@pytest.mark.parametrize("fresh", [False, True])
+def test_packed_layer_order(tiny, monkeypatch, fresh):
+    from batchgen.ops.attention.gqa import flashinfer_gqa as fi
     from contextlib import nullcontext
     from batchgen.models.hy.hy_v4_flash import wrappers
     from batchgen.models.hy.hy_v4_flash.model import HyV4FlashForCausalLM
@@ -226,7 +228,22 @@ def test_packed_layer_order(tiny, monkeypatch):
         calls.append(("engram", module.layer_number-1))
         assert buckets.shape == (3, 16)
         return carrier
+    plans, maps = [], []
+    def prepare(*args, **kwargs):
+        plans.append(object())
+        return plans[-1]
+    def cached(*args):
+        maps.append(swa_rows(*args))
+        return maps[-1]
+    monkeypatch.setattr(fi, "is_blackwell", lambda: True)
+    monkeypatch.setattr(fi, "prepare_ragged", prepare)
+    monkeypatch.setattr(wrappers, "swa_rows", cached)
     def attend(module, hidden, *unused, **kwargs):
+        if fresh:
+            assert len(plans) == 2 and not maps
+            assert kwargs["dense_tiles"][0][-1] is plans[module.layer_idx % 2]
+        elif module.compressed_indexer is None:
+            assert len(maps) == 1 and kwargs["swa_cached"] is maps[0]
         calls.append(("attention", module.layer_idx))
         assert hidden.shape == (3, 16) and hidden.dtype == torch.bfloat16
         return torch.zeros_like(hidden)
@@ -237,9 +254,12 @@ def test_packed_layer_order(tiny, monkeypatch):
     monkeypatch.setattr(wrappers, "attention", attend)
     monkeypatch.setattr(wrappers, "latent_moe", moe)
     ids = torch.arange(3)
-    logits = wrappers.forward_packed(model, ids, ids, ids, None, ids, predecessors=torch.zeros(3, 2).long(),
-                                     external=torch.ones(3, 2).bool(), kv_stores=[None]*4, index_rows={},
+    table = torch.arange(3, dtype=torch.int32)[:, None]
+    logits = wrappers.forward_packed(model, ids, ids.int(), ids.int(), table, ids, predecessors=torch.zeros(3, 2).long(),
+                                     external=torch.ones(3, 2).bool(), kv_stores=[torch.empty(3, 4, 576)]*4, index_rows={},
                                      embeddings={1: (), 3: ()}, moe_weights=lambda i: nullcontext({"layer": i}),
+                                     dense_cu_seqlens=torch.tensor([0, 3], dtype=torch.int32) if fresh else None,
+                                     max_fresh_length=3 if fresh else None,
                                      decode=False, logit_rows=torch.tensor([2]))
     assert logits.shape == (1, 30) and logits.dtype == torch.float32
     assert calls == [("attention", 0), ("engram", 1), ("attention", 1), ("moe", 1),

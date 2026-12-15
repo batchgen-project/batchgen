@@ -47,6 +47,8 @@ MODEL_BYTE_SIZES: dict[str, int] = {
     "moonshotai/Kimi-K3.1-Pro": 1_561_217_377_280 + 96 * 4096,
     # MiniMax-M2.5: ~225GB FP8 experts + ~8GB BF16 (attn/embed/router) ~= 233GB
     "MiniMaxAI/MiniMax-M2.5": 250 * 1024**3,
+    # HY4 Flash FP8: ~270GB total (FP8 experts/linears + BF16 attn/embed + Engram)
+    "tencent/Hy4-flash-FP8": 280 * 1024**3,
     # GLM-5 family envelopes generated from the single GLM-5 release registry.
     **_glm5_model_byte_sizes(),
 }
