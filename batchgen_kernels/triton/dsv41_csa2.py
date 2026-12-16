@@ -294,7 +294,7 @@ def _scores(q, coeff, indexer_pool, delta_keys, table, starts, widths, positions
             dsv41_paged_fp4_indexer_scores_kernel[(b * n, tiles)](
                 q, coeff, indexer_pool, delta_keys, table, starts, widths, positions,
                 candidate_blocks, out, key_ids, n, table.size(1), page_size, ratio, rows,
-                max_k, c, block_k, candidate_block_size, num_warps=4, num_stages=2,
+                max_k, c, block_k, candidate_block_size, num_warps=8, num_stages=2,
             )
     return (out, key_ids) if compact else out
 
