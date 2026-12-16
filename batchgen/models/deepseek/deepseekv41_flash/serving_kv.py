@@ -85,20 +85,12 @@ def scatter_v4_rows(pool_v4, flat_rows, data_u8, scale_u8):
 
 
 def convert_window_528_pages_to_v4(raw, pool_v4, rows):
-    if raw.is_cuda and pool_v4.is_cuda:
-        from batchgen_kernels.triton.dsv41_microops import dsv41_convert_528_to_v4
-
-        return dsv41_convert_528_to_v4(raw.contiguous(), pool_v4, rows.contiguous())
     values = QuantizedKV(raw[..., :512].view(torch.float8_e4m3fn),
                          raw[..., 512:].view(torch.float8_e8m0fnu)).dequantize()
     scatter_v4_rows(pool_v4, rows, *quantize_bf16_to_v4_parts(values))
 
 
 def convert_compressed_288_pages_to_v4(raw, pool_v4, rows):
-    if raw.is_cuda and pool_v4.is_cuda:
-        from batchgen_kernels.triton.dsv41_microops import dsv41_convert_288_to_v4
-
-        return dsv41_convert_288_to_v4(raw.contiguous(), pool_v4, rows.contiguous())
     values = QuantizedKV(raw[..., :256], raw[..., 256:].view(torch.float8_e4m3fn)).dequantize()
     scatter_v4_rows(pool_v4, rows, *quantize_bf16_to_v4_parts(values))
 
