@@ -27,6 +27,7 @@ MODULE_CONTRACT = {
         "DeepSeekV41FlashParallelStrategyManager._graph",
         "DeepSeekV41FlashParallelStrategyManager._sealed",
         "DeepSeekV41FlashParallelStrategyManager._comm",
+        "DeepSeekV41FlashParallelStrategyManager.attn_tp_group",
         "DeepSeekV41FlashParallelStrategyManager._group_rows",
         "DeepSeekV41FlashParallelStrategyManager._rows_per_rank",
         "DeepSeekV41FlashParallelStrategyManager.host_pages",
@@ -218,6 +219,7 @@ class DeepSeekV41FlashParallelStrategyManager:
                 "deepseek_v41 requires CUDA graphs for resident EP8 decode"
             )
         self.attn_tp_size = self.server_layout.decode.attention.group_size
+        self.attn_tp_group = None
         self._group_rows = None
         self.config = loaded_model_config
         self.device = basic.device_torch
@@ -333,6 +335,11 @@ class DeepSeekV41FlashParallelStrategyManager:
                     "deepseek_v41 decode requires comm and positive max_num_seq"
                 )
             self.set_comm(ctx.comm)
+            if self.attn_tp_size > 1 and self.attn_tp_group is None:
+                import torch.distributed as dist
+
+                if dist.is_initialized() and dist.get_world_size() == self.attn_tp_size:
+                    self.attn_tp_group = dist.group.WORLD
             if self._sealed and not self.holds_instance("decode"):
                 raise RuntimeError(
                     "cannot rebuild captured EP8 decode after readiness"

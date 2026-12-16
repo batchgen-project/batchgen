@@ -63,6 +63,7 @@ def test_tp_layout(family):
         "decode_attention": "tp8:resident", "decode_moe": "ep8:resident",
     }
     assert manager.attn_tp_size == 8
+    assert manager.attn_tp_group is None
     manager._active, manager.model = layout.decode, Mock()
     manager.set_num_tokens_per_rank(2)
     manager.set_rank_token_counts(torch.tensor([16] * 8))
