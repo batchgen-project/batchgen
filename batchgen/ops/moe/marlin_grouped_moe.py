@@ -676,79 +676,26 @@ def _sm90_module(x, *others):
     return mod
 
 
-def _check_sm90_gemv(a_q, a_s, w, w_s, *, fp4):
-    if a_q.ndim != 2 or w.ndim != (3 if fp4 else 2):
-        raise ValueError("expected [M,K] activation and matrix or expert weights")
+def _check_sm90_gemv(a_q, a_s, w, w_s):
+    if a_q.ndim != 2 or w.ndim != 2:
+        raise ValueError("expected [M,K] activation and matrix weights")
     m, k = a_q.shape
     n = w.size(-2)
-    if not k or not n or k % 32 or n % 32 or w.size(-1) != (k // 2 if fp4 else k):
+    if not k or not n or k % 32 or n % 32 or w.size(-1) != k:
         raise ValueError("expected matching group-32 K and N divisible by 32")
-    if fp4 and len(w) not in (16, 48):
-        raise ValueError("expected 16 or 48 local experts")
-    if a_s.shape != (m, k // 32) or w_s.shape != (
-        (len(w), n, k // 32) if fp4 else (n // 32, k // 32)
-    ):
+    if a_s.shape != (m, k // 32) or w_s.shape != (n // 32, k // 32):
         raise ValueError("invalid group-32 activation or weight scales")
     fp8 = (torch.float8_e4m3fn, torch.uint8)
-    if a_q.dtype not in fp8 or (w.dtype != torch.uint8 if fp4 else w.dtype not in fp8):
-        raise TypeError("expected E4M3FN bytes or packed uint8 E2M1 weights")
+    if a_q.dtype not in fp8 or w.dtype not in fp8:
+        raise TypeError("expected E4M3FN bytes")
     if any(s.dtype not in (torch.uint8, torch.float8_e8m0fnu) for s in (a_s, w_s)):
         raise TypeError("expected UE8M0 scales")
 
 
 def dsv41_sm90_mxfp8_gemv(a_q, a_s, w, w_s):
     """Compute BF16 [M,N] with a shared scale per 32x32 weight block."""
-    _check_sm90_gemv(a_q, a_s, w, w_s, fp4=False)
+    _check_sm90_gemv(a_q, a_s, w, w_s)
     return _sm90_module(a_q, a_s, w, w_s).dsv41_sm90_mxfp8_gemv(a_q, a_s, w, w_s)
-
-
-def dsv41_sm90_mxfp4_ep8_gemv(
-    a_q, a_s, w, w_s, expert_starts, expert_counts, active_experts, active_count,
-    grouped_routes=None, fused_swiglu=False,
-):
-    """Project grouped live rows. Unassigned output rows are undefined."""
-    _check_sm90_gemv(a_q, a_s, w, w_s, fp4=True)
-    if active_experts is None or active_count is None:
-        raise ValueError("expected compacted active experts and count")
-    _check_v2_active(a_q, len(w), len(w), active_experts, active_count)
-    if any(t.shape != (len(w),) or t.dtype != torch.int32 for t in (expert_starts, expert_counts)):
-        raise ValueError("expected int32 expert starts and counts [E]")
-    if fused_swiglu and grouped_routes is None:
-        raise ValueError("fused SwiGLU requires grouped routes")
-    if grouped_routes is not None and (
-        grouped_routes.shape != (len(a_q),) or grouped_routes.dtype != torch.float32
-        or grouped_routes.device != a_q.device or not grouped_routes.is_contiguous()
-    ):
-        raise ValueError("expected contiguous grouped FP32 routes [capacity]")
-    mod = _sm90_module(a_q, a_s, w, w_s, expert_starts, expert_counts)
-    return mod.dsv41_sm90_mxfp4_ep8_gemv(
-        a_q, a_s, w, w_s, expert_starts, expert_counts, active_experts,
-        active_count, grouped_routes, fused_swiglu,
-    )
-
-
-def _check_sm90_quant(x, total_live):
-    if x.ndim != 2 or x.dtype != torch.bfloat16 or not x.size(1) or x.size(1) % 32:
-        raise ValueError("expected BF16 [M,K] with positive K divisible by 32")
-    if total_live.dtype != torch.int32 or total_live.numel() != 1:
-        raise ValueError("expected one int32 live count")
-
-
-def dsv41_sm90_gather_quant_fp8(x, slots, routes, total_live, top_k):
-    """Quantize local routes directly into grouped E4M3FN rows."""
-    _check_sm90_quant(x, total_live)
-    if type(top_k) is not int or top_k <= 0 or routes.shape != (len(x), top_k):
-        raise ValueError("expected routes [tokens, top_k] with positive top_k")
-    if slots.dtype != torch.int64 or slots.shape != (routes.numel(),) or routes.dtype != torch.float32:
-        raise ValueError("expected int64 slots and FP32 routes")
-    mod = _sm90_module(x, slots, routes, total_live)
-    return mod.dsv41_sm90_gather_quant_fp8(x, slots, routes, total_live, top_k)
-
-
-def dsv41_sm90_quant_fp8_live(x, total_live):
-    """Quantize the live prefix of a grouped BF16 activation."""
-    _check_sm90_quant(x, total_live)
-    return _sm90_module(x, total_live).dsv41_sm90_quant_fp8_live(x, total_live)
 
 
 def marlin_v2_compact_active_experts(expert_counts: torch.Tensor):
@@ -790,12 +737,21 @@ def marlin_grouped_m16_mxfp4_v2(
     partials: torch.Tensor | None = None,
     active_experts: torch.Tensor | None = None,
     active_count: torch.Tensor | None = None,
+    output: torch.Tensor | None = None,
 ) -> None:
     """K3 MXFP4 grouped GEMM v2 (S3 down projection / standalone): same
     contract and checks as marlin_grouped_m16_mxfp4, plus `variant`.
     Split-K writes grouped FP32 partials instead of dereferencing C_ptrs.
+    With one matrix per expert, output can replace C_ptrs for unsplit writes.
     max_m_tiles is accepted for interchangeability but does not limit rows.
     Scale bytes must be <= 128 (check_mxfp4_scales_v2_compatible)."""
+    if output is not None:
+        if partials is not None or split_k != 1:
+            raise ValueError("output requires split_k=1 and no partials")
+        if (num_matrices != num_experts or output.device != A.device
+                or output.dtype != torch.bfloat16 or output.shape != (A.size(0), prob_n)
+                or not output.is_contiguous() or output.data_ptr() % 16):
+            raise ValueError("expected one matrix per expert and aligned BF16 output [capacity, N]")
     _require_mxfp4_kernels(2)
     _check_activation("A", A, prob_k)
     E = int(num_experts)
@@ -804,7 +760,7 @@ def marlin_grouped_m16_mxfp4_v2(
     _check_ptr_array("B_ptrs", B_ptrs, num_matrices)
     _check_v2_split(A, split_k, partials, prob_n, prob_k, E, num_matrices)
     _check_v2_active(A, E, num_matrices, active_experts, active_count)
-    if split_k == 1:
+    if split_k == 1 and output is None:
         _check_ptr_array("C_ptrs", C_ptrs, num_matrices)
     _check_ptr_array("scales_ptrs", scales_ptrs, num_matrices)
     _check_m16_shapes(prob_n, prob_k)
@@ -813,7 +769,9 @@ def marlin_grouped_m16_mxfp4_v2(
     _check_v2_variant(variant, prob_n)
 
     extra = (split_k, partials) if split_k > 1 else ()
-    if active_count is not None:
+    if output is not None:
+        extra = (split_k, partials, active_experts, active_count, output)
+    elif active_count is not None:
         extra = (split_k, partials, active_experts, active_count)
     mod = _load_module()
     mod.grouped_marlin_gemm_m16_mxfp4_v2(

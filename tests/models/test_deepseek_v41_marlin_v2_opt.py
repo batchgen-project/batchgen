@@ -1,5 +1,8 @@
 """Marlin v2 tile contracts, grouped split reductions and V4.1 EP8 parity."""
 
+from types import SimpleNamespace
+from unittest.mock import MagicMock, Mock
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -35,10 +38,9 @@ def test_invalid_variant(variant):
         marlin._check_v2_variant(4, 96)
 
 
-@pytest.mark.parametrize("tokens", [1, 4, 8, 16, 32, 64, 128])
+@pytest.mark.parametrize("tokens", [1, 4, 5, 8, 16, 32, 33, 64, 128])
 def test_policy_and_workspace(tokens):
-    expected = {1: (4, 4, 2), 4: (4, 4, 2), 8: (4, 2, 2), 16: (4, 2, 2)}.get(
-        tokens, (0, 1, 1))
+    expected = (4, 4, 2) if tokens <= 4 else (4, 2, 2) if tokens <= 32 else (0, 1, 1)
     for experts, lanes in ((48, 6), (16, 3)):
         assert moe._sm90_launch_policy(tokens, experts) == expected
         for splits, n, k in ((expected[1], 4608, 5120), (expected[2], 5120, 2304)):
@@ -101,80 +103,58 @@ def test_sm90_wrapper_validation():
     a = torch.empty(3, 32, dtype=torch.float8_e4m3fn)
     s = torch.empty(3, 1, dtype=torch.uint8)
     w = torch.empty(32, 32, dtype=a.dtype)
-    raw = torch.empty(16, 32, 16, dtype=torch.uint8)
-    ws = torch.empty(16, 32, 1, dtype=torch.uint8)
-    ids = torch.arange(16, dtype=torch.int32)
-    count = ids[:1]
     x = torch.zeros(1, 32, dtype=torch.bfloat16)
-    slots = torch.arange(3)
-    routes = torch.ones(1, 3)
-    ep = (a, s, raw, ws, ids, ids, ids, count)
     with pytest.raises(ValueError, match="CUDA"):
         marlin.dsv41_sm90_mxfp8_gemv(a, s, w, s[:1])
-    with pytest.raises(ValueError, match="CUDA"):
-        marlin.dsv41_sm90_mxfp4_ep8_gemv(*ep)
-    with pytest.raises(ValueError, match="CUDA"):
-        marlin.dsv41_sm90_gather_quant_fp8(x, slots, routes, count, 3)
-    with pytest.raises(ValueError, match="CUDA"):
-        marlin.dsv41_sm90_quant_fp8_live(x, count)
     with pytest.raises(ValueError, match="scales"):
         marlin.dsv41_sm90_mxfp8_gemv(a, s, w, s)
     with pytest.raises(TypeError, match="E4M3FN"):
         marlin.dsv41_sm90_mxfp8_gemv(x, s[:1], w, s[:1])
-    with pytest.raises(ValueError, match="grouped routes"):
-        marlin.dsv41_sm90_mxfp4_ep8_gemv(*ep, fused_swiglu=True)
-    with pytest.raises(ValueError, match="slots"):
-        marlin.dsv41_sm90_gather_quant_fp8(x, slots.int(), routes, count, 3)
-    with pytest.raises(ValueError, match="count"):
-        marlin.dsv41_sm90_quant_fp8_live(x, count.long())
 
 
-@sm90
-def test_sm90_quantizers():
-    from batchgen_kernels.triton.dsv41_mxfp8 import dsv41_act_quant_fp8_ue8m0
-
-    x = torch.randn(3, 288, dtype=torch.bfloat16, device="cuda")
-    x[:, :32] = 0
-    x[:, 32:64] = 448
-    slots = torch.tensor([2, -1, 4, 0, 1, 5], device="cuda")
-    routes = torch.rand(3, 2, device="cuda")
-    live = torch.tensor(3, dtype=torch.int32, device="cuda")
-    q, s, grouped = marlin.dsv41_sm90_gather_quant_fp8(x, slots, routes, live, 2)
-    assert torch.equal(grouped[:3], routes.flatten()[[3, 4, 0]])
-    assert (q.dtype, s.dtype, grouped.dtype) == (torch.float8_e4m3fn, torch.uint8, torch.float32)
-    rows = x[[1, 2, 0]]
-    ref, scales = dsv41_act_quant_fp8_ue8m0(rows)
-    padded = F.pad(rows, (0, 0, 0, 2), value=float("nan"))
-    for data, exp in ((q, s), marlin.dsv41_sm90_quant_fp8_live(padded, live)):
-        assert torch.equal(data[:3].view(torch.uint8), ref.view(torch.uint8))
-        assert torch.equal(exp[:3], scales.view(torch.uint8))
+def test_direct_output_validation():
+    a = torch.empty(6, 512, dtype=torch.bfloat16)
+    out = a.new_empty(6, 256)
+    empty = torch.empty(0, dtype=torch.int64)
+    args = (a, empty, empty, empty, empty, empty, 16, 256, 512, empty, 16, 1, 1)
+    unaligned = a.new_empty(out.numel() + 1)[1:].view_as(out)
+    for bad in (out.float(), out[:5], out[:, :128].contiguous(), out.flatten(),
+                a[:, ::2], unaligned, out.to("meta")):
+        with pytest.raises(ValueError, match="output"):
+            marlin.marlin_grouped_m16_mxfp4_v2(*args, output=bad)
+    for splits in (1, 2):
+        with pytest.raises(ValueError, match="output"):
+            marlin.marlin_grouped_m16_mxfp4_v2(
+                *args, output=out, partials=torch.empty(2, 6, 256), split_k=splits,
+            )
 
 
-@sm90
-@pytest.mark.parametrize("experts", [16, 48])
-def test_sm90_expert_tiles(experts):
-    torch.manual_seed(713)
-    x = torch.randn(19, 288).bfloat16()
-    w = torch.randint(256, (experts, 64, 144), dtype=torch.uint8)
-    s = torch.randint(118, 124, (experts, 64, 9), dtype=torch.uint8)
-    r = torch.rand(19)
-    counts = torch.zeros(experts, dtype=torch.int32)
-    counts[[0, 3, experts - 1]] = torch.tensor([5, 6, 7], dtype=torch.int32)
-    counts = counts.cuda()
-    starts = counts.cumsum(0, dtype=torch.int32) - counts
-    active = marlin.marlin_v2_compact_active_experts(counts)
-    q, sa = marlin.dsv41_sm90_quant_fp8_live(x.cuda(), counts.sum(dtype=torch.int32))
-    args = q, sa, w.cuda(), s.cuda(), starts, counts, *active
-    pair = marlin.dsv41_sm90_mxfp4_ep8_gemv(*args)
-    act = marlin.dsv41_sm90_mxfp4_ep8_gemv(*args, grouped_routes=r.cuda(), fused_swiglu=True)
-    ref = torch.cat([
-        moe.reference_fp4_linear(x[lo:hi], w[e], s[e])
-        for e, lo, hi in ((0, 0, 5), (3, 5, 11), (experts - 1, 11, 18))
-    ])
-    gate, up = ref.float().chunk(2, dim=1)
-    expected = F.silu(gate.clamp_max(10)) * up.clamp(-10, 10) * r[:18, None]
-    torch.testing.assert_close(pair[:18].cpu(), ref, atol=3e-2, rtol=3e-2)
-    torch.testing.assert_close(act[:18].cpu(), expected.bfloat16(), atol=3e-2, rtol=3e-2)
+def test_premasked_tp(monkeypatch):
+    from batchgen.models.deepseek.deepseekv41_flash import serving_ep8 as ep
+
+    x = torch.zeros(1, 5120, dtype=torch.bfloat16)
+    ids = torch.tensor([[15, 18, 32]])
+    weights = torch.ones(1, 3)
+    backend = Mock(experts=16, supports_premasked=True, return_value=x)
+    monkeypatch.setattr(ep, "all_reduce_tp", Mock(return_value=x))
+    ep.routed_tp_ep8(x, ids, weights, backend, SimpleNamespace(rank=1))
+    _, local, masked = backend.call_args.args
+    assert backend.call_args.kwargs == {"return_lanes": False, "premasked": True}
+    assert local.tolist() == [[0, 2, 0]]
+    assert masked.tolist() == [[0., 1., 0.]]
+
+    layer = moe.DeepSeekV41FP4MoEBackend.__new__(moe.DeepSeekV41FP4MoEBackend)
+    layer.device, layer.experts, layer.top_k = x.device, 16, 3
+    layer._sm120 = True
+    layer._gate_up = layer._down = layer._gemm = None
+    project = Mock(return_value=x)
+    monkeypatch.setattr(torch.cuda, "device", MagicMock())
+    monkeypatch.setattr(moe, "_run_sm120_once", project)
+    layer(x, local, masked, premasked=True)
+    assert project.call_args.args[3] is masked
+    layer(x, ids - 16, weights)
+    assert torch.equal(project.call_args.args[3], masked)
+
 
 
 @sm90
@@ -272,6 +252,13 @@ def test_persistent_grid_reuses_shared_memory():
                 variant=5, split_k=splits, partials=p, active_experts=active, active_count=size,
             )
             results.append(out if p is None else p)
+            if splits == 1:
+                direct = torch.empty_like(out)
+                marlin.marlin_grouped_m16_mxfp4_v2(
+                    a, wp, cp[:0], sp, starts, counts, e, n, k, starts.new_empty(0), e, 1, 1,
+                    variant=5, active_experts=active, active_count=size, output=direct,
+                )
+                assert torch.equal(direct, out)
         assert torch.equal(*results)
 
 
@@ -292,9 +279,13 @@ def test_serving_ep8(experts, top_k):
         scale[:, -32:, -1:] = s.cuda()
         full.extend((padded, scale))
     layer = moe.DeepSeekV41FP4MoEBackend(*full)
+    assert len(layer._gate_up) == len(layer._down) == 4
+    # Simulate a fresh checkpoint DMA before restoring the captured layout.
+    for matrix, raw in ((layer._gate_up, (torch.cat(full[::4], 1), torch.cat(full[1::4], 1))),
+                        (layer._down, full[2:4])):
+        for dst, src in zip(matrix[:2], raw, strict=True):
+            dst.copy_(src)
     layer.restore_layout()
-    assert len(layer._gate_up) == len(layer._down) == 2
-    assert layer._down[0].data_ptr() == full[2].data_ptr()
     batches = (1, 4, 5, 6, 7, 8, 16, 32, 64, 128)
     for batch in batches + ((768,) if experts == 16 else ()):
         x = torch.randint(-2, 3, (batch, 32)).bfloat16()
@@ -305,6 +296,10 @@ def test_serving_ep8(experts, top_k):
         expected = moe.reference_eager_fp4_moe(x, ids, routes, *small)
         args = F.pad(x.cuda(), (5088, 0)), ids.cuda(), routes.cuda()
         actual = layer(*args)
+        foreign = (args[1] < 0) | (args[1] >= experts)
+        masked = layer(args[0], args[1].masked_fill(foreign, 0),
+                       args[2].masked_fill(foreign, 0), premasked=True)
+        assert torch.equal(actual, masked)
         lanes = layer(*args, return_lanes=True)
         torch.testing.assert_close(actual.cpu(), F.pad(expected, (5088, 0)), atol=3e-2, rtol=3e-2)
         assert torch.equal(lanes.float().sum(1).bfloat16(), actual)

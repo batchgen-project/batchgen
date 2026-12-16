@@ -195,7 +195,8 @@ __device__ __forceinline__ void grouped_body(
     const int4* const* __restrict__ s2_ptrs,    // FUSED: up scales; else unused
     const int* __restrict__ expert_starts,
     int matrix_idx, int expert_idx, int expert_m, int tile_idx, int prob_n, int prob_k,
-    int k_start, int k_tiles, int sk = 0, float* partials = nullptr, int capacity = 0) {
+    int k_start, int k_tiles, int sk = 0, float* partials = nullptr, int capacity = 0,
+    int4* output_base = nullptr) {
   static_assert(!FUSED || !SPLIT, "SiTU consumes complete GEMMs");
   constexpr int THREADS = threads<TN>;
   using L = Layout<TM, TN, SMALL_SMEM>;
@@ -485,7 +486,9 @@ __device__ __forceinline__ void grouped_body(
 
     if constexpr (SPLIT) continue;
     // ---- Write-back of rows < prob_m of this super-tile ----
-    int4* C = C_ptrs[matrix_idx] + m0 * c_gl_stride;
+    int4* C = output_base
+        ? output_base + (int64_t(token_base) + m0) * c_gl_stride
+        : C_ptrs[matrix_idx] + m0 * c_gl_stride;
     int c_gl_wr = c_gl_stride * (threadIdx.x / (2 * TN)) + threadIdx.x % (2 * TN) +
                   (2 * TN) * tile_idx;
     int c_sh_rd = L::c_sh_stride * (threadIdx.x / (2 * TN)) + threadIdx.x % (2 * TN);
@@ -553,7 +556,8 @@ __global__ void __launch_bounds__(threads<TN>, SMALL_SMEM ? 4 : 2) Grouped(
     const int* __restrict__ expert_counts,
     int num_experts, int prob_n, int prob_k,
     int split_k, float* partials, int capacity,
-    const int* active_experts = nullptr, const int* active_count = nullptr) {
+    const int* active_experts = nullptr, const int* active_count = nullptr,
+    int4* output_base = nullptr) {
   const int n_tiles = prob_n / (16 * TN);
   const unsigned total_work = PERSISTENT ? *active_count * n_tiles * split_k : gridDim.x;
   for (unsigned work = blockIdx.x; work < total_work; work += gridDim.x) {
@@ -573,7 +577,7 @@ __global__ void __launch_bounds__(threads<TN>, SMALL_SMEM ? 4 : 2) Grouped(
     grouped_body<TM, TN, STAGES, false, SPLIT, SMALL_SMEM>(
         A, B_ptrs, nullptr, C_ptrs, scales_ptrs, nullptr, expert_starts,
         matrix, expert, expert_m, tile % n_tiles, prob_n, prob_k,
-        k_start, k_end - k_start, sk, partials, capacity);
+        k_start, k_end - k_start, sk, partials, capacity, output_base);
     if constexpr (!PERSISTENT) break;
     // All warps must finish write-back before the next tile refills sh.
     __syncthreads();

@@ -165,7 +165,7 @@ def fp8_block32_gemm(a, a_scale, weight, weight_scale):
     """Multiply quantized A by W.T, preserving all token dimensions."""
     major = _cuda_major(a)
     m = prod(a.shape[:-1])
-    if major == 9 and 1 <= m <= 32:
+    if major == 9 and m == 1:
         from batchgen.ops.moe.marlin_grouped_moe import dsv41_sm90_mxfp8_gemv
 
         backend = dsv41_sm90_mxfp8_gemv

@@ -169,10 +169,12 @@ def all_reduce_tp(x, comm, *, borrow=False):
 def routed_tp_ep8(x, ids, scales, backend, comm, *, shared_partial=None):
     local = ids.long() - comm.rank * backend.experts
     foreign = (local < 0) | (local >= backend.experts)
-    subtotal = backend(
-        x, local.masked_fill(foreign, 0), scales.masked_fill(foreign, 0),
-        return_lanes=False,
-    )
+    local = local.masked_fill(foreign, 0)
+    scales = scales.masked_fill(foreign, 0)
+    if getattr(backend, "supports_premasked", False):
+        subtotal = backend(x, local, scales, return_lanes=False, premasked=True)
+    else:
+        subtotal = backend(x, local, scales, return_lanes=False)
     if shared_partial is not None:
         subtotal.add_(shared_partial)
     return all_reduce_tp(subtotal, comm, borrow=True)

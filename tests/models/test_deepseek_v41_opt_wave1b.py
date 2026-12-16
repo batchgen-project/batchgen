@@ -142,29 +142,15 @@ def test_fp8_dispatch(n, k):
         if not m:
             assert split == 1
             continue
-        pinned = {
-            (1792, 5120): (64, 16),
-            (576, 5120): (64, 16),
-            (512, 5120): (128, 16),
-            (5120, 8192): (128, 16),
-            (4608, 5120): (128, 16),
-            (2304, 5120): (128, 16),
-            (5120, 2304): (128, 16 if m <= 8 else 8),
-        }
-        if m <= 16 and (n, k) in pinned:
-            assert (mode, bm, bn, split) == ("gemm", 16, *pinned[n, k])
-            continue
+        target = 132
+        limit = 8 if m <= 64 else 4
         if m <= 16:
-            assert (mode, bm, bn) == ("gemm", 16, 64)
-            limit, target = 16, 256
+            assert (mode, bm, bn) == ("gemm", 16, 64 if n <= 2048 else 128)
         elif m <= 64:
-            assert mode == "gemm"
-            assert bm == (16 if m <= 16 else 32)
+            assert (mode, bm) == ("gemm", 32)
             assert bn == (128 if m > 32 and n > 15 * 128 else 64)
-            limit, target = 8, 256 if m > 16 and k >= 2048 else 128
         else:
             assert (mode, bm, bn) == ("gemm", 64, 64 if n <= 2048 else 128)
-            limit, target = 8, 256
         tiles = ((m + bm - 1) // bm) * ((n + bn - 1) // bn)
         assert split <= limit
         assert tiles * split >= target or 2 * split > min(limit, k // 32)

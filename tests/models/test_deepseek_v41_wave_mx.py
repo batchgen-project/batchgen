@@ -79,7 +79,7 @@ _SHAPES = [
 
 
 @pytest.mark.parametrize("major", [9, 12])
-@pytest.mark.parametrize("m", [1, 32, 33])
+@pytest.mark.parametrize("m", [1, 2, 8, 32, 64, 128])
 def test_block32_dispatch(monkeypatch, major, m):
     monkeypatch.setattr(mx, "_cuda_major", lambda _: major)
     monkeypatch.setattr(torch.cuda, "device", MagicMock())
@@ -100,7 +100,7 @@ def test_block32_dispatch(monkeypatch, major, m):
     w = torch.empty(32, 288, dtype=a.dtype)
     sw = torch.empty(1, 9, dtype=sa.dtype)
     out = mx.fp8_block32_gemm(a, sa, w, sw)
-    expected = native if major == 12 else gemv if m <= 32 else triton
+    expected = native if major == 12 else gemv if m == 1 else triton
     for backend in (gemv, triton, native):
         assert backend.call_count == int(backend is expected)
     aq, scales, weight, ws = expected.call_args.args
@@ -108,6 +108,13 @@ def test_block32_dispatch(monkeypatch, major, m):
     assert aq.data_ptr() == a.data_ptr() and scales.data_ptr() == sa.data_ptr()
     assert weight is w and ws is sw
     assert out.shape == (1, m, 32) and out.data_ptr() == expected.return_value.data_ptr()
+    if major == 9:
+        x = torch.empty_like(a, dtype=torch.bfloat16)
+        quant = Mock(return_value=(a, sa))
+        monkeypatch.setattr(mx, "act_quant_fp8_ue8m0", quant)
+        mx.mxfp8_linear(x, w, sw)
+        quant.assert_called_once_with(x)
+        assert (gemv.call_count, triton.call_count) == ((2, 0) if m == 1 else (0, 2))
 
 
 def test_gemv_grid():
@@ -196,18 +203,18 @@ def sm90_gemv():
 
 
 @pytest.mark.parametrize("n,k", [*_SHAPES, (5120, 288), (1280, 5120), (4096, 1280)])
-@pytest.mark.parametrize("m", [1, 4, 8, 16, 32])
-def test_sm90_dense_gemv(kernel, sm90_gemv, monkeypatch, m, n, k):
+@pytest.mark.parametrize("m", [1, 2, 4, 8, 16, 32, 64, 128])
+def test_sm90_dense_dispatch(kernel, sm90_gemv, m, n, k):
     torch.manual_seed(712)
     x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
     w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16).to(torch.float8_e4m3fn)
     sw = torch.randint(119, 128, (n // 32, k // 32), device="cuda", dtype=torch.uint8)
     a, sa = kernel.dsv41_act_quant_fp8_ue8m0(x)
     expected = mx.reference_fp8_block32_gemm(a, sa, w, sw)
-    actual = sm90_gemv(a, sa, w, sw)
+    actual = mx.fp8_block32_gemm(a, sa, w, sw)
     torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
-    monkeypatch.setattr(kernel, "_select_fp8_gemm_config",
-                        Mock(side_effect=AssertionError("unexpected Triton GEMM")))
+    backend = sm90_gemv if m == 1 else kernel.dsv41_fp8_block32_gemm
+    assert torch.equal(actual, backend(a, sa, w, sw))
     assert torch.equal(mx.mxfp8_linear(x[:, None], w, sw)[:, 0], actual)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):

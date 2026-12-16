@@ -159,23 +159,15 @@ def _select_fp8_gemm_config(m: int, n: int, k: int):
             split *= 2
         return "gemv", 1, 64, split, 4, 3
     if 0 < m <= 16:
-        if (n, k) in {(1792, 5120), (576, 5120)}:
-            return "gemm", 16, 64, 16, 4, 4
-        if (n, k) == (512, 5120):
-            return "gemm", 16, 128, 16, 4, 4
-        if (n, k) in {(5120, 8192), (4608, 5120), (2304, 5120)}:
-            return "gemm", 16, 128, 16, 4, 4
-        if (n, k) == (5120, 2304):
-            return "gemm", 16, 128, (16 if m <= 8 else 8), 4, 4
-        bm, bn = 16, 64
-        target, limit = 256, 16
+        bm, bn = 16, (64 if n <= 2048 else 128)
+        target, limit = 132, 8
     elif m <= 64:
         bm = 32
         bn = 128 if m > 32 and (n + 127) // 128 >= 16 else 64
-        target, limit = (256 if blocks >= 64 else 128), 8
+        target, limit = 132, 8
     else:
         bm, bn = 64, (64 if n <= 2048 else 128)
-        target, limit = 256, 8
+        target, limit = 132, 4
 
     # Stop at the first power of two filling the target grid.
     tiles = ((m + bm - 1) // bm) * ((n + bn - 1) // bn)
