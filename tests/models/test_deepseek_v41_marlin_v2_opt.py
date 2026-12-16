@@ -37,7 +37,7 @@ def test_invalid_variant(variant):
 
 @pytest.mark.parametrize("tokens", [1, 4, 8, 16, 32, 64, 128])
 def test_policy_and_workspace(tokens):
-    expected = {1: (4, 4, 2), 4: (4, 4, 2), 8: (4, 2, 2), 16: (4, 1, 1)}.get(
+    expected = {1: (4, 4, 2), 4: (4, 4, 2), 8: (4, 2, 2), 16: (4, 2, 2)}.get(
         tokens, (0, 1, 1))
     for experts, lanes in ((48, 6), (16, 3)):
         assert moe._sm90_launch_policy(tokens, experts) == expected

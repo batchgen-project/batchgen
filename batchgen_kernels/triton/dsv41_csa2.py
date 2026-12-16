@@ -101,16 +101,15 @@ def dsv41_paged_fp4_indexer_scores_kernel(
 def _kv(ptr, valid, OFFSET: tl.constexpr, COMPRESSED: tl.constexpr):
     p = ptr[:, None]
     mask = valid[:, None]
+    d = OFFSET + tl.arange(0, 256)
     if COMPRESSED:
-        pair = OFFSET // 2 + tl.arange(0, 128)
-        packed = tl.load(p + pair[None, :], mask, 0)
-        raw = tl.load(p + 256 + pair[None, :] // 8, mask, 0)
+        # Decode in output order. Triton 3.5 interleave also uses join/reshape.
+        packed = tl.load(p + d[None, :] // 2, mask, 0)
+        code = (packed >> ((d[None, :] & 1) * 4)) & 15
+        raw = tl.load(p + 256 + d[None, :] // 16, mask, 0)
         scale = raw.to(tl.float8e4nv, bitcast=True).to(tl.float32)
-        even = _fp4(packed & 15) * scale
-        odd = _fp4(packed >> 4) * scale
-        return tl.reshape(tl.join(even, odd), (ptr.shape[0], 256)).to(tl.bfloat16)
+        return (_fp4(code) * scale).to(tl.bfloat16)
     else:
-        d = OFFSET + tl.arange(0, 256)
         raw = tl.load(p + d[None, :], mask, 0)
         data = raw.to(tl.float8e4nv, bitcast=True).to(tl.float32)
         scale = decode_ue8m0_bytes(tl.load(p + 512 + d[None, :] // 32, mask, 127))
@@ -429,11 +428,13 @@ def dsv41_live_topk(scores, starts, widths, positions, ratio, k=512, *, chronolo
 def _attention_splits(blocks, k, window):
     if not k or k + window <= 128:
         return 1
-    if blocks <= 16:
+    if blocks <= 8:
         return 16
-    if blocks <= 32:
+    if blocks <= 16:
         return 8
-    return 4 if blocks <= 128 else 1
+    if blocks <= 32:
+        return 2
+    return 1
 
 
 def dsv41_paged_csa2_attend(

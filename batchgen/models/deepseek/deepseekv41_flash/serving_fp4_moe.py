@@ -295,10 +295,8 @@ def _sm90_launch_policy(tokens, experts):
         return (2 if tokens <= 4 else 0), 1, 1
     if tokens <= 4:
         return 4, 4, 2
-    if tokens <= 8:
-        return 4, 2, 2
     if tokens <= 16:
-        return 4, 1, 1
+        return 4, 2, 2
     return 0, 1, 1
 
 

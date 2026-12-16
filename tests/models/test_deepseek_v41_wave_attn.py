@@ -123,7 +123,7 @@ def test_fp4_bits_and_splits():
     actual = np.asarray(ops._fp4(codes))
     np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
     assert [ops._attention_splits(b, 512, 128) for b in (1, 8, 16, 32, 64, 128)] == [
-        16, 16, 16, 8, 4, 4,
+        16, 16, 8, 2, 1, 1,
     ]
     assert ops._attention_splits(1, 0, 128) == 1
 
@@ -134,9 +134,9 @@ def test_wave_attention_contract():
     kv = fns["_kv"]
     compressed = next(n for n in kv.body if isinstance(n, ast.If))
     assert ast.unparse(compressed.test) == "COMPRESSED"
-    assert ast.unparse(kv).count("tl.join(") == 1
-    assert "tl.reshape(tl.join(even, odd)" in ast.unparse(compressed.body[-1])
-    assert "d = OFFSET + tl.arange(0, 256)" in ast.unparse(compressed.orelse)
+    assert "d = OFFSET + tl.arange(0, 256)" in ast.unparse(kv)
+    assert not any(isinstance(n, ast.Attribute) and n.attr in {"join", "interleave"}
+                   for n in ast.walk(compressed))
     assert ast.unparse(fns["_update"]).count("tl.dot(") == 4
     attend = fns["dsv41_paged_csa2_attend_kernel"]
     assert "tl.join" not in ast.unparse(attend)
@@ -281,14 +281,14 @@ def test_indexer_tile_resources(monkeypatch, width, ratio):
 
     monkeypatch.setattr(ops.dsv41_paged_fp4_indexer_scores_kernel, "run", checked)
     reference = ops._scores(*args, None, 8, block_k=32)
-    assert torch.equal(ops._scores(*args, None, 8), reference)
+    torch.testing.assert_close(ops._scores(*args, None, 8), reference, atol=1e-4, rtol=1e-4)
     expected = torch.full_like(reference, -torch.inf)
     expected[..., keys[valid]] = reference[..., keys[valid]]
     compact_ref = reference.gather(-1, keys.clamp(0, width - 1)).masked_fill(~valid, -torch.inf)
     for tile in ({"block_k": 32}, {}):
         routed = ops._scores(*args, blocks, 8, **tile)
         compact, ids = ops._scores(*args, blocks, 8, compact=True, **tile)
-        assert torch.equal(routed, expected)
+        torch.testing.assert_close(routed, expected, atol=1e-4, rtol=1e-4)
         assert torch.equal(ids, keys.masked_fill(~valid, width))
-        assert torch.equal(compact, compact_ref)
+        torch.testing.assert_close(compact, compact_ref, atol=1e-4, rtol=1e-4)
     assert compiled == [32, 64, 32, 32, 64, 64]

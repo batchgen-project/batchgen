@@ -51,3 +51,39 @@ def test_shifted_hc(m):
         assert torch.equal(torch.nextafter(expected, actual), actual)
     finally:
         torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9,
+    reason="requires SM90 or newer",
+)
+@pytest.mark.parametrize("m", [0, 1, 8, 9, 16, 17, 32, 33, 64, 65, 128])
+def test_hc_post_pre_rms(m):
+    pytest.importorskip("triton")
+    from batchgen_kernels.triton import dsv41_hc as kernels
+
+    gen = torch.Generator(device="cuda").manual_seed(4110)
+
+    def rand(*shape):
+        return torch.randn(*shape, device="cuda", generator=gen, dtype=torch.float32)
+
+    x = rand(m, 5120).bfloat16()
+    residual = rand(m, 1 if m % 2 else 4, 5120).bfloat16().expand(-1, 4, -1)
+    post, comb, pre, weight = rand(m, 4), rand(m, 4, 4), rand(m, 4), rand(5120)
+    h = kernels.dsv41_hc_post(x, residual, post, comb)
+    expected = kernels.dsv41_hc_pre_rms(h, pre, weight, 1e-6)
+    h_out, x_out = kernels.dsv41_hc_post_pre_rms(x, residual, post, comb, pre, weight, 1e-6)
+    assert torch.equal(torch.nextafter(h, h_out), h_out)
+    assert torch.equal(torch.nextafter(expected, x_out), x_out)
+
+
+def test_hc_post_pre_rms_cpu():
+    from batchgen.models.deepseek.deepseekv41_flash import serving_hc as hc
+
+    x = torch.randn(8, 5120).bfloat16()
+    residual = x[:, None].expand(-1, 4, -1)
+    post, comb = torch.randn(8, 4), torch.randn(8, 4, 4)
+    pre, weight = torch.randn(8, 4), torch.randn(5120)
+    h = hc.reference_hc_post(x, residual, post, comb)
+    actual = hc.hc_post_pre_rms(x, residual, post, comb, pre, weight, 1e-6)
+    torch.testing.assert_close(actual, (h, hc.hc_pre_rms(h, pre, weight, 1e-6)), atol=0, rtol=0)

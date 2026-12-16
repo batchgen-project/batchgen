@@ -124,6 +124,12 @@ def dsv41_hc_pre_rms_kernel(
     c = _collapse_tile(src, stride_copy, lane + 2 * BLOCK, p0, p1, p2, p3)
     d = _collapse_tile(src, stride_copy, lane + 3 * BLOCK, p0, p1, p2, p3)
     e = _collapse_tile(src, stride_copy, lane + 4 * BLOCK, p0, p1, p2, p3)
+    _store_rms(a, b, c, d, e, W, OUT, token, eps, D, BLOCK)
+
+
+@triton.jit
+def _store_rms(a, b, c, d, e, W, OUT, token, eps, D: tl.constexpr, BLOCK: tl.constexpr):
+    lane = tl.arange(0, BLOCK)
     sq = tl.sum(a * a, 0) + tl.sum(b * b, 0) + tl.sum(c * c, 0)
     sq += tl.sum(d * d, 0) + tl.sum(e * e, 0)
     inv = tl.rsqrt(sq / D + eps)
@@ -149,19 +155,55 @@ def dsv41_hc_post_kernel(
 ):
     token = tl.program_id(0).to(tl.int64)
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    _post_tile(X, RESIDUAL, POST, COMB, OUT, token, col, stride_token, stride_copy, D)
+
+
+@triton.jit
+def _post_tile(X, RESIDUAL, POST, COMB, OUT, token, col, stride_token, stride_copy,
+               D: tl.constexpr):
     src = RESIDUAL + token * stride_token + col
     r0 = tl.load(src).to(tl.float32)
     r1 = tl.load(src + stride_copy).to(tl.float32)
     r2 = tl.load(src + 2 * stride_copy).to(tl.float32)
     r3 = tl.load(src + 3 * stride_copy).to(tl.float32)
     x = tl.load(X + token * D + col).to(tl.float32)
+    streams = ()
     for j in tl.static_range(4):
         weights = COMB + token * 16 + j
         mixed = tl.load(weights) * r0 + tl.load(weights + 4) * r1
         mixed += tl.load(weights + 8) * r2
         mixed += tl.load(weights + 12) * r3
         y = mixed + tl.load(POST + token * 4 + j) * x
-        tl.store(OUT + (token * 4 + j) * D + col, y.to(tl.bfloat16))
+        h = y.to(tl.bfloat16)
+        streams += (h,)
+        tl.store(OUT + (token * 4 + j) * D + col, h)
+    return streams
+
+
+@triton.jit
+def dsv41_hc_post_pre_rms_kernel(
+    X, RESIDUAL, POST, COMB, PRE, W, H_OUT, X_OUT, stride_token, stride_copy, eps,
+    D: tl.constexpr, BLOCK: tl.constexpr,
+):
+    tl.static_assert(D == 5 * BLOCK)
+    token = tl.program_id(0).to(tl.int64)
+    mix = PRE + token * 4
+    p0 = tl.load(mix)
+    p1 = tl.load(mix + 1)
+    p2 = tl.load(mix + 2)
+    p3 = tl.load(mix + 3)
+    tiles = ()
+    for i in tl.static_range(5):
+        col = i * BLOCK + tl.arange(0, BLOCK)
+        h0, h1, h2, h3 = _post_tile(
+            X, RESIDUAL, POST, COMB, H_OUT, token, col, stride_token, stride_copy, D
+        )
+        y = p0 * h0.to(tl.float32) + p1 * h1.to(tl.float32)
+        y += p2 * h2.to(tl.float32)
+        y += p3 * h3.to(tl.float32)
+        tiles += (y.to(tl.bfloat16).to(tl.float32),)
+    a, b, c, d, e = tiles
+    _store_rms(a, b, c, d, e, W, X_OUT, token, eps, D, BLOCK)
 
 
 _D = 5120
@@ -275,3 +317,22 @@ def dsv41_hc_post(x, residual, post, comb):
                 enable_fp_fusion=False,
             )
     return out
+
+
+def dsv41_hc_post_pre_rms(x, residual, post, comb, next_pre, next_weight, eps):
+    stream = _stream(residual)
+    _check(x, residual.device, (*residual.shape[:-2], _D), torch.bfloat16)
+    _check(post, residual.device, residual.shape[:-1])
+    _check(comb, residual.device, (*residual.shape[:-1], 4))
+    _check(next_pre, residual.device, residual.shape[:-1])
+    _check(next_weight, residual.device, (_D,))
+    h_out = residual.new_empty(residual.shape)
+    x_out = x.new_empty(x.shape)
+    if len(stream):
+        with torch.cuda.device(residual.device):
+            dsv41_hc_post_pre_rms_kernel[(len(stream),)](
+                x, stream, post, comb, next_pre, next_weight, h_out, x_out,
+                stream.stride(0), stream.stride(1), eps,
+                D=_D, BLOCK=1024, num_warps=8, enable_fp_fusion=False,
+            )
+    return h_out, x_out

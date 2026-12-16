@@ -11,7 +11,7 @@ from batchgen.utils import preserve_module_shapes
 
 from . import serving_hc
 from .decode_cuda_graph import DecodeGraphs
-from .serving_csa2 import ServingCSA2Attention, rms
+from .serving_csa2 import ServingCSA2Attention
 from .serving_draft import DraftWeights
 from .serving_engram import ServingEngram, build_hash_state, hash_interval
 from .serving_ep8 import all_gather_tp_vocab
@@ -112,19 +112,25 @@ class _Block(nn.Module):
     def self_attn(self):
         return self.attn
 
-    def forward(self, h, pre, batches, hashes, image_mask):
+    def forward(self, h, pre, batches, hashes, image_mask, *, x=None, next_norm=None):
         if self.engram is not None:
             h = self.engram(h, hashes[:, self.engram_index], image_mask)
         # The worker's prefill capture hook reads output[0]. DSpark requires
         # the incoming four-stream mean, before this layer's attention.
         tap = h.mean(-2) if self.capture else None
-        for part in ("attn", "ffn"):
-            incoming = pre
-            pre, post, comb = serving_hc.hc_mixes(h, *self.mixes[part])
-            x = serving_hc.hc_pre_rms(h, incoming, self.norms[part], self.eps)
-            y = self.attn(x, batches) if part == "attn" else self.ffn(x, image_mask)
-            h = serving_hc.hc_post(y, h, post, comb)
-        return tap, h, pre
+        if x is None:
+            x = serving_hc.hc_pre_rms(h, pre, self.norms["attn"], self.eps)
+        pre, post, comb = serving_hc.hc_mixes(h, *self.mixes["attn"])
+        y = self.attn(x, batches)
+        h, x_ffn = serving_hc.hc_post_pre_rms(
+            y, h, post, comb, pre, self.norms["ffn"], self.eps
+        )
+        pre, post, comb = serving_hc.hc_mixes(h, *self.mixes["ffn"])
+        y = self.ffn(x_ffn, image_mask)
+        if next_norm is None:
+            return tap, serving_hc.hc_post(y, h, post, comb), pre
+        h, next_x = serving_hc.hc_post_pre_rms(y, h, post, comb, pre, next_norm, self.eps)
+        return tap, h, pre, next_x
 
 
 class _Head(nn.Module):
@@ -449,8 +455,16 @@ class DeepSeekV41FlashServingModel(WorkerRuntime, nn.Module):
         pre = h.new_zeros(h.shape[:-1], dtype=torch.float32)
         pre[:, 0] = 1
         taps = CapturedHiddenStates(capture_spec=self.capture_spec)
+        x = None
         for i, layer in enumerate(self.layers):
-            tap, h, pre = layer(h, pre, batches, hashes, image_mask)
+            following = self.layers[i + 1] if i + 1 < len(self.layers) else None
+            if following is not None and following.engram is None and not following.capture:
+                tap, h, pre, x = layer(
+                    h, pre, batches, hashes, image_mask, x=x, next_norm=following.norms["attn"]
+                )
+            else:
+                tap, h, pre = layer(h, pre, batches, hashes, image_mask, x=x)
+                x = None
             if tap is not None:
                 taps[i] = tap
             if layer_probe is not None:
@@ -459,8 +473,8 @@ class DeepSeekV41FlashServingModel(WorkerRuntime, nn.Module):
             if not tail_rows.numel():
                 return None, taps
             h, pre = h.index_select(0, tail_rows), pre.index_select(0, tail_rows)
-        collapsed = serving_hc.hc_pre(h, pre)
-        return self.lm_head(rms(collapsed, self.norm, self.config.rms_norm_eps)), taps
+        collapsed = serving_hc.hc_pre_rms(h, pre, self.norm, self.config.rms_norm_eps)
+        return self.lm_head(collapsed), taps
 
 
 def create_serving_model(*, config, layout, rank, device, comm, max_num_seq, weights):
