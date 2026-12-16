@@ -623,8 +623,11 @@ def test_workspace_matches_planner(release, tmp_path, monkeypatch, quant, tp, ex
     from batchgen.models.hy.hy_v4_flash import hy_v4_flash_initializer as module
     cfg = replace(release, quantization=quant)
     monkeypatch.setattr(module, "load_serving_config", lambda _: cfg)
-    init = module.HyV4FlashInitializer(SimpleNamespace(gpu_arch="hopper", world_size=8, cache_dir=tmp_path,
-                                                        prefill_attention_tp=tp, prefill_moe_mode="resident_ep"))
+    monkeypatch.setattr(module, "_device_total_memory_bytes", lambda _: 128 << 30)
+    init = module.HyV4FlashInitializer(SimpleNamespace(
+        gpu_arch="hopper", world_size=8, cache_dir=tmp_path, gpu_memory_frac=0.90,
+        prefill_attention_tp=tp, prefill_moe_mode="resident_ep",
+    ))
     assert module.hy4_flash_prefill_prefix_pool_workspace_bytes(cfg, tp, 8, quant, 131072) == expected_gib << 30
     assert init.engine_config.Module_Batching_Config.prefill_prefix_pool_workspace_bytes == expected_gib << 30
     assert module.hy4_flash_prefill_prefix_pool_workspace_bytes(cfg, tp, 8, quant, 1) == 3 << 30
@@ -636,6 +639,58 @@ def test_workspace_refuses_invalid_geometry(release, tp, ep, q, n):
     from batchgen.models.hy.hy_v4_flash.hy_v4_flash_initializer import hy4_flash_prefill_prefix_pool_workspace_bytes
     with pytest.raises(ValueError, match="workspace layout"):
         hy4_flash_prefill_prefix_pool_workspace_bytes(release, tp, ep, q, n)
+
+
+@pytest.mark.parametrize("world_size,device_gib,expected_cap,expected_ws_gib", [
+    (4, 71.12, 65_536, 15),
+    (8, 71.12, 0, 21),
+    (4, 141.0, 0, 21),
+])
+def test_resident_ep_prefill_token_cap_scales_with_device_memory(
+    release, tmp_path, monkeypatch, world_size, device_gib, expected_cap, expected_ws_gib
+):
+    from batchgen.models.hy.hy_v4_flash import hy_v4_flash_initializer as module
+    cfg = replace(release, quantization="fp8")
+    monkeypatch.setattr(module, "load_serving_config", lambda _: cfg)
+    monkeypatch.setattr(module, "_device_total_memory_bytes", lambda _: int(device_gib * (1 << 30)))
+    init = module.HyV4FlashInitializer(SimpleNamespace(
+        gpu_arch="sm120", world_size=world_size, cache_dir=tmp_path,
+        prefill_attention_tp=1, decode_attention_tp=1,
+        prefill_moe_mode="resident_ep", gpu_memory_frac=0.90,
+    ))
+    batching = init.engine_config.Module_Batching_Config
+    assert batching.resident_ep_prefill_token_cap == expected_cap
+    assert batching.prefill_prefix_pool_workspace_bytes == expected_ws_gib << 30
+
+
+def test_resident_ep_cap_refuses_unusable_budget(release, monkeypatch):
+    from batchgen.models.hy.hy_v4_flash import hy_v4_flash_initializer as module
+    cfg = replace(release, quantization="fp8")
+    layout = plan_layout(SimpleNamespace(gpu_arch="sm120", world_size=4, prefill_moe_mode="resident_ep"))
+    schema = text_schema(cfg)
+    # BF16 scales are published at two bytes per element and resident at four.
+    expected = sum(
+        (entry.byte_size * (2 if name.endswith("_scale_inv") else 1)) // (4 if ".mlp.experts." in name else 1)
+        for name, entry in schema.items() if not name.endswith(".multi_head_embedding.embedding.weight")
+    )
+    assert module.resident_gpu_weight_bytes(schema, 1, 4) == expected
+    minimum = module.hy4_flash_prefill_prefix_pool_workspace_bytes(cfg, 1, 4, "fp8", 8192)
+
+    def cap(available, fraction):
+        return module.resident_ep_prefill_token_cap_for_device(
+            cfg, schema, layout.prefill, default_cap=131072,
+            device_total_bytes=expected + available, gpu_memory_frac=fraction,
+        )
+
+    assert cap(minimum, 1.0) == 8192
+    with pytest.raises(ValueError, match="cannot fit"):
+        cap(minimum - 1, 1.0)
+    for fraction in (0, -1, 1.1):
+        with pytest.raises(ValueError, match="gpu_memory_frac"):
+            cap(minimum, fraction)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    with pytest.raises(ValueError, match="CUDA device 1 unavailable"):
+        module._device_total_memory_bytes(1)
 
 
 def test_admission_restores_host_prefix_before_decode(worker_manager, monkeypatch):
