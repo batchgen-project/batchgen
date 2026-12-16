@@ -454,3 +454,74 @@ def test_rejected_wave_rebinds_reassigned_slots_for_next_iteration(monkeypatch):
         assign(worker_state, ["a", "b", "c"], current_wave=True)
         assert (seqs["a"].assigned_rank, seqs["b"].assigned_rank, seqs["c"].assigned_rank) == (0, 1, 1)
         assert worker_state._uuid_to_local_map == {}
+
+
+@pytest.mark.parametrize("decode_group_size", [2, 4])
+def test_selected_wave_preserves_tp_group_slots_when_assigned_rank_changes(
+    monkeypatch, decode_group_size
+):
+    """Under resident TP (G > 1), QueryBook slots follow decode_dp_group, not assigned_rank.
+
+    Reassigning assigned_rank in a wave must neither crash on a non-owning rank
+    (where assigned_rank matched rank but decode_dp_group did not) nor spuriously
+    release a live slot on a rank that still owns the sequence via decode_dp_group.
+    """
+    world_size = 8
+    monkeypatch.setitem(
+        sys.modules,
+        "batchgen.prefix_reuse.wave_plan",
+        SimpleNamespace(assign_ranks_for_sharing=lambda *a, **k: (2, 7)),
+    )
+    assign = _assignment_method()
+    for rank in range(world_size):
+        # seq "a" belongs to decode_dp_group=0 (ranks 0..G-1) but starts with assigned_rank=5 (outside group 0)
+        # seq "b" belongs to decode_dp_group=1 (ranks G..2G-1) and starts with assigned_rank=G (inside group 1)
+        seqs = {
+            "a": SimpleNamespace(
+                uuid="a", assigned_rank=5, decode_dp_group=0, prompt_length=3,
+                status=SequenceStatus.QUEUEING, input_ids=None, text="a",
+                decoded_tokens=None, kv_token_budget=4,
+            ),
+            "b": SimpleNamespace(
+                uuid="b", assigned_rank=decode_group_size, decode_dp_group=1, prompt_length=3,
+                status=SequenceStatus.QUEUEING, input_ids=None, text="b",
+                decoded_tokens=None, kv_token_budget=4,
+            ),
+        }
+        prompts = {"a": torch.tensor([1, 2, 3]), "b": torch.tensor([4, 5, 6])}
+        batch = SimpleNamespace(
+            get_sequence=seqs.get,
+            assign_rank=lambda uuid, owner, _seqs=seqs: setattr(_seqs[uuid], "assigned_rank", owner),
+        )
+        bound = {}
+        if rank < decode_group_size:
+            bound["a"] = 0
+        elif rank < 2 * decode_group_size:
+            bound["b"] = 0
+        worker_state = SimpleNamespace(
+            global_batch=batch,
+            prefix_cache_runtime_config=SimpleNamespace(
+                group_specs=[SimpleNamespace(raw_page_tokens=2)]
+            ),
+            query_book={idx: object() for idx in bound.values()},
+        )
+        attach_identity(
+            worker_state,
+            rank=rank,
+            world_size=world_size,
+            local_world_size=world_size,
+            decode_group_size=decode_group_size,
+            bound=bound,
+        )
+        worker_state._trajectory_tokens = (
+            lambda seq, length=None, _prompts=prompts, **_: _prompts[seq.uuid][:length]
+        )
+        worker_state.args = SimpleNamespace(
+            prefix_rank_assignment_mode="global_idx", prefix_rank_cost_profile="on"
+        )
+        _attach_prefill_engine(worker_state, rank=rank, world_size=world_size)
+        assign(worker_state, ["a", "b"], current_wave=True)
+        # Both groups keep their exact QueryBook bindings; non-owning rank 5 did not raise.
+        assert worker_state._uuid_to_local_map == bound
+        assert set(worker_state.query_book.keys()) == set(bound.values())
+

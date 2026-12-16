@@ -33,7 +33,6 @@ MODULE_CONTRACT = {
         "seq._lifespan_log",
         "seq._rep_detected",
         "seq.admitted_at",
-        "seq.assigned_rank",
         "seq.completion_delivered",
         "seq.current_context_length",
         "seq.decoded_length",
@@ -350,6 +349,17 @@ class CompletionOutlet:
                 seq.prefix_cached_tokens = cached
         return merged
 
+    def _owns_completion_delivery(self, seq: "SequenceEntry") -> bool:
+        """Return whether this rank is the single completion owner for ``seq``.
+
+        Under ``G == 1`` this is ``seq.assigned_rank == rank``. Under ``G > 1``
+        decode replicates ``seq`` onto the TP group ``seq.decode_dp_group``,
+        whose ranks may not include the prefill-era ``seq.assigned_rank``; the
+        TP group leader ``decode_dp_group * G`` (``rank_ctx.owns_host_kv``) is
+        the single owning rank that executes ``seq`` and owns its host KV.
+        """
+        return self.decode_ctx.facts.rank_ctx.owns_host_kv(seq)
+
     def deliver_completion(self, seq: "SequenceEntry") -> None:
         """Point 2: snapshot and enqueue output without releasing any row state.
 
@@ -359,7 +369,7 @@ class CompletionOutlet:
         """
         if seq.completion_delivered or self.response_queue is None:
             return
-        if seq.assigned_rank == self.completion_ctx.rank:
+        if self._owns_completion_delivery(seq):
             text = self._decode_tokens(self._trajectory_decoded_tokens(seq))
             state = self.decode_ctx.sched.prefix.prefix_sequence_states.get(seq.global_idx)
             cached = int(seq.prefix_cached_tokens if state is None else state.compute_cached_tokens)
@@ -428,7 +438,7 @@ class CompletionOutlet:
 
         cached_tokens = int(seq.prefix_cached_tokens)
         computed_tokens = max(int(seq.prompt_length) - cached_tokens, 0)
-        if seq.session_id is not None and seq.assigned_rank == rank:
+        if seq.session_id is not None and self._owns_completion_delivery(seq):
             logging.info(
                 "[SESSION] complete request=%s traj=%s session=%s parent=%s "
                 "prompt_tokens=%d cached_tokens=%d computed_tokens=%d "
