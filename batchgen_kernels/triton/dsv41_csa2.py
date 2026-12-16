@@ -291,10 +291,11 @@ def _scores(q, coeff, indexer_pool, delta_keys, table, starts, widths, positions
         tiles = triton.cdiv(c, block_k // candidate_block_size)
     if tiles and (max_k or compact):
         with torch.cuda.device(q.device):
+            warps = 8 if torch.cuda.get_device_capability(q.device)[0] >= 12 else 4
             dsv41_paged_fp4_indexer_scores_kernel[(b * n, tiles)](
                 q, coeff, indexer_pool, delta_keys, table, starts, widths, positions,
                 candidate_blocks, out, key_ids, n, table.size(1), page_size, ratio, rows,
-                max_k, c, block_k, candidate_block_size, num_warps=8, num_stages=2,
+                max_k, c, block_k, candidate_block_size, num_warps=warps, num_stages=2,
             )
     return (out, key_ids) if compact else out
 
