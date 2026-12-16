@@ -1861,3 +1861,106 @@ def test_flash_lane_launch_contract(tmp_path, monkeypatch):
     monkeypatch.setattr(subprocess, "Popen", inspect_launch)
     with pytest.raises(LaunchChecked):
         lane_runtime.start_lane(args)
+
+
+def test_memfd_resident_lower_bound_enables_dual_numa_coexistence_without_overcredit(
+    tmp_path, monkeypatch
+):
+    from batchgen.hardware import numa
+
+    gib = 1024**3
+    proc_root = tmp_path / "proc"
+    pid_dir = proc_root / "9370"
+    pid_dir.mkdir(parents=True)
+    # 520 GiB resident across two /memfd: inodes on N1, plus a duplicate VMA
+    # for the same inode (must not double-count) and a disk-backed file mapping
+    # (must receive zero credit).
+    pages_260g = (260 * gib) // 4096
+    (pid_dir / "maps").write_text(
+        "7ea664800000-7ee8c9e00000 rw-s 00000000 00:01 266870 /memfd:batchgen_weights (deleted)\n"
+        "7ee93ea00000-7f293ee8d000 rw-s 00000000 00:01 133827 /memfd:batchgen_kv (deleted)\n"
+        "7f3000000000-7f3100000000 rw-s 00000000 00:01 133827 /memfd:batchgen_kv (deleted)\n"
+        "7f4000000000-7f5000000000 r--p 00000000 08:01 999999 /data/model.safetensors\n"
+    )
+    (pid_dir / "numa_maps").write_text(
+        f"7ea664800000 bind:1 file=/memfd:batchgen_weights\\040(deleted) dirty={pages_260g} N1={pages_260g} kernelpagesize_kB=4\n"
+        f"7ee93ea00000 bind:1 file=/memfd:batchgen_kv\\040(deleted) dirty={pages_260g} N1={pages_260g} kernelpagesize_kB=4\n"
+        f"7f3000000000 bind:1 file=/memfd:batchgen_kv\\040(deleted) dirty={pages_260g} N1={pages_260g} kernelpagesize_kB=4\n"
+        f"7f4000000000 default file=/data/model.safetensors N1={pages_260g} kernelpagesize_kB=4\n"
+    )
+    monkeypatch.setattr(lane_runtime, "_pid_process_identity_matches", lambda m: True)
+
+    sibling = _candidate(
+        "lane-numa1",
+        numa_nodes=[1],
+        host_memory_reservation_bytes=950 * gib,
+        safety_reserve_bytes=64 * gib,
+    )
+    sibling.update({"state": "admitted", "pid": 9370})
+
+    # Host-wide lower bound counts exactly 520 GiB (deduped inode, excludes file mapping).
+    assert lane_runtime._memfd_resident_lower_bound(
+        sibling, None, set(), proc_root=proc_root
+    ) == 520 * gib
+    # Per-node filter for NUMA 0 gets zero credit from N1 pages.
+    assert lane_runtime._memfd_resident_lower_bound(
+        sibling, {0}, set(), proc_root=proc_root
+    ) == 0
+    # Starting (not yet admitted) lane gets zero credit.
+    starting = {**sibling, "state": "starting"}
+    assert lane_runtime._memfd_resident_lower_bound(
+        starting, None, set(), proc_root=proc_root
+    ) == 0
+
+    # Dual-NUMA 2265 GiB host with live_host = 636 GiB admits second 950 GiB lane on N0.
+    meminfo_path = tmp_path / "meminfo"
+    meminfo_path.write_text(
+        f"MemTotal: {2265 * 1024 * 1024} kB\n"
+        f"MemFree: {(2265 - 636) * 1024 * 1024} kB\n"
+        "Buffers: 0 kB\nCached: 0 kB\nShmem: 0 kB\nSReclaimable: 0 kB\n"
+    )
+    monkeypatch.setattr(
+        numa, "numa_node_meminfo",
+        lambda node: SimpleNamespace(
+            mem_total_bytes=1132 * gib,
+            nonreclaimable_bytes=(20 if node == 0 else 616) * gib,
+        ),
+    )
+    cand = _candidate(
+        "lane-numa0",
+        numa_nodes=[0],
+        host_memory_reservation_bytes=950 * gib,
+        safety_reserve_bytes=64 * gib,
+    )
+    lane_runtime._check_memory(
+        cand, [sibling], meminfo_path=meminfo_path, proc_root=proc_root
+    )
+
+    # Round-2 counterexample with only file-backed pages (zero memfd credit) STILL refuses.
+    file_only_dir = proc_root / "9999"
+    file_only_dir.mkdir(parents=True)
+    (file_only_dir / "maps").write_text(
+        "7f4000000000-7f5000000000 r--p 00000000 08:01 888888 /data/weights.bin\n"
+    )
+    (file_only_dir / "numa_maps").write_text(
+        f"7f4000000000 default file=/data/weights.bin N0={(80 * gib) // 4096} kernelpagesize_kB=4\n"
+    )
+    r2_sibling = _candidate(
+        "lane-a", numa_nodes=[0], host_memory_reservation_bytes=250 * gib,
+        safety_reserve_bytes=64 * gib,
+    )
+    r2_sibling.update({"state": "admitted", "pid": 9999})
+    r2_cand = _candidate(
+        "lane-b", numa_nodes=[0], host_memory_reservation_bytes=220 * gib,
+        safety_reserve_bytes=64 * gib,
+    )
+    r2_meminfo = tmp_path / "meminfo_r2"
+    r2_meminfo.write_text(
+        f"MemTotal: {(512 + 64) * 1024 * 1024} kB\n"
+        f"MemFree: {(512 + 64 - 220) * 1024 * 1024} kB\n"
+        "Buffers: 0 kB\nCached: 0 kB\nShmem: 0 kB\nSReclaimable: 0 kB\n"
+    )
+    with pytest.raises(lane_runtime.LaneError, match="live use plus outstanding"):
+        lane_runtime._check_memory(
+            r2_cand, [r2_sibling], meminfo_path=r2_meminfo, proc_root=proc_root
+        )

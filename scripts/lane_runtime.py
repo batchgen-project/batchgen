@@ -451,32 +451,121 @@ def _check_budget(
         raise LaneError(f"{scope} live use plus outstanding reservations exceeds the admission limit")
 
 
+def _memfd_resident_lower_bound(
+    manifest: dict[str, Any],
+    nodes: set[int] | None,
+    seen_inodes: set[tuple[str, int]],
+    *,
+    proc_root: Path = Path("/proc"),
+) -> int:
+    """Provable lower bound on bytes already resident in server-owned /memfd:
+    mappings for an admitted sibling lane, deduplicated by (dev, inode).
+
+    Only VMAs identified as ``/memfd:`` in both ``/proc/<pid>/maps`` and
+    ``/proc/<pid>/numa_maps`` are counted. Linux accounts memfd pages in
+    ``Shmem`` (never reclaimable file page cache), so every counted page is
+    already reflected in ``live_nonreclaimable``. Any unreadable proc file,
+    non-admitted state, or PID-identity mismatch falls back to 0.
+    """
+    if manifest.get("state") != "admitted":
+        return 0
+    pid = manifest.get("pid")
+    if not isinstance(pid, int) or pid <= 0 or not _pid_process_identity_matches(manifest):
+        return 0
+    maps_path = proc_root / str(pid) / "maps"
+    numa_maps_path = proc_root / str(pid) / "numa_maps"
+    try:
+        maps_text = maps_path.read_text()
+        numa_text = numa_maps_path.read_text()
+    except OSError:
+        return 0
+    if not _pid_process_identity_matches(manifest):
+        return 0
+    addr_to_inode: dict[str, tuple[str, int]] = {}
+    for line in maps_text.splitlines():
+        parts = line.split(None, 5)
+        if len(parts) < 6:
+            continue
+        addr_range, _perms, _offset, dev, inode_str, pathname = parts
+        if not pathname.startswith("/memfd:"):
+            continue
+        try:
+            inode = int(inode_str)
+        except ValueError:
+            continue
+        if inode <= 0:
+            continue
+        start_hex = addr_range.split("-", 1)[0].lstrip("0") or "0"
+        addr_to_inode[start_hex] = (dev, inode)
+    if not addr_to_inode:
+        return 0
+    total_bytes = 0
+    for line in numa_text.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        start_hex = parts[0].lstrip("0") or "0"
+        key = addr_to_inode.get(start_hex)
+        if key is None or key in seen_inodes:
+            continue
+        if not any(tok.startswith("file=/memfd:") for tok in parts[2:]):
+            continue
+        page_kb = 4
+        node_pages = 0
+        for tok in parts[2:]:
+            if tok.startswith("kernelpagesize_kB="):
+                try:
+                    page_kb = int(tok.split("=", 1)[1])
+                except ValueError:
+                    page_kb = 4
+            elif tok.startswith("N") and "=" in tok:
+                nid_str, cnt_str = tok[1:].split("=", 1)
+                if nid_str.isdigit() and cnt_str.isdigit():
+                    nid = int(nid_str)
+                    if nodes is None or nid in nodes:
+                        node_pages += int(cnt_str)
+        if node_pages > 0:
+            seen_inodes.add(key)
+            total_bytes += node_pages * page_kb * 1024
+    return total_bytes
+
+
 def _check_memory(
     candidate: dict[str, Any],
     active: Iterable[dict[str, Any]],
     *,
     meminfo_path: Path = Path("/proc/meminfo"),
+    proc_root: Path = Path("/proc"),
 ) -> None:
     from batchgen.hardware.numa import numa_node_meminfo
 
-    def check(scope, total, live, siblings):
+    def check(scope, total, live, siblings, node_filter: set[int] | None):
         safety = max(item["safety_reserve_bytes"] for item in [candidate, *siblings])
-        # No inode-deduplicated per-node memfd residency proof exists.
-        # Even ready lanes receive zero credit. PSS can include file pages.
+        seen_inodes: set[tuple[str, int]] = set()
+        reservations = [
+            (
+                item["host_memory_reservation_bytes"],
+                _memfd_resident_lower_bound(
+                    item, node_filter, seen_inodes, proc_root=proc_root,
+                ),
+            )
+            for item in siblings
+        ]
         _check_budget(
             scope, total - safety, live, candidate["host_memory_reservation_bytes"],
-            ((item["host_memory_reservation_bytes"], 0) for item in siblings),
+            reservations,
         )
 
     active = list(active)
     host = _parse_meminfo(meminfo_path)
-    check("host-memory", host["MemTotal"], _nonreclaimable_bytes(host), active)
+    check("host-memory", host["MemTotal"], _nonreclaimable_bytes(host), active, None)
     nodes = candidate["numa_nodes"]
     stats = [numa_node_meminfo(node) for node in nodes]
     check(
         f"NUMA {nodes}", sum(n.mem_total_bytes for n in stats),
         sum(n.nonreclaimable_bytes for n in stats),
         [item for item in active if set(nodes).intersection(item["numa_nodes"])],
+        set(nodes),
     )
 
 
