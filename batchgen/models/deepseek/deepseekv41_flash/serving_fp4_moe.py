@@ -522,7 +522,7 @@ class DeepSeekV41FP4MoEBackend:
         )
         return out
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def prewarm_humming(self, max_tokens: int = 128) -> None:
         """Tune all token buckets from one maximum-size launch before readiness."""
         if self._humming is None:
@@ -626,7 +626,7 @@ class DeepSeekV41FP4MoEBackend:
             return marlin_v2_splitk_reduce_bf16(partials, ptr[-1])
         return marlin_v2_splitk_reduce_swiglu_clamp(partials, ptr[-1], rows, routes, round_fp8=True)
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def forward(self, x, topk_indices, topk_weights, *, return_lanes=False, premasked=False):
         """Return BF16 routed rows, optionally before the FP32 reduction."""
         if x.device != self.device:

@@ -268,9 +268,10 @@ class WorkerRuntime:
                             prewarm(max(widths))
                     # Exercise real TP projection shapes before capture. Zero
                     # widths and slot zero are the graph's inactive inputs.
-                    for width in widths:
-                        zeros = torch.zeros(width, dtype=torch.long, device=self.device)
-                        self._graph_forward(zeros, zeros, zeros, zeros.bool())
+                    with torch.no_grad():
+                        for width in widths:
+                            zeros = torch.zeros(width, dtype=torch.long, device=self.device)
+                            self._graph_forward(zeros, zeros, zeros, zeros.bool())
             self.draft.prewarm(self.embed_tokens, self.lm_head, buckets=widths)
             self.graphs.capture(widths, self._graph_forward)
             if self.layout.attention.group_size > 1:

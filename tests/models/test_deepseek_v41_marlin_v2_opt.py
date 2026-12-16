@@ -208,6 +208,8 @@ def test_humming_dispatch(humming_layer, experts, k, ep):
         ids[0, 1:3] = torch.tensor([-1, experts + 2])
         expected[0, :3] = experts
     out = layer(x, ids, weights, premasked=True)
+    # Callers running under torch.no_grad() (e.g. routed_tp_ep8) update out in-place.
+    out.zero_()
     args = layer._humming_ops[0].call_args.kwargs
     assert args["output"] is out and args["input"] is x
     assert (args["ep_size"], args["ep_rank"]) == (ep, 0)
