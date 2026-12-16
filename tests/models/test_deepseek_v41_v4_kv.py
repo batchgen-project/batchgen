@@ -1,4 +1,4 @@
-"""CPU checks for SM90 CSA2 cache layout, publication and dispatch."""
+"""SM90 CSA2 cache layout, publication and dispatch. CUDA cases check fused kernels."""
 
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
@@ -10,14 +10,17 @@ from batchgen.models.deepseek.deepseekv41_flash import serving_csa2 as attn
 from batchgen.models.deepseek.deepseekv41_flash import serving_kv as kv
 
 MODULE_CONTRACT = {
-    "purpose": "Check SM90 V4 cache reconstruction and sparse decode on CPU.",
+    "purpose": "Check SM90 V4 cache reconstruction and sparse decode against eager references.",
     "state_lifetime": "stateless",
     "owned_mutable_state": (),
     "allowed_collaborators": (
         "batchgen.models.deepseek.deepseekv41_flash.serving_csa2",
         "batchgen.models.deepseek.deepseekv41_flash.serving_kv",
+        "batchgen_kernels.triton.dsv41_microops",
     ),
 }
+
+_CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 
 def pool(n):
@@ -74,7 +77,7 @@ def test_convert(kind):
         assert torch.equal(torch.stack(observed), reference.flatten(0, 1))
 
 
-def fixture(ratio=2):
+def fixture(ratio=2, *, sm90=False):
     c = NS(head_dim=512, index_head_dim=128, engram_max_ngram_size=3,
            kv_source_layer_ids=(0,), compress_ratios=(ratio,), num_hidden_layers=1,
            sliding_window=128, num_attention_heads=64, o_groups=8, o_lora_rank=2,
@@ -85,11 +88,28 @@ def fixture(ratio=2):
                  get_layer_kv_cache=lambda i: (raw.view(torch.float8_e4m3fn), None),
                  get_cuda_graph_page_table_storage=lambda: torch.empty(4, 6))
     local = kv.PagedKV(c, primary, host, 3, 384, torch.device("cpu"))
+    if sm90:
+        return c, local
     assert local.pages.v4_window is local.pages.v4_meta_cache is None
+    assert local.v4_q_buf is local.pages.v4_q_buf is None
     local.pages.v4_window = local.v4_window = [pool((local.capacity + 1) * 3)]
     local.pages.v4_compressed = local.v4_compressed = {0: pool((7 + ratio - 1) // ratio)}
     local.pages.v4_meta_cache = {}
     return c, local
+
+
+def test_v4_scratch_and_contract(monkeypatch):
+    monkeypatch.setattr(kv, "_sm90_flash_mla_ops", lambda device: (Mock(), object))
+    c, local = fixture(sm90=True)
+    buf = local.v4_q_buf
+    assert buf is local.pages.v4_q_buf
+    assert buf.shape == (local.capacity, 1, 64, c.head_dim)
+    assert buf.dtype == torch.bfloat16 and not buf.any()
+    assert "PagedKV.v4_q_buf" in kv.MODULE_CONTRACT["owned_mutable_state"]
+    assert {"CSA2Batch._v4_win_idx", "CSA2Batch._v4_ext_idx",
+            "CSA2Batch._v4_win_write_rows", "sink._dsv41_v4_sink"} <= set(
+        attn.MODULE_CONTRACT["owned_mutable_state"]
+    )
 
 
 @pytest.mark.parametrize("ratio", [1, 2])
@@ -176,13 +196,51 @@ def test_dense_filtered_dispatch(monkeypatch):
     monkeypatch.setattr(attn, "_paged_supported", lambda *args: True)
     monkeypatch.setattr(attn, "rank_keys", Mock(side_effect=AssertionError))
     x = torch.zeros(3, 1, 1)
+    b._v4_ext_idx = object()
     with monkeypatch.context() as guard:
         guard.setattr(torch.Tensor, "is_cuda", property(lambda t: t is scores))
         attn._index(x, x, b, {"indexer.weights_proj.weight": torch.zeros(32, 1)}, 24, 1)
     kernels.dsv41_live_topk.assert_called_once()
+    assert b._v4_ext_idx is None
     assert kernels.dsv41_live_topk.call_args.kwargs["chronological"]
     assert b.indices[:, 0, 0].tolist() == [9, 9, -1]
     assert (b.indices[..., 1:] == -1).all()
+
+
+@pytest.mark.parametrize("inference", [False, True])
+def test_v4_decode_reuse(monkeypatch, inference):
+    b = batch_for(1)
+    b.source = 0
+    b.indices = torch.tensor([[[0, 31, -1]], [[1, 32, 64]], [[0, -1, -1]]])
+    flash = Mock(side_effect=lambda q, *args, **kw: (q, None))
+    b.pages.v4_ops = flash, object
+    padded = torch.zeros(3, 1, 64, 512, dtype=torch.bfloat16)
+    query = padded[:, :, :8]
+    with torch.inference_mode(inference):
+        sink = torch.arange(8, dtype=torch.bfloat16)
+    pad = Mock(wraps=attn.F.pad)
+    monkeypatch.setattr(attn.F, "pad", pad)
+
+    def attend(ratio=2):
+        attn._attend(query, None, b, 0, ratio, sink, q_padded=padded)
+        assert flash.call_args.args[0] is padded
+        return flash.call_args.kwargs
+
+    first = attend()
+    assert b._v4_win_idx is not None and b._v4_ext_idx is not None
+    cached = sink._dsv41_v4_sink
+    second = attend()
+    assert sink._dsv41_v4_sink is cached
+    assert pad.call_count == 1 and pad.call_args.args[0].ndim == 1
+    for key in ("indices", "topk_length", "extra_indices_in_kvcache",
+                "extra_topk_length", "attn_sink"):
+        assert first[key] is second[key]
+    assert attend(1)["extra_indices_in_kvcache"] is not first["extra_indices_in_kvcache"]
+    if not inference:
+        sink.add_(2)
+        changed = attend()["attn_sink"]
+        assert torch.equal(changed[:8], sink.float()) and not changed[8:].any()
+        assert pad.call_count == 2
 
 
 def test_decode_wiring(monkeypatch):
@@ -219,6 +277,8 @@ def test_decode_wiring(monkeypatch):
         b.indices = query.new_empty((3, 1, 0), dtype=torch.long)
         attn._attend(query, None, b, 0, 2, sink)
     assert torch.equal(out, query)
+    # Every layer of one interval shares the window rows.
+    assert len({id(call.kwargs["indices"]) for call in flash.call_args_list}) == 1
     check(b.v4_window[0], 319, attn.rms(x, weights["kv_norm.weight"], 1e-6)[0, 0])
     check(b.v4_compressed[0], 159, x[0, 0])
     assert (parts(b.v4_compressed[0], 33)[0] == 213).all()
@@ -267,3 +327,159 @@ def test_detection(monkeypatch, major):
     assert kv._sm90_flash_mla_ops(device) == expected
     flash.has_legacy = lambda: False
     assert kv._sm90_flash_mla_ops(device) is None
+
+
+def _encode(x, kind):
+    if kind == "window":
+        return attn.pack(attn.QuantizedKV.window(x))
+    if kind == "compressed":
+        return attn.pack(attn.QuantizedKV.fp4(x, compressed=True))
+    return x
+
+
+def _decoded(src, kind):
+    return src if kind == "bf16" else attn.unpack(src, 512, kind)
+
+
+def _cuda_rows():
+    torch.manual_seed(0)
+    x = torch.randn(5, 4, 512, device="cuda", dtype=torch.bfloat16) * 4
+    x[0, 0, :64] = 0  # The 1e-4 floor.
+    x[1, 0, 64:128] *= 2 ** -20
+    x[2, 1, :448] = 448  # Exact power-of-two ceiling.
+    starts = torch.tensor([0, 63, 130, 7, 300], device="cuda")
+    table = torch.arange(30, device="cuda").view(5, 6).flip(1).contiguous()
+    return x, starts, table, torch.arange(1, 6, device="cuda")
+
+
+@_CUDA
+@pytest.mark.parametrize("kind", ["bf16", "window", "compressed"])
+@pytest.mark.parametrize("ring,ratio", [(True, 1), (False, 1), (False, 2)])
+def test_cuda_publish(kind, ring, ratio):
+    pytest.importorskip("triton")
+    from batchgen_kernels.triton.dsv41_microops import dsv41_v4_publish
+
+    x, starts, table, slots = _cuda_rows()
+    src = _encode(x, kind)
+    counts = torch.tensor([4, 3, 0, 2, 1], device="cuda")
+    positions = starts[:, None] + torch.arange(4, device="cuda")
+    live = (torch.arange(4, device="cuda") < counts[:, None]) & (positions % ratio == ratio - 1)
+    if ring:
+        rows, pages = (slots[:, None] * 3 + positions // 64 % 3) * 64 + positions % 64, 18
+    else:
+        rows, pages = attn._physical(table, positions, 64, ratio), 30 // ratio
+    expected = pool(pages).cuda()
+    data, scales = kv.quantize_bf16_to_v4_parts(_decoded(src, kind))
+    kv.scatter_v4_rows(expected, rows[live], data[live], scales[live])
+    actual = pool(pages).cuda()
+    dsv41_v4_publish(src, actual, starts, counts, kind=kind, ratio=ratio,
+                     table=None if ring else table, slots=slots if ring else None)
+    assert torch.equal(actual, expected)
+
+
+@_CUDA
+def test_cuda_publish_graph():
+    pytest.importorskip("triton")
+    from batchgen_kernels.triton.dsv41_microops import dsv41_v4_publish
+
+    x, starts, _, slots = _cuda_rows()
+    src = x[:, :1].contiguous()
+    counts = torch.zeros(5, dtype=torch.long, device="cuda")
+    actual = pool(18).cuda()
+    dsv41_v4_publish(src, actual, starts, counts, kind="bf16", slots=slots)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        dsv41_v4_publish(src, actual, starts, counts, kind="bf16", slots=slots)
+    assert (actual == 213).all()
+    counts.copy_(torch.tensor([1, 0, 1, 0, 1]))
+    graph.replay()
+    expected = pool(18).cuda()
+    rows = (slots * 3 + starts // 64 % 3) * 64 + starts % 64
+    live = counts > 0
+    data, scales = kv.quantize_bf16_to_v4_parts(src[:, 0])
+    kv.scatter_v4_rows(expected, rows[live], data[live], scales[live])
+    assert torch.equal(actual, expected)
+
+
+@_CUDA
+def test_cuda_restore():
+    pytest.importorskip("triton")
+    from batchgen_kernels.triton import dsv41_microops as ops
+
+    torch.manual_seed(1)
+    num_pages, cols, ratios = 20, 6, (1, 2)
+    positions = [259, 1, 64, 0, 200, 383]
+    table = torch.full((8, cols), -1, dtype=torch.long)
+    lease = iter(torch.randperm(num_pages).tolist())
+    for slot, pos in enumerate(positions, 1):
+        for col in range((pos + 63) // 64):
+            table[slot, col] = next(lease)
+    windows = [attn.pack(attn.QuantizedKV.window(torch.randn(num_pages * 64, 512))) for _ in ratios]
+    sides = {i: attn.pack(attn.QuantizedKV.fp4(
+        torch.randn(num_pages + 1, 64 // r, 512), compressed=True)) for i, r in enumerate(ratios)}
+    # Rows past the committed prefix hold NaN scales. Both paths must skip them.
+    for slot, pos in enumerate(positions, 1):
+        if pos:
+            col = (pos - 1) // 64
+            page = int(table[slot, col])
+            for w in windows:
+                w[page * 64 + pos - col * 64:(page + 1) * 64] = 255
+            for i, r in enumerate(ratios):
+                sides[i][page, pos // r - col * (64 // r):] = 255
+    table, slots = table.cuda(), torch.arange(1, 7, device="cuda")
+    positions = torch.tensor(positions, device="cuda")
+    windows = [w.cuda() for w in windows]
+    sides = {i: s.cuda() for i, s in sides.items()}
+    rings = [pool(24).cuda() for _ in ratios]
+    v4 = {i: pool(num_pages * (64 // r) // 64 + 1).cuda() for i, r in enumerate(ratios)}
+    ring_ref = [p.clone() for p in rings]
+    v4_ref = {i: p.clone() for i, p in v4.items()}
+
+    local = table.index_select(0, slots)
+    live = torch.arange(cols, device="cuda") * 64 < positions[:, None]
+    kv.restore_v4_window_reference(windows, ring_ref, local, slots, positions)
+    kv.restore_v4_compressed_reference(sides, v4_ref, local, live, positions, num_pages)
+    ptrs = ops.dsv41_window_pool_ptrs
+    ops.dsv41_v4_restore(ptrs(windows), ptrs(rings), table, slots, positions,
+                         kind="window", columns=cols)
+    ops.dsv41_v4_restore(
+        ptrs(list(sides.values())), ptrs(list(v4.values())), table, slots, positions,
+        kind="compressed", columns=cols,
+        ratios=torch.tensor(ratios, dtype=torch.int32, device="cuda"),
+    )
+    for actual, expected in zip(rings, ring_ref):
+        # The eager path parks dead lanes in unleased slot zero. The kernel skips them.
+        assert torch.equal(actual[3:], expected[3:]) and (actual[:3] == 213).all()
+    for i, actual in v4.items():
+        live_pages = num_pages * (64 // ratios[i]) // 64
+        assert torch.equal(actual[:live_pages], v4_ref[i][:live_pages])
+        assert (actual[live_pages:] == 213).all()
+
+
+@_CUDA
+@pytest.mark.parametrize("ring", [True, False])
+def test_cuda_sparse_indices(ring):
+    pytest.importorskip("triton")
+    from batchgen_kernels.triton import dsv41_microops as ops
+
+    _, starts, table, slots = _cuda_rows()
+    widths = torch.tensor([1, 1, 0, 1, 1], device="cuda")
+    batch = NS(table=table, slots=slots if ring else None)
+    positions = starts[:, None] + torch.arange(2, device="cuda")
+    end = positions[..., None]
+    pos = (end + 1 - 128).clamp_min(0) + torch.arange(128, device="cuda")
+    active = widths[:, None, None] > 0
+    expected = attn._v4_win_indices(batch, pos, active & (pos <= end))
+    actual = ops.dsv41_v4_window_indices(
+        positions, widths, 128, table=None if ring else table, slots=batch.slots
+    )
+    for a, e in zip(actual, expected):
+        assert a.dtype == e.dtype and torch.equal(a, e)
+    ids = torch.randint(0, 150, (5, 2, 7), device="cuda").sort(-1).values
+    ids[..., 5:] = -1
+    ids[0, 1] = -1
+    for ratio in (1, 2):
+        expected = attn._v4_indices(batch, (ids + 1) * ratio - 1, active & (ids >= 0), ratio)
+        actual = ops.dsv41_v4_extra_indices(ids, widths, table, ratio)
+        for a, e in zip(actual, expected):
+            assert a.dtype == e.dtype and torch.equal(a, e)

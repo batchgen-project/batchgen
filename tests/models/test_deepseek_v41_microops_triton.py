@@ -27,7 +27,7 @@ _CUDA = pytest.mark.skipif(torch is None or not torch.cuda.is_available(), reaso
 _EXPORTS = {
     "dsv41_rms_norm": ("x weight eps out", ""),
     "dsv41_rotary": ("x positions", "compressed base original_seq_len rope_factor "
-                      "beta_fast beta_slow inverse rotary_dim out"),
+                      "beta_fast beta_slow inverse rotary_dim pad_heads out"),
     "dsv41_round_fp8_groups": ("x out", ""),
     "dsv41_quantize_window_pack": ("x out", ""),
     "dsv41_quantize_fp4_pack": ("x", "compressed out"),
@@ -75,7 +75,7 @@ def test_jit_signatures_and_bodies():
         "dsv41_ep8_pack_kernel": "D K COLS BLOCK",
         "dsv41_ep8_local_kernel": "D K COLS E BLOCK",
         "dsv41_rms_norm_kernel": "D BLOCK",
-        "dsv41_rotary_kernel": "Q H D R INVERSE",
+        "dsv41_rotary_kernel": "Q H D R INVERSE OUT_H",
         "dsv41_rotary_round_kernel": "Q H D R INVERSE",
         "_fp8": "",
         "dsv41_fp8_kernel": "D PACK",
@@ -86,6 +86,13 @@ def test_jit_signatures_and_bodies():
         "dsv41_decode_window_gather_kernel": "LAYERS WIDTH",
         "dsv41_window_commit_all_kernel": "WIDTH",
         "dsv41_quantize_fp4_pack_kernel": "D GROUP",
+        "_decode_ue8m0_u8": "",
+        "_v4_load": "KIND",
+        "_v4_store": "",
+        "_v4_row": "NCOLS RATIO",
+        "dsv41_v4_publish_kernel": "Q KIND RATIO NCOLS",
+        "dsv41_v4_restore_kernel": "KIND COLS",
+        "dsv41_v4_indices_kernel": "NCOLS Q K RATIO WINDOW BLOCK",
     }
     assert {f.name for f in funcs.values() if f.decorator_list} == constants.keys()
     for name, suffix in constants.items():

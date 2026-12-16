@@ -9,7 +9,7 @@ import triton.language as tl
 from .ue8m0 import ue8m0_scale
 
 MODULE_CONTRACT = {
-    "purpose": "Normalize, rotate and quantize V4.1 rows and transfer windows and EP8 packets.",
+    "purpose": "Normalize and rotate V4.1 rows, encode and index KV caches, and transfer EP8 packets.",
     "state_lifetime": "process",
     "owned_mutable_state": ("_INV_FREQ_CACHE",),
     "allowed_collaborators": ("batchgen_kernels.triton.ue8m0",),
@@ -112,16 +112,23 @@ def dsv41_rms_norm_kernel(X, W, Y, eps, D: tl.constexpr, BLOCK: tl.constexpr):
 @triton.jit
 def dsv41_rotary_kernel(
     X, Pos, Freq, Y, stride_b, stride_q, Q: tl.constexpr, H: tl.constexpr,
-    D: tl.constexpr, R: tl.constexpr, INVERSE: tl.constexpr,
+    D: tl.constexpr, R: tl.constexpr, INVERSE: tl.constexpr, OUT_H: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
-    token = row // H
+    token = row // OUT_H
+    head = row % OUT_H
+    if OUT_H > H:
+        if head >= H:
+            for start in range(0, D, 512):
+                i = start + tl.arange(0, 512)
+                tl.store(Y + row * D + i, 0., i < D)
+            return
     pos = tl.load(Pos + token // Q * stride_b + token % Q * stride_q).to(tl.float32)
-    base = row * D
+    base = (token * H + head) * D
     for start in range(0, D - R, 512):
         i = start + tl.arange(0, 512)
         prefix = tl.load(X + base + i, i < D - R, 0)
-        tl.store(Y + base + i, prefix, i < D - R)
+        tl.store(Y + row * D + i, prefix, i < D - R)
     for start in range(0, R // 2, 64):
         pair = start + tl.arange(0, 64)
         angle = pos * tl.load(Freq + pair, pair < R // 2, 0.)
@@ -134,7 +141,7 @@ def dsv41_rotary_kernel(
         values = tl.load(X + offset, j < R, 0.).to(tl.float32)
         even, odd = tl.split(tl.reshape(values, (64, 2)))
         result = tl.join(even * c - odd * s, even * s + odd * c)
-        tl.store(Y + offset, tl.reshape(result, (128,)), j < R)
+        tl.store(Y + row * D + (D - R) + j, tl.reshape(result, (128,)), j < R)
 
 
 @triton.jit
@@ -277,8 +284,8 @@ def _check(t, name, device, shape, types):
         raise ValueError(f"expected {name} {shape} on {device} with dtype in {types}")
 
 
-def _output(x, out, width, dtype):
-    shape = (*x.shape[:-1], width)
+def _output(x, out, width, dtype, pad_heads=None):
+    shape = (*x.shape[:-1], width) if pad_heads is None else (*x.shape[:2], pad_heads, width)
     if out is not None:
         _check(out, "out", x.device, shape, (dtype,))
         if not out.is_contiguous():
@@ -341,7 +348,7 @@ def _run_rotary(
     x: torch.Tensor, positions: torch.Tensor, *, compressed: bool,
     base: float | None = None, original_seq_len: int = 65536, rope_factor: float = 16.0,
     beta_fast: float = 32.0, beta_slow: float = 1.0, inverse: bool = False,
-    rotary_dim: int = 64, out: torch.Tensor | None = None, fused=False,
+    rotary_dim: int = 64, pad_heads: int | None = None, out: torch.Tensor | None = None, fused=False,
 ) -> torch.Tensor:
     """Warm each configuration before capture for a single-launch replay."""
     d = _width(x)
@@ -350,8 +357,13 @@ def _run_rotary(
     if not 0 < rotary_dim <= d or rotary_dim % 2:
         raise ValueError("expected positive even rotary_dim no larger than D")
     _check(positions, "positions", x.device, x.shape[:2], (torch.int32, torch.int64))
-    out = _output(x, out, d, x.dtype)
-    rows = x.numel() // d
+    heads = x.size(2) if x.ndim == 4 else 1
+    if pad_heads is not None and (
+        fused or x.ndim != 4 or type(pad_heads) is not int or pad_heads < heads
+    ):
+        raise ValueError("pad_heads requires unfused [B,Q,H,D] input and an integer >= H")
+    out = _output(x, out, d, x.dtype, pad_heads)
+    rows = out.numel() // d
     if not rows:
         return out
     if base is None:
@@ -359,11 +371,11 @@ def _run_rotary(
     with torch.cuda.device(x.device):
         freq = _inv_freq(x.device, compressed, base, original_seq_len, rope_factor,
                          beta_fast, beta_slow, rotary_dim)
-        heads = x.size(2) if x.ndim == 4 else 1
         kernel = dsv41_rotary_round_kernel if fused else dsv41_rotary_kernel
+        options = {} if fused else {"OUT_H": heads if pad_heads is None else pad_heads}
         kernel[(rows,)](
             x, positions, freq, out, *positions.stride(), x.size(1), heads, d,
-            rotary_dim, inverse, num_warps=4,
+            rotary_dim, inverse, num_warps=4, **options,
         )
     return out
 
@@ -372,12 +384,12 @@ def dsv41_rotary(
     x: torch.Tensor, positions: torch.Tensor, *, compressed: bool,
     base: float | None = None, original_seq_len: int = 65536, rope_factor: float = 16.0,
     beta_fast: float = 32.0, beta_slow: float = 1.0, inverse: bool = False,
-    rotary_dim: int = 64, out: torch.Tensor | None = None,
+    rotary_dim: int = 64, pad_heads: int | None = None, out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     return _run_rotary(
         x, positions, compressed=compressed, base=base, original_seq_len=original_seq_len,
         rope_factor=rope_factor, beta_fast=beta_fast, beta_slow=beta_slow, inverse=inverse,
-        rotary_dim=rotary_dim, out=out,
+        rotary_dim=rotary_dim, pad_heads=pad_heads, out=out,
     )
 
 
@@ -506,3 +518,265 @@ def dsv41_decode_window_gather(window_ptrs, rows, active, num_layers=40, width=5
                 window_ptrs, rows, active, out, num_layers, width,
             )
     return out
+
+
+@triton.jit
+def _decode_ue8m0_u8(raw):
+    # E8M0 byte zero encodes 2**-127, and 255 is NaN.
+    bits = raw.to(tl.uint32) << 23
+    bits = tl.where(raw == 0, 0x00400000, tl.where(raw == 255, 0x7fc00000, bits))
+    return bits.to(tl.float32, bitcast=True)
+
+
+@triton.jit
+def _v4_load(Src, row, KIND: tl.constexpr):
+    i = tl.arange(0, 512)
+    if KIND == "bf16":
+        return tl.load(Src + row * 512 + i)
+    elif KIND == "window":
+        base = Src + row * 528
+        x = tl.load(base + i).to(tl.float8e4nv, bitcast=True).to(tl.float32)
+        scale = _decode_ue8m0_u8(tl.load(base + 512 + tl.arange(0, 16)))
+        values = tl.reshape(x, (16, 32)) * scale[:, None]
+        return tl.reshape(values, (512,)).to(tl.bfloat16)
+    else:
+        base = Src + row * 288
+        packed = tl.load(base + tl.arange(0, 256)).to(tl.int32)
+        code = tl.reshape(tl.join(packed & 15, packed >> 4), (32, 16))
+        mag = (code & 7).to(tl.float32)
+        level = tl.where(mag < 4, mag * 0.5, tl.where(mag == 7, 6., mag - 2.))
+        scale = tl.load(base + 256 + tl.arange(0, 32)).to(tl.float8e4nv, bitcast=True)
+        values = tl.where(code >= 8, -level, level) * scale.to(tl.float32)[:, None]
+        return tl.reshape(values, (512,)).to(tl.bfloat16)
+
+
+@triton.jit
+def _v4_store(Pool, row, values):
+    # FlashMLA separates the 64 payloads from their scales within each page.
+    page = Pool + (row // 64) * 37376
+    off = row % 64
+    payload = page + off * 576
+    i = tl.arange(0, 512)
+    q, scale = _fp8(tl.reshape(values.to(tl.float32), (8, 64)))
+    tl.store(payload + i, tl.reshape(q, (512,)).to(tl.uint8, bitcast=True), i < 448)
+    rope = (payload + 448).to(tl.pointer_type(tl.uint16))
+    tl.store(rope + (i - 448), values.to(tl.uint16, bitcast=True), i >= 448)
+    g = tl.arange(0, 8)
+    exponent = (scale.to(tl.uint32, bitcast=True) >> 23).to(tl.uint8)
+    tl.store(page + 64 * 576 + off * 8 + g, tl.where(g < 7, exponent, 0))
+
+
+@triton.jit
+def _v4_row(Table, Slots, b, pos, stride_b, stride_c, NCOLS: tl.constexpr, RATIO: tl.constexpr):
+    if Slots is not None:
+        page = tl.load(Slots + b * stride_b).to(tl.int64) * 3 + (pos // 64) % 3
+        return page * 64 + pos % 64
+    else:
+        col = tl.minimum(tl.maximum(pos // 64, 0), NCOLS - 1)
+        page = tl.load(Table + b * stride_b + col * stride_c).to(tl.int64)
+        return page * (64 // RATIO) + (pos % 64) // RATIO
+
+
+@triton.jit
+def dsv41_v4_publish_kernel(
+    Src, Pool, Starts, Counts, Table, Slots, Window, ss, sc, sb, sCol,
+    Q: tl.constexpr, KIND: tl.constexpr, RATIO: tl.constexpr, NCOLS: tl.constexpr,
+):
+    tid = tl.program_id(0).to(tl.int64)
+    b = tid // Q
+    lane = tid % Q
+    pos = tl.load(Starts + b * ss).to(tl.int64) + lane
+    live = (lane < tl.load(Counts + b * sc)) & (pos % RATIO == RATIO - 1)
+    if Window is None:
+        if not live:
+            return
+    values = _v4_load(Src, tid, KIND)
+    if Window is not None:
+        # Staging covers every lane, even when no destination page is leased.
+        q, scale = _fp8(tl.reshape(values.to(tl.float32), (16, 32)))
+        dst = Window + tid * 528
+        tl.store(dst + tl.arange(0, 512), tl.reshape(q, (512,)).to(tl.uint8, bitcast=True))
+        tl.store(dst + 512 + tl.arange(0, 16), (scale.to(tl.uint32, bitcast=True) >> 23).to(tl.uint8))
+        if not live:
+            return
+    row = _v4_row(Table, Slots, b, pos, sb, sCol, NCOLS, RATIO)
+    _v4_store(Pool, row, values)
+
+
+@triton.jit
+def dsv41_v4_restore_kernel(
+    SrcPtrs, DstPtrs, Table, Slots, Positions, Ratios, sb, sc, ss, sp,
+    KIND: tl.constexpr, COLS: tl.constexpr,
+):
+    tid = tl.program_id(0).to(tl.int64)
+    layer = tl.program_id(1)
+    off = tid % 64
+    if KIND == "window":
+        b = tid // 192
+        end = tl.load(Positions + b * sp).to(tl.int64)
+        col = (end + 63) // 64 - 1 - (tid % 192) // 64
+        if (col < 0) | (col >= COLS) | (col * 64 + off >= end):
+            return
+        slot = tl.load(Slots + b * ss).to(tl.int64)
+        page = tl.load(Table + slot * sb + col * sc).to(tl.int64)
+        src_row = page * 64 + off
+        dst_row = (slot * 3 + col % 3) * 64 + off
+    else:
+        b = tid // (COLS * 64)
+        col = (tid // 64) % COLS
+        ratio = tl.load(Ratios + layer)
+        n = 64 // ratio
+        end = tl.load(Positions + b * sp).to(tl.int64)
+        if (off >= n) | (col * n + off >= end // ratio):
+            return
+        slot = tl.load(Slots + b * ss).to(tl.int64)
+        page = tl.load(Table + slot * sb + col * sc).to(tl.int64)
+        src_row = page * n + off
+        dst_row = src_row
+    src = tl.load(SrcPtrs + layer).to(tl.pointer_type(tl.uint8))
+    dst = tl.load(DstPtrs + layer).to(tl.pointer_type(tl.uint8))
+    _v4_store(dst, dst_row, _v4_load(src, src_row, KIND))
+
+
+_V4_INT = (torch.int32, torch.int64)
+
+
+def _v4_tensor(t, name, ndim, types, device=None):
+    if (not isinstance(t, torch.Tensor) or not t.is_cuda or t.ndim != ndim
+            or t.dtype not in types or (device is not None and t.device != device)):
+        raise ValueError(f"expected {ndim}D CUDA {name} with dtype in {types} on {device or 'CUDA'}")
+
+
+def _v4_mapping(device, b, table, slots, ratio):
+    if type(ratio) is not int or ratio not in (1, 2):
+        raise ValueError("expected ratio 1 or 2")
+    if (table is None) == (slots is None):
+        raise ValueError("expected exactly one of table and slots")
+    if slots is not None:
+        _check(slots, "slots", device, (b,), _V4_INT)
+        return slots.stride(0), 0, 0
+    _v4_tensor(table, "table", 2, _V4_INT, device)
+    if len(table) != b or not table.size(1):
+        raise ValueError("expected table [B, columns] with positive columns")
+    return table.stride(0), table.stride(1), table.size(1)
+
+
+def dsv41_v4_publish(
+    src, pool, starts, counts, *, kind, ratio=1, table=None, slots=None, window_out=None,
+):
+    """Publish live rows and optionally stage all BF16 inputs as primary window rows."""
+    if kind not in ("bf16", "window", "compressed"):
+        raise ValueError("expected bf16, window or compressed source")
+    width = {"bf16": 512, "window": 528, "compressed": 288}[kind]
+    dtype = torch.bfloat16 if kind == "bf16" else torch.uint8
+    _v4_tensor(src, "src", 3, (dtype,))
+    b, q, d = src.shape
+    if d != width or not src.is_contiguous():
+        raise ValueError(f"expected contiguous {kind} source [B,Q,{width}]")
+    _v4_tensor(pool, "pool", 4, (torch.uint8,), src.device)
+    if pool.shape[1:] != (64, 1, 584) or not pool.is_contiguous() or pool.storage_offset() % 2:
+        raise ValueError("expected aligned contiguous V4 pool [pages,64,1,584]")
+    _check(starts, "starts", src.device, (b,), _V4_INT)
+    _check(counts, "counts", src.device, (b,), _V4_INT)
+    sb, sc, cols = _v4_mapping(src.device, b, table, slots, ratio)
+    if window_out is not None:
+        if kind != "bf16":
+            raise ValueError("window_out requires bf16 source")
+        _output(src, window_out, 528, torch.uint8)
+    if b * q:
+        with torch.cuda.device(src.device):
+            dsv41_v4_publish_kernel[(b * q,)](
+                src, pool, starts, counts, table, slots, window_out,
+                starts.stride(0), counts.stride(0), sb, sc, q, kind, ratio, cols,
+            )
+    return window_out
+
+
+def dsv41_v4_restore(src_ptrs, dst_ptrs, table, slots, positions, *, kind, columns, ratios=None):
+    """Restore committed rows across all layers. Compressed layers supply ratios of 1 or 2."""
+    _v4_tensor(src_ptrs, "src_ptrs", 1, (torch.int64,))
+    device = src_ptrs.device
+    layers = len(src_ptrs)
+    _check(dst_ptrs, "dst_ptrs", device, (layers,), (torch.int64,))
+    _v4_tensor(table, "table", 2, _V4_INT, device)
+    _v4_tensor(slots, "slots", 1, _V4_INT, device)
+    _check(positions, "positions", device, slots.shape, _V4_INT)
+    if type(columns) is not int or not 0 <= columns <= table.size(1):
+        raise ValueError("columns must be within the page table")
+    if kind == "compressed":
+        _check(ratios, "ratios", device, (layers,), _V4_INT)
+        rows = columns * 64
+    elif kind == "window" and ratios is None:
+        rows = 192
+    else:
+        raise ValueError("expected window without ratios or compressed with ratios")
+    if any(t is not None and not t.is_contiguous() for t in (src_ptrs, dst_ptrs, ratios)):
+        raise ValueError("expected contiguous layer pointers and ratios")
+    if layers and len(slots) and columns:
+        with torch.cuda.device(device):
+            dsv41_v4_restore_kernel[(len(slots) * rows, layers)](
+                src_ptrs, dst_ptrs, table, slots, positions, ratios, *table.stride(),
+                slots.stride(0), positions.stride(0), kind, columns,
+            )
+
+
+@triton.jit
+def dsv41_v4_indices_kernel(
+    X, Widths, Table, Slots, Indices, Lengths, xb, xq, xk, sw, sb, sc,
+    NCOLS: tl.constexpr, Q: tl.constexpr, K: tl.constexpr, RATIO: tl.constexpr,
+    WINDOW: tl.constexpr, BLOCK: tl.constexpr,
+):
+    tid = tl.program_id(0).to(tl.int64)
+    b = tid // Q
+    src = X + b * xb + (tid % Q) * xq
+    active = tl.load(Widths + b * sw) > 0
+    if WINDOW:
+        end = tl.load(src).to(tl.int64)
+    length = 0
+    for start in range(0, K, BLOCK):
+        i = start + tl.arange(0, BLOCK)
+        if WINDOW:
+            pos = tl.maximum(end + 1 - K, 0) + i
+            valid = active & (i < K) & (pos <= end)
+        else:
+            idx = tl.load(src + i * xk, i < K, -1).to(tl.int64)
+            valid = active & (idx >= 0)
+            pos = (idx + 1) * RATIO - 1
+        row = _v4_row(Table, Slots, b, pos, sb, sc, NCOLS, RATIO)
+        tl.store(Indices + tid * K + i, tl.where(valid, row, -1), i < K)
+        length += tl.sum(valid.to(tl.int32), 0)
+    tl.store(Lengths + tid, length)
+
+
+def _v4_indices(x, widths, table, slots, ratio, window):
+    b, q = x.shape[:2]
+    k = x.size(2) if window is None else window
+    _check(widths, "widths", x.device, (b,), _V4_INT)
+    mapping = _v4_mapping(x.device, b, table, slots, ratio)
+    indices = x.new_empty((b, q, k), dtype=torch.int32)
+    lengths = x.new_empty((b * q,), dtype=torch.int32)
+    if not k:
+        return indices, lengths.zero_()
+    if b * q:
+        with torch.cuda.device(x.device):
+            dsv41_v4_indices_kernel[(b * q,)](
+                x, widths, table, slots, indices, lengths,
+                x.stride(0), x.stride(1), x.stride(2) if window is None else 0,
+                widths.stride(0), *mapping, q, k, ratio, window is not None,
+                min(1024, triton.next_power_of_2(k)),
+            )
+    return indices, lengths
+
+
+def dsv41_v4_window_indices(positions, widths, sliding_window=128, *, table=None, slots=None):
+    """Return chronological window rows and one valid length per query."""
+    _v4_tensor(positions, "positions", 2, _V4_INT)
+    if type(sliding_window) is not int or sliding_window <= 0:
+        raise ValueError("expected a positive integer sliding_window")
+    return _v4_indices(positions, widths, table, slots, 1, sliding_window)
+
+
+def dsv41_v4_extra_indices(ids, widths, table, ratio):
+    """Translate selected compressed IDs, preserving invalid entries as -1."""
+    _v4_tensor(ids, "ids", 3, _V4_INT)
+    return _v4_indices(ids, widths, table, None, ratio, None)

@@ -53,6 +53,24 @@ def test_index_rotary_fp4():
     assert torch.equal(actual, ops.dsv41_round_fp4_uncompressed(rotated))
 
 
+@_CUDA
+@pytest.mark.parametrize("heads", [8, 64])
+def test_rotary_pad_heads(heads):
+    pytest.importorskip("triton")
+    from batchgen_kernels.triton import dsv41_microops as ops
+
+    x = torch.randn(2, 1, heads, 512, dtype=torch.bfloat16, device="cuda")
+    pos = torch.tensor([[5], [70000]], device="cuda")
+    # Poison the output so the padded heads must be written, not inherited.
+    out = torch.full((2, 1, 64, 512), torch.nan, dtype=torch.bfloat16, device="cuda")
+    padded = ops.dsv41_rotary(x, pos, compressed=True, pad_heads=64, out=out)
+    assert padded is out
+    assert torch.equal(padded[:, :, :heads], ops.dsv41_rotary(x, pos, compressed=True))
+    assert not padded[:, :, heads:].any()
+    with pytest.raises(ValueError):
+        ops.dsv41_rotary(x, pos, compressed=True, pad_heads=heads - 1)
+
+
 @pytest.mark.parametrize("b", [1, 8, 16, 32, 64, 128])
 @_CUDA
 @pytest.mark.parametrize("heads,ratio", [(8, 2), (16, 1)])

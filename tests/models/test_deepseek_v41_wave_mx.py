@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from batchgen.models.deepseek.deepseekv41_flash import serving_mxfp8 as mx
-from tests.unit.test_ue8m0_quantization import functions
+from tests.unit.test_ue8m0_quantization import Kernel, Language, functions
 
 MODULE_CONTRACT = {
     "purpose": "Verify dense activation packing and fused shared quantization.",
@@ -34,6 +34,59 @@ def test_packed_activation_validation():
             mx._check_fp8(x, invalid, w, sw, allow_packed=True)
     with pytest.raises(ValueError):
         mx._check_fp8(x, sa, w, sw)
+
+
+def test_mn_fp32_validation():
+    a = torch.empty(2, 3, 96, dtype=torch.float8_e4m3fn)
+    w = torch.empty(32, 96, dtype=a.dtype)
+    sw = torch.empty(1, 3, dtype=torch.uint8)
+    sa = torch.empty(3, 8).t()[:6]
+    mx._check_fp8(a, sa, w, sw, allow_mn_fp32=True)
+    with pytest.raises(TypeError, match="UE8M0"):
+        mx._check_fp8(a.flatten(0, 1), sa, w, sw)
+    for bad in (
+        sa.contiguous(), sa[:5], sa.unsqueeze(0), torch.empty(3, 6).t(),
+        sa.as_strided((6, 3), (1, 4)), torch.empty_strided((6, 3), (1, 8), device="meta"),
+    ):
+        with pytest.raises(ValueError, match="MN-major"):
+            mx._check_fp8(a, bad, w, sw, allow_mn_fp32=True)
+    with pytest.raises(TypeError, match="UE8M0"):
+        mx._check_fp8(a, sa, w, sw.float(), allow_mn_fp32=True)
+
+
+@pytest.mark.parametrize("m", [0, 5, 8, 129])
+@pytest.mark.parametrize("fused", [False, True])
+def test_mn_fp32_cpu_kernel(monkeypatch, m, fused):
+    root = Path(__file__).resolve().parents[2] / "batchgen_kernels/triton"
+    tl = Language()
+    tl.float8e4nv = torch.float8_e4m3fn
+    tl.sigmoid = lambda x: 1 / (1 + tl.exp(-x))
+    ns = dict(tl=tl, torch=torch, triton=SimpleNamespace(cdiv=lambda x, y: -(-x // y)))
+    functions(root / "ue8m0.py", ["ue8m0_scale"], ns)
+    name = "dsv41_act_quant_fp8_mn_fp32_kernel"
+    ops = functions(root / "dsv41_mxfp8.py", [
+        "_quantize_groups", name, "_quantize", "dsv41_act_quant_fp8_mn_fp32",
+        "dsv41_swiglu_clamp_quant_fp8_mn_fp32",
+    ], ns)
+    launch = ns[name] = Kernel(ns[name], tl)
+    monkeypatch.setattr(torch.cuda, "device", MagicMock())
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    gen = torch.Generator().manual_seed(41)
+    x = torch.randint(-12, 13, (1, m, 192 if fused else 96), generator=gen).bfloat16()
+    if fused:
+        q, sa = ops.dsv41_swiglu_clamp_quant_fp8_mn_fp32(x, 10)
+        gate, up = x.float().chunk(2, -1)
+        x = (torch.nn.functional.silu(gate.clamp_max(10)) * up.clamp(-10, 10)).bfloat16()
+    else:
+        q, sa = ops.dsv41_act_quant_fp8_mn_fp32(x)
+    assert len(launch.calls) == int(m > 0)
+    assert q.shape == x.shape and q.dtype == torch.float8_e4m3fn
+    assert sa.shape == (m, 3) and sa.dtype == torch.float32
+    assert sa.stride() == (1, (m + 3) // 4 * 4)
+    if m:
+        ref, scales = mx.reference_act_quant_fp8_ue8m0(x)
+        assert torch.equal(q.view(torch.uint8), ref.view(torch.uint8))
+        assert torch.equal(sa, mx.decode_ue8m0(scales).reshape(m, 3))
 
 
 @pytest.fixture
@@ -147,6 +200,55 @@ def test_sm90_deepgemm_layout_and_scale_lifetime(monkeypatch):
         mx.fp8_block32_gemm(a, sa, w, sw)
 
 
+def test_sm90_mn_fp32_zero_copy(monkeypatch):
+    monkeypatch.setattr(mx, "_cuda_major", lambda _: 9)
+    monkeypatch.setattr(torch.cuda, "device", MagicMock())
+    gemm = Mock()
+    monkeypatch.setitem(sys.modules, "deep_gemm", SimpleNamespace(fp8_gemm_nt=gemm))
+    decode = Mock(wraps=mx.decode_ue8m0)
+    monkeypatch.setattr(mx, "decode_ue8m0", decode)
+    a = torch.empty(2, 3, 64, dtype=torch.float8_e4m3fn)
+    sa = torch.empty(2, 8).t()[:6]
+    w = torch.empty(32, 64, dtype=a.dtype)
+    sw = torch.full((1, 2), 127, dtype=torch.uint8)
+    for _ in range(2):
+        out = mx.fp8_block32_gemm(a, sa, w, sw)
+        assert out.shape == (2, 3, 32) and out.dtype == torch.bfloat16
+        assert gemm.call_args.args[0][1] is sa
+        assert gemm.call_args.kwargs == {"recipe": (1, 32, 32)}
+    decode.assert_called_once_with(sw)
+    monkeypatch.setitem(sys.modules, "deep_gemm", None)
+    with pytest.raises(RuntimeError, match="DeepGEMM"):
+        mx.fp8_block32_gemm(a, sa, w, sw)
+
+
+@pytest.mark.parametrize("major,m,available,mn", [
+    (9, 4, True, False), (9, 5, True, True), (9, 8, False, False), (12, 8, True, False),
+])
+def test_projection_quant_layout(monkeypatch, major, m, available, mn):
+    monkeypatch.setattr(mx, "_cuda_major", lambda _: major)
+    deep = SimpleNamespace(fp8_gemm_nt=Mock()) if available else None
+    monkeypatch.setitem(sys.modules, "deep_gemm", deep)
+    ops = Mock()
+    monkeypatch.setitem(sys.modules, "batchgen_kernels.triton.dsv41_mxfp8", ops)
+    x = torch.empty(1, m, 64, dtype=torch.bfloat16)
+    quant = (ops.dsv41_act_quant_fp8_mn_fp32 if mn else
+             ops.dsv41_act_quant_fp8_ue8m0_swizzled if major == 12 else
+             ops.dsv41_act_quant_fp8_ue8m0)
+    assert mx.act_quant_for_linear(x) is quant.return_value
+    quant.assert_called_once_with(x)
+    fused = (ops.dsv41_swiglu_clamp_quant_fp8_mn_fp32 if mn else
+             ops.dsv41_swiglu_clamp_quant_fp8_ue8m0)
+    fused.return_value = (object(), object())
+    gemm = Mock(return_value=torch.empty(m, 32))
+    monkeypatch.setattr(mx, "fp8_block32_gemm", gemm)
+    w, sw = torch.empty(32, 32), object()
+    out = mx.swiglu_clamp_mxfp8_linear(x, 10.0, w, sw)
+    fused.assert_called_once_with(x, 10.0, **({} if mn else {"swizzle": major == 12}))
+    gemm.assert_called_once_with(*fused.return_value, w, sw)
+    assert out.shape == (1, m, 32)
+
+
 def test_gemv_grid():
     path = Path(__file__).resolve().parents[2] / "batchgen_kernels/triton/dsv41_mxfp8.py"
     config = functions(path, ["_select_fp8_gemm_config"], {})._select_fp8_gemm_config
@@ -159,6 +261,7 @@ def test_gemv_grid():
 
 @pytest.mark.parametrize("major,m", [(9, 1), (9, 16), (9, 17), (9, 32), (9, 33), (12, 1), (12, 16)])
 def test_linear_dispatch(monkeypatch, major, m):
+    monkeypatch.setitem(sys.modules, "deep_gemm", None)
     x = torch.empty(1, m, 32, dtype=torch.bfloat16)
     weight, scale = object(), object()
     fused = Mock(return_value=object())

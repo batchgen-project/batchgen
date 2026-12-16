@@ -33,6 +33,11 @@ MODULE_CONTRACT = {
         "CSA2Batch.history",
         "CSA2Batch.source",
         "CSA2Batch.indices",
+        "CSA2Batch.v4_q_buf",
+        "CSA2Batch._v4_win_idx",
+        "CSA2Batch._v4_ext_idx",
+        "CSA2Batch._v4_win_write_rows",
+        "sink._dsv41_v4_sink",
         "CSA2Batch.candidates",
         "CSA2Batch.resolved",
     ),
@@ -68,14 +73,15 @@ def _rope_params(c, compressed):
     }
 
 
-def rotary(x, positions, c, *, compressed, inverse=False):
+def rotary(x, positions, c, *, compressed, inverse=False, pad_heads=None, out=None):
+    """CUDA can zero-pad heads in the same launch. CPU never pads."""
     if not x.is_cuda:
         return reference_rotary(x, positions, c, compressed=compressed, inverse=inverse)
     from batchgen_kernels.triton.dsv41_microops import dsv41_rotary
 
     return dsv41_rotary(
         x.contiguous(), positions, compressed=compressed, inverse=inverse,
-        **_rope_params(c, compressed),
+        pad_heads=pad_heads, out=out, **_rope_params(c, compressed),
     )
 
 
@@ -195,7 +201,35 @@ class CSA2Batch:
         self.v4_window = None if self.prefill else getattr(self.pages, "v4_window", None)
         self.v4_compressed = getattr(self.pages, "v4_compressed", None)
         self.v4_meta_cache = getattr(self.pages, "v4_meta_cache", None)
+        # Sparse V4 decode metadata, shared by all layers that can reuse it.
+        self.v4_q_buf = None if self.prefill else getattr(self.pages, "v4_q_buf", None)
+        self._v4_win_idx = self._v4_ext_idx = self._v4_win_write_rows = None
         self.resolved = False
+
+    def store_v4(self, pool, src, counts, kind, ratio=None, *, window_out=None):
+        """Publish live interval tokens as V4 rows. `ratio=None` is the window.
+
+        CUDA quantizes, indexes and scatters in one launch and skips dead
+        lanes. CPU writes dead lanes to the scratch rows of the eager path.
+        """
+        window = ratio is None
+        ring = window and self.slots is not None
+        if src.is_cuda:
+            from batchgen_kernels.triton.dsv41_microops import dsv41_v4_publish
+
+            return dsv41_v4_publish(
+                src, pool, self.starts, counts, kind=kind, ratio=ratio or 1,
+                table=None if ring else self.table, slots=self.slots if ring else None,
+                window_out=window_out,
+            )
+        rows = self.v4_win_rows(counts) if window else self.v4_rows(counts, ratio)
+        if kind == "window":
+            convert_window_528_pages_to_v4(src, pool, rows)
+        elif kind == "compressed":
+            convert_compressed_288_pages_to_v4(src, pool, rows)
+        else:
+            scatter_v4_rows(pool, rows, *quantize_bf16_to_v4_parts(src))
+        return None
 
     def v4_win_rows(self, counts):
         live = self.lanes < counts[:, None]
@@ -293,12 +327,11 @@ class CSA2Batch:
             self._publish_side(self.pages, self.table, counts, self.pages.count - 1)
             if self.width > 1 and self.v4_window is not None:
                 # Verify stages packed deltas. Publish only after acceptance.
-                rows = self.v4_win_rows(counts)
                 for i, raw in self.window.items():
-                    convert_window_528_pages_to_v4(raw, self.v4_window[i], rows)
+                    self.store_v4(self.v4_window[i], raw, counts, "window")
                 for i, raw in self.compressed.items():
-                    rows = self.v4_rows(counts, self.config.compress_ratios[i])
-                    convert_compressed_288_pages_to_v4(raw, self.v4_compressed[i], rows)
+                    self.store_v4(self.v4_compressed[i], raw, counts, "compressed",
+                                  self.config.compress_ratios[i])
         if self.publish_host:
             self._publish_side(self.host.mapped, self.host_table, counts, self.host.scratch)
         self.resolved = True
@@ -364,8 +397,7 @@ def _publish_source(x, batch, w, layer, ratio):
     keys = rotary(k, pos, c, compressed=True)
     values = rotary(latent, pos, c, compressed=True)
     if batch.width == 1 and batch.v4_window is not None:
-        scatter_v4_rows(batch.v4_compressed[layer], batch.v4_rows(batch.widths, ratio),
-                        *quantize_bf16_to_v4_parts(values))
+        batch.store_v4(batch.v4_compressed[layer], values, batch.widths, "bf16", ratio)
     if x.is_cuda:
         from batchgen_kernels.triton.dsv41_microops import (
             dsv41_quantize_fp4_pack,
@@ -458,6 +490,8 @@ def _join_tiles(parts):
 
 
 def _index(x, qr, batch, weights, layer, ratio):
+    # Every successful path replaces the selection, even an empty prefix.
+    batch._v4_ext_idx = None
     c = batch.config
     q = linear(qr, weights, "indexer.wq_b").unflatten(
         -1, (c.index_n_heads, c.index_head_dim)
@@ -575,42 +609,91 @@ def _v4_win_indices(batch, positions, valid):
     return _v4_indices(batch, positions, valid, 1)
 
 
-def _attend_v4(q, batch, layer, ratio, sink):
+def _v4_window_meta(batch):
+    """Window rows depend only on positions, so every layer shares one copy."""
+    if batch._v4_win_idx is None:
+        win = batch.config.sliding_window
+        if batch.positions.is_cuda:
+            from batchgen_kernels.triton.dsv41_microops import dsv41_v4_window_indices
+
+            batch._v4_win_idx = dsv41_v4_window_indices(
+                batch.positions, batch.widths, win,
+                table=None if batch.slots is not None else batch.table,
+                slots=batch.slots,
+            )
+        else:
+            end = batch.positions[..., None]
+            pos = (end + 1 - win).clamp_min(0) + torch.arange(win, device=end.device)
+            active = batch.widths[:, None, None] > 0
+            batch._v4_win_idx = _v4_win_indices(batch, pos, active & (pos <= end))
+    return batch._v4_win_idx
+
+
+def _v4_extra_meta(batch, ratio):
+    """Selected rows change only when an index source publishes new IDs."""
+    ids = batch.indices
+    key = (batch.source, ratio)
+    cached = batch._v4_ext_idx
+    if cached is not None and cached[0] == key and cached[1] is ids:
+        return cached[2]
+    if ids.is_cuda and ids.size(-1) <= 512:
+        from batchgen_kernels.triton.dsv41_microops import dsv41_v4_extra_indices
+
+        meta = dsv41_v4_extra_indices(ids, batch.widths, batch.table, ratio)
+    else:
+        active = batch.widths[:, None, None] > 0
+        meta = _v4_indices(batch, (ids + 1) * ratio - 1, active & (ids >= 0), ratio)
+    batch._v4_ext_idx = key, ids, meta
+    return meta
+
+
+def _v4_sink(sink):
+    """Cache a warmed FP32 sink for this weight's lifetime."""
+    version = None if sink.is_inference() else sink._version
+    key = (version, sink.device, sink.dtype, sink.numel())
+    cached = getattr(sink, "_dsv41_v4_sink", None)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    padded = F.pad(sink.float(), (0, 64 - sink.numel()))
+    # Capture records the pad without executing it. Do not publish that output.
+    if not sink.is_cuda or not torch.cuda.is_current_stream_capturing():
+        sink._dsv41_v4_sink = key, padded
+    return padded
+
+
+def _attend_v4(q, batch, layer, ratio, sink, *, q_padded=None):
     flash, metadata = batch.pages.v4_ops
-    win = batch.config.sliding_window
-    end = batch.positions[..., None]
-    pos = (end + 1 - win).clamp_min(0) + torch.arange(win, device=q.device)
-    active = batch.widths[:, None, None] > 0
-    indices, lengths = _v4_win_indices(batch, pos, active & (pos <= end))
+    heads = sink.numel()
+    indices, lengths = _v4_window_meta(batch)
     extra = ext_indices = ext_lengths = None
     k = 0
     if ratio and batch.indices is not None and batch.indices.size(-1):
         # Both rank_keys and chronological live_topk put padding last.
-        ids = batch.indices
-        k = ids.size(-1)
+        k = batch.indices.size(-1)
         extra = batch.v4_compressed[batch.source]
-        ext_indices, ext_lengths = _v4_indices(
-            batch, (ids + 1) * ratio - 1, active & (ids >= 0), ratio
-        )
+        ext_indices, ext_lengths = _v4_extra_meta(batch, ratio)
     key = (len(q), extra is not None, k)
     cache = batch.v4_meta_cache
     if key not in cache:
         cache[key] = metadata()
-    heads = q.size(2)
+    if q_padded is not None:
+        q = q_padded
+    elif q.size(2) != 64:
+        q = F.pad(q, (0, 0, 0, 64 - q.size(2)))
     out, _ = flash(
-        F.pad(q, (0, 0, 0, 64 - heads)), batch.v4_window[layer], None, None,
+        q, batch.v4_window[layer], None, None,
         head_dim_v=512, tile_scheduler_metadata=cache[key], num_splits=None,
         softmax_scale=512**-0.5, is_fp8_kvcache=True, use_legacy=True,
-        attn_sink=F.pad(sink.float(), (0, 64 - heads)),
+        attn_sink=_v4_sink(sink),
         indices=indices, topk_length=lengths, extra_k_cache=extra,
         extra_indices_in_kvcache=ext_indices, extra_topk_length=ext_lengths,
     )
     return out[:, :, :heads, :]
 
 
-def _attend(q, current, batch, layer, ratio, sink):
+def _attend(q, current, batch, layer, ratio, sink, *, q_padded=None):
     if batch.width == 1 and getattr(batch, "v4_window", None) is not None:
-        return _attend_v4(q, batch, layer, ratio, sink)
+        return _attend_v4(q, batch, layer, ratio, sink, q_padded=q_padded)
     c = batch.config
     old = None if batch.primary is None else batch.primary[layer]
     if (
@@ -691,20 +774,32 @@ class ServingCSA2Attention(nn.Module):
         qr = rms(qa, weights["q_norm.weight"], c.rms_norm_eps)
         q = linear(qr, weights, "wq_b").unflatten(-1, (self.local_heads, c.head_dim))
         kv = rms(kv, weights["kv_norm.weight"], c.rms_norm_eps)
-        q = rotary(q, batch.positions, c, compressed=bool(ratio))
+        v4_decode = batch.width == 1 and batch.v4_window is not None
+        pad = 64 if v4_decode and self.local_heads < 64 else None
+        q_out = (
+            batch.v4_q_buf[:len(q)]
+            if pad == 64 and batch.v4_q_buf is not None and len(q) <= len(batch.v4_q_buf)
+            else None
+        )
+        q = rotary(q, batch.positions, c, compressed=bool(ratio), pad_heads=pad, out=q_out)
         kv = rotary(kv, batch.positions, c, compressed=bool(ratio))
-        if batch.width == 1 and batch.v4_window is not None:
-            scatter_v4_rows(batch.v4_window[i], batch.v4_win_rows(batch.widths),
-                            *quantize_bf16_to_v4_parts(kv))
-        if kv.is_cuda:
-            from batchgen_kernels.triton.dsv41_microops import (
-                dsv41_quantize_window_pack,
-            )
-
+        if v4_decode and kv.is_cuda:
             dst = None if batch.staged_window is None else batch.staged_window[i]
-            current = dsv41_quantize_window_pack(kv, out=dst)
+            current = batch.store_v4(
+                batch.v4_window[i], kv, batch.widths, "bf16", window_out=dst
+            )
         else:
-            current = pack(QuantizedKV.window(kv))
+            if v4_decode:
+                batch.store_v4(batch.v4_window[i], kv, batch.widths, "bf16")
+            if kv.is_cuda:
+                from batchgen_kernels.triton.dsv41_microops import (
+                    dsv41_quantize_window_pack,
+                )
+
+                dst = None if batch.staged_window is None else batch.staged_window[i]
+                current = dsv41_quantize_window_pack(kv, out=dst)
+            else:
+                current = pack(QuantizedKV.window(kv))
         if i in c.kv_source_layer_ids:
             _publish_source(x, batch, weights, i, ratio)
         if i in c.index_source_layer_ids:

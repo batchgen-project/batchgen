@@ -256,13 +256,12 @@ class WorkerRuntime:
                 )
                 if torch.cuda.get_device_capability(self.device)[0] == 9:
                     # Tune SM90 Humming W4A8 MoE once before graph capture and readiness.
-                    for layer in getattr(self, "layers", ()):
-                        backend = getattr(getattr(layer, "ffn", None), "backend", None)
-                        prewarm = getattr(backend, "prewarm_humming", None)
-                        if callable(prewarm):
-                            prewarm(max(widths))
-                    draft_experts = getattr(getattr(self, "draft", None), "experts", None)
-                    for backend in (draft_experts.values() if isinstance(draft_experts, dict) else (draft_experts or ())):
+                    # DraftWeights.experts holds weights. The bound FFNs live on head.mtp.
+                    head = getattr(self.draft, "head", None)
+                    for layer in (*getattr(self, "layers", ()), *getattr(head, "mtp", ())):
+                        ffn = getattr(layer, "ffn", None)
+                        mod = getattr(ffn, "module", ffn)
+                        backend = getattr(mod, "backend", None)
                         prewarm = getattr(backend, "prewarm_humming", None)
                         if callable(prewarm):
                             prewarm(max(widths))

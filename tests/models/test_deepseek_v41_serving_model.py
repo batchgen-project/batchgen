@@ -709,13 +709,27 @@ def _decoder(monkeypatch):
     return m, ps
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
 @pytest.mark.parametrize("major", [9, 10, 12])
-def test_decode_sm90_prewarm_before_capture(monkeypatch, major):
+def test_decode_sm90_prewarm_before_capture(monkeypatch, major, wrapped):
     m = _runtime(_small(), "decode")
     m.device = torch.device("cuda")
     m.comm = m.embed_tokens = m.lm_head = None
     events = []
+
+    def layer(index):
+        module = nn.Module()
+        module.backend = SimpleNamespace(
+            prewarm_humming=lambda width: events.append((index, width))
+        )
+        ffn = wrappers.DeepSeekV41FlashExpertWrapper(module, index, resident={})
+        return SimpleNamespace(ffn=ffn)
+
     m.draft = SimpleNamespace(prewarm=lambda *a, **kw: events.append("draft"))
+    if wrapped:
+        m.layers = [layer(i) for i in range(40)]
+        m.draft.experts = [{}]
+        m.draft.head = SimpleNamespace(mtp=[layer(40)])
     m.graphs = SimpleNamespace(capture=lambda *a: events.append("capture"))
     monkeypatch.setattr(worker_runtime, "PagedKV", Mock())
     monkeypatch.setattr(worker_runtime, "prewarm_ep8", lambda *a, **kw: events.append("ep"))
@@ -729,7 +743,30 @@ def test_decode_sm90_prewarm_before_capture(monkeypatch, major):
 
     m._graph_forward = forward
     m.prewarm_decode_graphs(object(), (1, 2))
-    assert events == ["ep", *([1, 2] if major == 9 else []), "draft", "capture"]
+    humming = [(i, 2) for i in range(41)] if wrapped else []
+    warmup = [*humming, 1, 2] if major == 9 else []
+    assert events == ["ep", *warmup, "draft", "capture"]
+
+
+def test_shared_expert_cuda_fused_projection(monkeypatch):
+    x = SimpleNamespace(is_cuda=True)
+    weights = {
+        f"shared_experts.{name}.{kind}": object()
+        for name in ("w13", "w2") for kind in ("weight", "scale")
+    }
+    quant = Mock(return_value=(object(), object()))
+    gemm, fused = Mock(), Mock()
+    monkeypatch.setattr(serving_moe, "act_quant_for_linear", quant)
+    monkeypatch.setattr(serving_moe, "fp8_block32_gemm", gemm)
+    monkeypatch.setattr(serving_moe, "swiglu_clamp_mxfp8_linear", fused)
+    assert serving_moe.shared_expert(x, weights, 10.0) is fused.return_value
+    quant.assert_called_once_with(x)
+    gemm.assert_called_once_with(
+        *quant.return_value, weights["shared_experts.w13.weight"], weights["shared_experts.w13.scale"]
+    )
+    fused.assert_called_once_with(
+        gemm.return_value, 10.0, weights["shared_experts.w2.weight"], weights["shared_experts.w2.scale"]
+    )
 
 
 def test_decode_page_version_refresh_reuses_slots(monkeypatch):

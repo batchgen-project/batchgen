@@ -62,6 +62,28 @@ def dsv41_act_quant_fp8_ue8m0_kernel(
         tl.store(S + group, exp, valid)
 
 
+@triton.jit(do_not_specialize=["M", "aligned_m"])
+def dsv41_act_quant_fp8_mn_fp32_kernel(
+    X, Y, S, M, aligned_m, GROUPS: tl.constexpr, LIMIT: tl.constexpr, BLOCK: tl.constexpr,
+):
+    group = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    r, g = group // GROUPS, group % GROUPS
+    valid = r < M
+    offset = group[:, None] * 32 + tl.arange(0, 32)[None, :]
+    if LIMIT is not None:
+        src = offset + r[:, None] * (GROUPS * 32)
+        gate = tl.load(X + src, valid[:, None], 0).to(tl.float32)
+        up = tl.load(X + src + GROUPS * 32, valid[:, None], 0).to(tl.float32)
+        gate = tl.minimum(gate, LIMIT)
+        act = gate * tl.sigmoid(gate) * tl.clamp(up, -LIMIT, LIMIT)
+        x = act.to(tl.bfloat16).to(tl.float32)
+    else:
+        x = tl.load(X + offset, valid[:, None], 0).to(tl.float32)
+    q, scale = _quantize_groups(x)
+    tl.store(Y + offset, q, valid[:, None])
+    tl.store(S + g * aligned_m + r, scale, valid)
+
+
 @triton.jit
 def decode_ue8m0_bytes(exp):
     # The zero byte is 2**-127 (an FP32 subnormal), 255 denotes NaN.
@@ -120,7 +142,17 @@ def dsv41_swiglu_clamp_quant_fp8_ue8m0(gate_up, limit, *, swizzle=False):
     return _quantize(gate_up, float(limit), swizzle)
 
 
-def _quantize(x, limit, swizzle):
+def dsv41_act_quant_fp8_mn_fp32(x):
+    """Emit the decoded group scales directly in Hopper's TMA layout."""
+    return _quantize(x, None, False, mn_fp32=True)
+
+
+def dsv41_swiglu_clamp_quant_fp8_mn_fp32(gate_up, limit):
+    """Fuse BF16-rounded clamped SwiGLU and Hopper activation quantization."""
+    return _quantize(gate_up, float(limit), False, mn_fp32=True)
+
+
+def _quantize(x, limit, swizzle, *, mn_fp32=False):
     width = 64 if limit is not None else 32
     if (
         not x.is_cuda
@@ -136,6 +168,17 @@ def _quantize(x, limit, swizzle):
     m = x.numel() // x.size(-1)
     groups = x.size(-1) // width
     y = x.new_empty((*x.shape[:-1], groups * 32), dtype=torch.float8_e4m3fn)
+    if mn_fp32:
+        aligned_m = (m + 3) // 4 * 4
+        buf = x.new_empty((groups, aligned_m), dtype=torch.float32)
+        if not m:
+            # PyTorch assigns stride 1 to the outer axis of a zero-width buffer.
+            return y, buf.as_strided((0, groups), (1, 0))
+        with torch.cuda.device(x.device):
+            dsv41_act_quant_fp8_mn_fp32_kernel[(triton.cdiv(m * groups, 32),)](
+                x, y, buf, m, aligned_m, groups, limit, BLOCK=32
+            )
+        return y, buf.t()[:m]
     shape = (
         (triton.cdiv(m, 128) * triton.cdiv(groups, 4) * 512,)
         if swizzle else (*x.shape[:-1], groups)

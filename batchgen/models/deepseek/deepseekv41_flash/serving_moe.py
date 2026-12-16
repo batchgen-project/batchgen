@@ -5,7 +5,13 @@ from torch import nn
 from torch.nn import functional as F
 
 from .serving_fp4_moe import DeepSeekV41FP4MoEBackend
-from .serving_mxfp8 import act_quant_fp8_ue8m0, fp8_block32_gemm, mxfp8_linear
+from .serving_mxfp8 import (
+    act_quant_for_linear,
+    act_quant_fp8_ue8m0,
+    fp8_block32_gemm,
+    mxfp8_linear,
+    swiglu_clamp_mxfp8_linear,
+)
 
 MODULE_CONTRACT = {
     "purpose": "Route tokens, exchange EP8 rows and reduce experts in checkpoint order.",
@@ -13,7 +19,6 @@ MODULE_CONTRACT = {
     "owned_mutable_state": ("ServingMoE.backend",),
     "allowed_collaborators": (
         "batchgen_kernels.triton.dsv41_router",
-        "batchgen_kernels.triton.dsv41_mxfp8",
         "batchgen.models.deepseek.deepseekv41_flash.serving_ep8",
         "batchgen.models.deepseek.deepseekv41_flash.serving_fp4_moe",
         "batchgen.models.deepseek.deepseekv41_flash.serving_mxfp8",
@@ -72,23 +77,7 @@ def routed_rows(x, ids, scales, backend, comm):
 
 
 def shared_expert(x, weights, limit):
-    if x.is_cuda and "shared_experts.w13.weight" in weights:
-        from batchgen_kernels.triton.dsv41_mxfp8 import (
-            dsv41_swiglu_clamp_quant_fp8_ue8m0,
-        )
-
-        gate_up = mxfp8_linear(
-            x, weights["shared_experts.w13.weight"], weights["shared_experts.w13.scale"]
-        )
-        major = torch.cuda.get_device_capability(x.device)[0]
-        a2, sa2 = dsv41_swiglu_clamp_quant_fp8_ue8m0(
-            gate_up, limit, swizzle=major == 12
-        )
-        return fp8_block32_gemm(
-            a2, sa2, weights["shared_experts.w2.weight"], weights["shared_experts.w2.scale"]
-        )
-
-    a, sa = act_quant_fp8_ue8m0(x)
+    a, sa = act_quant_for_linear(x) if x.is_cuda else act_quant_fp8_ue8m0(x)
 
     def linear(name):
         prefix = "shared_experts." + name
@@ -97,6 +86,11 @@ def shared_expert(x, weights, limit):
         )
 
     if "shared_experts.w13.weight" in weights:
+        if x.is_cuda:
+            return swiglu_clamp_mxfp8_linear(
+                linear("w13"), limit,
+                weights["shared_experts.w2.weight"], weights["shared_experts.w2.scale"],
+            )
         gate, up = linear("w13").chunk(2, dim=-1)
     else:
         gate, up = linear("w1"), linear("w3")

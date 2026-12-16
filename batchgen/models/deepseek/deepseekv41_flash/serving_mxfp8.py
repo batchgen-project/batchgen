@@ -20,11 +20,23 @@ MODULE_CONTRACT = {
 }
 
 
-def _check_fp8(a, a_scale, weight, weight_scale, *, allow_packed=False):
+def _check_fp8(
+    a, a_scale, weight, weight_scale, *, allow_packed=False, allow_mn_fp32=False
+):
     if a.ndim < 2 or weight.ndim != 2:
         raise ValueError("expected activations [..., K] and weight [N, K]")
     n, k = weight.shape
     m = prod(a.shape[:-1])
+    mn = allow_mn_fp32 and a_scale.dtype == torch.float32
+    if mn and (
+        a_scale.ndim != 2
+        or a_scale.shape != (m, k // 32)
+        or a_scale.device != a.device
+        or a_scale.stride(0) != 1
+        or a_scale.stride(1) % 4
+        or a_scale.stride(1) < m
+    ):
+        raise ValueError("expected aligned MN-major FP32 activation scales")
     packed_a = (
         allow_packed
         and a_scale.dtype == torch.uint8
@@ -41,7 +53,7 @@ def _check_fp8(a, a_scale, weight, weight_scale, *, allow_packed=False):
         or n % 32
         or k % 32
         or a.size(-1) != k
-        or (not packed_a and a_scale.shape != (*a.shape[:-1], k // 32))
+        or (not mn and not packed_a and a_scale.shape != (*a.shape[:-1], k // 32))
         or (not packed and weight_scale.shape != (n // 32, k // 32))
     ):
         raise ValueError(
@@ -49,12 +61,13 @@ def _check_fp8(a, a_scale, weight, weight_scale, *, allow_packed=False):
         )
     if a.dtype != torch.float8_e4m3fn or weight.dtype != torch.float8_e4m3fn:
         raise TypeError("FP8 inputs must be E4M3FN")
-    for scale in (a_scale, weight_scale):
+    byte_scales = (weight_scale,) if mn else (a_scale, weight_scale)
+    for scale in byte_scales:
         if scale.dtype not in (torch.float8_e8m0fnu, torch.uint8):
             raise TypeError("expected UE8M0 scales")
     if any(
         t.device != a.device or not t.is_contiguous()
-        for t in (a, a_scale, weight, weight_scale)
+        for t in (a, weight, *byte_scales)
     ):
         raise ValueError("expected contiguous FP8 operands on one device")
 
@@ -138,12 +151,21 @@ def _flashinfer_gemm(a, a_scale, weight, weight_scale):
 _GEMV_MAX_M = 4
 
 
-def _sm90_gemm(a, a_scale, weight, weight_scale):
-    if not len(a):
-        return a.new_empty((0, len(weight)), dtype=torch.bfloat16)
+def _deepgemm_nt():
     try:
         from deep_gemm import fp8_gemm_nt
     except (ImportError, OSError):
+        return None
+    return fp8_gemm_nt
+
+
+def _sm90_gemm(a, a_scale, weight, weight_scale):
+    if not len(a):
+        return a.new_empty((0, len(weight)), dtype=torch.bfloat16)
+    fp8_gemm_nt = _deepgemm_nt()
+    if fp8_gemm_nt is None:
+        if a_scale.dtype == torch.float32:
+            raise RuntimeError("MN-major FP32 activation scales require DeepGEMM")
         from batchgen_kernels.triton.dsv41_mxfp8 import dsv41_fp8_block32_gemm
 
         return dsv41_fp8_block32_gemm(a, a_scale, weight, weight_scale)
@@ -157,12 +179,13 @@ def _sm90_gemm(a, a_scale, weight, weight_scale):
         cached = version, decode_ue8m0(weight_scale)
         weight_scale._dsv41_fp32 = cached
     # MN-major FP32 with a 16-byte aligned leading dimension for Hopper TMA.
-    sa = decode_ue8m0(a_scale)
-    aligned_m = (len(a) + 3) // 4 * 4
-    mn = sa.new_empty((sa.size(1), aligned_m)).t()[:len(a)]
-    mn.copy_(sa)
+    if a_scale.dtype != torch.float32:
+        sa = decode_ue8m0(a_scale)
+        aligned_m = (len(a) + 3) // 4 * 4
+        a_scale = sa.new_empty((sa.size(1), aligned_m)).t()[:len(a)]
+        a_scale.copy_(sa)
     out = a.new_empty((len(a), len(weight)), dtype=torch.bfloat16)
-    fp8_gemm_nt((a, mn), (weight, cached[1]), out, recipe=(1, 32, 32))
+    fp8_gemm_nt((a, a_scale), (weight, cached[1]), out, recipe=(1, 32, 32))
     return out
 
 
@@ -201,26 +224,62 @@ def fp8_block32_gemm(a, a_scale, weight, weight_scale):
         backend = dsv41_sm90_mxfp8_gemv
     else:
         backend = _fp8_backend(major)
-    _check_fp8(a, a_scale, weight, weight_scale, allow_packed=backend is _flashinfer_gemm)
+    _check_fp8(
+        a, a_scale, weight, weight_scale,
+        allow_packed=backend is _flashinfer_gemm,
+        allow_mn_fp32=backend is _sm90_gemm,
+    )
+    if a_scale.ndim > 2:
+        a_scale = a_scale.flatten(0, -2)
     with torch.cuda.device(a.device):
         out = backend(
             a.flatten(0, -2),
-            a_scale if a_scale.ndim == 1 else a_scale.flatten(0, -2),
+            a_scale,
             weight,
             weight_scale,
         )
     return out.view(*a.shape[:-1], weight.size(0))
 
 
-def mxfp8_linear(x, weight, weight_scale):
-    """BF16 to BF16 projection using V4.1's dynamic block-32 activations."""
+def _use_mn_fp32(x, major):
+    return major == 9 and prod(x.shape[:-1]) > _GEMV_MAX_M and _deepgemm_nt() is not None
+
+
+def act_quant_for_linear(x):
+    """Write scales in the format consumed by the selected projection."""
     major = _cuda_major(x)
+    if _use_mn_fp32(x, major):
+        from batchgen_kernels.triton.dsv41_mxfp8 import dsv41_act_quant_fp8_mn_fp32
+
+        return dsv41_act_quant_fp8_mn_fp32(x)
     if major == 12:
         from batchgen_kernels.triton.dsv41_mxfp8 import (
             dsv41_act_quant_fp8_ue8m0_swizzled,
         )
 
-        a, sa = dsv41_act_quant_fp8_ue8m0_swizzled(x)
+        return dsv41_act_quant_fp8_ue8m0_swizzled(x)
+    return act_quant_fp8_ue8m0(x)
+
+
+def mxfp8_linear(x, weight, weight_scale):
+    """BF16 to BF16 projection using V4.1's dynamic block-32 activations."""
+    return fp8_block32_gemm(*act_quant_for_linear(x), weight, weight_scale)
+
+
+def swiglu_clamp_mxfp8_linear(gate_up, limit, weight, weight_scale):
+    """Quantize the BF16-rounded shared activation in the SwiGLU kernel."""
+    major = _cuda_major(gate_up)
+    if _use_mn_fp32(gate_up, major):
+        from batchgen_kernels.triton.dsv41_mxfp8 import (
+            dsv41_swiglu_clamp_quant_fp8_mn_fp32,
+        )
+
+        a, sa = dsv41_swiglu_clamp_quant_fp8_mn_fp32(gate_up, limit)
     else:
-        a, sa = act_quant_fp8_ue8m0(x)
-    return fp8_block32_gemm(a, sa, weight, weight_scale)
+        from batchgen_kernels.triton.dsv41_mxfp8 import (
+            dsv41_swiglu_clamp_quant_fp8_ue8m0,
+        )
+
+        a, sa = dsv41_swiglu_clamp_quant_fp8_ue8m0(gate_up, limit, swizzle=major == 12)
+    out = fp8_block32_gemm(a, sa, weight, weight_scale)
+    return out.view(*gate_up.shape[:-1], weight.size(0))

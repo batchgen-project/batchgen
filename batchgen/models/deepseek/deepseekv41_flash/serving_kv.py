@@ -33,6 +33,9 @@ MODULE_CONTRACT = {
         "PagedKV.arena",
         "PagedKV.v4_window",
         "PagedKV.v4_compressed",
+        "PagedKV.v4_ptrs",
+        "PagedKV.v4_q_buf",
+        "SidePages.v4_q_buf",
         "SidePages.v4_meta_cache",
     ),
     "allowed_collaborators": (
@@ -82,14 +85,60 @@ def scatter_v4_rows(pool_v4, flat_rows, data_u8, scale_u8):
 
 
 def convert_window_528_pages_to_v4(raw, pool_v4, rows):
+    if raw.is_cuda and pool_v4.is_cuda:
+        from batchgen_kernels.triton.dsv41_microops import dsv41_convert_528_to_v4
+
+        return dsv41_convert_528_to_v4(raw.contiguous(), pool_v4, rows.contiguous())
     values = QuantizedKV(raw[..., :512].view(torch.float8_e4m3fn),
                          raw[..., 512:].view(torch.float8_e8m0fnu)).dequantize()
     scatter_v4_rows(pool_v4, rows, *quantize_bf16_to_v4_parts(values))
 
 
 def convert_compressed_288_pages_to_v4(raw, pool_v4, rows):
+    if raw.is_cuda and pool_v4.is_cuda:
+        from batchgen_kernels.triton.dsv41_microops import dsv41_convert_288_to_v4
+
+        return dsv41_convert_288_to_v4(raw.contiguous(), pool_v4, rows.contiguous())
     values = QuantizedKV(raw[..., :256], raw[..., 256:].view(torch.float8_e4m3fn)).dequantize()
     scatter_v4_rows(pool_v4, rows, *quantize_bf16_to_v4_parts(values))
+
+
+def restore_v4_window_reference(windows, v4_windows, local, slots, positions):
+    """Rebuild the 3-page slot ring from committed 528-byte rows (eager reference)."""
+    # Mask unused bytes before dequantization. Partial pages can contain NaNs.
+    offsets = torch.arange(64, device=local.device)
+    columns = (positions[:, None] + 63) // 64 - 1 - offsets[:3]
+    pages = local.gather(1, columns.clamp_min(0))
+    valid = (columns[..., None] >= 0) & (
+        columns[..., None] * 64 + offsets < positions[:, None, None]
+    )
+    src = (pages[..., None] * 64 + offsets).masked_fill(~valid, 0).flatten()
+    ring_pages = slots[:, None] * 3 + (columns.clamp_min(0) % 3)
+    dst = (ring_pages[..., None] * 64 + offsets).masked_fill(~valid, 0)
+    for pool, v4 in zip(windows, v4_windows):
+        raw = pool.index_select(0, src).masked_fill_(~valid.reshape(-1, 1), 0)
+        convert_window_528_pages_to_v4(raw, v4, dst)
+
+
+def restore_v4_compressed_reference(sides, v4_compressed, local, live, positions, scratch):
+    """Rebuild compressed V4 rows from committed FP4 side pages (eager reference)."""
+    offsets = torch.arange(64, device=local.device)
+    ncols = local.size(1)
+    local, live = local.flatten(), live.flatten()
+    for i, pool in sides.items():
+        n = pool.size(1)
+        for start in range(0, local.numel(), 64):
+            block = slice(start, start + 64)
+            pages = local[block].masked_fill(~live[block], scratch)
+            idx = torch.arange(start, start + len(pages), device=local.device)
+            ends = positions.index_select(0, idx // ncols)
+            valid = ((idx % ncols)[:, None] * n + offsets[:n]
+                     < ends[:, None] // (64 // n))
+            raw = pool.index_select(0, pages).masked_fill_(~valid[..., None], 0)
+            rows = pages[:, None] * n + offsets[:n]
+            convert_compressed_288_pages_to_v4(
+                raw, v4_compressed[i], rows.masked_fill(~valid, scratch * n)
+            )
 
 
 def page_layout(c, page_size):
@@ -146,6 +195,7 @@ class SidePages:
         self.compressed = {i: fields["compressed", i] for i in c.kv_source_layer_ids}
         self.indexer = {i: fields["index", i] for i in c.kv_source_layer_ids}
         self.v4_ops = self.v4_window = self.v4_compressed = self.v4_meta_cache = None
+        self.v4_q_buf = None
 
     @classmethod
     def empty(cls, c, page_size, count, device):
@@ -318,6 +368,30 @@ class PagedKV:
         self.pages.v4_window = self.v4_window
         self.pages.v4_compressed = self.v4_compressed
         self.pages.v4_meta_cache = {} if ops is not None else None
+        self.v4_q_buf = None
+        if ops is not None:
+            # Decode layers share a stream and overwrite only the local heads.
+            self.v4_q_buf = torch.zeros(
+                (capacity, 1, 64, c.head_dim), dtype=torch.bfloat16, device=device
+            )
+        self.pages.v4_q_buf = self.v4_q_buf
+        self.v4_ptrs = None
+        if self.v4_compressed is not None:
+            from batchgen_kernels.triton.dsv41_microops import (
+                dsv41_window_pool_ptrs,
+            )
+
+            # VMM keeps virtual addresses across suspend/resume. Build the
+            # restore tables once so admission never copies host metadata.
+            layers = list(self.v4_compressed)
+            self.v4_ptrs = {
+                "window": dsv41_window_pool_ptrs(self.v4_window),
+                "side": dsv41_window_pool_ptrs([self.pages.compressed[i] for i in layers]),
+                "compressed": dsv41_window_pool_ptrs([self.v4_compressed[i] for i in layers]),
+                "ratios": torch.tensor(
+                    [c.compress_ratios[i] for i in layers], dtype=torch.int32, device=device
+                ),
+            }
 
     def suspend(self):
         # The owner has drained all outstanding graph work at phase exit.
@@ -393,40 +467,33 @@ class PagedKV:
         """Refresh only the 3-page slot-ring V4 window after a slot move."""
         if self.v4_window is None or not len(slots):
             return
+        if self.v4_ptrs is not None:
+            self._restore_v4_fused(slots, positions, columns, compressed=False)
+            return
         local = self.table.index_select(0, slots)[:, :columns]
-        self._restore_v4_window(slots, local, positions)
+        restore_v4_window_reference(self.window, self.v4_window, local, slots, positions)
 
-    def _restore_v4_window(self, slots, local, positions):
-        # Mask unused bytes before dequantization. Partial pages can contain NaNs.
-        offsets = torch.arange(64, device=local.device)
-        columns = (positions[:, None] + 63) // 64 - 1 - offsets[:3]
-        pages = local.gather(1, columns.clamp_min(0))
-        valid = (columns[..., None] >= 0) & (
-            columns[..., None] * 64 + offsets < positions[:, None, None]
+    def _restore_v4_fused(self, slots, positions, columns, *, compressed):
+        # One launch per kind covers every layer. Lanes outside the committed
+        # prefix are skipped, so no scratch rows or host readback are needed.
+        from batchgen_kernels.triton.dsv41_microops import dsv41_v4_restore
+
+        cols = self.table.size(1) if columns is None else min(columns, self.table.size(1))
+        dsv41_v4_restore(
+            self.window_ptrs, self.v4_ptrs["window"], self.table, slots, positions,
+            kind="window", columns=cols,
         )
-        src = (pages[..., None] * 64 + offsets).masked_fill(~valid, 0).flatten()
-        ring_pages = slots[:, None] * 3 + (columns.clamp_min(0) % 3)
-        dst = (ring_pages[..., None] * 64 + offsets).masked_fill(~valid, 0)
-        for pool, v4 in zip(self.window, self.v4_window):
-            raw = pool.index_select(0, src).masked_fill_(~valid.reshape(-1, 1), 0)
-            convert_window_528_pages_to_v4(raw, v4, dst)
+        if compressed and len(self.v4_compressed):
+            dsv41_v4_restore(
+                self.v4_ptrs["side"], self.v4_ptrs["compressed"], self.table, slots, positions,
+                kind="compressed", columns=cols, ratios=self.v4_ptrs["ratios"],
+            )
 
     def _restore_v4(self, slots, local, positions, live):
-        self._restore_v4_window(slots, local, positions)
-        offsets = torch.arange(64, device=local.device)
-        ncols = local.size(1)
-        local, live = local.flatten(), live.flatten()
-        for i, pool in self.pages.compressed.items():
-            n = pool.size(1)
-            for start in range(0, local.numel(), 64):
-                block = slice(start, start + 64)
-                pages = local[block].masked_fill(~live[block], self.num_pages)
-                idx = torch.arange(start, start + len(pages), device=local.device)
-                ends = positions.index_select(0, idx // ncols)
-                valid = ((idx % ncols)[:, None] * n + offsets[:n]
-                         < ends[:, None] // (64 // n))
-                raw = pool.index_select(0, pages).masked_fill_(~valid[..., None], 0)
-                rows = pages[:, None] * n + offsets[:n]
-                convert_compressed_288_pages_to_v4(
-                    raw, self.v4_compressed[i], rows.masked_fill(~valid, self.num_pages * n)
-                )
+        if self.v4_ptrs is not None:
+            self._restore_v4_fused(slots, positions, local.size(1), compressed=True)
+            return
+        restore_v4_window_reference(self.window, self.v4_window, local, slots, positions)
+        restore_v4_compressed_reference(
+            self.pages.compressed, self.v4_compressed, local, live, positions, self.num_pages
+        )
