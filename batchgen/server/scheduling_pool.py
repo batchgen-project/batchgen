@@ -14,6 +14,9 @@ MODULE_CONTRACT = {
     "owned_mutable_state": (
         "SchedulingPool._free_slots",
         "SchedulingPool._active_slots",
+        "SchedulingPool._commitments",
+        "SchedulingPool._committed_slots",
+        "SchedulingPool._committed_tokens",
         "SchedulingPool._batch_trackers",
         "SchedulingPool._completed_requests",
         "SchedulingPool._lock",
@@ -246,6 +249,10 @@ class SchedulingPool:
         self._free_slots: List[int] = list(range(capacity))
         # Active sequences: request_id → slot_index
         self._active_slots: Dict[str, int] = {}
+        self._island_capacity = (capacity,)
+        self._commitments: Dict[str, Tuple[int, int]] = {}
+        self._committed_slots = [0]
+        self._committed_tokens = [0]
         # Batch tracking
         self._batch_trackers: Dict[str, BatchTracker] = {}
         # Idempotency: track completed request IDs to prevent double-counting
@@ -272,17 +279,34 @@ class SchedulingPool:
 
     def set_capacity(self, capacity: int) -> None:
         """Set the token-pool-derived capacity before admissions begin."""
-        if capacity < 0:
-            raise ValueError(f"capacity must be non-negative, got {capacity}")
+        self.set_island_capacities((capacity,))
+
+    def set_island_capacities(self, capacities: Tuple[int, ...]) -> None:
+        """Size the server slot ledger from the new generation's first snapshots."""
+        if not capacities or any(n < 0 for n in capacities):
+            raise ValueError(f"invalid island capacities: {capacities}")
         with self._lock:
             if self._active_slots:
                 raise RuntimeError("cannot change scheduling capacity with active slots")
-            self._capacity = int(capacity)
+            self._island_capacity = tuple(capacities)
+            self._committed_slots = [0] * len(capacities)
+            self._committed_tokens = [0] * len(capacities)
+            self._capacity = sum(capacities)
             self._free_slots = list(range(self._capacity))
+
+    def island_loads(self) -> Tuple[List[int], List[int]]:
+        """Return available slots and committed prompt tokens in island order."""
+        with self._lock:
+            return [
+                capacity - used for capacity, used in
+                zip(self._island_capacity, self._committed_slots)
+            ], self._committed_tokens.copy()
 
     # -------------------- Slot Management --------------------
 
-    def allocate_slot(self, request_id: str) -> int:
+    def allocate_slot(
+        self, request_id: str, *, island_id: int = 0, prompt_tokens: int = 0
+    ) -> int:
         """Allocate a free slot for a new sequence.
 
         Returns:
@@ -303,6 +327,13 @@ class SchedulingPool:
                     f"SchedulingPool: no free slots (capacity={self._capacity}, "
                     f"active={len(self._active_slots)})"
                 )
+            if not 0 <= island_id < len(self._island_capacity) or prompt_tokens < 0:
+                raise ValueError("invalid island_id or prompt token count")
+            if self._committed_slots[island_id] >= self._island_capacity[island_id]:
+                raise RuntimeError(f"island {island_id} has no free slots")
+            self._commitments[request_id] = (island_id, prompt_tokens)
+            self._committed_slots[island_id] += 1
+            self._committed_tokens[island_id] += prompt_tokens
             slot = self._free_slots.pop()
             self._active_slots[request_id] = slot
             logger.debug(
@@ -311,7 +342,7 @@ class SchedulingPool:
             )
             return slot
 
-    def free_slot(self, request_id: str) -> int:
+    def free_slot(self, request_id: str, *, island_id: Optional[int] = None) -> int:
         """Free a slot previously allocated to *request_id*.
 
         Returns:
@@ -321,6 +352,12 @@ class SchedulingPool:
             KeyError: If request_id has no allocated slot.
         """
         with self._lock:
+            owner, tokens = self._commitments[request_id]
+            if island_id is not None and island_id != owner:
+                raise ValueError(f"request {request_id} belongs to island {owner}")
+            del self._commitments[request_id]
+            self._committed_slots[owner] -= 1
+            self._committed_tokens[owner] -= tokens
             slot = self._active_slots.pop(request_id)
             self._free_slots.append(slot)
             logger.debug(
@@ -436,6 +473,9 @@ class SchedulingPool:
             count = len(self._active_slots)
             self._free_slots.extend(self._active_slots.values())
             self._active_slots.clear()
+            self._commitments.clear()
+            self._committed_slots = [0] * len(self._island_capacity)
+            self._committed_tokens = [0] * len(self._island_capacity)
             return count
 
     # -------------------- Intake Selection --------------------
@@ -447,8 +487,7 @@ class SchedulingPool:
     ) -> List[IntakeEntry]:
         """Select entries from the IntakePool to fill free slots.
 
-        Currently uses priority-based drain (HIGH first, then NORMAL).
-        Future: prefix-aware selection for KV cache reuse.
+        Intake owns priority and prefix grouping at receipt.
 
         Args:
             intake: The IntakePool to drain from.

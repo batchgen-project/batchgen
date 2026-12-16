@@ -87,6 +87,18 @@ _FIELDS = (
 )
 
 
+def island_layout_log_line(layout, total_host_kv_gib: float) -> str:
+    """Render server-wide groups separately from the leader snapshots."""
+    return (
+        f"{LOG_TAG} world_size={layout.prefill.world_size} num_islands={layout.num_islands} "
+        f"island_size={layout.island_size} "
+        f"prefill_attn={layout.prefill.attention.render()} prefill_moe={layout.prefill.moe.render()} "
+        f"decode_attn={layout.decode.attention.render()} decode_moe={layout.decode.moe.render()} "
+        f"total_host_kv_gib={total_host_kv_gib:.3f} "
+        f"per_island_host_kv_gib={total_host_kv_gib / layout.num_islands:.3f}"
+    )
+
+
 class ServerConfigError(ValueError):
     """A server-config publication outside this module's contract."""
 
@@ -206,16 +218,17 @@ class ServerConfig:
             values["graph_buckets"] = tuple(buckets)
         return cls(**values)
 
-    def log_line(self, generation: int, node: int) -> str:
+    def log_line(self, generation: int, node: int, island_id: Optional[int] = None) -> str:
         """The one server-log line of this config; parsed by tooling, so
         every field is always present and no value contains a space."""
+        island = "" if island_id is None else f"island_id={int(island_id)} "
         buckets = (
             "none"
             if self.graph_buckets is None
             else ",".join(str(b) for b in self.graph_buckets)
         )
         return (
-            f"{LOG_TAG} generation={int(generation)} node={int(node)} "
+            f"{LOG_TAG} generation={int(generation)} node={int(node)} {island}"
             f"prefill_attn={self.prefill_attn} prefill_moe={self.prefill_moe} "
             f"decode_attn={self.decode_attn} decode_moe={self.decode_moe} "
             f"cuda_graphs={'on' if self.cuda_graphs else 'off'} "
