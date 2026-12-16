@@ -196,7 +196,9 @@ def _run_sm120_once(ops, x, ids, weights, gate_up, down, experts):
     )
     total_pairs = x.shape[0] * sm120_ids.shape[1]
     inter = gate_up[0].shape[1] // 2
-    q1 = torch.empty((total_pairs, inter), dtype=torch.float8_e4m3fn, device=x.device)
+    # Zero q1 so unrouted tail rows past offsets[-1] cannot hold FP8 NaN bytes
+    # (0x7F/0xFF) that SM12x fc2_finalize leaks into the last live expert row.
+    q1 = torch.zeros((total_pairs, inter), dtype=torch.float8_e4m3fn, device=x.device)
     sf1 = torch.zeros(
         out_sf_shape(total_pairs, inter, experts), dtype=torch.int32, device=x.device
     )
@@ -252,8 +254,8 @@ def _route_layout(ids, experts, native_mx, *, live=None):
     flat = ids.flatten()
     if live is not None:
         # A sentinel after the last expert keeps non-local routes
-        # out of the grouped GEMMs. The kernel still has one valid scratch
-        # destination for every quantizer lane, even on an idle peer.
+        # out of the grouped GEMMs. Their row indices start at ptr[-1],
+        # so quantization and reduction can skip them on the device.
         flat = flat.masked_fill(~live.flatten(), experts)
     sorted_ids, order = flat.sort()
     edges = torch.arange(experts + 1, device=ids.device, dtype=ids.dtype)

@@ -114,6 +114,41 @@ def test_sm120_foreign_routes_masked_to_minus_one():
     assert torch.equal(out, torch.full_like(x, 1.25))
 
 
+def test_sm120_q1_buffer_is_zero_initialized():
+    """SM12x fc2 leaks FP8 NaN bytes past offsets[-1] if q1 is uninitialized."""
+    seen = {}
+
+    def make_ws(x, ids, experts):
+        return object()
+
+    def route_q0(x, ids, route_w, experts, *, workspace, enable_pdl):
+        return (
+            torch.zeros(experts + 1, dtype=torch.int32),
+            torch.zeros(x.shape[0] * ids.shape[1], dtype=torch.int32),
+            torch.zeros(x.shape[0] * ids.shape[1], dtype=torch.float32),
+            torch.zeros(x.shape[0] * ids.shape[1], x.shape[1], dtype=torch.float8_e4m3fn),
+            torch.zeros((1, 4), dtype=torch.int32),
+        )
+
+    def out_sf_shape(total_pairs, inter, experts):
+        return (1, 4)
+
+    def fc1(a_q, a_scale, w, s, offsets, **kwargs):
+        seen["q1_nonzero"] = int((kwargs["out_q"].view(torch.uint8) != 0).sum().item())
+
+    def fc2(q1, sf1, w, s, offsets, token_map, pair_scales, num_tokens, **kwargs):
+        return kwargs["out"]
+
+    ops = (make_ws, route_q0, out_sf_shape, fc1, fc2, "SWIGLU")
+    x = torch.ones(4, 5120, dtype=torch.bfloat16)
+    ids = torch.zeros((4, 3), dtype=torch.long)
+    weights = torch.zeros((4, 3), dtype=torch.float32)
+    gate_up = (torch.empty(16, 4608, 2560, dtype=torch.uint8), torch.empty(16, 40, 18432, dtype=torch.uint8))
+    down = (torch.empty(16, 5120, 1152, dtype=torch.uint8), torch.empty(16, 18, 20480, dtype=torch.uint8))
+    fp4._run_sm120_once(ops, x, ids, weights, gate_up, down, 16)
+    assert seen["q1_nonzero"] == 0
+
+
 @_SM120
 def test_sm120_gpu_parity_and_graph_replay():
     gen = torch.Generator(device="cpu").manual_seed(7)
