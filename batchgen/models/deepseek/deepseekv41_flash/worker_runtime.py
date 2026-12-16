@@ -290,11 +290,17 @@ class WorkerRuntime:
             raise RuntimeError("V4.1 verify requires the captured decode KV pool")
         if (
             type(width) is not int or not 1 <= width <= self.config.dspark_block_size + 1
-            or type(max_batch) is not int or not 1 <= max_batch <= self.max_num_seq
+            or type(max_batch) is not int or max_batch < 1
             or type(max_seqlen) is not int or not width <= max_seqlen <= self.max_length
             or capture_spec not in (None, self.capture_spec)
         ):
-            raise ValueError("invalid V4.1 verify geometry or capture spec")
+            raise ValueError(
+                f"invalid V4.1 verify geometry or capture spec: "
+                f"width={width} (max={self.config.dspark_block_size + 1}), "
+                f"max_batch={max_batch} (max_num_seq={self.max_num_seq}), "
+                f"max_seqlen={max_seqlen} (max_length={self.max_length}), "
+                f"capture_spec={capture_spec!r} vs {self.capture_spec!r}"
+            )
         if self.has_captured_verify_graphs:
             if max(self.graphs.verifiers) != width:
                 raise RuntimeError("cannot change captured V4.1 verify width")

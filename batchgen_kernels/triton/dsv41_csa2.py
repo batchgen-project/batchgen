@@ -140,8 +140,8 @@ def _update(q0e, q0o, q1e, q1o, ptr, valid, m, l, a0e, a0o, a1e, a1o, COMPRESSED
     return new_m, new_l, a0e, a0o, a1e, a1o
 
 
-# Single stage, no double buffering. BF16 operand budget per CTA:
-# Q 16 KiB + shared K/V 32 KiB + P 1 KiB = 49 KiB. FP32 accumulators
+# Single stage, no double buffering. At BLOCK_N=16 the BF16 operands
+# are Q 16 KiB + shared K/V 16 KiB + P 512 B. FP32 accumulators
 # use 32 words/thread across 8 warps or 64 across 4. Layout replication, scratch
 # and spills are compiler dependent, so check the compiled specialization.
 @triton.jit
@@ -151,25 +151,24 @@ def dsv41_paged_csa2_attend_kernel(
     WROWS: tl.constexpr, CROWS: tl.constexpr, WIN: tl.constexpr, K: tl.constexpr,
     H: tl.constexpr, BLOCK_H: tl.constexpr, BLOCK_N: tl.constexpr, SPLIT_N: tl.constexpr,
 ):
-    t = tl.program_id(0).to(tl.int64)
-    b = t // Q
+    # Query and partial offsets fit int32 (at most 128*6*64*16*516
+    # elements). Keep page-table addressing and KV positions in int64.
+    t = tl.program_id(0)
+    b = (t // Q).to(tl.int64)
     h = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
     h_mask = h < H
-    q_offsets = (t * H + h[:, None]) * 512 + tl.arange(0, 256)[None, :]
     width = tl.load(Widths + b).to(tl.int64)
     part = tl.program_id(2)
-    if SPLIT_N > 1:
-        base = ((t * H + h) * SPLIT_N + part) * 516
-        out_offsets = base[:, None] + tl.arange(0, 256)[None, :]
-    else:
-        out_offsets = q_offsets
     if width == 0:
         if SPLIT_N > 1:
+            base = ((t * H + h) * SPLIT_N + part) * 516
             tl.store(Out + base + 512, -1.e30, h_mask)
             tl.store(Out + base + 513, 0., h_mask)
             zero = tl.zeros((BLOCK_H, 256), tl.float32)
         else:
+            base = (t * H + h) * 512
             zero = tl.zeros((BLOCK_H, 256), tl.bfloat16)
+        out_offsets = base[:, None] + tl.arange(0, 256)[None, :]
         tl.store(Out + out_offsets, zero, h_mask[:, None])
         tl.store(Out + out_offsets + 256, zero, h_mask[:, None])
         return
@@ -206,18 +205,25 @@ def dsv41_paged_csa2_attend_kernel(
                 m, l, a0e, a0o, a1e, a1o = _update(
                     q0e, q0o, q1e, q1o, cp, cvalid, m, l, a0e, a0o, a1e, a1o, True
                 )
-    a0 = tl.reshape(tl.join(a0e, a0o), (BLOCK_H, 256))
-    a1 = tl.reshape(tl.join(a1e, a1o), (BLOCK_H, 256))
+    # Form output addresses only after both KV loops. Consume the softmax
+    # statistics before interleaving each pair of accumulators for its store.
     if SPLIT_N > 1:
-        tl.store(Out + out_offsets, a0, h_mask[:, None])
-        tl.store(Out + out_offsets + 256, a1, h_mask[:, None])
+        base = ((t * H + h) * SPLIT_N + part) * 516
         tl.store(Out + base + 512, m, h_mask)
         tl.store(Out + base + 513, l, h_mask)
-        return
-    sink = tl.load(Sink + h, h_mask, 0.).to(tl.float32)
-    denom = tl.where(l > 0., l + tl.exp(sink - m), 1.)
-    tl.store(Out + out_offsets, (a0 / denom[:, None]).to(tl.bfloat16), h_mask[:, None])
-    tl.store(Out + out_offsets + 256, (a1 / denom[:, None]).to(tl.bfloat16), h_mask[:, None])
+    else:
+        base = (t * H + h) * 512
+        sink = tl.load(Sink + h, h_mask, 0.).to(tl.float32)
+        denom = tl.where(l > 0., l + tl.exp(sink - m), 1.)
+    out_offsets = base[:, None] + tl.arange(0, 256)[None, :]
+    a0 = tl.reshape(tl.join(a0e, a0o), (BLOCK_H, 256))
+    if SPLIT_N == 1:
+        a0 = (a0 / denom[:, None]).to(tl.bfloat16)
+    tl.store(Out + out_offsets, a0, h_mask[:, None])
+    a1 = tl.reshape(tl.join(a1e, a1o), (BLOCK_H, 256))
+    if SPLIT_N == 1:
+        a1 = (a1 / denom[:, None]).to(tl.bfloat16)
+    tl.store(Out + out_offsets + 256, a1, h_mask[:, None])
 
 
 @triton.jit
@@ -482,7 +488,7 @@ def dsv41_paged_csa2_attend(
             q, primary_window, current_window, compressed_pool, current_compressed,
             indices, table, starts, widths, positions, attn_sink, partial,
             n, table.size(1), page_size, ratio, wrows, crows, sliding_window, k,
-            heads, 16, 32, splits, num_warps=8, num_stages=1,
+            heads, 16, 16, splits, num_warps=8, num_stages=1,
         )
         if splits > 1:
             dsv41_csa2_reduce_kernel[(b * n * heads,)](partial, attn_sink, out, heads, splits)

@@ -68,9 +68,13 @@ def test_paged_attention(b, heads, ratio, block_n, monkeypatch):
     launch = ops.dsv41_paged_csa2_attend_kernel.run
 
     def checked(*args, **kwargs):
-        # BLOCK_N is the penultimate constexpr, before SPLIT_N.
-        binary = launch(*args[:-2], block_n, args[-1], **kwargs)
-        assert binary.n_spills == 0, (binary.n_regs, binary.n_spills)
+        # Exercise the production launch unchanged. Override only the wider tile.
+        production_n, splits = args[-2:]
+        assert production_n == 16
+        if block_n != production_n:
+            args = (*args[:-2], block_n, splits)
+        binary = launch(*args, **kwargs)
+        assert binary.n_spills == 0, (b, heads, block_n, splits, binary.n_regs, binary.n_spills)
         return binary
 
     monkeypatch.setattr(ops.dsv41_paged_csa2_attend_kernel, "run", checked)
@@ -136,6 +140,15 @@ def test_wave_attention_contract():
         for part in parts:
             assert "tl.join" not in ast.unparse(part)
             assert "tl.reshape" not in ast.unparse(part)
+    attend = fns["dsv41_paged_csa2_attend_kernel"]
+    last_loop = max(n.end_lineno for n in ast.walk(attend) if isinstance(n, ast.For))
+    for stmt in attend.body:
+        if isinstance(stmt, ast.If) and ast.unparse(stmt.test) == "width == 0":
+            assert isinstance(stmt.body[-1], ast.Return)
+            continue
+        if stmt.lineno <= last_loop:
+            assert not any(isinstance(n, ast.Name) and n.id in {"base", "out_offsets", "q_offsets"}
+                           for n in ast.walk(stmt))
     assert "range(0, live, TILE)" in ast.unparse(fns["_live_topk"])
     serving = _ROOT / "batchgen/models/deepseek/deepseekv41_flash/serving_csa2.py"
     index = next(n for n in ast.parse(serving.read_text()).body
