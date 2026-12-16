@@ -287,7 +287,7 @@ class ServerArgs:
     parse_thinking: Optional[bool] = None  # Extract reasoning_content from model output
     parse_tool_call: Optional[bool] = None  # Extract tool_calls from model output
     enable_cuda_graph: bool = False  # Explicitly enable CUDA graph capture for supported models
-    disable_cuda_graphs: bool = True  # Disable CUDA graph capture for decode attention (128K+ crash: corrupted num_tokens_per_rank)
+    disable_cuda_graphs: bool = False
     cuda_graph_max_bucket_size: int = 128  # Max batch size per rank for CUDA graph capture
     cuda_graph_num_buckets: int = 16  # Number of CUDA graph bucket sizes
     persistent_phase_instances: bool = False  # Keep prefill/decode model instances across phase switches
@@ -1119,9 +1119,6 @@ def validate_server_args(args: ServerArgs) -> None:
                 "collectives. Use the default streamed prefill with the "
                 "prefix cache, or drop --enable-prefix-cache."
             )
-    require_cuda_graph_flag_supported(
-        args.model, enable_cuda_graph=args.enable_cuda_graph
-    )
     validate_shared_runtime_capability(args)
     launch_caps = get_model_launch_capabilities(args.model)
     if args.distributed_weight_config is not None:
@@ -1158,7 +1155,7 @@ def validate_server_args(args: ServerArgs) -> None:
         draft_path=args.speculative_draft_model, num_tokens=args.speculative_num_tokens,
         kda_checkpoint_budget_bytes=args.speculative_kda_checkpoint_budget_bytes,
     )
-    if args.ep_offloading_ratio < 0.0 or args.ep_offloading_ratio > 1.0:
+    if not 0.0 <= args.ep_offloading_ratio <= 1.0:
         raise ValueError("ep_offloading_ratio must be between 0.0 and 1.0")
     if args.ep_offloading_ratio > 0.0 and not args.enable_ep_with_offloading:
         raise ValueError(
@@ -1180,7 +1177,12 @@ def validate_server_args(args: ServerArgs) -> None:
 
 
 def validate_shared_runtime_capability(args: ServerArgs) -> None:
-    """Reject any unqualified shared-host configuration before allocation."""
+    """Validate graph policy in both modes and shared-host isolation when requested."""
+    if args.enable_cuda_graph and args.disable_cuda_graphs:
+        raise ValueError("--enable-cuda-graph conflicts with --disable-cuda-graphs")
+    require_cuda_graph_flag_supported(
+        args.model, enable_cuda_graph=args.enable_cuda_graph
+    )
     if args.runtime_mode == "exclusive":
         if args.lane_lease_manifest_fd is not None:
             raise ValueError(
@@ -1204,11 +1206,7 @@ def validate_shared_runtime_capability(args: ServerArgs) -> None:
         )
     if args.enable_ep_with_offloading and not launch_caps.supports_ep_offloading_in_shared:
         raise ValueError(
-            "shared mode rejects EP offloading for this model"
-        )
-    if args.enable_cuda_graph:
-        raise ValueError(
-            "shared mode rejects CUDA graph capture"
+            f"shared mode rejects EP offloading for this model {args.model!r} (--enable-ep-with-offloading)"
         )
     if args.watchdog_timeout is not None or args.decode_step_timeout is not None:
         raise ValueError(

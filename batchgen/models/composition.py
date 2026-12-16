@@ -85,7 +85,11 @@ MODULE_CONTRACT = {
 _HY_V4_EXACT_ALIASES = frozenset({"tencent/hy4", "tencent/hy4-fp8", "hy4-a49b"})
 _K3_DISTRIBUTED_NODE_COUNTS = (2, 4)
 _K3_FAMILY_MODEL_TYPES = frozenset({"kimi_k3", "kimi_k31"})
-_SHARED_RUNTIME_QUALIFIED_EXACT_ID = "openai/gpt-oss-120b"
+_SHARED_RUNTIME_QUALIFIED_EXACT_IDS = (
+    "openai/gpt-oss-120b",
+    "tencent/Hy4-flash",
+    "tencent/Hy4-flash-FP8",
+)
 
 
 def ensure_kv_catalog_initialized() -> HostKVCatalog:
@@ -142,7 +146,7 @@ def get_model_launch_capabilities(model_name: Optional[str]) -> ModelLaunchCapab
     is_hy4 = _is_hy_v4_registered_model(model_name)
     supports_dist = is_k3 or is_hy4
     # Exact release ID qualification only — local aliases must not widen shared-mode scope.
-    supports_shared = model_name == _SHARED_RUNTIME_QUALIFIED_EXACT_ID
+    supports_shared = model_name in _SHARED_RUNTIME_QUALIFIED_EXACT_IDS
     family_label = "HY4-A49B" if is_hy4 else "Kimi-K3"
     builder_mod = (
         "batchgen.models.hy.hy_v4.store_builder"
@@ -176,11 +180,11 @@ def get_model_launch_capabilities(model_name: Optional[str]) -> ModelLaunchCapab
         ),
         supports_shared_runtime=supports_shared,
         shared_runtime_refusal_message=(
-            "shared mode is qualified only for openai/gpt-oss-120b"
+            f"shared mode is qualified only for {', '.join(_SHARED_RUNTIME_QUALIFIED_EXACT_IDS)}"
+            f", got {model_name!r}"
         ),
         requires_o200k_tiktoken=_uses_o200k_tiktoken(model_name),
-        # No model is qualified yet: GPT-OSS builds its EP layout before it
-        # applies the offloading ratio, and hy_v4_flash refuses offloading.
+        # GPT-OSS still needs hardware qualification. Flash has no EP offload path.
         supports_ep_offloading_in_shared=False,
     )
 
