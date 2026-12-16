@@ -127,6 +127,26 @@ def test_fp8_block_gemm_scales_both_axes_before_accumulating():
         mx.reference_fp8_block32_gemm(q, sa, weight.bfloat16(), ws)
 
 
+@pytest.mark.parametrize("limit", [None, 10.0])
+def test_fp8_cpu_swizzle_and_clamp(cpu_mx, limit):
+    gen = torch.Generator().manual_seed(71)
+    x = torch.randint(-12, 13, (35, 576 if limit else 288), generator=gen).bfloat16()
+    if limit:
+        gate, up = x.float().chunk(2, -1)
+        act = (F.silu(gate.clamp_max(limit)) * up.clamp(-limit, limit)).bfloat16()
+    else:
+        act = x
+    ref, scales = mx.reference_act_quant_fp8_ue8m0(act)
+    expected = mx.interleave_mx_scales(scales)
+    packed = torch.full_like(expected, 255)
+    q = torch.empty_like(ref)
+    cpu_mx["dsv41_act_quant_fp8_ue8m0_kernel"][(packed.numel() // 32,)](
+        x, q, packed, 35, 9, limit, True, 32
+    )
+    assert torch.equal(q.view(torch.uint8), ref.view(torch.uint8))
+    assert torch.equal(packed, expected)
+
+
 def test_fp8_kernel_payload_and_masked_partial_tiles(cpu_mx):
     torch.manual_seed(5120)
     x = torch.randn(35, 96).bfloat16()
@@ -134,7 +154,7 @@ def test_fp8_kernel_payload_and_masked_partial_tiles(cpu_mx):
     x[2, 0], x[3, 0] = 448, -452
     q = torch.empty_like(x, dtype=_E4)
     s = torch.empty(35, 3, dtype=torch.uint8)
-    cpu_mx["dsv41_act_quant_fp8_ue8m0_kernel"][(4,)](x, q, s, s.numel(), 32)
+    cpu_mx["dsv41_act_quant_fp8_ue8m0_kernel"][(4,)](x, q, s, 35, 3, None, False, 32)
     q_ref, s_ref = mx.reference_act_quant_fp8_ue8m0(x)
     assert torch.equal(q.view(torch.uint8), q_ref.view(torch.uint8))
     assert torch.equal(s, s_ref.view(torch.uint8))
@@ -503,11 +523,12 @@ def test_moe_serving_dispatch_with_full_checkpoint_shapes(
             assert call.args[-1] == 1
         hopper_v1.assert_not_called()
         with torch.device("meta"):
-            for tokens in (16, 17):
+            for tokens in (4, 5, 17):
                 layer(x[:1].repeat(tokens, 1), ids[:1].repeat(tokens, 1),
                       scores[:1].repeat(tokens, 1))
-        assert [c.args[-1] for c in hopper.call_args_list] == [1, 1, 1, 1]
-        assert [c.args[-1] for c in hopper_v1.call_args_list] == [2, 2]
+        assert [c.args[-1] for c in hopper.call_args_list] == [1] * 6 + [2, 2]
+        assert [c.kwargs["variant"] for c in hopper.call_args_list] == [2] * 4 + [0] * 4
+        hopper_v1.assert_not_called()
     else:
         hopper.assert_not_called()
         assert native.call_count == 2
@@ -531,7 +552,7 @@ def test_moe_serving_dispatch_with_full_checkpoint_shapes(
         pytest.raises(RuntimeError, match="launch failed"),
     ):
         layer(x, ids, scores)
-    assert len(reduce.calls) == (3 if major == 9 else 1)
+    assert len(reduce.calls) == (4 if major == 9 else 1)
     (native if major == 9 else hopper).assert_not_called()
 
 
@@ -794,7 +815,7 @@ def test_hc_comb_input_output_direction_and_no_cpu_fallback():
 
 _SIGNATURES = {
     "mxfp8": {
-        "act_quant_fp8_ue8m0": (4, "BLOCK"),
+        "act_quant_fp8_ue8m0": (4, "GROUPS LIMIT SWIZZLE BLOCK"),
         "fp8_block32_gemm": (6, "N K BLOCK_M BLOCK_N"),
         "moe_quantize": (7, "K TOP_K GROUPS SWIGLU NATIVE_MX"),
         "moe_reduce": (4, "H TOP_K BLOCK"),
@@ -804,7 +825,10 @@ _SIGNATURES = {
         "engram_gate_residual": (11, "HC DIM BLOCK HAS_MASK"),
     },
     "hc": {
-        "hc_mixes_sinkhorn": (9, "D BLOCK_K NORM_EPS HC_EPS ITERS"),
+        "hc_mixes_splitk_partial": (5, "D SPLIT_K BLOCK_K"),
+        "hc_mixes_tiled_partial": (6, "D SPLIT_K BLOCK_M BLOCK_K"),
+        "hc_mixes_splitk_sinkhorn": (6, "D SPLIT_K NORM_EPS HC_EPS ITERS"),
+        "hc_pre_rms": (7, "D BLOCK"),
         "hc_pre": (5, "D BLOCK"),
         "hc_post": (7, "D BLOCK"),
     },

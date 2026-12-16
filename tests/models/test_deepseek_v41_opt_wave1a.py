@@ -37,7 +37,9 @@ def test_resident_pair_and_quant_reuse(monkeypatch):
     monkeypatch.setattr(wrappers, "_expert_views", lambda *args: ((), {}))
     owner = wrappers.ResidentExperts.__new__(wrappers.ResidentExperts)
     owner.device, owner.arena, owner.backends = "cpu", Mock(), []
+    weights["gate.weight"] = torch.ones(8, 32, dtype=torch.bfloat16)
     resident = owner.bind(Mock(), weights)
+    assert resident["gate.weight"].dtype == torch.bfloat16
     for kind in ("weight", "scale"):
         separate = [f"shared_experts.w{i}.{kind}" for i in (1, 3)]
         assert resident.keys().isdisjoint(separate)
@@ -68,16 +70,21 @@ def test_resident_pair_and_quant_reuse(monkeypatch):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_shared_projections_cuda():
+    pytest.importorskip("triton")
     x = torch.randn(1, 2, 5120, device="cuda", dtype=torch.bfloat16)
     weights = {}
-    for name, n in (("wq_a", 1536), ("wkv", 512), ("w1", 2304), ("w3", 2304)):
+    for name, n in (("wq_a", 1280), ("wkv", 512), ("w1", 2304), ("w3", 2304)):
         weights[name + ".weight"] = torch.randn(n, 5120, device="cuda").to(torch.float8_e4m3fn)
         weights[name + ".scale"] = torch.full((n // 32, 160), 127, device="cuda", dtype=torch.uint8)
     qa, kv = csa._project_q_kv(x, weights)
     assert torch.equal(qa, csa.linear(x, weights, "wq_a"))
     assert torch.equal(kv, csa.linear(x, weights, "wkv"))
+    weights["q_norm.weight"] = x.new_ones(1280)
+    weights["kv_norm.weight"] = x.new_ones(512)
     for suffix in (".weight", ".scale"):
+        weights["wqkv_a" + suffix] = torch.cat([weights[p + suffix] for p in ("wq_a", "wkv")])
         weights["w13" + suffix] = torch.cat([weights[p + suffix] for p in ("w1", "w3")])
+    torch.testing.assert_close(csa._project_q_kv(x, weights), (qa, kv), atol=1e-2, rtol=1e-2)
     gate, up = csa.linear(x, weights, "w13").chunk(2, -1)
     assert torch.equal(gate, csa.linear(x, weights, "w1"))
     assert torch.equal(up, csa.linear(x, weights, "w3"))
@@ -88,6 +95,8 @@ def test_short_interval(monkeypatch, b, n, prefill, ratio):
     config = SimpleNamespace(
         index_n_heads=32, index_head_dim=128, candidate_source_layer_id=2,
         candidate_block_size=8, candidate_topk_blocks=1, index_topk=1,
+        compress_rope_theta=160000, original_seq_len=65536, rope_factor=16,
+        beta_fast=32, beta_slow=1, qk_rope_head_dim=64,
         num_attention_heads=64, head_dim=512, sliding_window=128,
     )
     starts = torch.zeros(b, dtype=torch.long) if prefill else torch.arange(b) + 64
@@ -149,7 +158,7 @@ def test_short_interval(monkeypatch, b, n, prefill, ratio):
     monkeypatch.setitem(
         sys.modules,
         "batchgen_kernels.triton.dsv41_microops",
-        SimpleNamespace(dsv41_round_fp4_uncompressed=lambda q: q),
+        SimpleNamespace(dsv41_rotary_round_fp4=lambda q, pos, **kwargs: q),
     )
     with pytest.raises(RuntimeError, match="missing CSA2"):
         csa._index(x, x, batch, weights, 3, ratio)

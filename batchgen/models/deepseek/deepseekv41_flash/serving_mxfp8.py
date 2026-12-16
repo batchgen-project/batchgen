@@ -1,5 +1,7 @@
 """V4.1 dense FP8 projections. CUDA callers never enter the eager oracles."""
 
+from math import prod
+
 import torch
 import torch.nn.functional as F
 
@@ -20,6 +22,12 @@ def _check_fp8(a, a_scale, weight, weight_scale, *, allow_packed=False):
     if a.ndim < 2 or weight.ndim != 2:
         raise ValueError("expected activations [..., K] and weight [N, K]")
     n, k = weight.shape
+    m = prod(a.shape[:-1])
+    packed_a = (
+        allow_packed
+        and a_scale.dtype == torch.uint8
+        and a_scale.shape == (((m + 127) // 128) * ((k + 127) // 128) * 512,)
+    )
     packed = (
         allow_packed
         and weight_scale.dtype == torch.uint8
@@ -31,7 +39,7 @@ def _check_fp8(a, a_scale, weight, weight_scale, *, allow_packed=False):
         or n % 32
         or k % 32
         or a.size(-1) != k
-        or a_scale.shape != (*a.shape[:-1], k // 32)
+        or (not packed_a and a_scale.shape != (*a.shape[:-1], k // 32))
         or (not packed and weight_scale.shape != (n // 32, k // 32))
     ):
         raise ValueError(
@@ -116,7 +124,7 @@ def _flashinfer_gemm(a, a_scale, weight, weight_scale):
     return mm_mxfp8(
         a,
         weight.t(),
-        interleave_mx_scales(a_scale),
+        a_scale if a_scale.ndim == 1 else interleave_mx_scales(a_scale),
         weight_scale if weight_scale.ndim == 1
         else interleave_mx_scales(weight_scale, block_rows=32),
         out_dtype=torch.bfloat16,
@@ -158,11 +166,22 @@ def fp8_block32_gemm(a, a_scale, weight, weight_scale):
     _check_fp8(a, a_scale, weight, weight_scale, allow_packed=backend is _flashinfer_gemm)
     with torch.cuda.device(a.device):
         out = backend(
-            a.flatten(0, -2), a_scale.flatten(0, -2), weight, weight_scale
+            a.flatten(0, -2),
+            a_scale if a_scale.ndim == 1 else a_scale.flatten(0, -2),
+            weight,
+            weight_scale,
         )
     return out.view(*a.shape[:-1], weight.size(0))
 
 
 def mxfp8_linear(x, weight, weight_scale):
     """BF16 to BF16 projection using V4.1's dynamic block-32 activations."""
-    return fp8_block32_gemm(*act_quant_fp8_ue8m0(x), weight, weight_scale)
+    if _cuda_major(x) == 12:
+        from batchgen_kernels.triton.dsv41_mxfp8 import (
+            dsv41_act_quant_fp8_ue8m0_swizzled,
+        )
+
+        a, sa = dsv41_act_quant_fp8_ue8m0_swizzled(x)
+    else:
+        a, sa = act_quant_fp8_ue8m0(x)
+    return fp8_block32_gemm(a, sa, weight, weight_scale)

@@ -221,14 +221,12 @@ def _fp4_backend(major):
         try:
             from batchgen.ops.moe.marlin_grouped_moe import (
                 _require_mxfp4_kernels,
-                marlin_grouped_m16_mxfp4,
                 marlin_grouped_m16_mxfp4_v2,
             )
-            _require_mxfp4_kernels(1)
             _require_mxfp4_kernels(2)
         except (ImportError, OSError, RuntimeError) as exc:
-            raise RuntimeError("SM90 requires Marlin MXFP4 v1 and v2") from exc
-        return marlin_grouped_m16_mxfp4, marlin_grouped_m16_mxfp4_v2
+            raise RuntimeError("SM90 requires Marlin MXFP4 v2") from exc
+        return marlin_grouped_m16_mxfp4_v2
     if major == 12:
         return _sm120_ops()
     if major == 10:
@@ -432,20 +430,19 @@ class DeepSeekV41FP4MoEBackend:
             return self._gemm(
                 a, weight, sa, scales, ptr, out_dtype=torch.bfloat16
             )
-        # Both standalone entries take absolute C bases per expert.
+        # Marlin takes absolute C bases per expert.
         # Its workspace argument is unused. All offsets stay on the GPU.
         output = a.new_empty((capacity, n))
         starts = ptr[:-1]
         outputs = starts.long() * (n * output.element_size()) + output.data_ptr()
         # Top-k selects each expert at most once per token. The down
         # projection's x is already expanded, so count tokens via routes.
-        v1, v2 = self._gemm
-        gemm = v2 if len(routes) <= 16 else v1
         max_m_blocks = max(1, (len(routes) + 15) // 16)
-        gemm(
+        self._gemm(
             a, matrix[2], outputs, matrix[3], starts, counts,
             self.experts, n, k, ptr.new_empty(0), self.experts, n // 256,
             max_m_blocks,
+            variant=2 if len(routes) <= 4 else 0,
         )
         return output
 

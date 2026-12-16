@@ -179,9 +179,8 @@ def _fp4_scale(amax):
 
 
 @triton.jit
-def dsv41_round_fp4_uncompressed_kernel(X, Y):
-    i = tl.program_id(0).to(tl.int64) * 128 + tl.arange(0, 128)
-    raw = tl.reshape(tl.load(X + i).to(tl.uint16, bitcast=True), (4, 32))
+def _round_fp4(values):
+    raw = tl.reshape(values.to(tl.uint16, bitcast=True), (4, 32))
     x = (raw.to(tl.uint32) << 16).to(tl.float32, bitcast=True)
     scale = _fp4_scale(tl.max(tl.abs(x), 1))[:, None]
     # Reconstruct subnormal magnitudes in units of the smallest normal.
@@ -200,7 +199,41 @@ def dsv41_round_fp4_uncompressed_kernel(X, Y):
     product = (level * scale).to(tl.uint32, bitcast=True)
     product = tl.where((level == 0.5) & (scale == 2. ** -126), 0x00400000, product)
     bits = product | ((code.to(tl.uint32) & 8) << 28)
-    tl.store(Y + i, tl.reshape((bits >> 16).to(tl.uint16).to(tl.bfloat16, bitcast=True), (128,)))
+    return tl.reshape((bits >> 16).to(tl.uint16).to(tl.bfloat16, bitcast=True), (128,))
+
+
+@triton.jit
+def dsv41_round_fp4_uncompressed_kernel(X, Y):
+    i = tl.program_id(0).to(tl.int64) * 128 + tl.arange(0, 128)
+    tl.store(Y + i, _round_fp4(tl.load(X + i)))
+
+
+@triton.jit
+def dsv41_rotary_round_kernel(
+    X, Pos, Freq, Y, stride_b, stride_q, Q: tl.constexpr, H: tl.constexpr,
+    D: tl.constexpr, R: tl.constexpr, INVERSE: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    token = row // H
+    pos = tl.load(Pos + token // Q * stride_b + token % Q * stride_q).to(tl.float32)
+    lane = tl.arange(0, D)
+    i = row * D + lane
+    x = tl.load(X + i)
+    pair = tl.arange(0, D // 2) - (D - R) // 2
+    angle = pos * tl.load(Freq + pair, pair >= 0, 0.)
+    c = tl.cos(angle)
+    s = tl.sin(angle)
+    if INVERSE:
+        s = -s
+    even, odd = tl.split(tl.reshape(x.to(tl.float32), (D // 2, 2)))
+    result = tl.join(even * c - odd * s, even * s + odd * c)
+    # Preserve the intermediate store's rounding before taking group maxima.
+    rotated = tl.where(lane < D - R, x, tl.reshape(result, (D,)).to(x.dtype))
+    if INVERSE:
+        q, scale = _fp8(tl.reshape(rotated.to(tl.float32), (D // 32, 32)))
+        tl.store(Y + i, tl.reshape(q.to(tl.float32) * scale[:, None], (D,)))
+    else:
+        tl.store(Y + i, _round_fp4(rotated))
 
 
 @triton.jit
@@ -304,11 +337,11 @@ def _inv_freq(device, compressed, base, length, factor, fast, slow, d):
     return freq
 
 
-def dsv41_rotary(
+def _run_rotary(
     x: torch.Tensor, positions: torch.Tensor, *, compressed: bool,
     base: float | None = None, original_seq_len: int = 65536, rope_factor: float = 16.0,
     beta_fast: float = 32.0, beta_slow: float = 1.0, inverse: bool = False,
-    rotary_dim: int = 64, out: torch.Tensor | None = None,
+    rotary_dim: int = 64, out: torch.Tensor | None = None, fused=False,
 ) -> torch.Tensor:
     """Warm each configuration before capture for a single-launch replay."""
     d = _width(x)
@@ -327,11 +360,37 @@ def dsv41_rotary(
         freq = _inv_freq(x.device, compressed, base, original_seq_len, rope_factor,
                          beta_fast, beta_slow, rotary_dim)
         heads = x.size(2) if x.ndim == 4 else 1
-        dsv41_rotary_kernel[(rows,)](
+        kernel = dsv41_rotary_round_kernel if fused else dsv41_rotary_kernel
+        kernel[(rows,)](
             x, positions, freq, out, *positions.stride(), x.size(1), heads, d,
             rotary_dim, inverse, num_warps=4,
         )
     return out
+
+
+def dsv41_rotary(
+    x: torch.Tensor, positions: torch.Tensor, *, compressed: bool,
+    base: float | None = None, original_seq_len: int = 65536, rope_factor: float = 16.0,
+    beta_fast: float = 32.0, beta_slow: float = 1.0, inverse: bool = False,
+    rotary_dim: int = 64, out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    return _run_rotary(
+        x, positions, compressed=compressed, base=base, original_seq_len=original_seq_len,
+        rope_factor=rope_factor, beta_fast=beta_fast, beta_slow=beta_slow, inverse=inverse,
+        rotary_dim=rotary_dim, out=out,
+    )
+
+
+def dsv41_rotary_inv_round_fp8(x, positions, *, compressed, **kwargs):
+    if _width(x) != 512:
+        raise ValueError("expected attention output of width 512")
+    return _run_rotary(x, positions, compressed=compressed, inverse=True, fused=True, **kwargs)
+
+
+def dsv41_rotary_round_fp4(x, positions, **kwargs):
+    if _width(x) != 128 or x.dtype != torch.bfloat16:
+        raise ValueError("expected BF16 index queries of width 128")
+    return _run_rotary(x, positions, compressed=True, inverse=False, fused=True, **kwargs)
 
 
 def _run_fp8(x, out, pack):

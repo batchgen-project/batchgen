@@ -14,6 +14,7 @@ from .decode_cuda_graph import DecodeGraphs
 from .serving_csa2 import ServingCSA2Attention, rms
 from .serving_draft import DraftWeights
 from .serving_engram import ServingEngram, build_hash_state, hash_interval
+from .serving_ep8 import all_gather_tp_vocab
 from .serving_moe import ServingMoE
 from .tensor_contract import BackboneConfig
 from .vision import (
@@ -42,6 +43,7 @@ MODULE_CONTRACT = {
         "batchgen.models.deepseek.deepseekv41_flash.serving_csa2",
         "batchgen.models.deepseek.deepseekv41_flash.serving_draft",
         "batchgen.models.deepseek.deepseekv41_flash.serving_engram",
+        "batchgen.models.deepseek.deepseekv41_flash.serving_ep8",
         "batchgen.models.deepseek.deepseekv41_flash.serving_hc",
         "batchgen.models.deepseek.deepseekv41_flash.serving_moe",
         "batchgen.models.deepseek.deepseekv41_flash.tensor_contract",
@@ -123,12 +125,23 @@ class _Block(nn.Module):
 
 
 class _Head(nn.Module):
-    def __init__(self, weight, device):
+    def __init__(self, weight, device, *, tp_size=1, tp_rank=0, comm=None):
         super().__init__()
-        self.register_buffer("weight", weight.to(device, torch.bfloat16, non_blocking=True))
+        if not 0 <= tp_rank < tp_size or weight.size(0) % tp_size:
+            raise ValueError("invalid TP rank or indivisible vocabulary")
+        self.tp_size, self.comm = tp_size, comm
+        if tp_size > 1:
+            if comm is None or comm.world_size != tp_size:
+                raise ValueError("expected a matching vocabulary communicator")
+            piece = weight.size(0) // tp_size
+            weight = weight[tp_rank * piece : (tp_rank + 1) * piece]
+        self.register_buffer(
+            "weight", weight.to(device, torch.bfloat16, non_blocking=True).contiguous()
+        )
 
     def forward(self, hidden):
-        return F.linear(hidden.to(self.weight.dtype), self.weight).float()
+        local = F.linear(hidden.to(self.weight.dtype), self.weight)
+        return local.float() if self.tp_size == 1 else all_gather_tp_vocab(local, self.comm)
 
 
 class DeepSeekV41FlashServingModel(WorkerRuntime, nn.Module):
@@ -164,7 +177,9 @@ class DeepSeekV41FlashServingModel(WorkerRuntime, nn.Module):
         self.embed_tokens = nn.Embedding.from_pretrained(
             weights["embed.weight"].to(self.device, non_blocking=True), freeze=True
         )
-        self.lm_head = _Head(weights["head.weight"], self.device)
+        self.lm_head = _Head(
+            weights["head.weight"], self.device, tp_size=tp_size, tp_rank=tp_rank, comm=comm
+        )
         self.norm = weights["norm.weight"].to(self.device, torch.float32, non_blocking=True)
         self.hash_state = build_hash_state(c, self.device)
         self.layers = nn.ModuleList(
@@ -196,9 +211,11 @@ class DeepSeekV41FlashServingModel(WorkerRuntime, nn.Module):
         """
         shared = {
             "embed.weight": self.embed_tokens.weight,
-            "head.weight": self.lm_head.weight,
             "norm.weight": self.norm,
         }
+        # Decode can be built first. Never publish a shard as a full head.
+        if self.lm_head.weight.size(0) == self.config.vocab_size:
+            shared["head.weight"] = self.lm_head.weight
         for i, layer in enumerate(self.layers):
             prefix = f"layers.{i}."
             for name, norm in layer.norms.items():

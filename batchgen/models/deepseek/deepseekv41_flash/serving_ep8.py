@@ -133,8 +133,18 @@ def release_ep8(comm):
             workspace[1].destroy()
 
 
-def all_reduce_tp(x, comm):
-    """Sum replicated-token partials on the caller's current stream."""
+def all_gather_tp_vocab(local, comm):
+    """Gather contiguous BF16 shards in rank order on the current stream."""
+    rows = local.view(-1, local.size(-1))
+    gathered = rows.new_empty((comm.world_size, *rows.shape))
+    with comm.change_state(enable=True):
+        comm.all_gather(gathered, rows)
+    vocab = comm.world_size * rows.size(1)
+    return gathered.transpose(0, 1).reshape(*local.shape[:-1], vocab).float()
+
+
+def all_reduce_tp(x, comm, *, borrow=False):
+    """Borrowers must consume the result on this stream before the next TP reduction."""
     if x.ndim not in (2, 3) or not x.is_contiguous() or x.dtype != torch.bfloat16:
         raise ValueError("TP8 expects contiguous 2D or 3D BF16 partials")
     rows = x.view(-1, x.size(-1))
@@ -145,7 +155,7 @@ def all_reduce_tp(x, comm):
             buf = arena[:len(rows)]
             buf.copy_(rows)
             torch.ops.symm_mem.multimem_all_reduce_(buf, "sum", group_name)
-            return buf.clone().view_as(x)
+            return (buf if borrow else buf.clone()).view_as(x)
         ws = workspace[1]
         if ws.supports(rows):
             return ws.all_reduce(rows).view_as(x)
@@ -165,7 +175,7 @@ def routed_tp_ep8(x, ids, scales, backend, comm, *, shared_partial=None):
     )
     if shared_partial is not None:
         subtotal.add_(shared_partial)
-    return all_reduce_tp(subtotal, comm)
+    return all_reduce_tp(subtotal, comm, borrow=True)
 
 
 def routed_ep8(x, ids, scales, backend, comm):

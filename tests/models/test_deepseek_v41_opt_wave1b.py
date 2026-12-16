@@ -21,7 +21,9 @@ MODULE_CONTRACT = {
 
 _ROOT = Path(__file__).resolve().parents[2] / "batchgen_kernels" / "triton"
 _SHAPES = (
-    (1536, 5120),
+    (1792, 5120),
+    (576, 5120),
+    (5120, 1024),
     (32768, 1536),
     (4608, 5120),
     (1280, 5120),
@@ -110,9 +112,15 @@ def test_module_contract(module):
 
 def test_hc_dispatch():
     select = _dispatch("hc", "_hc_mixes_split_k")
-    for m in (*_BATCHES, 5, 65):
-        split = select(m)
-        assert split == (64 if 1 <= m <= 4 else 32 if 5 <= m <= 64 else 1)
+    for split, batches in (
+        (1, (0,)),
+        (64, (1, 2, 4)),
+        (32, (5, 8, 9, 16, 17, 32)),
+        (16, (33, 64)),
+        (8, (65, 128, 512)),
+    ):
+        for m in batches:
+            assert select(m) == split
         assert 20480 % split == 0
 
 
@@ -123,18 +131,23 @@ def test_fp8_dispatch(n, k):
         mode, bm, bn, split, warps, stages = select(m, n, k)
         assert split in (1, 2, 4, 8, 16) and split <= k // 32
         assert warps == 4
-        if m == 1 and n >= 2304 and k % 128 == 0:
-            assert (mode, bm, bn, split, stages) == (
-                "gemv", 1, 64, 4 if k <= 1536 else 8, 3,
-            )
+        if m == 1 and n >= 512 and k % 128 == 0:
+            assert (mode, bm, bn, stages) == ("gemv", 1, 64, 3)
+            assert split <= min(16, k // 128)
+            if (n, k) == (5120, 1024):
+                assert split == 8
+            else:
+                assert (n // 64) * split >= 128 or 2 * split > min(16, k // 128)
+                assert split == 1 or (n // 64) * (split // 2) < 128
             continue
         assert stages == (4 if k >= 128 else 2)
         if not m:
             assert split == 1
             continue
         pinned = {
-            (1536, 5120): (64, 16),
-            (512, 5120): (64 if m == 1 else 128, 16),
+            (1792, 5120): (64, 16),
+            (576, 5120): (64, 16),
+            (512, 5120): (128, 16),
             (5120, 8192): (128, 16),
             (4608, 5120): (128, 16),
             (2304, 5120): (128, 16),
@@ -152,8 +165,8 @@ def test_fp8_dispatch(n, k):
             assert bn == (128 if m > 32 and n > 15 * 128 else 64)
             limit, target = 8, 256 if m > 16 and k >= 2048 else 128
         else:
-            assert (mode, bm, bn) == ("gemm", 64, 128)
-            limit, target = 2, 128
+            assert (mode, bm, bn) == ("gemm", 64, 64 if n <= 2048 else 128)
+            limit, target = 8, 256
         tiles = ((m + bm - 1) // bm) * ((n + bn - 1) // bn)
         assert split <= limit
         assert tiles * split >= target or 2 * split > min(limit, k // 32)
@@ -171,9 +184,13 @@ def test_hc_pre_rms(device, copies):
     x = x.bfloat16().expand(2, 3, 4, 5120)
     pre = torch.rand(2, 3, 4, generator=gen, device=device)
     weight = torch.randn(5120, generator=gen, device=device)
-    collapse = hc.hc_pre if x.is_cuda else hc.reference_hc_pre
-    expected = rms(collapse(x, pre), weight, 1e-6)
-    assert torch.equal(hc.hc_pre_rms(x, pre, weight, 1e-6), expected)
+    expected = rms(hc.reference_hc_pre(x, pre), weight, 1e-6)
+    actual = hc.hc_pre_rms(x, pre, weight, 1e-6)
+    if x.is_cuda:
+        # The five tile sums may change rounding by one BF16 step.
+        assert torch.equal(torch.nextafter(expected, actual), actual)
+    else:
+        assert torch.equal(actual, expected)
 
 
 @pytest.fixture
@@ -217,13 +234,14 @@ def _fp8_inputs(gen, m, n, k):
 @_CUDA
 @pytest.mark.parametrize("n,k", [
     (32768, 1536), (5120, 8192), (4608, 5120), (2304, 5120), (5120, 2304),
+    (5120, 1024), (1792, 5120), (576, 5120),
 ])
 def test_gemv_splitk_parity(cuda_inputs, n, k, monkeypatch):
     from batchgen_kernels.triton import dsv41_mxfp8 as kernel
 
     args = _fp8_inputs(cuda_inputs, 1, n, k)
     actual = kernel.dsv41_fp8_block32_gemm(*args)
-    split = 4 if k <= 1536 else 8
+    split = kernel._select_fp8_gemm_config(1, n, k)[3]
     monkeypatch.setattr(kernel, "_select_fp8_gemm_config",
                         lambda *_: ("gemm", 16, 64, split, 4, 4))
     expected = kernel.dsv41_fp8_block32_gemm(*args)

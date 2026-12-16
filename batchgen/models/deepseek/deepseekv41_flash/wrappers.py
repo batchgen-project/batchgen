@@ -94,11 +94,7 @@ class ResidentExperts:
         module.bind_resident(packed)
         self.backends.append(module.backend)
         resident = {
-            name: src.to(
-                device=self.device,
-                dtype=torch.float32 if name == "gate.weight" else src.dtype,
-                non_blocking=True,
-            )
+            name: src.to(device=self.device, non_blocking=True)
             for name, src in weights.items()
             if name not in views
         }
@@ -297,6 +293,13 @@ def bind_layer_weights(model, layers, layout, device):
                     for k, v in weights[i].items()
                 }
                 if name == "attn":
+                    projections = ("wq_a.", "wkv.")
+                    kinds = ("weight", "scale")
+                    if all(p + kind in resident for p in projections for kind in kinds):
+                        for kind in kinds:
+                            resident["wqkv_a." + kind] = torch.cat(
+                                [resident.pop(p + kind) for p in projections], dim=0
+                            )
                     _pack_dense_scales(resident, device)
             wrapped = wrapper(
                 getattr(block, name), i, resident=resident, copies=copies

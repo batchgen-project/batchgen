@@ -58,7 +58,7 @@ def test_jit_signatures_and_bodies():
     constants = {
         "_rows": "Q PAGES PAGE R SIZE ROWS",
         "_fp4": "",
-        "_kv": "COMPRESSED",
+        "_kv": "OFFSET COMPRESSED",
         "_update": "COMPRESSED",
         _NAMES[0] + "_kernel": "Q PAGES PAGE R ROWS MAX_K C BLOCK_K BLOCK_SIZE",
         _NAMES[2] + "_kernel": "Q PAGES PAGE R WROWS CROWS WIN K H BLOCK_H BLOCK_N SPLIT_N",

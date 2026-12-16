@@ -51,6 +51,17 @@ def rms(x, weight, eps):
     return (h * torch.rsqrt(h.square().mean(-1, True) + eps) * weight.float()).to(x.dtype)
 
 
+def _rope_params(c, compressed):
+    return {
+        "base": c.compress_rope_theta if compressed else c.rope_theta,
+        "original_seq_len": c.original_seq_len,
+        "rope_factor": c.rope_factor,
+        "beta_fast": c.beta_fast,
+        "beta_slow": c.beta_slow,
+        "rotary_dim": c.qk_rope_head_dim,
+    }
+
+
 def rotary(x, positions, c, *, compressed, inverse=False):
     if not x.is_cuda:
         return reference_rotary(x, positions, c, compressed=compressed, inverse=inverse)
@@ -58,9 +69,7 @@ def rotary(x, positions, c, *, compressed, inverse=False):
 
     return dsv41_rotary(
         x.contiguous(), positions, compressed=compressed, inverse=inverse,
-        base=c.compress_rope_theta if compressed else c.rope_theta,
-        original_seq_len=c.original_seq_len, rope_factor=c.rope_factor,
-        beta_fast=c.beta_fast, beta_slow=c.beta_slow, rotary_dim=c.qk_rope_head_dim,
+        **_rope_params(c, compressed),
     )
 
 
@@ -71,6 +80,9 @@ def linear(x, weights, name):
 
 
 def _project_q_kv(x, weights):
+    if "wqkv_a.weight" in weights:
+        qkv = linear(x, weights, "wqkv_a")
+        return qkv.split((weights["q_norm.weight"].size(0), weights["kv_norm.weight"].size(0)), dim=-1)
     if not x.is_cuda:
         return linear(x, weights, "wq_a"), linear(x, weights, "wkv")
     xa, xsa = act_quant_fp8_ue8m0(x.contiguous())
@@ -394,14 +406,14 @@ def _index(x, qr, batch, weights, layer, ratio):
     q = linear(qr, weights, "indexer.wq_b").unflatten(
         -1, (c.index_n_heads, c.index_head_dim)
     )
-    q = rotary(q, batch.positions, c, compressed=True)
     if q.is_cuda and q.shape[-1] == 128 and q.dtype == torch.bfloat16:
         from batchgen_kernels.triton.dsv41_microops import (
-            dsv41_round_fp4_uncompressed,
+            dsv41_rotary_round_fp4,
         )
 
-        q = dsv41_round_fp4_uncompressed(q)
+        q = dsv41_rotary_round_fp4(q.contiguous(), batch.positions, **_rope_params(c, True))
     else:
+        q = rotary(q, batch.positions, c, compressed=True)
         q = QuantizedKV.fp4(q, compressed=False).dequantize()
     coeff = F.linear(x, weights["indexer.weights_proj.weight"]) * (
         c.index_head_dim**-0.5 * c.index_n_heads**-0.5
@@ -556,7 +568,7 @@ class ServingCSA2Attention(nn.Module):
         self.layer = layer
         self.ratio = config.compress_ratios[layer]
 
-    def _row_group(self, x, batch, weights):
+    def _row_group(self, x, batch, weights, *, borrow=False):
         c, i, ratio = self.config, self.layer, self.ratio
         qa, kv = _project_q_kv(x, weights)
         qr = rms(qa, weights["q_norm.weight"], c.rms_norm_eps)
@@ -567,7 +579,6 @@ class ServingCSA2Attention(nn.Module):
         if kv.is_cuda:
             from batchgen_kernels.triton.dsv41_microops import (
                 dsv41_quantize_window_pack,
-                dsv41_round_fp8_groups,
             )
 
             dst = None if batch.staged_window is None else batch.staged_window[i]
@@ -583,13 +594,25 @@ class ServingCSA2Attention(nn.Module):
             batch.offload(i, current)
         else:
             batch.window[i] = current
-        out = rotary(out, batch.positions, c, compressed=bool(ratio), inverse=True)
-        grouped = out.reshape(*x.shape[:2], self.local_o_groups, -1)
+        if out.is_cuda:
+            from batchgen_kernels.triton.dsv41_microops import (
+                dsv41_rotary_inv_round_fp8,
+            )
+
+            rounded = dsv41_rotary_inv_round_fp8(
+                out.contiguous(), batch.positions, compressed=bool(ratio), **_rope_params(c, bool(ratio))
+            )
+        else:
+            out = rotary(out, batch.positions, c, compressed=bool(ratio), inverse=True)
+            rounded = round_fp8_groups(out.reshape(*x.shape[:2], self.local_o_groups, -1))
         wo = weights["wo_a.weight"].view(self.local_o_groups, c.o_lora_rank, -1)
-        rounded = dsv41_round_fp8_groups(grouped) if grouped.is_cuda else round_fp8_groups(grouped)
-        out = torch.einsum("bsgd,grd->bsgr", rounded, wo)
+        if self.local_o_groups == 1:
+            out = F.linear(rounded.view(*x.shape[:2], -1), wo[0])
+        else:
+            grouped = rounded.view(*x.shape[:2], self.local_o_groups, -1)
+            out = torch.einsum("bsgd,grd->bsgr", grouped, wo)
         out = linear(out.flatten(2), weights, "wo_b")
-        return all_reduce_tp(out, self.comm) if self.tp_size > 1 else out
+        return all_reduce_tp(out, self.comm, borrow=borrow) if self.tp_size > 1 else out
 
     def forward(self, x, batches, *, weights):
         result = []
@@ -597,8 +620,10 @@ class ServingCSA2Attention(nn.Module):
         for batch in batches:
             n = len(batch.starts) * batch.width
             group = x.narrow(0, offset, n).view(len(batch.starts), batch.width, -1)
-            result.append(self._row_group(group, batch, weights).flatten(0, 1))
+            # Earlier groups must survive the next group reusing the TP buffer.
+            out = self._row_group(group, batch, weights, borrow=len(batches) == 1)
+            result.append(out.flatten(0, 1))
             offset += n
         if offset != len(x):
             raise ValueError("packed CSA2 token count disagrees with metadata")
-        return torch.cat(result, 0)
+        return result[0] if len(result) == 1 else torch.cat(result, 0)

@@ -97,28 +97,30 @@ def dsv41_paged_fp4_indexer_scores_kernel(
 
 
 @triton.jit
-def _kv(ptr, valid, d, COMPRESSED: tl.constexpr):
+def _kv(ptr, valid, OFFSET: tl.constexpr, COMPRESSED: tl.constexpr):
     p = ptr[:, None]
     mask = valid[:, None]
     if COMPRESSED:
-        packed = tl.load(p + d[None, :] // 2, mask, 0)
-        code = (packed.to(tl.int32) >> ((d[None, :] & 1) * 4)) & 15
-        data = _fp4(code)
-        raw = tl.load(p + 256 + d[None, :] // 16, mask, 0)
+        pair = OFFSET // 2 + tl.arange(0, 128)
+        packed = tl.load(p + pair[None, :], mask, 0)
+        raw = tl.load(p + 256 + pair[None, :] // 8, mask, 0)
         scale = raw.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+        even = _fp4(packed & 15) * scale
+        odd = _fp4(packed >> 4) * scale
+        return tl.reshape(tl.join(even, odd), (ptr.shape[0], 256)).to(tl.bfloat16)
     else:
+        d = OFFSET + tl.arange(0, 256)
         raw = tl.load(p + d[None, :], mask, 0)
         data = raw.to(tl.float8e4nv, bitcast=True).to(tl.float32)
         scale = decode_ue8m0_bytes(tl.load(p + 512 + d[None, :] // 32, mask, 127))
-    return (data * scale).to(tl.bfloat16)
+        return (data * scale).to(tl.bfloat16)
 
 
 @triton.jit
 def _update(q0, q1, ptr, valid, m, l, a0, a1, COMPRESSED: tl.constexpr):
-    d = tl.arange(0, 256)
-    k0 = _kv(ptr, valid, d, COMPRESSED)
+    k0 = _kv(ptr, valid, 0, COMPRESSED)
     score = tl.dot(q0, tl.trans(k0), out_dtype=tl.float32)
-    k1 = _kv(ptr, valid, d + 256, COMPRESSED)
+    k1 = _kv(ptr, valid, 256, COMPRESSED)
     score += tl.dot(q1, tl.trans(k1), out_dtype=tl.float32)
     score = tl.where(valid[None, :], score * (512 ** -0.5), -float("inf"))
     new_m = tl.maximum(m, tl.max(score, 1))
@@ -133,8 +135,7 @@ def _update(q0, q1, ptr, valid, m, l, a0, a1, COMPRESSED: tl.constexpr):
 
 # Single stage, no double buffering. BF16 operand budget per CTA:
 # Q 16 KiB + shared K/V 32 KiB + P 1 KiB = 49 KiB. FP32 accumulators
-# stay in registers (32 words/thread across 8 warps). Packed BF16 Q and
-# KV average another 16 + 32 words/thread. Layout replication, scratch
+# use 32 words/thread across 8 warps or 64 across 4. Layout replication, scratch
 # and spills are compiler dependent, so check the compiled specialization.
 @triton.jit
 def dsv41_paged_csa2_attend_kernel(
@@ -354,16 +355,19 @@ def dsv41_paged_csa2_attend(
         # Stripe both sources across CTAs. Merge FP32 numerators and
         # softmax statistics per head, adding the sink only once.
         splits = 1
-        if k > 0 and b * n * h_blocks < 128:
+        blocks = b * n * h_blocks
+        if k > 0 and blocks == 64:
+            splits = 4
+        elif k > 0 and blocks < 128:
             tiles = triton.cdiv(max(k, sliding_window), 32)
-            splits = min(8, triton.next_power_of_2(triton.cdiv(128, b * n * h_blocks)),
+            splits = min(16 if blocks <= 8 else 8, triton.next_power_of_2(triton.cdiv(128, blocks)),
                          triton.next_power_of_2(max(2, tiles)))
         partial = out if splits == 1 else q.new_empty((b * n, heads, splits, 516), dtype=torch.float32)
         dsv41_paged_csa2_attend_kernel[(b * n, h_blocks, splits)](
             q, primary_window, current_window, compressed_pool, current_compressed,
             indices, table, starts, widths, positions, attn_sink, partial,
             n, table.size(1), page_size, ratio, wrows, crows, sliding_window, k,
-            heads, 16, 32, splits, num_warps=8, num_stages=1,
+            heads, 16, 32, splits, num_warps=4 if splits >= 4 else 8, num_stages=1,
         )
         if splits > 1:
             dsv41_csa2_reduce_kernel[(b * n * heads,)](partial, attn_sink, out, heads, splits)

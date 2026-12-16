@@ -13,6 +13,7 @@ from batchgen.models.deepseek.deepseekv41_flash import (
     BackboneConfig,
     serving_csa2,
     serving_ep8,
+    serving_model,
     serving_moe,
     serving_mxfp8,
     wrappers,
@@ -40,6 +41,7 @@ MODULE_CONTRACT = {
         "batchgen.models.deepseek.deepseekv41_flash.Parallel_Strategy_Manager",
         "batchgen.models.deepseek.deepseekv41_flash.tensor_contract",
         "batchgen.models.deepseek.deepseekv41_flash.serving_ep8",
+        "batchgen.models.deepseek.deepseekv41_flash.serving_model",
         "batchgen.models.deepseek.deepseekv41_flash.serving_moe",
         "batchgen.models.deepseek.deepseekv41_flash.serving_mxfp8",
         "batchgen.models.deepseek.deepseekv41_flash.serving_csa2",
@@ -176,6 +178,61 @@ def _projection(weights, name, matrix):
                                           dtype=torch.uint8)
 
 
+@pytest.mark.parametrize("device", ["cpu", "cuda"])
+def test_tp8_vocab_head(device):
+    if device == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    weight = torch.randn(256, 32, dtype=torch.bfloat16, device=device)
+    hidden = torch.randn(2, 3, 32, device=device)
+    full = serving_model._Head(weight, device)
+    expected = full(hidden)
+    shards = torch.stack([
+        torch.nn.functional.linear(hidden.bfloat16().view(6, 32), part)
+        for part in weight.chunk(8)
+    ])
+
+    def gather(out, local):
+        assert local.dtype == out.dtype == torch.bfloat16
+        assert torch.equal(local, shards[comm.rank])
+        assert out.shape == shards.shape
+        out.copy_(shards)
+
+    comm = SimpleNamespace(
+        world_size=8, change_state=lambda enable: nullcontext(), all_gather=gather
+    )
+    for rank in range(8):
+        comm.rank = rank
+        head = serving_model._Head(weight, device, tp_size=8, tp_rank=rank, comm=comm)
+        assert torch.equal(head.weight, weight.chunk(8)[rank])
+        actual = head(hidden)
+        assert actual.dtype == torch.float32
+        assert torch.equal(actual, expected)
+    with pytest.raises(ValueError, match="vocabulary"):
+        serving_model._Head(weight[:-1], device, tp_size=8, comm=comm)
+
+
+def test_resident_qkv_projection(monkeypatch):
+    linear = Mock(side_effect=serving_mxfp8.reference_mxfp8_linear)
+    monkeypatch.setattr(serving_csa2, "mxfp8_linear", linear)
+    weights = {"q_norm.weight": torch.ones(64), "kv_norm.weight": torch.ones(32)}
+    _projection(weights, "wq_a", torch.randn(64, 32))
+    _projection(weights, "wkv", torch.randn(32, 32))
+    weights["wkv.scale"].fill_(126)
+    x = torch.randn(3, 32, dtype=torch.bfloat16)
+    expected = serving_csa2._project_q_kv(x, weights)
+    linear.reset_mock()
+    block = SimpleNamespace(attn=torch.nn.Identity(), ffn=torch.nn.Identity())
+    wrappers.bind_layer_weights(
+        SimpleNamespace(layers=[block]), [{"attn": weights, "ffn": {}}],
+        SimpleNamespace(phase="decode"), "cpu",
+    )
+    resident = block.attn.resident
+    assert not any(key.startswith(("wq_a.", "wkv.")) for key in resident)
+    actual = serving_csa2._project_q_kv(x, resident)
+    linear.assert_called_once()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
 def test_attention_sum(monkeypatch):
     monkeypatch.setattr(serving_csa2, "mxfp8_linear", serving_mxfp8.reference_mxfp8_linear)
     c = BackboneConfig(vision_config=None, hidden_size=32, head_dim=32, num_attention_heads=8,
@@ -262,6 +319,10 @@ def test_tp_workspace(monkeypatch, major, caplog):
     y = serving_ep8.all_reduce_tp(x, comm)
     serving_ep8.all_reduce_tp(x * 2, comm)
     assert torch.equal(y, x * 8)
+    if major == 9:
+        borrowed = serving_ep8.all_reduce_tp(x, comm, borrow=True)
+        assert borrowed.data_ptr() == comm._v41_tp8[1].data_ptr()
+        assert torch.equal(borrowed, y)
     comm.all_reduce.assert_not_called()
     if major == 12:
         ws.rebind_stream.assert_called_once_with()

@@ -13,6 +13,7 @@ MODULE_CONTRACT = {
     "owned_mutable_state": ("ServingMoE.backend",),
     "allowed_collaborators": (
         "batchgen_kernels.triton.dsv41_router",
+        "batchgen_kernels.triton.dsv41_mxfp8",
         "batchgen.models.deepseek.deepseekv41_flash.serving_ep8",
         "batchgen.models.deepseek.deepseekv41_flash.serving_fp4_moe",
         "batchgen.models.deepseek.deepseekv41_flash.serving_mxfp8",
@@ -21,7 +22,11 @@ MODULE_CONTRACT = {
 
 
 def route(x, weights, top_k, route_scale, image_mask):
-    logits = F.linear(x.float(), weights["gate.weight"].float())
+    gate = weights["gate.weight"]
+    if x.is_cuda and gate.dtype == torch.bfloat16:
+        logits = F.linear(x, gate).float()
+    else:
+        logits = F.linear(x.float(), gate.float())
     if logits.is_cuda:
         from batchgen_kernels.triton.dsv41_router import dsv41_router
 
@@ -59,6 +64,22 @@ def routed_rows(x, ids, scales, backend, comm):
 
 
 def shared_expert(x, weights, limit):
+    if x.is_cuda and "shared_experts.w13.weight" in weights:
+        from batchgen_kernels.triton.dsv41_mxfp8 import (
+            dsv41_swiglu_clamp_quant_fp8_ue8m0,
+        )
+
+        gate_up = mxfp8_linear(
+            x, weights["shared_experts.w13.weight"], weights["shared_experts.w13.scale"]
+        )
+        major = torch.cuda.get_device_capability(x.device)[0]
+        a2, sa2 = dsv41_swiglu_clamp_quant_fp8_ue8m0(
+            gate_up, limit, swizzle=major == 12
+        )
+        return fp8_block32_gemm(
+            a2, sa2, weights["shared_experts.w2.weight"], weights["shared_experts.w2.scale"]
+        )
+
     a, sa = act_quant_fp8_ue8m0(x)
 
     def linear(name):

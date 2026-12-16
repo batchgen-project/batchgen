@@ -23,14 +23,43 @@ def _quantize_groups(x):
 
 
 @triton.jit
-def dsv41_act_quant_fp8_ue8m0_kernel(X, Y, S, groups, BLOCK: tl.constexpr):
-    group = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+def dsv41_act_quant_fp8_ue8m0_kernel(
+    X, Y, S, M, GROUPS: tl.constexpr, LIMIT: tl.constexpr,
+    SWIZZLE: tl.constexpr, BLOCK: tl.constexpr,
+):
+    first = tl.program_id(0).to(tl.int64) * BLOCK
+    i = first + tl.arange(0, BLOCK)
+    if SWIZZLE:
+        stride: tl.constexpr = tl.cdiv(GROUPS, 4) * 4
+        r, g = i // stride, i % stride
+        tile = (r // 128) * (stride // 4) + g // 4
+        dst = tile * 512 + (r % 32) * 16 + ((r // 32) % 4) * 4 + g % 4
+        # The last 128-row tile can be almost entirely padding at decode.
+        if first >= M * stride:
+            tl.store(S + dst, 0)
+            return
+        valid = (r < M) & (g < GROUPS)
+        group = r * GROUPS + g
+    else:
+        group = i
+        valid = group < M * GROUPS
     offset = group[:, None] * 32 + tl.arange(0, 32)[None, :]
-    valid = group < groups
-    x = tl.load(X + offset, valid[:, None], other=0).to(tl.float32)
+    if LIMIT is not None:
+        src = offset + (group // GROUPS)[:, None] * (GROUPS * 32)
+        gate = tl.load(X + src, valid[:, None], 0).to(tl.float32)
+        up = tl.load(X + src + GROUPS * 32, valid[:, None], 0).to(tl.float32)
+        gate = tl.minimum(gate, LIMIT)
+        act = gate * tl.sigmoid(gate) * tl.clamp(up, -LIMIT, LIMIT)
+        x = act.to(tl.bfloat16).to(tl.float32)
+    else:
+        x = tl.load(X + offset, valid[:, None], 0).to(tl.float32)
     q, scale = _quantize_groups(x)
     tl.store(Y + offset, q, valid[:, None])
-    tl.store(S + group, scale.to(tl.uint32, bitcast=True) >> 23, valid)
+    exp = scale.to(tl.uint32, bitcast=True) >> 23
+    if SWIZZLE:
+        tl.store(S + dst, tl.where(valid, exp, 0))
+    else:
+        tl.store(S + group, exp, valid)
 
 
 @triton.jit
@@ -78,38 +107,62 @@ def dsv41_fp8_block32_gemm_kernel(
 
 def dsv41_act_quant_fp8_ue8m0(x):
     """Return E4M3FN data and linear UE8M0 scales."""
+    return _quantize(x, None, False)
+
+
+def dsv41_act_quant_fp8_ue8m0_swizzled(x):
+    """Write the padded FlashInfer scale tiles alongside the FP8 payload."""
+    return _quantize(x, None, True)
+
+
+def dsv41_swiglu_clamp_quant_fp8_ue8m0(gate_up, limit, *, swizzle=False):
+    """Round the clamped SwiGLU to BF16 before group quantization."""
+    return _quantize(gate_up, float(limit), swizzle)
+
+
+def _quantize(x, limit, swizzle):
+    width = 64 if limit is not None else 32
     if (
         not x.is_cuda
         or x.dtype != torch.bfloat16
         or x.ndim < 2
         or x.size(-1) == 0
-        or x.size(-1) % 32
+        or x.size(-1) % width
         or not x.is_contiguous()
     ):
         raise ValueError(
-            "expected contiguous CUDA BF16 [..., K] with K divisible by 32"
+            f"expected contiguous CUDA BF16 [..., K] with K divisible by {width}"
         )
-    y = torch.empty_like(x, dtype=torch.float8_e4m3fn)
-    scales = x.new_empty((*x.shape[:-1], x.size(-1) // 32), dtype=torch.uint8)
-    groups = x.numel() // 32
-    if groups:
+    m = x.numel() // x.size(-1)
+    groups = x.size(-1) // width
+    y = x.new_empty((*x.shape[:-1], groups * 32), dtype=torch.float8_e4m3fn)
+    shape = (
+        (triton.cdiv(m, 128) * triton.cdiv(groups, 4) * 512,)
+        if swizzle else (*x.shape[:-1], groups)
+    )
+    scales = x.new_empty(shape, dtype=torch.uint8)
+    if m:
         with torch.cuda.device(x.device):
-            dsv41_act_quant_fp8_ue8m0_kernel[(triton.cdiv(groups, 32),)](
-                x, y, scales, groups, BLOCK=32
+            dsv41_act_quant_fp8_ue8m0_kernel[(triton.cdiv(scales.numel(), 32),)](
+                x, y, scales, m, groups, limit, swizzle, BLOCK=32
             )
-    return y, scales.view(torch.float8_e8m0fnu)
+    return y, scales if swizzle else scales.view(torch.float8_e8m0fnu)
 
 
 def _select_fp8_gemm_config(m: int, n: int, k: int):
     """Return mode, M/N tile sizes, split count, warps and stages."""
     blocks = k // 32
-    if m == 1 and k % 128 == 0 and n >= 2304:
-        return "gemv", 1, 64, (4 if k <= 1536 else 8), 4, 3
+    if m == 1 and k % 128 == 0 and n >= 512:
+        # TP8 wo_b uses one split per 128-wide K tile.
+        split = 8 if (n, k) == (5120, 1024) else 1
+        while (n // 64) * split < 128 and 2 * split <= min(16, k // 128):
+            split *= 2
+        return "gemv", 1, 64, split, 4, 3
     if 0 < m <= 16:
-        if (n, k) == (1536, 5120):
+        if (n, k) in {(1792, 5120), (576, 5120)}:
             return "gemm", 16, 64, 16, 4, 4
         if (n, k) == (512, 5120):
-            return "gemm", 16, (64 if m == 1 else 128), 16, 4, 4
+            return "gemm", 16, 128, 16, 4, 4
         if (n, k) in {(5120, 8192), (4608, 5120), (2304, 5120)}:
             return "gemm", 16, 128, 16, 4, 4
         if (n, k) == (5120, 2304):
@@ -121,8 +174,8 @@ def _select_fp8_gemm_config(m: int, n: int, k: int):
         bn = 128 if m > 32 and (n + 127) // 128 >= 16 else 64
         target, limit = (256 if blocks >= 64 else 128), 8
     else:
-        bm, bn = 64, 128
-        target, limit = 128, 2
+        bm, bn = 64, (64 if n <= 2048 else 128)
+        target, limit = 256, 8
 
     # Stop at the first power of two filling the target grid.
     tiles = ((m + bm - 1) // bm) * ((n + bn - 1) // bn)
