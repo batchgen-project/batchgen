@@ -76,6 +76,7 @@ from batchgen.worker.startup_phases import (
 	NULL_STARTUP_PHASE_REPORTER,
 	PHASE_COMMUNICATOR_INIT,
 	PHASE_MODEL_BUILD,
+	startup_phase_slot,
 )
 
 _WORKER_FATAL_STORE_KEY = "batchgen_worker_fatal_v1"
@@ -1079,7 +1080,28 @@ def _server_worker_main_impl(
 	phase_reporter = (
 		NULL_STARTUP_PHASE_REPORTER
 		if phase_record is None
-		else phase_record.reporter(1 + rank_idx)
+		else phase_record.reporter(
+			startup_phase_slot(
+				island_id=args.island_id,
+				local_rank=rank_idx,
+				ranks_per_island=args.local_world_size,
+			)
+		)
+	)
+
+	# The NUMA nodes this rank's island may place host memory on, resolved
+	# by the server before it first-touched the shared regions. An explicit
+	# set is re-validated against this process's own cpuset and affinity, so
+	# a rank that cannot honour its island's placement fails before it
+	# allocates anything rather than silently placing pages elsewhere.
+	allowed_numa_nodes = tuple(args.allowed_numa_nodes)
+	if allowed_numa_nodes:
+		from batchgen.hardware.numa import validate_allowed_numa_nodes
+
+		allowed_numa_nodes = validate_allowed_numa_nodes(allowed_numa_nodes)
+	logging.info(
+		"Worker identity: generation=%s island=%d local_rank=%d allowed_numa_nodes=%s",
+		args.log_cohort, args.island_id, rank_idx, list(allowed_numa_nodes) or "unrestricted",
 	)
 
 	# 2. Initialize Process Group

@@ -105,12 +105,14 @@ def test_plan_block_prints_every_figure_it_used():
     assert _incident_plan(700).render() == (
         "[MEM-PLAN host] MemTotal=1967GiB weights=705GiB host_kv=700GiB "
         "transient>=536GiB headroom=26GiB verdict=OK "
-        "weights_src=checkpoint-index ranks=8 max_host_kv=726GiB"
+        "weights_src=checkpoint-index ranks=8 max_host_kv=726GiB "
+        "exact=weights,host_kv reserve=worker_private_rss,page_cache_slack"
     )
     assert _incident_plan(796).render() == (
         "[MEM-PLAN host] MemTotal=1967GiB weights=705GiB host_kv=796GiB "
         "transient>=536GiB headroom=-70GiB verdict=REFUSE "
-        "weights_src=checkpoint-index ranks=8 max_host_kv=726GiB"
+        "weights_src=checkpoint-index ranks=8 max_host_kv=726GiB "
+        "exact=weights,host_kv reserve=worker_private_rss,page_cache_slack"
     )
 
 
@@ -291,6 +293,9 @@ def _stub_sources(monkeypatch):
     )
     # The GPU block is print-only and never decides anything here.
     monkeypatch.setattr(preflight, "_log_gpu_plan", lambda args: None)
+    # GLM-5.2 keeps no auxiliary host arena; resolving it would import the
+    # whole model layer for a None.
+    monkeypatch.setattr(preflight, "resolve_aux_host_state", lambda args: None)
 
 
 def test_preflight_prints_one_block_and_admits_the_serving_budget(
