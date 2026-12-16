@@ -10,6 +10,18 @@ try:
 except ImportError:
     torch = None
 
+MODULE_CONTRACT = {
+    "purpose": "Check V4.1 micro-op source contracts and CUDA parity.",
+    "state_lifetime": "stateless",
+    "owned_mutable_state": (),
+    "allowed_collaborators": (
+        "batchgen.models.deepseek.deepseekv41_flash.csa2",
+        "batchgen.models.deepseek.deepseekv41_flash.serving_csa2",
+        "batchgen_kernels.triton.dsv41_microops",
+        "batchgen_kernels.ue8m0",
+    ),
+}
+
 _MODULE = Path(__file__).resolve().parents[2] / "batchgen_kernels/triton/dsv41_microops.py"
 _CUDA = pytest.mark.skipif(torch is None or not torch.cuda.is_available(), reason="requires CUDA")
 _EXPORTS = {
@@ -60,6 +72,8 @@ def test_jit_signatures_and_bodies():
         assert isinstance((args.kw_defaults or args.defaults)[-1], ast.Constant)
         assert (args.kw_defaults or args.defaults)[-1].value is None
     constants = {
+        "dsv41_ep8_pack_kernel": "D K COLS BLOCK",
+        "dsv41_ep8_local_kernel": "D K COLS E BLOCK",
         "dsv41_rms_norm_kernel": "D BLOCK",
         "dsv41_rotary_kernel": "Q H D R INVERSE",
         "_fp8": "",
@@ -338,14 +352,20 @@ def test_round_fp4_uncompressed(kernels):
     from batchgen.models.deepseek.deepseekv41_flash.csa2 import QuantizedKV
 
     x = _rand(2, 6, 32, 128)
-    ties = x.new_tensor([0., -0., 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5., 6.])
+    ties = torch.tensor([0., -0., 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5., 6.])
+    signed = torch.cat((ties, -ties))
     x[0, 0, 0].zero_()
-    x[0, 0, 0, :10] = ties
-    x[0, 0, 0, 10:20] = -ties
-    x[0, 0, 0, 32:42] = ties * (2. ** -126)
+    x[0, 0, 0, :20] = signed.bfloat16().to(x.device)
     expected = QuantizedKV.fp4(x, compressed=False).dequantize()
+    # Construct the minimum-scale group without a device multiply that
+    # may flush subnormal inputs to zero. Test the sign of rounded zero too.
+    tiny = signed.mul(2. ** -126).bfloat16()
+    x[0, 0, 0, 32:52] = tiny.to(x.device)
+    levels = torch.tensor([0., -0., 0., 1., 1., 2., 2., 4., 4., 6.])
+    rounded = torch.cat((levels, -levels)).mul(2. ** -126).bfloat16()
+    expected[0, 0, 0, 32:52] = rounded.to(x.device)
     actual = kernels.dsv41_round_fp4_uncompressed(x)
-    assert torch.equal(actual, expected)
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 
 
 @_CUDA

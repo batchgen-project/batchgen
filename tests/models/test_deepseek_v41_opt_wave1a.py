@@ -14,6 +14,74 @@ from batchgen.models.deepseek.deepseekv41_flash import (
     serving_moe as moe,
 )
 
+MODULE_CONTRACT = {
+    "purpose": "Verify paged candidate selection, resident projections and EP8 return traffic.",
+    "state_lifetime": "stateless",
+    "owned_mutable_state": (),
+    "allowed_collaborators": (
+        "batchgen.models.deepseek.deepseekv41_flash.serving_csa2",
+        "batchgen.models.deepseek.deepseekv41_flash.serving_ep8",
+        "batchgen.models.deepseek.deepseekv41_flash.serving_moe",
+        "batchgen.models.deepseek.deepseekv41_flash.wrappers",
+    ),
+}
+
+
+def test_resident_pair_and_quant_reuse(monkeypatch):
+    from batchgen.models.deepseek.deepseekv41_flash import wrappers
+
+    weights = {
+        f"shared_experts.w{i}.{kind}": torch.full((2, 1), i + offset)
+        for i in (1, 2, 3) for kind, offset in (("weight", 0), ("scale", 10))
+    }
+    monkeypatch.setattr(wrappers, "_expert_views", lambda *args: ((), {}))
+    owner = wrappers.ResidentExperts.__new__(wrappers.ResidentExperts)
+    owner.device, owner.arena, owner.backends = "cpu", Mock(), []
+    resident = owner.bind(Mock(), weights)
+    for kind in ("weight", "scale"):
+        separate = [f"shared_experts.w{i}.{kind}" for i in (1, 3)]
+        assert resident.keys().isdisjoint(separate)
+        assert torch.equal(resident["shared_experts.w13." + kind],
+                           torch.cat([weights[name] for name in separate]))
+    x = torch.ones(1, 1)
+    quant = Mock(return_value=(x, x))
+    gemm = Mock(side_effect=lambda a, sa, w, sw: w.T)
+    monkeypatch.setattr(moe, "act_quant_fp8_ue8m0", quant)
+    monkeypatch.setattr(moe, "fp8_block32_gemm", gemm)
+    monkeypatch.setattr(moe, "mxfp8_linear", lambda a, *args: a)
+    fused = moe.shared_expert(x, resident, 6)
+    assert gemm.call_count == 1
+    assert torch.equal(fused, moe.shared_expert(x, weights, 6))
+    assert gemm.call_count == 3
+
+    quant.reset_mock()
+    gemm.reset_mock()
+    monkeypatch.setattr(csa, "act_quant_fp8_ue8m0", quant)
+    monkeypatch.setattr(csa, "fp8_block32_gemm", gemm)
+    src = Mock(is_cuda=True)
+    src.contiguous.return_value = x
+    csa._project_q_kv(src, {p + s: x for p in ("wq_a", "wkv") for s in (".weight", ".scale")})
+    quant.assert_called_once_with(x)
+    assert gemm.call_count == 2
+    assert all(call.args[0] is x and call.args[1] is x for call in gemm.call_args_list)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_shared_projections_cuda():
+    x = torch.randn(1, 2, 5120, device="cuda", dtype=torch.bfloat16)
+    weights = {}
+    for name, n in (("wq_a", 1536), ("wkv", 512), ("w1", 2304), ("w3", 2304)):
+        weights[name + ".weight"] = torch.randn(n, 5120, device="cuda").to(torch.float8_e4m3fn)
+        weights[name + ".scale"] = torch.full((n // 32, 160), 127, device="cuda", dtype=torch.uint8)
+    qa, kv = csa._project_q_kv(x, weights)
+    assert torch.equal(qa, csa.linear(x, weights, "wq_a"))
+    assert torch.equal(kv, csa.linear(x, weights, "wkv"))
+    for suffix in (".weight", ".scale"):
+        weights["w13" + suffix] = torch.cat([weights[p + suffix] for p in ("w1", "w3")])
+    gate, up = csa.linear(x, weights, "w13").chunk(2, -1)
+    assert torch.equal(gate, csa.linear(x, weights, "w1"))
+    assert torch.equal(up, csa.linear(x, weights, "w3"))
+
 
 @pytest.mark.parametrize("b,n,prefill,ratio", [(129, 1, False, 1), (3, 6, False, 2), (2, 4, True, 1)])
 def test_short_interval(monkeypatch, b, n, prefill, ratio):
@@ -56,7 +124,9 @@ def test_short_interval(monkeypatch, b, n, prefill, ratio):
         valid = (ids < (pos[..., None] + 1) // r) & (w[:, None, None] > 0)
         if candidate_blocks is not None:
             assert candidate_blocks.shape == (len(s), n, 1)
-            valid &= ids // 8 == candidate_blocks
+            keys = candidate_blocks * 8 + torch.arange(8)
+            mask = valid.gather(-1, keys)
+            return keys.float().masked_fill(~mask, -torch.inf), keys.masked_fill(~mask, k)
         return scores.masked_fill(~valid, -torch.inf)
 
     def attend(q, old, current, pool, delta, ids, table, s, w, pos, sink, r, sliding_window):
@@ -72,7 +142,7 @@ def test_short_interval(monkeypatch, b, n, prefill, ratio):
 
     kernels = SimpleNamespace(
         dsv41_paged_fp4_indexer_scores=Mock(side_effect=score),
-        dsv41_paged_fp4_indexer_candidate_scores=Mock(side_effect=score),
+        dsv41_paged_fp4_indexer_candidate_scores_compact=Mock(side_effect=score),
         dsv41_paged_csa2_attend=Mock(side_effect=attend),
     )
     monkeypatch.setitem(sys.modules, "batchgen_kernels.triton.dsv41_csa2", kernels)
@@ -92,12 +162,21 @@ def test_short_interval(monkeypatch, b, n, prefill, ratio):
         out = csa._attend(q, current, batch, 0, r, torch.zeros(64))
         assert out.shape == q.shape
     sizes = [128, 1] if b > 128 else [b]
-    for fn in (kernels.dsv41_paged_fp4_indexer_scores, kernels.dsv41_paged_fp4_indexer_candidate_scores):
+    for fn in (
+        kernels.dsv41_paged_fp4_indexer_scores,
+        kernels.dsv41_paged_fp4_indexer_candidate_scores_compact,
+    ):
         assert [len(call.args[0]) for call in fn.call_args_list] == sizes
         assert torch.equal(torch.cat([call.args[6] for call in fn.call_args_list]), widths)
     calls = kernels.dsv41_paged_csa2_attend.call_args_list
     assert [len(call.args[0]) for call in calls] == sizes * 2
     assert torch.equal(torch.cat([call.args[8] for call in calls]), widths.repeat(2))
+    batch.context = 2048 * ratio
+    batch.candidates = torch.arange(256).expand(b, n, -1)
+    dense = kernels.dsv41_paged_fp4_indexer_scores
+    dense.side_effect = lambda q, *args, candidate_blocks: q.new_zeros((*q.shape[:2], 2048))
+    csa._index(x, x, batch, weights, 3, ratio)
+    assert dense.call_args.kwargs["candidate_blocks"].size(-1) == 256
     batch.width = 7
     assert not csa._paged_supported(x, batch)
 

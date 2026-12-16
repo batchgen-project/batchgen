@@ -103,18 +103,23 @@ def dsv41_act_quant_fp8_ue8m0(x):
 def _select_fp8_gemm_config(m: int, n: int, k: int):
     """Return mode, M/N tile sizes, split count, warps and stages."""
     blocks = k // 32
-    # wo_b has enough independent N tiles to avoid a partials buffer.
-    if 0 < m <= 16 and (n, k) == (5120, 8192):
-        return "gemm", 16, 32, 1, 4, 4
-    if m == 1:
+    if m == 1 and k % 128 == 0 and n >= 2304:
+        return "gemv", 1, 64, (4 if k <= 1536 else 8), 4, 3
+    if 0 < m <= 16:
+        if (n, k) == (1536, 5120):
+            return "gemm", 16, 64, 16, 4, 4
+        if (n, k) == (512, 5120):
+            return "gemm", 16, (64 if m == 1 else 128), 16, 4, 4
+        if (n, k) in {(5120, 8192), (4608, 5120), (2304, 5120)}:
+            return "gemm", 16, 128, 16, 4, 4
+        if (n, k) == (5120, 2304):
+            return "gemm", 16, 128, (16 if m <= 8 else 8), 4, 4
         bm, bn = 16, 64
-        target, limit = 128, 16
+        target, limit = 256, 16
     elif m <= 64:
-        bm = 16 if m <= 16 else 32
+        bm = 32
         bn = 128 if m > 32 and (n + 127) // 128 >= 16 else 64
-        # Keep a single M16 tile near one wave before adding more
-        # partials. Larger M tiles still target two waves on long K.
-        target, limit = (256 if m > 16 and blocks >= 64 else 128), 8
+        target, limit = (256 if blocks >= 64 else 128), 8
     else:
         bm, bn = 64, 128
         target, limit = 128, 2
@@ -160,6 +165,29 @@ def dsv41_fp8_block32_gemm_splitk_kernel(
 
 
 @triton.jit
+def dsv41_fp8_block32_gemv_splitk_kernel(
+    A, AS, W, WS, DST, N: tl.constexpr, K: tl.constexpr,
+    BLOCK_N: tl.constexpr, SPLIT_K: tl.constexpr,
+):
+    n = tl.program_id(0).to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N)
+    split = tl.program_id(1)
+    acc = tl.zeros((BLOCK_N,), tl.float32)
+    for tile in range(split, K // 128, SPLIT_K):
+        k = tile * 128 + tl.arange(0, 128)
+        a = tl.load(A + k).to(tl.float32)
+        w = tl.load(W + n[:, None] * K + k[None, :], n[:, None] < N, 0.)
+        products = tl.reshape(w.to(tl.float32) * a[None, :], (BLOCK_N, 4, 32))
+        dot = tl.sum(products, axis=2)
+        group = tile * 4 + tl.arange(0, 4)
+        sa = tl.load(AS + group)
+        sw = tl.load(WS + (n[:, None] // 32) * (K // 32) + group[None, :],
+                     n[:, None] < N, 127)
+        scales = decode_ue8m0_bytes(sa)[None, :] * decode_ue8m0_bytes(sw)
+        acc += tl.sum(dot * scales, axis=1)
+    tl.store(DST + split.to(tl.int64) * N + n, acc, n < N)
+
+
+@triton.jit
 def dsv41_fp8_splitk_reduce_kernel(
     PARTIALS, OUT, size, SPLIT_K: tl.constexpr, BLOCK_SIZE: tl.constexpr,
 ):
@@ -176,7 +204,7 @@ def dsv41_fp8_block32_gemm(a, a_scale, weight, weight_scale):
     n = weight.size(0)
     out = a.new_empty((m, n), dtype=torch.bfloat16)
     if m and n:
-        _, bm, bn, split, warps, stages = _select_fp8_gemm_config(m, n, k)
+        mode, bm, bn, split, warps, stages = _select_fp8_gemm_config(m, n, k)
         grid = (triton.cdiv(m, bm) * triton.cdiv(n, bn), split)
         with torch.cuda.device(a.device):
             dst = out
@@ -184,10 +212,16 @@ def dsv41_fp8_block32_gemm(a, a_scale, weight, weight_scale):
                 dst = out.new_empty((split, m, n), dtype=torch.float32)
             sa = a_scale.view(torch.uint8)
             sw = weight_scale.view(torch.uint8)
-            dsv41_fp8_block32_gemm_splitk_kernel[grid](
-                a, sa, weight, sw, dst, m, n, k, bm, bn, split,
-                num_warps=warps, num_stages=stages,
-            )
+            if mode == "gemv":
+                dsv41_fp8_block32_gemv_splitk_kernel[grid](
+                    a, sa, weight, sw, dst, n, k, bn, split,
+                    num_warps=warps, num_stages=stages,
+                )
+            else:
+                dsv41_fp8_block32_gemm_splitk_kernel[grid](
+                    a, sa, weight, sw, dst, m, n, k, bm, bn, split,
+                    num_warps=warps, num_stages=stages,
+                )
             if split > 1:
                 dsv41_fp8_splitk_reduce_kernel[(triton.cdiv(m * n, 256),)](
                     dst, out, m * n, split, 256, num_warps=4,

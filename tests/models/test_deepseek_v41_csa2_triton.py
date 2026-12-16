@@ -8,6 +8,16 @@ from unittest.mock import patch
 import pytest
 import torch
 
+MODULE_CONTRACT = {
+    "purpose": "Verify paged CSA2 kernel contracts, global key selection and CUDA parity.",
+    "state_lifetime": "stateless",
+    "owned_mutable_state": (),
+    "allowed_collaborators": (
+        "batchgen.models.deepseek.deepseekv41_flash.serving_csa2",
+        "batchgen_kernels.triton.dsv41_csa2",
+    ),
+}
+
 _MODULE = Path(__file__).resolve().parents[2] / "batchgen_kernels/triton/dsv41_csa2.py"
 _NAMES = (
     "dsv41_paged_fp4_indexer_scores",
@@ -153,6 +163,49 @@ def _case(b, n, ctx, ratio, *, index=True, attention=True):
             ids = (positions[..., None] + 1) // ratio - 1 - lane
             case.ids = ids.clamp_min(-1).masked_fill((lane // 32 == 1) | (lane % 13 == 5), -1)
     return case
+
+
+def test_compact_global_order():
+    from batchgen.models.deepseek.deepseekv41_flash import serving_csa2 as ref
+
+    ids = torch.tensor([[[12, 3, 9, 16, 2]]])
+    scores = torch.tensor([[[5., 3., 2., -torch.inf, -torch.inf]]])
+    config = SimpleNamespace(index_topk=4)
+    idx, _ = ref.rank_keys(scores, torch.tensor([[[13]]]), config, 4, None,
+                           key_ids=ids, width=16)
+    assert idx.tolist() == [[[3, 9, 12, -1]]]
+
+
+@_CUDA
+@pytest.mark.parametrize("ratio", [1, 2])
+def test_compact_candidate_scores(kernels, ratio):
+    from batchgen.models.deepseek.deepseekv41_flash import serving_csa2 as ref
+
+    c = _case(2, 3, 16380, ratio, attention=False)
+    args = (c.qi, c.coeff, c.ipool, c.delta, *c.meta, c.max_k, ratio)
+    blocks = torch.arange(128, device="cuda").flip(0).expand(2, 3, -1).contiguous()
+    blocks[..., :3] = c.blocks[..., 2:]
+    dense = kernels.dsv41_paged_fp4_indexer_candidate_scores(*args, candidate_blocks=blocks)
+
+    def compact():
+        return kernels.dsv41_paged_fp4_indexer_candidate_scores_compact(
+            *args, candidate_blocks=blocks
+        )
+
+    compact()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        scores, ids = compact()
+    graph.replay()
+    assert scores.shape == ids.shape == (2, 3, 1024)
+    assert torch.equal(ids == c.max_k, scores == -torch.inf)
+    expected = torch.nn.functional.pad(dense, (0, 1), value=-torch.inf)
+    assert torch.equal(scores, expected.gather(-1, ids))
+    config = SimpleNamespace(index_topk=512)
+    idx, _ = ref.rank_keys(scores, (c.positions[..., None] + 1) // ratio, config, 4, blocks,
+                           key_ids=ids, width=c.max_k)
+    assert torch.equal(idx[0], dense[0].topk(512).indices.sort(-1).values)
+    assert (idx[1] == -1).all()
 
 
 def _scores(kernels, c):

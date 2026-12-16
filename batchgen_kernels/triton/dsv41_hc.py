@@ -156,6 +156,49 @@ def dsv41_hc_pre_kernel(
 
 
 @triton.jit
+def _collapse_tile(X, pre, stride_copy, col):
+    offsets = tl.arange(0, 4)[:, None] * stride_copy + col[None, :]
+    x = tl.load(X + offsets).to(tl.float32)
+    return tl.sum(x * pre[:, None], axis=0).to(tl.bfloat16).to(tl.float32)
+
+
+@triton.jit
+def _concat_tiles(a, b, WIDTH: tl.constexpr):
+    return tl.reshape(tl.permute(tl.join(a, b), (1, 0)), (2 * WIDTH,))
+
+
+@triton.jit
+def dsv41_hc_pre_rms_kernel(
+    X, PRE, W, OUT, stride_token, stride_copy, eps,
+    D: tl.constexpr, BLOCK: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    pre = tl.load(PRE + token * 4 + tl.arange(0, 4))
+    src = X + token * stride_token
+    lane = tl.arange(0, BLOCK)
+    # The standalone RMS kernel reduces a zero-padded 8192-vector. Preserve
+    # its FP32 reduction order even though we collapse only 1024 columns at once.
+    tl.static_assert(D == 5 * BLOCK)
+    a = _collapse_tile(src, pre, stride_copy, lane)
+    b = _collapse_tile(src, pre, stride_copy, BLOCK + lane)
+    c = _collapse_tile(src, pre, stride_copy, 2 * BLOCK + lane)
+    d = _collapse_tile(src, pre, stride_copy, 3 * BLOCK + lane)
+    e = _collapse_tile(src, pre, stride_copy, 4 * BLOCK + lane)
+    ab = _concat_tiles(a, b, BLOCK)
+    cd = _concat_tiles(c, d, BLOCK)
+    ef = _concat_tiles(e, tl.zeros((BLOCK,), tl.float32), BLOCK)
+    left = _concat_tiles(ab, cd, 2 * BLOCK)
+    right = _concat_tiles(ef, tl.zeros((2 * BLOCK,), tl.float32), 2 * BLOCK)
+    padded = _concat_tiles(left, right, 4 * BLOCK)
+    inv = tl.rsqrt(tl.sum(padded * padded, axis=0) / D + eps)
+    for start in range(0, D, BLOCK):
+        col = start + lane
+        y = _collapse_tile(src, pre, stride_copy, col)
+        w = tl.load(W + col)
+        tl.store(OUT + token * D + col, (y * inv * w).to(tl.bfloat16))
+
+
+@triton.jit
 def dsv41_hc_post_kernel(
     X,
     RESIDUAL,
@@ -271,6 +314,20 @@ def dsv41_hc_pre(x, pre_mix):
                 stream.stride(1),
                 D=_D,
                 BLOCK=_BLOCK,
+            )
+    return out
+
+
+def dsv41_hc_pre_rms(x, pre, weight, eps):
+    stream = _stream(x)
+    _check(pre, x.device, x.shape[:-1])
+    _check(weight, x.device, (_D,))
+    out = x.new_empty((*x.shape[:-2], _D))
+    if len(stream):
+        with torch.cuda.device(x.device):
+            dsv41_hc_pre_rms_kernel[(len(stream),)](
+                stream, pre, weight, out, stream.stride(0), stream.stride(1),
+                eps, D=_D, BLOCK=1024, num_warps=8,
             )
     return out
 

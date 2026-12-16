@@ -113,7 +113,7 @@ class _Block(nn.Module):
         for part in ("attn", "ffn"):
             incoming = pre
             pre, post, comb = serving_hc.hc_mixes(h, *self.mixes[part])
-            x = rms(serving_hc.hc_pre(h, incoming), self.norms[part], self.eps)
+            x = serving_hc.hc_pre_rms(h, incoming, self.norms[part], self.eps)
             y = self.attn(x, batches) if part == "attn" else self.ffn(x, image_mask)
             h = serving_hc.hc_post(y, h, post, comb)
         return tap, h, pre

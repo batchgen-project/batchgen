@@ -14,6 +14,7 @@ MODULE_CONTRACT = {
     "owned_mutable_state": (),
     "allowed_collaborators": (
         "batchgen.models.deepseek.deepseekv41_flash.model",
+        "batchgen.models.deepseek.deepseekv41_flash.serving_csa2",
         "batchgen_kernels.triton.dsv41_hc",
     ),
 }
@@ -39,6 +40,15 @@ def hc_mixes(x, hc_fn, hc_scale, hc_base):
 def hc_pre(x, pre_mix):
     """Collapse four streams with the previous sublayer's pre-mix."""
     return _kernels(x).dsv41_hc_pre(x, pre_mix)
+
+
+def hc_pre_rms(x, pre, weight, eps):
+    """Round the incoming stream reduction to BF16 before normalization."""
+    if x.device.type == "cpu":
+        from .serving_csa2 import rms
+
+        return rms(reference_hc_pre(x, pre), weight, eps)
+    return _kernels(x).dsv41_hc_pre_rms(x, pre, weight, eps)
 
 
 def hc_post(x, residual, post, comb):

@@ -7,6 +7,97 @@ import pytest
 import torch
 
 from batchgen.models.deepseek.deepseekv41_flash import serving_ep8 as ep
+from batchgen.models.deepseek.deepseekv41_flash import serving_fp4_moe as moe
+
+MODULE_CONTRACT = {
+    "purpose": "Check V4.1 EP8 packets, exchange and Marlin routing.",
+    "state_lifetime": "stateless",
+    "owned_mutable_state": (),
+    "allowed_collaborators": (
+        "batchgen.models.deepseek.deepseekv41_flash.serving_ep8",
+        "batchgen.models.deepseek.deepseekv41_flash.serving_fp4_moe",
+        "batchgen_kernels.triton.dsv41_marlin",
+    ),
+}
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="requires CUDA",
+))])
+@pytest.mark.parametrize("experts,k", [(16, 3), (48, 6)])
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_packet_bits_and_local_routes(device, experts, k, dtype):
+    x = torch.randn(9, 5120, dtype=torch.bfloat16)
+    ids = torch.arange(9 * k, dtype=dtype).view(k, 9).T + experts - 2
+    scales = torch.randn(k, 9).T
+    scales[2, 0] = -0.
+    packet = ep._pack(x.to(device), ids.to(device), scales.to(device))
+    meta = torch.zeros(9, (ep._columns(5120, k) - 5120) // 2)
+    meta[:, :k] = ids
+    meta[:, k:2*k] = scales
+    expected = torch.cat((x, meta.view(torch.bfloat16)), 1)
+    assert torch.equal(packet.cpu().view(torch.int16), expected.view(torch.int16))
+    rows, local, weights = ep._local(packet, 5120, k, 1, experts)
+    owned = ids // experts == 1
+    assert rows.is_contiguous() and torch.equal(rows.cpu(), x)
+    assert local.dtype == torch.int64 and torch.equal(local.cpu(), torch.where(owned, ids % experts, 0))
+    assert torch.equal(weights.cpu().view(torch.int32), torch.where(owned, scales, 0.).view(torch.int32))
+
+
+def test_marlin_decode_layout_dispatch(monkeypatch):
+    import sys
+    from unittest.mock import Mock
+
+    ids = torch.tensor([[9, 0, 1], [1, 9, 3]])
+    live = torch.tensor([[True, False, True], [True, True, False]])
+    ptr, slots, *_ = moe._route_layout(ids, 16, False, live=live)
+    assert slots.tolist() == [2, 4, 0, 1, 3, 5]
+    counts = ptr.diff()
+    ordered = slots.view_as(ids).sort(1).values
+    fused = Mock(return_value=(ptr, counts, slots, ordered))
+    monkeypatch.setitem(sys.modules, "batchgen_kernels.triton.dsv41_marlin",
+                        SimpleNamespace(dsv41_marlin_route_layout=fused))
+    reduce = Mock()
+    monkeypatch.setitem(sys.modules, "batchgen_kernels.triton.dsv41_mxfp8",
+                        SimpleNamespace(dsv41_moe_reduce_kernel={(2, 20): reduce}))
+    monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
+    x = torch.empty(2, 5120, dtype=torch.bfloat16)
+    backend = moe.DeepSeekV41FP4MoEBackend.__new__(moe.DeepSeekV41FP4MoEBackend)
+    backend.device, backend.experts, backend.top_k = x.device, 16, 3
+    backend._native_mx = backend._sm120 = False
+    backend._gate_up = backend._down = None
+    backend._project = Mock(return_value=x)
+    backend(x, ids, live.float())
+    fused.assert_called_once()
+    assert torch.equal(fused.call_args.args[1], live)
+    assert backend._project.call_count == 2
+    assert all(call.kwargs["counts"] is counts for call in backend._project.call_args_list)
+    assert reduce.call_args.args[1] is ordered
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("experts,k,tokens", [(16, 3, 1), (48, 6, 170), (64, 8, 128)])
+def test_marlin_route_graph(experts, k, tokens):
+    from batchgen_kernels.triton.dsv41_marlin import dsv41_marlin_route_layout
+
+    ids = torch.randint(experts, (tokens, k), device="cuda")
+    live = torch.ones_like(ids, dtype=torch.bool)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        dsv41_marlin_route_layout(ids, live, experts)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        result = dsv41_marlin_route_layout(ids, live, experts)
+    for fraction in (0., .65, 1.):
+        ids.random_(experts)
+        live.copy_(torch.rand(ids.shape, device="cuda") < fraction)
+        graph.replay()
+        ptr, rows, *_ = moe._route_layout(ids, experts, False, live=live)
+        expected = ptr, ptr.diff(), rows, rows.view_as(ids).sort(1).values
+        for actual, ref in zip(result, expected, strict=True):
+            assert actual.dtype == ref.dtype and torch.equal(actual, ref)
 
 
 @pytest.mark.parametrize("experts,k", [(48, 6), (16, 3)])

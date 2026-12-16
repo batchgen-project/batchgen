@@ -257,7 +257,8 @@ def _route_layout(ids, experts, native_mx, *, live=None):
         # out of the grouped GEMMs. Their row indices start at ptr[-1],
         # so quantization and reduction can skip them on the device.
         flat = flat.masked_fill(~live.flatten(), experts)
-    sorted_ids, order = flat.sort()
+    # Make the tie order explicit for comparison with fused Marlin ranks.
+    sorted_ids, order = flat.sort(stable=not native_mx and experts <= 64 and ids.numel() <= 1024)
     edges = torch.arange(experts + 1, device=ids.device, dtype=ids.dtype)
     starts = torch.searchsorted(sorted_ids, edges)
     rank = torch.empty_like(order)
@@ -399,7 +400,7 @@ class DeepSeekV41FP4MoEBackend:
             weight, scale = packed, permuted
         return weight, scale
 
-    def _project(self, x, routes, layout, matrix, *, swiglu):
+    def _project(self, x, routes, layout, matrix, *, swiglu, counts):
         from batchgen_kernels.triton.dsv41_mxfp8 import (
             dsv41_moe_quantize_kernel,
         )
@@ -442,7 +443,7 @@ class DeepSeekV41FP4MoEBackend:
         gemm = v2 if len(routes) <= 16 else v1
         max_m_blocks = max(1, (len(routes) + 15) // 16)
         gemm(
-            a, matrix[2], outputs, matrix[3], starts, ptr.diff(),
+            a, matrix[2], outputs, matrix[3], starts, counts,
             self.experts, n, k, ptr.new_empty(0), self.experts, n // 256,
             max_m_blocks,
         )
@@ -492,11 +493,22 @@ class DeepSeekV41FP4MoEBackend:
         with torch.cuda.device(x.device):
             routes = topk_weights.contiguous()
             live = routes != 0 if self.experts in (48, 16) else None
-            layout = _route_layout(
-                topk_indices, self.experts, self._native_mx, live=live
-            )
-            pair = self._project(x, routes, layout, self._gate_up, swiglu=False)
-            down = self._project(pair, routes, layout, self._down, swiglu=True)
+            rows = counts = None
+            if not self._native_mx and self.experts <= 64 and topk_indices.numel() <= 1024:
+                from batchgen_kernels.triton.dsv41_marlin import (
+                    dsv41_marlin_route_layout,
+                )
+
+                ptr, counts, slots, rows = dsv41_marlin_route_layout(topk_indices, live, self.experts)
+                layout = ptr, slots, None, slots.numel(), 0
+            else:
+                layout = _route_layout(
+                    topk_indices, self.experts, self._native_mx, live=live
+                )
+                if not self._native_mx:
+                    counts = layout[0].diff()
+            pair = self._project(x, routes, layout, self._gate_up, swiglu=False, counts=counts)
+            down = self._project(pair, routes, layout, self._down, swiglu=True, counts=counts)
             total_live = layout[0][-1]
             if return_lanes:
                 if live is not None:
@@ -508,7 +520,8 @@ class DeepSeekV41FP4MoEBackend:
             out = torch.empty_like(x)
             # Grouped row numbers grow with expert ID. Reproduce the model's
             # global expert order even when top-k returns a different order.
-            rows = layout[1].view_as(topk_indices).sort(dim=1).values
+            if rows is None:
+                rows = layout[1].view_as(topk_indices).sort(dim=1).values
             dsv41_moe_reduce_kernel[(len(x), 5120 // 256)](
                 down, rows, out, total_live, 5120, self.top_k, 256
             )

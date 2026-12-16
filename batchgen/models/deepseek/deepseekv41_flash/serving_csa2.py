@@ -12,7 +12,7 @@ from batchgen_kernels.ue8m0 import round_fp8_groups
 
 from .csa2 import QuantizedKV, fp32_linear, sparse_attention
 from .csa2 import rotary as reference_rotary
-from .serving_mxfp8 import mxfp8_linear
+from .serving_mxfp8 import act_quant_fp8_ue8m0, fp8_block32_gemm, mxfp8_linear
 
 MODULE_CONTRACT = {
     "purpose": "Run paged window and compressed attention and publish only accepted CSA2 rows.",
@@ -65,6 +65,16 @@ def rotary(x, positions, c, *, compressed, inverse=False):
 def linear(x, weights, name):
     return mxfp8_linear(
         x.contiguous(), weights[name + ".weight"], weights[name + ".scale"]
+    )
+
+
+def _project_q_kv(x, weights):
+    if not x.is_cuda:
+        return linear(x, weights, "wq_a"), linear(x, weights, "wkv")
+    xa, xsa = act_quant_fp8_ue8m0(x.contiguous())
+    return (
+        fp8_block32_gemm(xa, xsa, weights["wq_a.weight"], weights["wq_a.scale"]),
+        fp8_block32_gemm(xa, xsa, weights["wkv.weight"], weights["wkv.scale"]),
     )
 
 
@@ -318,8 +328,14 @@ def _publish_source(x, batch, w, layer, ratio):
     batch.source = layer
 
 
-def rank_keys(scores, lengths, c, layer, candidates, *, premasked=False):
+def rank_keys(scores, lengths, c, layer, candidates, *, premasked=False, key_ids=None, width=None):
     """Keep the newest reachable block. Filtering begins after the source."""
+    if key_ids is not None:
+        k = min(c.index_topk, scores.size(-1), width)
+        values, slots = scores.topk(k, dim=-1, sorted=False)
+        idx = key_ids.gather(-1, slots).masked_fill(values == -torch.inf, width)
+        idx = idx.sort(-1).values
+        return idx.masked_fill((idx >= lengths) | (idx >= width), -1), candidates
     width = scores.size(-1)
     device = scores.device
     ids = torch.arange(width, device=device)
@@ -400,7 +416,7 @@ def _index(x, qr, batch, weights, layer, ratio):
         and c.candidate_block_size == 8
     ):
         from batchgen_kernels.triton.dsv41_csa2 import (
-            dsv41_paged_fp4_indexer_candidate_scores,
+            dsv41_paged_fp4_indexer_candidate_scores_compact,
             dsv41_paged_fp4_indexer_scores,
         )
 
@@ -416,15 +432,17 @@ def _index(x, qr, batch, weights, layer, ratio):
                 q[sl].bfloat16().contiguous(), coeff[sl].contiguous(), history,
                 batch.keys[source][sl].contiguous(), *metadata, width, ratio,
             )
-            if filtered:
-                scores = dsv41_paged_fp4_indexer_candidate_scores(
+            # Larger source sets (up to 2048 blocks) retain the dense CUDA grid.
+            if filtered and previous.size(-1) <= 128:
+                scores, key_ids = dsv41_paged_fp4_indexer_candidate_scores_compact(
                     *args, candidate_blocks=previous
                 )
             else:
-                scores = dsv41_paged_fp4_indexer_scores(*args)
+                key_ids = None
+                scores = dsv41_paged_fp4_indexer_scores(*args, candidate_blocks=previous)
             lengths = (batch.positions[sl, :, None] + 1) // ratio
             selected, keep = rank_keys(
-                scores, lengths, c, layer, previous, premasked=filtered
+                scores, lengths, c, layer, previous, premasked=filtered, key_ids=key_ids, width=width
             )
             results.append(selected)
             if layer == c.candidate_source_layer_id:
@@ -531,9 +549,10 @@ class ServingCSA2Attention(nn.Module):
 
     def _row_group(self, x, batch, weights):
         c, i, ratio = self.config, self.layer, self.ratio
-        qr = rms(linear(x, weights, "wq_a"), weights["q_norm.weight"], c.rms_norm_eps)
+        qa, kv = _project_q_kv(x, weights)
+        qr = rms(qa, weights["q_norm.weight"], c.rms_norm_eps)
         q = linear(qr, weights, "wq_b").unflatten(-1, (c.num_attention_heads, c.head_dim))
-        kv = rms(linear(x, weights, "wkv"), weights["kv_norm.weight"], c.rms_norm_eps)
+        kv = rms(kv, weights["kv_norm.weight"], c.rms_norm_eps)
         q = rotary(q, batch.positions, c, compressed=bool(ratio))
         kv = rotary(kv, batch.positions, c, compressed=bool(ratio))
         if kv.is_cuda:

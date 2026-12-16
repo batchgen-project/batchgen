@@ -9,7 +9,7 @@ import triton.language as tl
 from .ue8m0 import ue8m0_scale
 
 MODULE_CONTRACT = {
-    "purpose": "Normalize, rotate and quantize V4.1 rows and transfer packed windows.",
+    "purpose": "Normalize, rotate and quantize V4.1 rows and transfer windows and EP8 packets.",
     "state_lifetime": "process",
     "owned_mutable_state": ("_INV_FREQ_CACHE",),
     "allowed_collaborators": ("batchgen_kernels.triton.ue8m0",),
@@ -17,6 +17,73 @@ MODULE_CONTRACT = {
 
 _INV_FREQ_CACHE = {}
 _REAL = (torch.bfloat16, torch.float16, torch.float32)
+
+
+@triton.jit
+def dsv41_ep8_pack_kernel(
+    X, Ids, Scales, Packet, Meta, xs, xi, ids, idi, ss, si,
+    D: tl.constexpr, K: tl.constexpr, COLS: tl.constexpr, BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    tile = tl.program_id(1)
+    col = tile * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(X + row * xs + col * xi, col < D, 0)
+    tl.store(Packet + row * COLS + col, x, col < D)
+    if tile == 0:
+        i = tl.arange(0, 16)
+        expert = tl.load(Ids + row * ids + i * idi, i < K, 0).to(tl.float32)
+        weight = tl.load(Scales + row * ss + (i - K) * si, (i >= K) & (i < 2 * K), 0.)
+        tl.store(Meta + row * (COLS // 2) + i, tl.where(i < K, expert, weight),
+                 i < (COLS - D) // 2)
+
+
+@triton.jit
+def dsv41_ep8_local_kernel(
+    Packet, Meta, X, Ids, Scales, base,
+    D: tl.constexpr, K: tl.constexpr, COLS: tl.constexpr, E: tl.constexpr, BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    tile = tl.program_id(1)
+    col = tile * BLOCK + tl.arange(0, BLOCK)
+    x = tl.load(Packet + row * COLS + col, col < D, 0)
+    tl.store(X + row * D + col, x, col < D)
+    if tile == 0:
+        i = tl.arange(0, 8)
+        meta = Meta + row * (COLS // 2) + i
+        local = tl.load(meta, i < K, 0.).to(tl.int32) - base
+        weight = tl.load(meta + K, i < K, 0.)
+        owned = (local >= 0) & (local < E)
+        tl.store(Ids + row * K + i, tl.where(owned, local, 0), i < K)
+        tl.store(Scales + row * K + i, tl.where(owned, weight, 0.), i < K)
+
+
+def dsv41_ep8_pack(x, ids, scales, packet):
+    rows, hidden = x.shape
+    k = ids.size(1)
+    if k not in (3, 6) or scales.shape != ids.shape or len(ids) != rows:
+        raise ValueError("expected three or six EP8 routes per row")
+    meta = packet[:, hidden:].view(torch.float32)
+    with torch.cuda.device(x.device):
+        dsv41_ep8_pack_kernel[(rows, triton.cdiv(hidden, 1024))](
+            x, ids, scales, packet, meta, *x.stride(), *ids.stride(), *scales.stride(),
+            hidden, k, packet.size(1), 1024,
+        )
+    return packet
+
+
+def dsv41_ep8_local(packet, hidden, k, rank, experts):
+    rows, cols = packet.shape
+    if k not in (3, 6) or cols < hidden + 4 * k:
+        raise ValueError("invalid EP8 packet width")
+    x = packet.new_empty((rows, hidden))
+    ids = packet.new_empty((rows, k), dtype=torch.long)
+    scales = packet.new_empty((rows, k), dtype=torch.float32)
+    meta = packet[:, hidden:].view(torch.float32)
+    with torch.cuda.device(packet.device):
+        dsv41_ep8_local_kernel[(rows, triton.cdiv(hidden, 1024))](
+            packet, meta, x, ids, scales, rank * experts, hidden, k, cols, experts, 1024,
+        )
+    return x, ids, scales
 
 
 @triton.jit

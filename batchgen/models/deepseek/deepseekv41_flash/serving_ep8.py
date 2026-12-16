@@ -6,7 +6,7 @@ MODULE_CONTRACT = {
     "purpose": "Gather token rows and reduce expert subtotals to the source rank.",
     "state_lifetime": "phase",
     "owned_mutable_state": ("comm._v41_ep8",),
-    "allowed_collaborators": (),
+    "allowed_collaborators": ("batchgen_kernels.triton.dsv41_microops",),
 }
 
 
@@ -19,6 +19,10 @@ def _pack(x, ids, scales):
     rows, hidden = x.shape
     k = ids.size(1)
     packet = x.new_empty((rows, _columns(hidden, k)))
+    if x.is_cuda:
+        from batchgen_kernels.triton.dsv41_microops import dsv41_ep8_pack
+
+        return dsv41_ep8_pack(x, ids, scales, packet)
     packet[:, :hidden].copy_(x)
     meta = packet[:, hidden:].view(torch.float32)
     meta[:, :k].copy_(ids)
@@ -28,6 +32,10 @@ def _pack(x, ids, scales):
 
 
 def _local(packet, hidden, k, rank, experts):
+    if packet.is_cuda:
+        from batchgen_kernels.triton.dsv41_microops import dsv41_ep8_local
+
+        return dsv41_ep8_local(packet, hidden, k, rank, experts)
     meta = packet[:, hidden:].view(torch.float32)
     local = meta[:, :k].long() - rank * experts
     foreign = (local < 0) | (local >= experts)

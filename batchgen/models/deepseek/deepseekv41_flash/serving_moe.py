@@ -67,8 +67,12 @@ def shared_expert(x, weights, limit):
             a, sa, weights[prefix + ".weight"], weights[prefix + ".scale"]
         )
 
-    gate = linear("w1").float().clamp_max(limit)
-    up = linear("w3").float().clamp(-limit, limit)
+    if "shared_experts.w13.weight" in weights:
+        gate, up = linear("w13").chunk(2, dim=-1)
+    else:
+        gate, up = linear("w1"), linear("w3")
+    gate = gate.float().clamp_max(limit)
+    up = up.float().clamp(-limit, limit)
     return mxfp8_linear(
         (F.silu(gate) * up).bfloat16(),
         weights["shared_experts.w2.weight"], weights["shared_experts.w2.scale"],
@@ -102,5 +106,6 @@ class ServingMoE(nn.Module):
         ):
             raise ValueError("router and expert layout disagree")
         total = routed_rows(x, ids, scales, backend, self.comm)
+        # Preserve the DP FP32 accumulator and the EP8 BF16 result dtype.
         total.add_(shared_expert(x, weights, self.limit))
         return total.bfloat16().view(original)

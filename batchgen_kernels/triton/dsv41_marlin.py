@@ -5,11 +5,63 @@ import triton
 import triton.language as tl
 
 MODULE_CONTRACT = {
-    "purpose": "Reorder V4.1 packed codes without materializing decoded weights.",
+    "purpose": "Pack V4.1 codes and group live routes for Marlin.",
     "state_lifetime": "stateless",
     "owned_mutable_state": (),
     "allowed_collaborators": (),
 }
+
+
+@triton.jit
+def dsv41_marlin_route_layout_kernel(
+    Ids, Live, Starts, Counts, Rows, Reduce, tokens,
+    E: tl.constexpr, K: tl.constexpr, BLOCK: tl.constexpr, LANES: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    slot = tl.arange(0, BLOCK)
+    valid = slot < tokens * K
+    expert = tl.load(Ids + slot, valid, E + 1).to(tl.int32)
+    if Live is not None:
+        expert = tl.where(tl.load(Live + slot, valid, 1), expert, E)
+    if pid >= tokens:
+        e = pid - tokens
+        start = tl.sum((expert < e).to(tl.int32), 0)
+        count = tl.sum((expert == e).to(tl.int32), 0)
+        tl.store(Starts + e, start)
+        tl.store(Counts + e, count)
+        if e == E - 1:
+            tl.store(Starts + E, start + count)
+    else:
+        lane = tl.arange(0, LANES)
+        index = pid * K + lane
+        key = tl.load(Ids + index, lane < K, E + 1).to(tl.int32)
+        if Live is not None:
+            key = tl.where(tl.load(Live + index, lane < K, 1), key, E)
+        # Break equal expert IDs by original slot, including the sentinel.
+        before = (expert[None, :] < key[:, None]) | (
+            (expert[None, :] == key[:, None]) & (slot[None, :] < index[:, None])
+        )
+        row = tl.sum(before.to(tl.int32), 1)
+        tl.store(Rows + index, row, lane < K)
+        ordered = tl.sort(tl.where(lane < K, row, BLOCK))
+        tl.store(Reduce + index, ordered, lane < K)
+
+
+def dsv41_marlin_route_layout(ids, live, experts):
+    tokens, k = ids.shape
+    if not 0 < experts <= 64 or not 0 < ids.numel() <= 1024 or not 0 < k <= 8:
+        raise ValueError("expected up to 1024 Marlin slots with at most eight routes per token")
+    starts = ids.new_empty(experts + 1, dtype=torch.int32)
+    counts = ids.new_empty(experts, dtype=torch.int32)
+    rows = ids.new_empty(ids.numel(), dtype=torch.int64)
+    reduce = ids.new_empty(ids.shape, dtype=torch.int64)
+    with torch.cuda.device(ids.device):
+        dsv41_marlin_route_layout_kernel[(tokens + experts,)](
+            ids.contiguous(), None if live is None else live.contiguous(),
+            starts, counts, rows, reduce, tokens, experts, k,
+            triton.next_power_of_2(ids.numel()), max(2, triton.next_power_of_2(k)),
+        )
+    return starts, counts, rows, reduce
 
 
 @triton.jit

@@ -102,6 +102,12 @@ class ResidentExperts:
             for name, src in weights.items()
             if name not in views
         }
+        projections = ("shared_experts.w1.", "shared_experts.w3.")
+        if all(p + kind in resident for p in projections for kind in ("weight", "scale")):
+            for kind in ("weight", "scale"):
+                resident["shared_experts.w13." + kind] = torch.cat(
+                    [resident.pop(p + kind) for p in projections], dim=0
+                )
         return _pack_dense_scales(resident, self.device)
 
     def suspend(self):

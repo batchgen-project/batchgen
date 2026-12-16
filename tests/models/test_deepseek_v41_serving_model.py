@@ -316,6 +316,21 @@ def test_grouped_copy_destinations_and_streamed_prefill_forward(monkeypatch):
     assert torch.equal(restarted[0][0, :4], layers[0]["experts.4.w1.weight"])
 
 
+def test_resident_dense_scale_cache(monkeypatch):
+    scale = torch.arange(15, dtype=torch.uint8).reshape(3, 5)
+    weights = {"shared_experts.w1.scale": scale, "gate.weight": scale}
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (9, 0))
+    wrappers._pack_dense_scales(weights, "cuda")
+    assert weights["shared_experts.w1.scale"] is scale
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (12, 0))
+    wrappers._pack_dense_scales(weights, "cuda")
+    packed = weights["shared_experts.w1.scale"]
+    assert packed.shape == (1024,) and packed.dtype == torch.uint8
+    assert weights["gate.weight"] is scale
+    wrappers._pack_dense_scales(weights, "cuda")
+    assert weights["shared_experts.w1.scale"] is packed
+
+
 def test_resident_resume_repacks_fresh_bytes_once():
     store = wrappers.ResidentExperts.__new__(wrappers.ResidentExperts)
     store.arena = SimpleNamespace(is_mapped=False)

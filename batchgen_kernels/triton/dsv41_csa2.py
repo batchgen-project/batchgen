@@ -43,7 +43,7 @@ def _fp4(code):
 # IDs to 32 keys. Q and K together occupy 16 KiB in BF16, with no K loop.
 @triton.jit
 def dsv41_paged_fp4_indexer_scores_kernel(
-    Query, Coeff, Pool, Delta, Table, Starts, Widths, Positions, Blocks, Out,
+    Query, Coeff, Pool, Delta, Table, Starts, Widths, Positions, Blocks, Out, KeyIds,
     Q: tl.constexpr, PAGES: tl.constexpr, PAGE: tl.constexpr, R: tl.constexpr,
     ROWS: tl.constexpr, MAX_K: tl.constexpr, C: tl.constexpr,
     BLOCK_K: tl.constexpr, BLOCK_SIZE: tl.constexpr,
@@ -58,14 +58,13 @@ def dsv41_paged_fp4_indexer_scores_kernel(
     lane = tl.arange(0, BLOCK_K)
     dst = Out + t * MAX_K
     if C > 0:
-        if (width == 0) | (live <= 0):
-            return
         slot = (base + lane) // BLOCK_SIZE
         block = tl.load(Blocks + t * C + slot, slot < C, -1).to(tl.int64)
         k = block * BLOCK_SIZE + lane % BLOCK_SIZE
-        active = (block >= 0) & (k >= 0) & (k < live)
-        if tl.sum(active.to(tl.int32), 0) == 0:
-            return
+        active = (width > 0) & (block >= 0) & (block < tl.cdiv(MAX_K, BLOCK_SIZE)) & (k < live)
+        if KeyIds is None:
+            if tl.sum(active.to(tl.int32), 0) == 0:
+                return
     else:
         k = (base + lane).to(tl.int64)
         if (width == 0) | (base >= live):
@@ -87,7 +86,11 @@ def dsv41_paged_fp4_indexer_scores_kernel(
     dots += tl.dot(tl.load(qp + 1), tl.trans(odd), out_dtype=tl.float32)
     weight = tl.load(Coeff + t * 32 + h).to(tl.float32)
     scores = tl.sum(tl.maximum(dots, 0.) * weight[:, None], 0)
-    if C > 0:
+    if KeyIds is not None:
+        offset = t * (C * BLOCK_SIZE) + base + lane
+        tl.store(Out + offset, tl.where(valid, scores, -float("inf")), slot < C)
+        tl.store(KeyIds + offset, tl.where(valid, k, MAX_K), slot < C)
+    elif C > 0:
         tl.store(dst + k, scores, valid)
     else:
         tl.store(dst + k, tl.where(valid, scores, -float("inf")), k < MAX_K)
@@ -248,7 +251,7 @@ def _pool(pool, name, device, size):
 
 
 def _scores(q, coeff, indexer_pool, delta_keys, table, starts, widths, positions,
-            max_k, ratio, page_size, candidate_blocks, candidate_block_size):
+            max_k, ratio, page_size, candidate_blocks, candidate_block_size, *, compact=False):
     b, n = _metadata(q, 32, 128, table, starts, widths, positions, page_size)
     if ratio not in (1, 2) or not 0 <= max_k <= 16384 // ratio or candidate_block_size != 8:
         raise ValueError("invalid ratio, max_k or candidate_block_size")
@@ -259,24 +262,38 @@ def _scores(q, coeff, indexer_pool, delta_keys, table, starts, widths, positions
     if candidate_blocks is not None:
         c = candidate_blocks.size(-1)
         _check(candidate_blocks, "candidate_blocks", q.device, (b, n, c), _INT)
-        if c > 2048:
+        if c > (128 if compact else 2048):
             raise ValueError("too many candidate blocks")
     if not q.is_cuda:
         raise ValueError("expected CUDA tensors")
-    out = q.new_empty((b, n, max_k), dtype=torch.float32)
+    size = c * candidate_block_size if compact else max_k
+    out = q.new_empty((b, n, size), dtype=torch.float32)
+    key_ids = torch.empty_like(out, dtype=torch.int64) if compact else None
     block_k = 32
     tiles = triton.cdiv(max_k, block_k)
     if candidate_blocks is not None:
-        out.fill_(-torch.inf)
+        if not compact:
+            out.fill_(-torch.inf)
         tiles = triton.cdiv(c, block_k // candidate_block_size)
-    if max_k and tiles:
+    if tiles and (max_k or compact):
         with torch.cuda.device(q.device):
             dsv41_paged_fp4_indexer_scores_kernel[(b * n, tiles)](
                 q, coeff, indexer_pool, delta_keys, table, starts, widths, positions,
-                candidate_blocks, out, n, table.size(1), page_size, ratio, rows,
+                candidate_blocks, out, key_ids, n, table.size(1), page_size, ratio, rows,
                 max_k, c, block_k, candidate_block_size, num_warps=4, num_stages=2,
             )
-    return out
+    return (out, key_ids) if compact else out
+
+
+def dsv41_paged_fp4_indexer_candidate_scores_compact(
+    q, coeff, indexer_pool, delta_keys, table, starts, widths, positions,
+    max_k, ratio, page_size=64, candidate_blocks=None, candidate_block_size=8,
+):
+    """Return candidate-order scores and global key IDs, with max_k for invalid keys."""
+    if candidate_blocks is None:
+        raise ValueError("candidate_blocks required")
+    return _scores(q, coeff, indexer_pool, delta_keys, table, starts, widths, positions,
+                   max_k, ratio, page_size, candidate_blocks, candidate_block_size, compact=True)
 
 
 def dsv41_paged_fp4_indexer_candidate_scores(
