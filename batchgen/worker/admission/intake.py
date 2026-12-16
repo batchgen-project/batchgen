@@ -790,7 +790,18 @@ class IntakePolicy:
             )
 
         for seq, assigned in zip(seqs, ranks):
-            if current_wave and seq.assigned_rank == resolved_rank and assigned != resolved_rank:
+            was_owned = (
+                rank_ctx.owns_sequence(seq)
+                if rank_ctx is not None
+                else seq.assigned_rank == resolved_rank
+            )
+            resolved_pool.assign_rank(seq.uuid, assigned)
+            now_owned = (
+                rank_ctx.owns_sequence(seq)
+                if rank_ctx is not None
+                else seq.assigned_rank == resolved_rank
+            )
+            if current_wave and was_owned and not now_owned:
                 local_idx = release_slot(
                     seq.uuid,
                     query_book=query_book,
@@ -800,7 +811,6 @@ class IntakePolicy:
                     raise RuntimeError(
                         f"Rank {resolved_rank}: missing local slot for reassigned {seq.uuid}"
                     )
-            resolved_pool.assign_rank(seq.uuid, assigned)
 
         if resolved_rank == 0:
             counts = [0] * resolved_world_size

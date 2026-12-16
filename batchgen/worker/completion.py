@@ -33,7 +33,6 @@ MODULE_CONTRACT = {
         "seq._lifespan_log",
         "seq._rep_detected",
         "seq.admitted_at",
-        "seq.assigned_rank",
         "seq.completion_delivered",
         "seq.current_context_length",
         "seq.decoded_length",
