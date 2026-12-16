@@ -43,6 +43,7 @@ __all__ = (
     "die_with_parent",
     "get_declared_host_weight_budgets",
     "get_hugepage_size",
+    "get_model_aux_host_state",
     "get_model_byte_size",
     "install_worker_signal_handlers",
     "kill_process_tree",
@@ -73,6 +74,7 @@ from batchgen.worker.engine.composition_root import (
     get_declared_host_weight_budgets,
 )
 from batchgen.worker.engine.composition_root import (
+    get_model_aux_host_state as _get_model_aux_host_state,
     get_model_byte_size as _get_model_byte_size,
 )
 
@@ -82,6 +84,11 @@ MODEL_BYTE_SIZES = get_declared_host_weight_budgets()
 def get_model_byte_size(model_name: str) -> int:
     """Resolve the model-layer host weight byte budget for ``model_name``."""
     return _get_model_byte_size(model_name)
+
+
+def get_model_aux_host_state(model_name: str, *, cache_dir=None):
+    """Resolve the model-layer auxiliary host arena model for ``model_name``."""
+    return _get_model_aux_host_state(model_name, cache_dir=cache_dir)
 
 
 def get_hugepage_size() -> int:

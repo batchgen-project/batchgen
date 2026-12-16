@@ -20,6 +20,7 @@ from batchgen.models.composition import (
     get_debug_key_registry,
     get_declared_host_weight_budgets,
     get_distributed_weight_store_adapter,
+    get_model_aux_host_state,
     get_model_byte_size,
     get_model_initializer,
     get_model_launch_capabilities,

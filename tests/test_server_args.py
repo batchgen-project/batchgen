@@ -433,6 +433,46 @@ def test_shared_capability_rejects_overlapping_ports(tmp_path):
         )
 
 
+def test_shared_ep_offloading_follows_the_model_capability(tmp_path, monkeypatch):
+    """EP offloading in shared mode is a per-model capability; no model
+    declares it yet, and a model that does is no longer refused for it."""
+    from dataclasses import replace
+
+    with pytest.raises(ValueError, match="rejects EP offloading for this model"):
+        validate_shared_runtime_capability(
+            _shared_args(tmp_path, enable_ep_with_offloading=True)
+        )
+    real = server_args_module.get_model_launch_capabilities
+    monkeypatch.setattr(
+        server_args_module,
+        "get_model_launch_capabilities",
+        lambda model: replace(real(model), supports_ep_offloading_in_shared=True),
+    )
+    validate_shared_runtime_capability(
+        _shared_args(tmp_path, enable_ep_with_offloading=True)
+    )
+
+
+def test_numa_replicated_weights_is_declared_and_refused(tmp_path):
+    parsed = server_args_module._build_parser().parse_args(
+        ["--model", "openai/gpt-oss-120b", "--numa-replicated-weights"]
+    )
+    assert parsed.numa_replicated_weights is True
+    assert ServerArgs(model="m").numa_replicated_weights is False
+    with pytest.raises(
+        server_args_module.WeightSourceError, match="not implemented yet"
+    ):
+        validate_server_args(
+            _args(
+                tmp_path,
+                distributed_weight_config=None,
+                nnodes=1,
+                world_size=1,
+                numa_replicated_weights=True,
+            )
+        )
+
+
 def test_log_options_resolved_absolute_with_info_default(tmp_path, monkeypatch):
     """The log root is fixed against the launch directory at parse time, so
     every process of the server -- workers included -- names the same one."""

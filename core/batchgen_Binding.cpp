@@ -39,6 +39,7 @@
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
+#include <vector>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <torch/extension.h>
@@ -824,6 +825,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
                        &kv::HostPagedKVConfig::alignment_bytes)
         .def_readwrite("page_format", &kv::HostPagedKVConfig::page_format)
         .def_readwrite("enable_thp", &kv::HostPagedKVConfig::enable_thp)
+        .def_readwrite("allowed_numa_nodes", &kv::HostPagedKVConfig::allowed_numa_nodes)
         .def_readwrite("memfd_creator_pid",
                        &kv::HostPagedKVConfig::memfd_creator_pid)
         .def_readwrite("memfd_fd", &kv::HostPagedKVConfig::memfd_fd)
@@ -1239,9 +1241,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         m, "NonOverlapCompressedState128HostManager");
 
     py::class_<Parameter_Server>(m, "Parameter_Server")
-        .def(py::init<const std::string&, bool, bool>(),
+        .def(py::init<const std::string&, bool, bool, std::vector<int>>(),
              py::arg("log_level"), py::arg("enable_hugetlbfs"),
-             py::arg("enable_thp") = false)
+             py::arg("enable_thp") = false,
+             py::arg("allowed_numa_nodes") = std::vector<int>{})
         // Init reads every weight file (minutes, blocking I/O) and touches no
         // Python state, so it must not hold the GIL: holding it starves the
         // server's restart-coordinator heartbeat thread for the whole load
