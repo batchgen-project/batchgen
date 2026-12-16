@@ -39,8 +39,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-import batchgen.sampling as sampling
-from batchgen.sampling import _draw_one_per_row, _invalid_draw_rows, sample_tokens
+import batchgen.ops.sampling as sampling
+from batchgen.ops.sampling import _draw_one_per_row, _invalid_draw_rows, sample_tokens
 from batchgen.worker.sampling_residency import attach_row_index, host_decisions_from_cast
 from tests.test_sampling_split_sync_free import _OpTrace
 

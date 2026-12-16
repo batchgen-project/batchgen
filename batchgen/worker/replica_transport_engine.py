@@ -28,9 +28,9 @@ MODULE_CONTRACT = {
         "CrossNodeTransport.weight_copy_task",
     ),
     "allowed_collaborators": (
-        "batchgen.native_loader",
-        "batchgen.weight_replica_group",
-        "batchgen.weight_replica_transport",
+        "batchgen.runtime.native_loader",
+        "batchgen.distributed.weight_replica_group",
+        "batchgen.distributed.weight_replica_transport",
         "batchgen.worker.node_memory_allocator",
         "batchgen.ops.moe.stream_transport",
     ),
@@ -68,7 +68,7 @@ from typing import Any, Callable, Optional, Tuple
 import torch
 import torch.distributed as dist
 
-from batchgen.native_loader import core_engine
+from batchgen.runtime.native_loader import core_engine
 
 
 class CrossNodeTransport:
@@ -158,7 +158,7 @@ class CrossNodeTransport:
         same record state machine with every record HostPrivate.
         """
         from batchgen.worker.node_memory_allocator import allocate_node_shared_tensor
-        from batchgen.weight_replica_group import (
+        from batchgen.distributed.weight_replica_group import (
             RankRecord,
             compute_replica_groups,
             derive_frame_plan,
@@ -323,7 +323,7 @@ class CrossNodeTransport:
             offset += plan.frame_size[module_type]
         records_per_frame = offset
         num_types = len(type_offsets)
-        from batchgen.weight_replica_transport import in_frame_positions
+        from batchgen.distributed.weight_replica_transport import in_frame_positions
 
         # Record index = the record's position among its type's records in
         # its frame (canonical order), never the raw expert id: a streamed
@@ -547,7 +547,7 @@ class CrossNodeTransport:
         num_nodes = world_size // local_world_size
         if num_nodes < 2:
             return
-        from batchgen.weight_replica_transport import build_cross_node_plan
+        from batchgen.distributed.weight_replica_transport import build_cross_node_plan
 
         try:
             plan = build_cross_node_plan(
@@ -578,7 +578,7 @@ class CrossNodeTransport:
         import queue as _queue
 
         from batchgen.ops.moe.stream_transport import StreamTransport
-        from batchgen.weight_replica_group import derive_frame_plan
+        from batchgen.distributed.weight_replica_group import derive_frame_plan
 
         plan = self.plan
         group, root, is_source = manager.cross_seam_transport()

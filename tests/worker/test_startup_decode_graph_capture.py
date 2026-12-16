@@ -39,7 +39,7 @@ from typing import Callable, Optional
 import pytest
 
 import batchgen.cuda_graph as cuda_graph_module
-from batchgen.composition_root import (
+from batchgen.worker.engine.composition_root import (
     any_cuda_graph_requested,
     get_wrapper_phase_bridge,
     should_warmup_decode_graphs_before_decode,
@@ -51,7 +51,7 @@ from batchgen.cuda_graph import BatchSizeBucketing
 from batchgen.cuda_graph.buckets import check_decode_width_within_buckets
 from batchgen.eventlog import process as eventlog_process
 from batchgen.models.wrappers import AttnWrapperBase
-from batchgen.phase_lifecycle import ExitMode, PhaseEnterContext, PhaseKey
+from batchgen.contracts.phase_lifecycle import ExitMode, PhaseEnterContext, PhaseKey
 from batchgen.worker import startup_transient as st
 from batchgen.worker.decode_state import DecodeRuntimeState
 from batchgen.worker.graph_runtime import CapturedGraphOwner, GraphRuntime

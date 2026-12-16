@@ -7,7 +7,7 @@ from .weight_map import refuse_deferred_key
 
 def load_core_engine(operation):
     try:
-        from batchgen.native_loader import core_engine
+        from batchgen.runtime.native_loader import core_engine
     except (ImportError, OSError, RuntimeError) as exc:
         raise RuntimeError(
             f"HY4 {operation}: native module batchgen.core_engine is unavailable"

@@ -32,7 +32,7 @@ def hk(monkeypatch):
     kv_profiles.ensure_default_kv_catalog()
     gpu_config = types.ModuleType("batchgen.kv_cache.gpu_paged_kv_manager")
     gpu_config.GPUPagedKVConfig = type("GPUPagedKVConfig", (SimpleNamespace,), {})
-    native_loader = types.ModuleType("batchgen.native_loader")
+    native_loader = types.ModuleType("batchgen.runtime.native_loader")
 
     class _FakeHostKVPageFormat:
         CONTIGUOUS_AOS = "CONTIGUOUS_AOS"

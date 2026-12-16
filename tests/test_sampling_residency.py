@@ -40,7 +40,7 @@ from typing import Optional
 import pytest
 import torch
 
-from batchgen.sampling import sample_tokens
+from batchgen.ops.sampling import sample_tokens
 from batchgen.sequence import SequenceBatch, SequenceStatus
 from batchgen.worker.decode_state import DecodeRuntimeState
 from batchgen.worker.phase_runtime import PhaseRuntime
@@ -625,11 +625,11 @@ def _worker_with_exploding_sample_tokens(monkeypatch):
     """A worker whose `sample_tokens` raises, to prove it is not entered.
 
     Patched through the imported module object rather than the dotted string
-    form: the string form walks `batchgen` -> `sampling` as attributes, which
+    form: the string form walks `batchgen` -> `ops` -> `sampling` as attributes, which
     other test modules in a full-suite run can leave unset, making this test's
     outcome depend on collection order.
     """
-    import batchgen.sampling as sampling_module
+    import batchgen.ops.sampling as sampling_module
 
     def explode(*args, **kwargs):
         raise AssertionError("sample_tokens must not be entered on a greedy batch")
@@ -690,7 +690,7 @@ def test_an_empty_dict_is_params_and_an_absent_dict_is_not():
 
 
 def test_request_defaults_preserve_zero_top_p_and_clamp_top_k():
-    from batchgen.sampling import (
+    from batchgen.ops.sampling import (
         MAX_SAMPLING_TOP_K,
         resolve_request_sampling_params,
     )
@@ -810,7 +810,7 @@ def test_a_logits_dtype_change_rebuilds_without_changing_fp32_decisions():
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_top_p_0999_residency_matches_vanilla_and_speculative_probabilities(monkeypatch, dtype):
     """Capture actual draw probabilities; token equality alone misses this bug."""
-    import batchgen.sampling as sampling_module
+    import batchgen.ops.sampling as sampling_module
     from batchgen.speculative.algorithms.common import AlgorithmBase
 
     worker = FakeWorker(_worker_methods())

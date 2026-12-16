@@ -87,7 +87,7 @@ layout right after construction and again when the report is snapshotted.
 
 The publication also carries the cohort's `server_config`
 (`batchgen/worker/server_config.py`): that parallel layout per phase
-(`batchgen/parallel_declaration.py`; a model whose family plans no layout
+(`batchgen/contracts/parallel_declaration.py`; a model whose family plans no layout
 is refused at start, by name, before its manager is built), the
 CUDA-graph flag with the owning model's installed or captured bucket ladder, the host- and device-KV
 pool sizes and page counts, the GPU memory fraction and the derived
@@ -170,13 +170,13 @@ values travel parser -> `ServerArgs` -> worker arguments -> the model
 initializer's input arguments. The worker resolves the layout right after
 it builds the model manager and then checks every given flag against it: a
 flag is honoured or refused by name, never ignored
-(`parallel_declaration.check_requested_group_sizes`). A model family that
+(`batchgen.contracts.parallel_declaration.check_requested_group_sizes`). A model family that
 consumes a flag validates it itself (Kimi-Linear runs one attention group
 for both phases, so its two attention flags must agree).
 
 # Debug state
 
-Debug switches are server-level (`batchgen/server_debug_state.py`; the registry is
+Debug switches are server-level (`batchgen/contracts/server_debug_state.py`; the registry is
 assembled as `config.model_registry.DEBUG_KEY_REGISTRY`). `WorkerManager`
 owns the current `DebugState` on node 0. `GET/POST /v1/admin/debug-state`
 (`http_server.py`) reads and changes it: a phase-entry key is published on
@@ -223,7 +223,7 @@ allocate no per-request logprob state.
 
 Every server-layer (`batchgen/server/`, L1) module is forbidden from importing
 `batchgen.models.*` directly. Model-specific wiring flows exclusively through
-`batchgen/composition_root.py` and typed interfaces in `batchgen/contracts/`.
+`batchgen/worker/engine/composition_root.py` and typed interfaces in `batchgen/contracts/`.
 
 | Change / Concern | Owning Module | Lifetime |
 |------------------|---------------|----------|
@@ -235,6 +235,7 @@ Every server-layer (`batchgen/server/`, L1) module is forbidden from importing
 | HTTP API, including `/v1/models`, `/v1/workers/*`, and `/v1/admin/debug-state` | `batchgen/server/http_server.py` | `process` |
 | Capacity-limited priority-partitioned pool of raw incoming batch requests | `batchgen/server/intake_pool.py` | `process` |
 | Pydantic HTTP request/response schemas and batch object builders for the server API | `batchgen/server/io_struct.py` | `stateless` |
+| Client connection and requests to the standalone parameter server | `batchgen/server/parameter_server_client.py` | `process` |
 | Process cleanup, worker signal exports, hugepage sizing, and host-weight byte budgets from `batchgen/models/host_weight_budgets.py` via the composition root | `batchgen/server/process_utils.py` | `stateless` |
 | Multi-node coordinated worker-pool restart protocol over the control store | `batchgen/server/restart_coordinator.py` | `process` |
 | Immutable run identity and shared-memory/IPC namespace names for one server instance | `batchgen/server/runtime_identity.py` | `process` |

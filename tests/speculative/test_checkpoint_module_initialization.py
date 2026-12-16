@@ -3,9 +3,9 @@
 import pytest
 import torch
 
-from batchgen.composition_root import create_spec_algorithm
+from batchgen.worker.engine.composition_root import create_spec_algorithm
 from batchgen.speculative.algorithms.common import strict_load
-from batchgen.utils import config_torch_module_initializer, preserve_module_shapes
+from batchgen.runtime.utils import config_torch_module_initializer, preserve_module_shapes
 from tests.speculative.test_stage5_algorithms import NAMES, build
 
 

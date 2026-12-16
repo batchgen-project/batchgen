@@ -1,5 +1,10 @@
 """Shared errors for removed public serving interfaces.
 
+Responsibility: Define device-independent refusal errors and messages for removed serving APIs.
+Owns: None (stateless constants and exception types).
+Depends on: batchgen.contracts.decode_step.
+Out of scope: HTTP request routing, worker scheduling, and GPU execution.
+
 Three modules must agree on this text and cannot import one another:
 `batchgen_client` (requests), `server/http_server` (FastAPI + pydantic) and
 `batchgen_worker` (torch). Only device-independent leaf contracts are imported, so the three can

@@ -23,8 +23,8 @@ WORKER_MANAGER = ROOT / "batchgen" / "server" / "worker_manager.py"
 
 
 def _load_deprecation():
-    """Import batchgen/deprecation.py alone (batchgen/__init__ pulls kernels)."""
-    path = ROOT / "batchgen" / "deprecation.py"
+    """Import batchgen/contracts/deprecation.py directly from source."""
+    path = ROOT / "batchgen" / "contracts" / "deprecation.py"
     spec = importlib.util.spec_from_file_location("_batchgen_deprecation", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

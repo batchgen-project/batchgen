@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from batchgen.launch_readiness import (  # noqa: E402
+from batchgen.runtime.launch_readiness import (  # noqa: E402
     MAX_WATERMARK_SCALE_FACTOR,
     STAGING_HEADROOM_BYTES,
     STATUS_FAIL,

@@ -31,7 +31,7 @@ class _FakeDist:
 def test_prefill_mirror_declares_k15_contract() -> None:
     assert MODULE_CONTRACT["state_lifetime"] == "phase"
     assert MODULE_CONTRACT["owned_mutable_state"] == ()
-    assert "batchgen.decode_dp_group" in MODULE_CONTRACT["allowed_collaborators"]
+    assert "batchgen.distributed.decode_dp_group" in MODULE_CONTRACT["allowed_collaborators"]
     assert "batchgen.worker.prefill_state" in MODULE_CONTRACT["allowed_collaborators"]
     assert "batchgen.worker.prefix_reuse_state" in MODULE_CONTRACT["allowed_collaborators"]
     assert "batchgen.worker.rank_context" in MODULE_CONTRACT["allowed_collaborators"]

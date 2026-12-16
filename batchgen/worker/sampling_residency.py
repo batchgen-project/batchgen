@@ -133,7 +133,7 @@ MODULE_CONTRACT = {
         "DecodeSamplingResidency.grow_count",
         "DecodeSamplingResidency.rebuild_count",
     ),
-    "allowed_collaborators": ("batchgen.sampling",),
+    "allowed_collaborators": ("batchgen.ops.sampling",),
 }
 
 import logging
@@ -142,7 +142,7 @@ from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 import torch
 
-from batchgen.sampling import (
+from batchgen.ops.sampling import (
     SamplingHostDecisions,
     SamplingResidencyError,
     SamplingResidencyRowError,
@@ -682,7 +682,7 @@ def select_tokens(
     Returns ``(selected_tokens, logged_sampling_now)`` so the caller owns the
     one-shot sampling log latch.
     """
-    from batchgen.sampling import sample_tokens
+    from batchgen.ops.sampling import sample_tokens
 
     logged_now = False
     if residency is not None:

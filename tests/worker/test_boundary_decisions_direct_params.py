@@ -17,7 +17,7 @@ import pytest
 import torch
 
 from batchgen.worker.engine.continuous_batching import FastBoundaryTimingStats
-from batchgen.lifespan import SeqEvent
+from batchgen.sequence.lifespan import SeqEvent
 from batchgen.worker.state.query_slots import ensure_query_book
 from batchgen.sequence import SequenceBatch, SequenceEntry, SequenceStatus
 from batchgen.worker import decode_engine

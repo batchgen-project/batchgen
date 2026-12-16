@@ -18,10 +18,10 @@ MODULE_CONTRACT = {
     "allowed_collaborators": (
         "batchgen.cuda_graph.buckets",
         "batchgen.eventlog.counters",
-        "batchgen.lifespan",
+        "batchgen.sequence.lifespan",
         "batchgen.prefill.batch_order",
         "batchgen.sequence",
-        "batchgen.timing",
+        "batchgen.profiling.timing",
         "batchgen.worker.admission.boundary_planner",
         "batchgen.worker.admission.context",
         "batchgen.worker.async_dma_channel",
@@ -331,10 +331,10 @@ from typing import TYPE_CHECKING, Any, Callable, List, Mapping, Optional, Tuple
 import torch
 import torch.distributed as dist
 
-from batchgen import lifespan
+from batchgen.sequence import lifespan
 from batchgen.cuda_graph.buckets import DecodeWidthExceedsGraphBucketError
 from batchgen.eventlog.counters import STEP_COUNTERS_INTERVAL_S, StepCounters
-from batchgen.lifespan import SeqEvent
+from batchgen.sequence.lifespan import SeqEvent
 from batchgen.prefill.batch_order import local_indices_to_uuid_order
 from batchgen.sequence import SequenceEntry, SequenceStatus
 from batchgen.worker.bounded_collective import (
@@ -1965,7 +1965,7 @@ def complete_decode_step_readback(
     if probe is not None:
         for tag, elapsed_ms in harvested:
             probe.record(tag, elapsed_ms)
-    from batchgen.timing import get_decode_timer
+    from batchgen.profiling.timing import get_decode_timer
     dt = get_decode_timer()
     if dt and dt.enabled:
         dt.log_summary()

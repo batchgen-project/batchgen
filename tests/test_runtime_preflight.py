@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-import batchgen.runtime_preflight as preflight
+import batchgen.runtime.runtime_preflight as preflight
 
 SITE = Path("/opt/conda/lib/python3.11/site-packages")
 
@@ -341,7 +341,7 @@ def test_every_contract_extension_is_built_ahead_of_time():
     start of that model; check against the extension list and the one
     prebuilt library shipped as package data."""
     setup_text = (
-        Path(preflight.__file__).resolve().parents[1]
+        Path(__file__).resolve().parents[1]
         / "batchgen_kernels" / "setup.py"
     ).read_text()
     shipped = {"batchgen_kernels.attention._C_gqa_mha_decode_bf16"}
@@ -361,7 +361,6 @@ _PAGE_SPLIT_DSA_CONTRACTS = {
     "glm_moe_dsa_5_2": "_GLM5_DSA_EXTENSIONS",
     "glm_moe_dsa_5_3": "_GLM5_DSA_EXTENSIONS",
     "kimi_k31": "_DSA_PAGE_SPLIT_INDEXER_EXTENSIONS",
-    "hy_v4_vl": "_DSA_PAGE_SPLIT_INDEXER_EXTENSIONS",
 }
 
 

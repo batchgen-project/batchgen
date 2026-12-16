@@ -27,7 +27,7 @@ from batchgen.models.hy.hy_v4.hy_v4_native import PublishedWeights
 from batchgen.models.hy.hy_v4.hy_v4_parameter_server import _build_skeleton, _partition_weights
 from batchgen.models.hy.hy_v4.Parallel_Strategy_Manager import HyV4ParallelStrategyManager
 from batchgen.models.hy.hy_v4 import serving_attn
-from batchgen.phase_lifecycle import PhaseEnterContext, PhaseKey
+from batchgen.contracts.phase_lifecycle import PhaseEnterContext, PhaseKey
 from batchgen.speculative.algorithms.mtp import DflyTargetKV
 from batchgen.speculative.composition import TargetVerifyAdapter
 from batchgen.speculative.serving import ServingSpecRuntime, native_config, resolve_serving_spec_settings

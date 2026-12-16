@@ -29,15 +29,15 @@ MODULE_CONTRACT = {
     "allowed_collaborators": (
         "batchgen.worker.bounded_collective",
         "batchgen.config.max_model_len",
-        "batchgen.decode_dp_group",
+        "batchgen.distributed.decode_dp_group",
         "batchgen.kv_cache.dual_host_kv_coordinator",
         "batchgen.kv_cache.dual_kv_cache_coordinator",
         "batchgen.kv_cache.gpu_paged_kv_manager",
         "batchgen.kv_cache.host_kv_health",
         "batchgen.kv_cache.host_kv_mananger_config",
-        "batchgen.lifespan",
-        "batchgen.native_loader",
-        "batchgen.phase_lifecycle",
+        "batchgen.sequence.lifespan",
+        "batchgen.runtime.native_loader",
+        "batchgen.contracts.phase_lifecycle",
         "batchgen.prefix_reuse.eviction",
         "batchgen.worker.state.query_book",
         "batchgen.worker.state.query_slots",
@@ -263,7 +263,7 @@ from batchgen.config.max_model_len import (
     verify_max_model_len,
 )
 from batchgen.kv_cache.host_kv_health import format_host_kv_health
-from batchgen.lifespan import SeqEvent
+from batchgen.sequence.lifespan import SeqEvent
 from batchgen.worker.state.query_book import (
     QueryBook,
     QueryBookPoolCapacityError,
@@ -1473,7 +1473,7 @@ class KVCapacityEngine:
         group_size = ctx.facts.attn_tp_size
         if group_size <= 1:
             return
-        from batchgen.decode_dp_group import (
+        from batchgen.distributed.decode_dp_group import (
             host_kv_owner_rank,
             host_page_table_payload,
             install_host_page_tables,
@@ -1970,7 +1970,7 @@ class KVCapacityEngine:
         probe = make_wait_probe(
             "boundary KV reclaim_host_prefix_pages_collective", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
         )
-        from batchgen.native_loader import core_engine
+        from batchgen.runtime.native_loader import core_engine
         from batchgen.prefix_reuse.eviction import (
             EvictedPageRecorder,
             reclaim_prefix_pages_for_host_admission,
@@ -2153,7 +2153,7 @@ class KVCapacityEngine:
         group_size = ctx.facts.attn_tp_size
 
         def node_growth_deficit() -> int:
-            from batchgen.decode_dp_group import host_kv_owner_rank
+            from batchgen.distributed.decode_dp_group import host_kv_owner_rank
 
             node_growth_pages = 0
             for uuid, growth_pages, seq in growth_entries:
@@ -2861,7 +2861,7 @@ class KVCapacityEngine:
         ctx: DecodePhaseContext,
     ) -> None:
         """Configure decoding for a batch: repair context lengths, validate, allocate GPU KV."""
-        from batchgen.phase_lifecycle import AdmitContext
+        from batchgen.contracts.phase_lifecycle import AdmitContext
 
         start_time = time.perf_counter()
         if live_phase_key is None or live_phase_key.phase != "decode":
@@ -5003,7 +5003,7 @@ class KVCapacityEngine:
                 invalid_pending.append(f"{uuid[:8]} gid={seq.global_idx} has no assigned_rank")
                 continue
             if group_size > 1:
-                from batchgen.decode_dp_group import rank_in_decode_group
+                from batchgen.distributed.decode_dp_group import rank_in_decode_group
                 must_confirm_local = rank_in_decode_group(
                     seq.decode_dp_group, ctx.facts.rank, group_size
                 )

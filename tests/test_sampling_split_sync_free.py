@@ -39,7 +39,7 @@ import pytest
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
-from batchgen.sampling import sample_tokens
+from batchgen.ops.sampling import sample_tokens
 from batchgen.worker.sampling_residency import (
     DecodeSamplingResidency,
     SamplingHostDecisions,

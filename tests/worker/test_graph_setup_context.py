@@ -24,9 +24,9 @@ def _harness(monkeypatch, *, probe_requested=True, failure=None, prior_probe=Non
         monkeypatch.setitem(sys.modules, name, fake)
 
     try:
-        from batchgen.native_loader import core_engine as _real_core_engine  # noqa: F401
+        from batchgen.runtime.native_loader import core_engine as _real_core_engine  # noqa: F401
     except Exception:
-        module("batchgen.native_loader", core_engine=SimpleNamespace())
+        module("batchgen.runtime.native_loader", core_engine=SimpleNamespace())
     try:
         import triton as _real_triton  # noqa: F401
     except Exception:

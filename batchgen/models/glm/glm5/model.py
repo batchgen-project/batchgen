@@ -2340,7 +2340,7 @@ class Glm5MoE(nn.Module):
         )
         import torch.distributed as dist
         from contextlib import nullcontext as _nullctx
-        from batchgen.timing import get_decode_timer
+        from batchgen.profiling.timing import get_decode_timer
 
         dt = get_decode_timer()
 

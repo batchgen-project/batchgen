@@ -22,7 +22,7 @@ def sampling_worker():
 @pytest.mark.parametrize("mixed", [False, True], ids=["stochastic", "mixed"])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_vanilla_decode_reuses_sampling_residency(monkeypatch, path, mixed, dtype):
-    import batchgen.sampling as sampling
+    import batchgen.ops.sampling as sampling
 
     worker = sampling_worker()
     # Nonidentity rows catch a caller substituting range(batch_size) or a copy.

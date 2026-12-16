@@ -14,7 +14,7 @@ from tests.worker.worker_fakes import attach_trajectory_state
 import pytest
 import torch
 
-from batchgen.phase_lifecycle import ExitMode, PhaseKey
+from batchgen.contracts.phase_lifecycle import ExitMode, PhaseKey
 from batchgen.worker.phase_runtime import PhaseRuntime
 from batchgen.worker.step_observability_engine import StepObservabilityEngine
 

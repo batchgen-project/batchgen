@@ -239,7 +239,7 @@ class SequenceEntry:
     def log_event(self, event: int, rank: int, detail: str = "") -> None:
         """Log a lifespan event. No-op when BATCHGEN_SEQ_LIFESPAN is not set."""
         import logging
-        from batchgen.lifespan import ENABLED, MAX_EVENTS, SeqEvent, SeqEventRecord
+        from batchgen.sequence.lifespan import ENABLED, MAX_EVENTS, SeqEvent, SeqEventRecord
         if not ENABLED:
             return
         expected_ctx = self.original_prompt_length + self.decoded_length

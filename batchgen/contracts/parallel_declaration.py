@@ -5,6 +5,11 @@
 
 """Model-declared parallel layout, read from the parallel-strategy manager.
 
+Responsibility: Define typed parallel layout declarations and validation for prefill and decode phases.
+Owns: None (immutable declaration value objects).
+Depends on: Python stdlib only.
+Out of scope: Constructing process groups, model weights, or planner schedules.
+
 The attention and MoE parallelism a deployment runs is decided inside each
 model's parallel-strategy manager, so only the manager can say what it is.
 This module is the worker's typed contract for that declaration: a manager

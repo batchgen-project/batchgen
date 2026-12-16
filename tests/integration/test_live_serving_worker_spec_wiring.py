@@ -27,7 +27,7 @@ from safetensors.torch import save_file
 from tests.triton_cpu_stub import install_triton_cpu_stub
 
 install_triton_cpu_stub()
-from batchgen import composition_root
+from batchgen.worker.engine import composition_root
 from batchgen.models.spec_verify_contexts import (
     BoundedVerifyWriter,
     ServingVerifyContexts,
@@ -1752,7 +1752,7 @@ def test_prefix_kv_hit_requires_matching_host_tap_artifact():
 
 
 def test_prefill_group_mirror_carries_host_taps(monkeypatch):
-    import batchgen.decode_dp_group as groups
+    import batchgen.distributed.decode_dp_group as groups
     from batchgen.worker.prefill_mirror import mirror_group_host_kv
     monkeypatch.setattr(groups, 'host_page_table_payload', lambda *a: {'global_ids': [0]})
     monkeypatch.setattr(groups, 'install_host_page_tables', lambda *a: None)

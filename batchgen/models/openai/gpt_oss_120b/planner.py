@@ -62,7 +62,7 @@ def gpt_oss_server_layout(engine_config, world_size: int, num_local_experts: int
     streams the attention weights and replicates every routed expert per rank
     (resident unless EP offloading streams them); decode keeps attention
     resident per rank and partitions the experts over the world."""
-    from batchgen.parallel_declaration import replicated_prefill_world_ep_decode_layout
+    from batchgen.contracts.parallel_declaration import replicated_prefill_world_ep_decode_layout
 
     ep_config = engine_config.EP_Config
     _, resident, owned = gpt_oss_local_expert_split(ep_config, world_size, num_local_experts)

@@ -10,7 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from batchgen.composition_root import (
+from batchgen.worker.engine.composition_root import (
     create_decode_admission_config,
     validate_decode_options,
 )
@@ -347,7 +347,7 @@ def test_exact_draft_charge_requires_matching_provider_capability():
 
 @pytest.mark.parametrize('name', ['eagle3', 'dflash', 'mtp', 'dfly'])
 def test_invalid_serving_configuration_fails_before_gpu_initialization(name):
-    from batchgen.composition_root import resolve_serving_spec_settings
+    from batchgen.worker.engine.composition_root import resolve_serving_spec_settings
     with pytest.raises(ValueError):
         resolve_serving_spec_settings(model_name='gpt-oss-120b', algorithm=name,
                                       draft_path=None, num_tokens=3)

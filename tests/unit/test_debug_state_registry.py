@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from batchgen import server_debug_state as ds
+from batchgen.contracts import server_debug_state as ds
 from batchgen.config.model_registry import DEBUG_KEY_REGISTRY as REGISTRY
 
 EMPTY = REGISTRY.empty

@@ -19,7 +19,7 @@ from typing import List
 import pytest
 import torch
 
-from batchgen.decode_dp_group import (
+from batchgen.distributed.decode_dp_group import (
     assign_decode_dp_groups,
     evict_from_decode_dp_group,
 )

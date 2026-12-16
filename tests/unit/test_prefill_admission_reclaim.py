@@ -167,7 +167,7 @@ def _engine_module_seams(monkeypatch):
     monkeypatch.setattr(
         prefill_engine_module, "native_core_engine", FakeCoreEngineModule
     )
-    from batchgen import native_loader
+    from batchgen.runtime import native_loader
 
     monkeypatch.setattr(native_loader, "core_engine", FakeCoreEngineModule)
 

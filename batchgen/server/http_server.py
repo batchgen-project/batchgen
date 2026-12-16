@@ -10,7 +10,7 @@ MODULE_CONTRACT = {
     ),
     "allowed_collaborators": (
         'batchgen.config.model_registry',
-        'batchgen.deprecation',
+        'batchgen.contracts.deprecation',
         'batchgen.server.batch_scheduler',
         'batchgen.server.health',
         'batchgen.server.io_struct',
@@ -64,8 +64,8 @@ from batchgen.server.io_struct import (
     build_batch_object_from_create_request,
     batchgen_debug_refusal,
 )
-from batchgen.server_debug_state import ADMIN_ENDPOINT as DEBUG_STATE_ENDPOINT, DebugStateError
-from batchgen.deprecation import (
+from batchgen.contracts.server_debug_state import ADMIN_ENDPOINT as DEBUG_STATE_ENDPOINT, DebugStateError
+from batchgen.contracts.deprecation import (
     LEGACY_INFERENCE_ERROR_CODE,
     LEGACY_INFERENCE_MESSAGE,
 )

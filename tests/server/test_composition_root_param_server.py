@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from batchgen.composition_root import create_local_parameter_server
+from batchgen.worker.engine.composition_root import create_local_parameter_server
 from batchgen.contracts.parameter_server import LocalParameterServerRequest
 
 
@@ -179,7 +179,7 @@ def test_worker_manager_publishes_owner_immediately_after_init_before_post_init_
     monkeypatch,
 ) -> None:
     """AST-isolated test of WorkerManager._load_model_locally rollback ownership invariant."""
-    import batchgen.composition_root as composition_root
+    import batchgen.worker.engine.composition_root as composition_root
 
     wm_path = Path(__file__).resolve().parents[2] / "batchgen" / "server" / "worker_manager.py"
     tree = ast.parse(wm_path.read_text(encoding="utf-8"), filename=str(wm_path))

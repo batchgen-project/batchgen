@@ -14,7 +14,7 @@ def _load_host_kv_config(monkeypatch):
         "batchgen.kv_cache.gpu_paged_kv_manager"
     )
     gpu_config.GPUPagedKVConfig = object
-    native_loader = types.ModuleType("batchgen.native_loader")
+    native_loader = types.ModuleType("batchgen.runtime.native_loader")
     native_loader.core_engine = types.SimpleNamespace()
     monkeypatch.setitem(
         sys.modules,
@@ -23,7 +23,7 @@ def _load_host_kv_config(monkeypatch):
     )
     monkeypatch.setitem(
         sys.modules,
-        "batchgen.native_loader",
+        "batchgen.runtime.native_loader",
         native_loader,
     )
 

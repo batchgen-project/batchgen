@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from batchgen.composition_root import get_distributed_weight_store_adapter
+from batchgen.worker.engine.composition_root import get_distributed_weight_store_adapter
 from batchgen.contracts.distributed_weight_store import DistributedWeightStoreAdapter
 
 ROOT = Path(__file__).resolve().parents[2]

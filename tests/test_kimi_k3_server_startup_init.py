@@ -15,7 +15,7 @@ import functools
 import sys
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from batchgen.phase_lifecycle import PhaseKey
+from batchgen.contracts.phase_lifecycle import PhaseKey
 from batchgen.worker.phase_runtime import PhaseRuntime
 from batchgen.worker.prefill_engine import install_prefill_weight_copy_pipeline
 from batchgen.worker.prefill_state import PrefillRuntimeState

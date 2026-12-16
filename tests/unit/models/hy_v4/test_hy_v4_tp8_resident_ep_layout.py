@@ -13,7 +13,7 @@ from batchgen.models.hy.hy_v4.Parallel_Strategy_Manager import (
 )
 from batchgen.models.hy.hy_v4.hy_v4_initializer import HyV4Initializer
 from batchgen.models.hy.hy_v4.hy_v4_parameter_server import HyV4ParameterServer
-from batchgen.parallel_declaration import (
+from batchgen.contracts.parallel_declaration import (
     RESIDENCY_RESIDENT,
     SCHEME_EP,
     SCHEME_TP,

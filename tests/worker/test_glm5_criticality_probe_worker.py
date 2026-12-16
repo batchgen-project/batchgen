@@ -502,7 +502,7 @@ def test_worker_never_names_the_model_or_imports_the_probe_module():
 
 
 def test_spin_kernel_is_part_of_every_dsa_preflight_contract():
-    import batchgen.runtime_preflight as preflight
+    import batchgen.runtime.runtime_preflight as preflight
 
     ext = "batchgen_kernels.common._C_spin_delay"
     assert ext in preflight._GLM5_DSA_EXTENSIONS

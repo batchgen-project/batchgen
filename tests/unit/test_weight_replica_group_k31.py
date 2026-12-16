@@ -2,7 +2,7 @@ from collections import Counter
 
 import pytest
 
-from batchgen.weight_replica_group import (
+from batchgen.distributed.weight_replica_group import (
     CrossNodeTopology,
     derive_cross_node_owner_map,
     derive_frame_plan,

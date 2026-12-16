@@ -24,7 +24,7 @@ from typing import Optional
 import pytest
 
 from batchgen.config.model_registry import DEBUG_KEY_REGISTRY
-from batchgen.server_debug_state import DebugState, format_log_line
+from batchgen.contracts.server_debug_state import DebugState, format_log_line
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKER_SOURCE = ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from batchgen.composition_root import ensure_kv_catalog_initialized
+from batchgen.worker.engine.composition_root import ensure_kv_catalog_initialized
 from batchgen.contracts.kv_profile import (
     get_installed_kv_catalog,
     override_kv_catalog_for_test,
@@ -43,7 +43,7 @@ import batchgen.contracts.prefix_reuse
 assert 'batchgen.models' not in sys.modules
 import batchgen.models.prefix_reuse_profiles
 assert 'batchgen.config.model_registry' not in sys.modules
-assert 'batchgen.native_loader' not in sys.modules
+assert 'batchgen.runtime.native_loader' not in sys.modules
 assert 'torch' not in sys.modules
 """,
         ],

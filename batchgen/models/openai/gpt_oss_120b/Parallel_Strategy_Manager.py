@@ -42,13 +42,13 @@ from batchgen.models.skeleton_sharing import share_state_dict_on_device
 from batchgen.models.wrappers import phase_state
 
 
-from batchgen.phase_lifecycle import (
+from batchgen.contracts.phase_lifecycle import (
     AdmitContext,
     ExitMode,
     PhaseEnterContext,
     PhaseKey,
 )
-from batchgen.parallel_declaration import replicated_prefill_world_ep_decode
+from batchgen.contracts.parallel_declaration import replicated_prefill_world_ep_decode
 
 
 class StartupDecodeProbeError(RuntimeError):
@@ -168,7 +168,7 @@ class GptOssParallelStrategyManager:
     the next activation, exactly as the per-phase rebuild did.
     """
 
-    # The layouts this family implements (batchgen.parallel_declaration); a
+    # The layouts this family implements (batchgen.contracts.parallel_declaration); a
     # resolved layout outside this table is refused at start-up by name.
     SUPPORTED_LAYOUTS = replicated_prefill_world_ep_decode(
         prefill_moe=("streamed", "resident"),
@@ -281,12 +281,12 @@ class GptOssParallelStrategyManager:
         )
 
     def parallel_declaration(self, decode_graph_state=None):
-        """GPT-OSS's parallel layout (batchgen.parallel_declaration): the
+        """GPT-OSS's parallel layout (batchgen.contracts.parallel_declaration): the
         planner's (``planner.gpt_oss_server_layout``), resolved before this
         manager was built from the same deployment constants
         ``configure_decoding`` assigns from."""
         from batchgen.models.openai.gpt_oss_120b.planner import gpt_oss_server_layout
-        from batchgen.parallel_declaration import DecodeGraphDeclaration
+        from batchgen.contracts.parallel_declaration import DecodeGraphDeclaration
 
         return gpt_oss_server_layout(
             self.engine_config, self.world_size, self.model_config.num_local_experts
@@ -1916,7 +1916,7 @@ class GptOssParallelStrategyManager:
                 (plan_bsz, query_length), dtype=torch.long, device=device
             )
             position_ids = (torch.arange(query_length, device=device) + plan.past_tokens)[None, :].expand(plan_bsz, -1)
-            from batchgen.sampling import sample_tokens
+            from batchgen.ops.sampling import sample_tokens
 
             @torch.inference_mode()
             def run_step():

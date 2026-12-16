@@ -21,15 +21,15 @@ def _load_coordinator_type():
         name: sys.modules.get(name)
         for name in (
             "batchgen.kv_cache",
-            "batchgen.native_loader",
+            "batchgen.runtime.native_loader",
         )
     }
     fake_kv = ModuleType("batchgen.kv_cache")
     fake_kv.__path__ = []
-    fake_loader = ModuleType("batchgen.native_loader")
+    fake_loader = ModuleType("batchgen.runtime.native_loader")
     fake_loader.core_engine = SimpleNamespace()
     sys.modules["batchgen.kv_cache"] = fake_kv
-    sys.modules["batchgen.native_loader"] = fake_loader
+    sys.modules["batchgen.runtime.native_loader"] = fake_loader
     try:
         spec = importlib.util.spec_from_file_location(module_name, source)
         module = importlib.util.module_from_spec(spec)

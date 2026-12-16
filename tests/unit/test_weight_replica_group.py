@@ -1,6 +1,6 @@
 import pytest
 
-from batchgen.weight_replica_group import (
+from batchgen.distributed.weight_replica_group import (
     RankRecord,
     compute_replica_groups,
     ordered_replica_group,

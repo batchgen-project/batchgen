@@ -42,7 +42,7 @@ from .planner import KimiK25Planner, kimi_k25_server_layout
 try:
     from batchgen.core_engine import batchgen as core_engine
 except ImportError:
-    from batchgen.native_loader import core_engine as loader_module
+    from batchgen.runtime.native_loader import core_engine as loader_module
     core_engine = loader_module.batchgen
 
 

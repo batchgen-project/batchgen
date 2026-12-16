@@ -1,5 +1,10 @@
 """Server-level debug state: the one registry of debug keys and the state object.
 
+Responsibility: Define the single server-wide debug key registry, parsers, and immutable DebugState.
+Owns: Registered debug key definitions and immutable DebugState values.
+Depends on: Python stdlib only.
+Out of scope: HTTP admin endpoints, worker phase transitions, and model kernels.
+
 A debug switch belongs to the SERVER, not to a request. The server holds one
 immutable :class:`DebugState`; an operator changes it through the admin
 endpoint, every rank receives the same generation, and a worker adopts it only

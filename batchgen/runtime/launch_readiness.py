@@ -12,7 +12,7 @@ every filesystem touch is bounded by a hard deadline, and the result is a
 named list of ok/warn/fail verdicts with the evidence behind each one. It is
 run two ways, from one implementation:
 
-* ``python -m batchgen.launch_readiness --model <id> ...`` before launching,
+* ``python -m batchgen.runtime.launch_readiness --model <id> ...`` before launching,
   to judge a node (and with ``--json``, to judge a fleet from a script);
 * inside the server's own startup, before any worker, port, SHM segment or
   weight byte exists, where a failing check refuses the launch.
@@ -38,6 +38,13 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 logger = logging.getLogger(__name__)
+
+MODULE_CONTRACT = {
+    "purpose": "Run bounded cold-start node readiness gates before allocating ports, SHM, or GPUs.",
+    "state_lifetime": "stateless",
+    "owned_mutable_state": (),
+    "allowed_collaborators": ("batchgen.server.weight_store_staging",),
+}
 
 STATUS_OK = "ok"
 STATUS_WARN = "warn"
@@ -813,7 +820,7 @@ def run_launch_readiness(server_args: Any, **kwargs: Any) -> LaunchReadinessRepo
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="python -m batchgen.launch_readiness",
+        prog="python -m batchgen.runtime.launch_readiness",
         description=(
             "Judge whether this node is ready for the launch described by "
             "these arguments. Exits 0 when every check passes, 1 otherwise."
@@ -884,12 +891,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     )
     report = probe_launch_readiness(target, read_deadline_s=args.read_deadline_s)
     if args.json:
-        print(json.dumps(report.to_json(), indent=2))  # noqa: hygiene - CLI output
+        sys.stdout.write(json.dumps(report.to_json(), indent=2) + "\n")
     else:
         for check in report.checks:
-            print(str(check))  # noqa: hygiene - CLI output
+            sys.stdout.write(f"{check}\n")
         if not report.ok:
-            print(report.message(), file=sys.stderr)  # noqa: hygiene - CLI output
+            sys.stderr.write(f"{report.message()}\n")
     return 0 if report.ok else 1
 
 

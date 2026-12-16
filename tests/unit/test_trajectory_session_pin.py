@@ -63,7 +63,7 @@ _FRONTIER = _load(
     Path("batchgen") / "prefix_reuse" / "trajectory_frontier.py",
 )
 _DP_GROUP = _load(
-    "test_session_pin_decode_dp_group", Path("batchgen") / "decode_dp_group.py"
+    "test_session_pin_decode_dp_group", Path("batchgen") / "distributed" / "decode_dp_group.py"
 )
 
 KDASnapshotDescriptor = _FRONTIER.KDASnapshotDescriptor
@@ -391,7 +391,7 @@ class _FakeTokens:
 def stub_modules(monkeypatch):
     monkeypatch.setitem(
         sys.modules,
-        "batchgen.decode_dp_group",
+        "batchgen.distributed.decode_dp_group",
         SimpleNamespace(
             host_kv_owner_rank=lambda group, size: int(group) * int(size),
             assign_decode_dp_groups=_DP_GROUP.assign_decode_dp_groups,

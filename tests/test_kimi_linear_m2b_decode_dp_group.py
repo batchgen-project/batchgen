@@ -28,7 +28,7 @@ from pathlib import Path
 
 import pytest
 
-from batchgen.decode_dp_group import (
+from batchgen.distributed.decode_dp_group import (
     assign_decode_dp_groups,
     host_kv_owner_rank,
     moe_ntp_from_group_max,

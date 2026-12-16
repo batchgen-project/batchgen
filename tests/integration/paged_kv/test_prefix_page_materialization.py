@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import ctypes
 import errno
 import math
@@ -12,13 +14,13 @@ from batchgen.kv_cache.gpu_paged_kv_manager import (
     GPUPagedKVCacheManager,
     GPUPagedKVConfig,
 )
-from batchgen.native_loader import core_engine as bg
+from batchgen.runtime.native_loader import core_engine as bg
 from batchgen.prefix_reuse.materialization import (
     _expand_device_ptrs_for_host_pages,
 )
 
 
-_LIBC = ctypes.CDLL("libc.so.6", use_errno=True)
+_LIBC = ctypes.CDLL(None, use_errno=True)
 
 
 def _random_shm_name() -> str:

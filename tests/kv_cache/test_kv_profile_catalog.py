@@ -30,7 +30,7 @@ HOST_KV_CONFIG = ROOT / "batchgen" / "kv_cache" / "host_kv_mananger_config.py"
 def _load_host_kv_config(monkeypatch, *, with_page_format: bool = True):
     gpu_config = types.ModuleType("batchgen.kv_cache.gpu_paged_kv_manager")
     gpu_config.GPUPagedKVConfig = type("GPUPagedKVConfig", (SimpleNamespace,), {})
-    native_loader = types.ModuleType("batchgen.native_loader")
+    native_loader = types.ModuleType("batchgen.runtime.native_loader")
 
     class _FakeHostKVPageFormat:
         CONTIGUOUS_AOS = "CONTIGUOUS_AOS"
@@ -69,7 +69,7 @@ def test_pure_kv_profile_modules_import_without_torch_or_core_engine() -> None:
         "import batchgen.contracts.kv_profile\n"
         "import batchgen.models.kv_profiles\n"
         "assert 'torch' not in sys.modules, 'torch leaked into pure KV profile modules'\n"
-        "assert 'batchgen.native_loader' not in sys.modules, 'native_loader leaked'\n"
+        "assert 'batchgen.runtime.native_loader' not in sys.modules, 'native_loader leaked'\n"
         "assert 'batchgen.core_engine' not in sys.modules, 'core_engine leaked'\n"
     )
     res = subprocess.run(

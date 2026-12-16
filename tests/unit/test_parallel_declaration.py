@@ -2,7 +2,7 @@
 
 import pytest
 
-from batchgen import parallel_declaration as pd
+from batchgen.contracts import parallel_declaration as pd
 
 
 def slot(scheme, residency, group=1):

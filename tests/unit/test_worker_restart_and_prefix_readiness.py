@@ -9,7 +9,7 @@ import sys
 import types
 from pathlib import Path
 
-from batchgen import server_debug_state as ds
+from batchgen.contracts import server_debug_state as ds
 from batchgen.config.model_registry import DEBUG_KEY_REGISTRY
 
 ROOT = Path(__file__).resolve().parents[2]

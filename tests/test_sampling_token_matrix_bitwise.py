@@ -20,7 +20,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from batchgen.sampling import sample_tokens
+from batchgen.ops.sampling import sample_tokens
 from batchgen.worker.sampling_residency import (
     attach_row_index,
     host_decisions_from_cast,

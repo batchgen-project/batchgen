@@ -7,7 +7,7 @@ Out of scope: Runtime state mutation, scheduling decisions, or log emission.
 
 Monitoring needs the server to say, from its own logs, what it is running:
 the attention / MoE parallelism per phase (declared by the model's
-parallel-strategy manager, see ``batchgen.parallel_declaration``), the
+parallel-strategy manager, see ``batchgen.contracts.parallel_declaration``), the
 CUDA-graph configuration with the owning model's bucket ladder, the host- and
 device-KV pool sizes, the GPU memory fraction and the derived scheduling
 pool capacity. All of it is owned by worker-side objects, so — exactly like

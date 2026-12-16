@@ -15,7 +15,7 @@ import sys
 _CHILD = r"""
 import json, sys
 import torch
-from batchgen.utils import config_torch_module_initializer
+from batchgen.runtime.utils import config_torch_module_initializer
 from batchgen.models.hy.hy_v4.config import load_checkpoint_config
 from batchgen.models.hy.hy_v4.hy_v4_parameter_server import _build_skeleton
 from pathlib import Path

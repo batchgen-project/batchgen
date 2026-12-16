@@ -17,7 +17,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from batchgen import composition_root
+from batchgen.worker.engine import composition_root
 from tests.test_server_args import server_args_module
 from tests.integration.test_live_serving_worker_spec_wiring import checkpoint, startup
 

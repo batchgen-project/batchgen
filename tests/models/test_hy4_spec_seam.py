@@ -239,7 +239,7 @@ def test_every_dfly_shape_is_checked_by_both_raw_loaders(checkpoint, name):
 @pytest.mark.parametrize("phase", ["prefill", "decode"])
 def test_opt_in_dfly_reaches_phase_model_without_dtype_conversion(checkpoint, monkeypatch, phase):
     from batchgen.models.hy.hy_v4.hy_v4_initializer import HyV4Initializer
-    from batchgen.phase_lifecycle import PhaseEnterContext, PhaseKey
+    from batchgen.contracts.phase_lifecycle import PhaseEnterContext, PhaseKey
     from tests.unit.models.hy_v4.test_hy_v4_host_construction import _args, _build_manager
 
     initializer = HyV4Initializer(_args(checkpoint, load_dfly=True, requested_weight_keys=("dfly",)))

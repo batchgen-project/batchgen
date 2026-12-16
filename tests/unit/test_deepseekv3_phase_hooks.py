@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from batchgen.phase_lifecycle import (
+from batchgen.contracts.phase_lifecycle import (
     AdmitContext,
     ExitMode,
     PhaseEnterContext,

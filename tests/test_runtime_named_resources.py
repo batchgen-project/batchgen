@@ -41,8 +41,8 @@ def _load_runtime_identity_module():
 
 
 def _create_memfd():
-    """Load create_memfd from batchgen/memfd.py without importing batchgen."""
-    path = Path(__file__).resolve().parents[1] / "batchgen" / "memfd.py"
+    """Load create_memfd from batchgen/runtime/memfd.py without importing batchgen."""
+    path = Path(__file__).resolve().parents[1] / "batchgen" / "runtime" / "memfd.py"
     spec = importlib.util.spec_from_file_location("_batchgen_memfd", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -177,7 +177,7 @@ def test_model_shm_creators_and_destructor_preserve_foreign_names():
 def _core_engine():
     """Import the compiled extension or skip; source checks still have to run."""
     try:
-        from batchgen.native_loader import core_engine
+        from batchgen.runtime.native_loader import core_engine
     except Exception as exc:
         pytest.skip(f"compiled extension unavailable: {exc}")
     return core_engine

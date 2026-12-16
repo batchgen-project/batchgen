@@ -20,9 +20,21 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
+MODULE_CONTRACT = {
+    "purpose": "Run fail-closed runtime dependency and worktree alignment checks before server startup.",
+    "state_lifetime": "stateless",
+    "owned_mutable_state": (),
+    "allowed_collaborators": (
+        "batchgen.config.model_registry",
+        "batchgen.config.tokenizer_registry",
+        "batchgen.runtime.kernel_compat",
+        "batchgen_kernels.jit_site_registry",
+    ),
+}
+
 import torch
 
-from batchgen.kernel_compat import check_flashinfer_version, check_kernels_version
+from batchgen.runtime.kernel_compat import check_flashinfer_version, check_kernels_version
 
 logger = logging.getLogger(__name__)
 
@@ -794,13 +806,16 @@ def main(argv: list[str] | None = None) -> int:
     try:
         model_type = run_runtime_preflight(args)
     except RuntimePreflightError as exc:
-        print(f"PREFLIGHT FAIL: {exc}", file=sys.stderr)  # noqa: hygiene - CLI output
+        sys.stderr.write(f"PREFLIGHT FAIL: {exc}\n")
         return 1
-    print(json.dumps(  # noqa: hygiene - CLI output
-        {"model_type": model_type, "root": str(_batchgen_root()), "modules": _manifest},
-        indent=2,
-        sort_keys=True,
-    ))
+    sys.stdout.write(
+        json.dumps(
+            {"model_type": model_type, "root": str(_batchgen_root()), "modules": _manifest},
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n"
+    )
     return 0
 
 

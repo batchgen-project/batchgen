@@ -5,7 +5,7 @@ import functools
 
 import pytest
 
-from batchgen.phase_lifecycle import (
+from batchgen.contracts.phase_lifecycle import (
     AdmitContext,
     ExitMode,
     PhaseEnterContext,
@@ -241,8 +241,8 @@ def test_instance_attribute_does_not_satisfy_the_contract():
 def test_async_generator_spoofed_signature_and_instance_shadowing_are_rejected():
     import inspect
     import pytest
-    from batchgen.model_hooks import MODEL_HOOK_SIGNATURES
-    from batchgen.phase_lifecycle import _HOOK_PARAMETERS
+    from batchgen.contracts.model_hooks import MODEL_HOOK_SIGNATURES
+    from batchgen.contracts.phase_lifecycle import _HOOK_PARAMETERS
 
     # 1. Async, generator, and async-generator phase hooks must fail at startup.
     async def async_admit(self, key, ctx):

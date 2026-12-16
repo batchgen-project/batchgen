@@ -9,11 +9,15 @@ import pickle
 import struct
 import logging
 import tempfile
-import time
-from typing import Dict, Any, Optional, List, Union
-from multiprocessing import shared_memory
-import numpy as np
-import torch
+from typing import Dict, Any, Optional
+
+MODULE_CONTRACT = {
+    "purpose": "Send model loading and metadata requests to the parameter server.",
+    "state_lifetime": "process",
+    "owned_mutable_state": ("ParameterServerClient.socket",),
+    "allowed_collaborators": (),
+}
+
 
 class ParameterServerClient:
     def __init__(self, host='localhost', port=10900, timeout=60):
@@ -41,7 +45,7 @@ class ParameterServerClient:
             self.socket.connect((self.host, self.port))
         except Exception as e:
             self.socket = None
-            raise ConnectionError(f"Failed to connect to parameter server at {self.host}:{self.port}: {e}")
+            raise ConnectionError(f"Failed to connect to parameter server at {self.host}:{self.port}: {e}") from e
     
     def __del__(self):
         """Clean up when the client is deleted"""
@@ -123,17 +127,17 @@ class ParameterServerClient:
                 response = pickle.loads(response_data)
                 return response
             except Exception as e:
-                raise ConnectionError(f"Error unpickling response: {e}")
+                raise ConnectionError(f"Error unpickling response: {e}") from e
             
-        except socket.timeout:
+        except socket.timeout as e:
             self.socket = None  # Mark as disconnected
-            raise ConnectionError("Timeout while communicating with parameter server")
+            raise ConnectionError("Timeout while communicating with parameter server") from e
         except socket.error as e:
             self.socket = None  # Mark as disconnected
-            raise ConnectionError(f"Socket error communicating with parameter server: {e}")
+            raise ConnectionError(f"Socket error communicating with parameter server: {e}") from e
         except Exception as e:
             self.socket = None  # Mark as disconnected
-            raise ConnectionError(f"Unexpected error: {e}")
+            raise ConnectionError(f"Unexpected error: {e}") from e
     def ping(self) -> bool:
         """
         Ping the parameter server to check connection
@@ -218,7 +222,7 @@ class ParameterServerClient:
                 
             except Exception as e:
                 logging.error(f"Error loading skeleton state dict from file: {e}")
-                raise RuntimeError(f"Failed to load skeleton state dict: {e}")
+                raise RuntimeError(f"Failed to load skeleton state dict: {e}") from e
         
         else:
             # Fall back: search for file by name in multiple locations

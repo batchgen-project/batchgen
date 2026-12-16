@@ -13,7 +13,7 @@ MODULE_CONTRACT = {
     "state_lifetime": "phase",
     "owned_mutable_state": (),
     "allowed_collaborators": (
-        "batchgen.lifespan",
+        "batchgen.sequence.lifespan",
         "batchgen.sequence",
         "batchgen.worker.admission.context",
         "batchgen.worker.bounded_collective",
@@ -64,8 +64,8 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, FrozenSet, List, Optional
 
-from batchgen import lifespan
-from batchgen.lifespan import SeqEvent
+from batchgen.sequence import lifespan
+from batchgen.sequence.lifespan import SeqEvent
 from batchgen.worker.bounded_collective import (
     BoundedCollectiveShutdown,
     bounded_all_gather_object,

@@ -13,7 +13,7 @@ import torch.nn.functional as F
 from safetensors.torch import save_file
 from torch import nn
 
-from batchgen.composition_root import (
+from batchgen.worker.engine.composition_root import (
     create_decode_step_executor,
     create_spec_algorithm,
     list_spec_algorithms,

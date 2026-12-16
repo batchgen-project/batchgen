@@ -4,7 +4,7 @@ from types import SimpleNamespace as NS
 import pytest
 import torch
 
-from batchgen import composition_root
+from batchgen.worker.engine import composition_root
 from batchgen.models.openai.gpt_oss_120b.Parallel_Strategy_Manager import GptOssParallelStrategyManager
 from batchgen.models.openai.gpt_oss_120b.planner import gpt_oss_verify_token_capacity
 from batchgen.models.spec_verify_contexts import bind_serving_spec_counts

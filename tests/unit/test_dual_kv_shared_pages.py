@@ -45,7 +45,7 @@ def _cpu_coordinators():
     kernels = types.ModuleType("batchgen.kv_cache.gpu_kv_kernels")
     kernels.run_paged_kv_token_update = unexpected_device_call
     kernels.run_paged_kv_token_update_fused = unexpected_device_call
-    native = types.ModuleType("batchgen.native_loader")
+    native = types.ModuleType("batchgen.runtime.native_loader")
     native.core_engine = None
     with patch.dict(vars(batchgen.kv_cache)), patch.dict(
         sys.modules, {kernels.__name__: kernels, native.__name__: native}

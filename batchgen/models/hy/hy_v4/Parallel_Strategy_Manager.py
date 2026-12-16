@@ -10,7 +10,7 @@ from torch.distributed import ProcessGroup, ReduceOp
 
 from batchgen.distributed.utils import StatelessProcessGroup
 from batchgen.models.wrappers import AttnWrapperBase, phase_state
-from batchgen.parallel_declaration import (
+from batchgen.contracts.parallel_declaration import (
     GRAPH_MODE_OFF,
     GROUP_DIVISOR,
     GROUP_WORLD,
@@ -33,7 +33,7 @@ from batchgen.parallel_declaration import (
     planned_resident_experts,
     read_supported_layouts,
 )
-from batchgen.phase_lifecycle import ExitMode, PhaseKey
+from batchgen.contracts.phase_lifecycle import ExitMode, PhaseKey
 
 from .config import HyV4Config
 from .eplb import (

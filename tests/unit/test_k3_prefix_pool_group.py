@@ -29,7 +29,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-import batchgen.decode_dp_group as _dp_group
+import batchgen.distributed.decode_dp_group as _dp_group
 import batchgen.worker.prefill_engine as prefill_engine_module
 from batchgen.config.config import prefill_token_cap_for_mode
 from batchgen.kv_cache.dual_host_kv_coordinator import DualHostKVCoordinator
@@ -61,7 +61,7 @@ from tests.worker.worker_fakes import (
 
 
 def setup_module():
-    from batchgen.composition_root import ensure_kv_catalog_initialized
+    from batchgen.worker.engine.composition_root import ensure_kv_catalog_initialized
 
     ensure_kv_catalog_initialized()
 
@@ -278,7 +278,7 @@ def _stub_heavy_modules(monkeypatch, *, free_state_slots):
         SimpleNamespace(build_gpu_kv_config=lambda *args, **kwargs: GEOMETRY),
     )
     monkeypatch.setitem(
-        sys.modules, "batchgen.decode_dp_group",
+        sys.modules, "batchgen.distributed.decode_dp_group",
         SimpleNamespace(
             host_kv_owner_rank=lambda group, size: int(group) * size,
             # The mirror's page-table halves are the real shared helpers.

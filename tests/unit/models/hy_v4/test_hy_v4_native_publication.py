@@ -384,7 +384,7 @@ def test_native_owner_protocol_reserves_physical_extents_and_recovers(full_publi
         def tensor_meta_memfd_fd(self):
             return 32
 
-    monkeypatch.setitem(sys.modules, "batchgen.native_loader", SimpleNamespace(
+    monkeypatch.setitem(sys.modules, "batchgen.runtime.native_loader", SimpleNamespace(
         core_engine=SimpleNamespace(Parameter_Server=Owner),
     ))
     with pytest.raises(RuntimeError, match="injected native Init failure after allocation"):
@@ -425,7 +425,7 @@ def test_native_owner_protocol_reserves_physical_extents_and_recovers(full_publi
 )
 def test_native_seam_names_the_unavailable_module_and_operation(full_publication, tmp_path, monkeypatch, loader, message):
     server, _, _ = _publishable(full_publication, tmp_path)
-    monkeypatch.setitem(sys.modules, "batchgen.native_loader", loader)
+    monkeypatch.setitem(sys.modules, "batchgen.runtime.native_loader", loader)
     with pytest.raises(RuntimeError) as error:
         server.Init()
     assert str(error.value) == f"HY4 Parameter_Server construction for Init: {message}"
@@ -491,7 +491,7 @@ def test_initializer_will_not_pair_native_storage_with_a_python_checkpoint(check
 
 
 def test_native_engine_seam_names_unavailable_module_and_operation(monkeypatch):
-    monkeypatch.setitem(sys.modules, "batchgen.native_loader", None)
+    monkeypatch.setitem(sys.modules, "batchgen.runtime.native_loader", None)
     with pytest.raises(RuntimeError) as error:
         initialize_engine(object(), object(), object())
     assert str(error.value) == "HY4 initializer.Init: native module batchgen.core_engine is unavailable"

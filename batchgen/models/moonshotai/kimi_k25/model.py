@@ -45,7 +45,7 @@ from typing import Optional, Tuple
 from dataclasses import dataclass
 from batchgen.ops.attention.rotary_embedding import YarnRotaryEmbedding
 from batchgen.ops.moe.routing import gate_sigmoid_topk_cuda
-from batchgen.batch_invariant_matmul import matmul_persistent as _bi_matmul
+from batchgen_kernels.triton.batch_invariant_matmul import matmul_persistent as _bi_matmul
 _HAS_BATCH_INVARIANT = os.environ.get("BATCHGEN_BATCH_INVARIANT", "0") == "1"
 from batchgen.ops.moe.fused_int4_wgmma_grouped import (
     _load_int4_grouped_module,

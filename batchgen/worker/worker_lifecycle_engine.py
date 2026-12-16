@@ -25,8 +25,8 @@ MODULE_CONTRACT = {
         "WorkerLifecycleEngine.server_config",
     ],
     "allowed_collaborators": [
-        "batchgen/model_hooks.py",
-        "batchgen/phase_lifecycle.py",
+        "batchgen/contracts/model_hooks.py",
+        "batchgen/contracts/phase_lifecycle.py",
         "batchgen/worker/graph_runtime.py",
         "batchgen/worker/rank_context.py",
         "batchgen/worker/startup_phases.py",
@@ -68,8 +68,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
-from batchgen.model_hooks import verify_model_hooks
-from batchgen.phase_lifecycle import verify_phase_contract
+from batchgen.contracts.model_hooks import verify_model_hooks
+from batchgen.contracts.phase_lifecycle import verify_phase_contract
 from batchgen.worker.rank_context import RankContext
 from batchgen.worker.startup_phases import NULL_STARTUP_PHASE_REPORTER
 

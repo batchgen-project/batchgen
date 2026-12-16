@@ -24,6 +24,7 @@ state across module boundaries.
 | Engine namespace | `batchgen/worker/engine/__init__.py` | `stateless` | No launch on import |
 | State namespace | `batchgen/worker/state/__init__.py` | `stateless` | No allocation on import |
 | Worker startup, phase orchestration and runtime assembly | `batchgen/worker/engine/batchgen_worker.py` | `process` | Coordinates rank-local engines and state owners |
+| Model provider and decode-step factories for server and worker startup | `batchgen/worker/engine/composition_root.py` | `stateless` | Exposes model and speculative registries through typed interfaces |
 | Process entry, worker supervision and ordered shutdown | `batchgen/worker/engine/server_worker_main_loop.py` | `process` | Only worker module that constructs the facade |
 | Page-boundary scheduling, rank reports and adaptive chunk sizing | `batchgen/worker/engine/continuous_batching.py` | `batch` | Computes plans from supplied metadata |
 | CPU token pages and per-turn metadata | `batchgen/worker/state/query_book.py` | `process` | Manages fixed-budget storage in the node's trajectory pool |
@@ -106,7 +107,7 @@ options are rejected before startup; there is no synchronous scheduler toggle.
    State owners and execution modules take explicit inputs.
 2. **Zero model-family imports in `batchgen_worker.py`:** Model-specific
    attention, sparse-index, dispatch-trace, and timing hooks belong in
-   `batchgen/model_hooks.py` (`MODEL_HOOK_SIGNATURES`) and are verified at
+   `batchgen/contracts/model_hooks.py` (`MODEL_HOOK_SIGNATURES`) and are verified at
    worker startup across every registered `ParallelStrategyManager`.
 3. **No responsibility cycles:**
    - `RankSyncEngine` does not own decode DMA quiesce (`async_dma_channel.py` owns it).

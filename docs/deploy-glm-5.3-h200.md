@@ -60,8 +60,8 @@ and `batchgen_kernels` worktrees must be from the same release revision; a
 shared checkout that another model session moves can select incompatible
 kernels.
 
-This release requires `batchgen_kernels` 0.7.1 or newer for the Triton
-modules used by `batchgen.ops`. Startup also checks the AOT extensions for
+This release requires `batchgen_kernels` 0.7.2 or newer for the full
+set of Triton modules. Startup also checks the AOT extensions for
 the GLM-5 DSA indexer and FP8 WGMMA MoE kernels. Run `install_deps.sh --all`
 from this checkout to replace an older or incomplete build.
 

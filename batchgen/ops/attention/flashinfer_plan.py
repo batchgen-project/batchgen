@@ -12,14 +12,14 @@ from dataclasses import dataclass
 
 import torch
 
-from batchgen.kernel_compat import check_flashinfer_version
+from batchgen.runtime.kernel_compat import check_flashinfer_version
 
 
 MODULE_CONTRACT = {
     "purpose": "Own FlashInfer workspace allocation, CPU-planned GQA/MLA schedules, and MLA decode execution.",
     "state_lifetime": "stateless",
     "owned_mutable_state": (),
-    "allowed_collaborators": ("batchgen.kernel_compat",),
+    "allowed_collaborators": ("batchgen.runtime.kernel_compat",),
 }
 
 _WORKSPACE_BYTES = 128 * 1024 * 1024

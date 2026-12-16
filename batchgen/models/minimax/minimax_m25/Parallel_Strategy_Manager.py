@@ -26,20 +26,20 @@ import torch
 import gc
 import os
 
-from batchgen.phase_lifecycle import (
+from batchgen.contracts.phase_lifecycle import (
     AdmitContext,
     ExitMode,
     PhaseEnterContext,
     PhaseKey,
 )
-from batchgen.parallel_declaration import replicated_prefill_world_ep_decode
+from batchgen.contracts.parallel_declaration import replicated_prefill_world_ep_decode
 
 NUM_TOTAL_EXPERTS = 256
 
 
 class MiniMaxM25ParallelStrategyManager:
 
-    # The layouts this family implements (batchgen.parallel_declaration); a
+    # The layouts this family implements (batchgen.contracts.parallel_declaration); a
     # resolved layout outside this table is refused at start-up by name.
     SUPPORTED_LAYOUTS = replicated_prefill_world_ep_decode()
     def __init__(self, loaded_model_config, engine_config, model_config,
@@ -58,9 +58,9 @@ class MiniMaxM25ParallelStrategyManager:
         self.enable_ep_offloading = False
 
     def parallel_declaration(self, decode_graph_state=None):
-        """This family's parallel layout (batchgen.parallel_declaration): the
+        """This family's parallel layout (batchgen.contracts.parallel_declaration): the
         planner's, resolved before this manager was built."""
-        from batchgen.parallel_declaration import DecodeGraphDeclaration
+        from batchgen.contracts.parallel_declaration import DecodeGraphDeclaration
 
         from batchgen.models.minimax.minimax_m25.planner import minimax_m25_server_layout
 
@@ -75,7 +75,7 @@ class MiniMaxM25ParallelStrategyManager:
 
         The rule lives with the planner, which resolves the server layout
         from it before this manager is built."""
-        from batchgen.parallel_declaration import planned_resident_experts
+        from batchgen.contracts.parallel_declaration import planned_resident_experts
 
         from batchgen.models.minimax.minimax_m25.planner import MINIMAX_M25_NUM_ROUTED_EXPERTS
 

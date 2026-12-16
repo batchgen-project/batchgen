@@ -85,7 +85,7 @@ import pytest
 import torch
 
 # The balancer is pure (no torch, no worker), so the real module imports fine.
-from batchgen.decode_dp_group import assign_decode_dp_groups
+from batchgen.distributed.decode_dp_group import assign_decode_dp_groups
 
 torch.set_num_threads(1)
 

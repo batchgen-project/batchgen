@@ -1,11 +1,11 @@
 """Implemented layouts are declared as data, and a resolved layout outside a
-family's table is refused by name (batchgen.parallel_declaration)."""
+family's table is refused by name (batchgen.contracts.parallel_declaration)."""
 import ast
 import pathlib
 
 import pytest
 
-from batchgen.parallel_declaration import (
+from batchgen.contracts.parallel_declaration import (
     GROUP_ATTENTION,
     GROUP_DIVISOR,
     GROUP_WORLD,
@@ -51,7 +51,7 @@ def _kimi_table():
         n for n in cls.body
         if isinstance(n, ast.Assign) and n.targets[0].id == "SUPPORTED_LAYOUTS"
     )
-    import batchgen.parallel_declaration as pd
+    import batchgen.contracts.parallel_declaration as pd
 
     return eval(compile(ast.Expression(assign.value), "kimi-table", "eval"), vars(pd))
 
@@ -186,7 +186,7 @@ def test_resolve_refuses_an_unimplemented_layout():
 
 
 def test_a_manager_without_a_declaration_is_refused_by_name():
-    from batchgen.parallel_declaration import ParallelDeclarationError
+    from batchgen.contracts.parallel_declaration import ParallelDeclarationError
 
     with pytest.raises(ParallelDeclarationError, match="object declares no parallel layout"):
         resolve_server_layout(object(), 8)
@@ -244,7 +244,7 @@ def _glm_like_layout():
 
 
 def test_a_requested_group_size_the_model_resolved_to_is_accepted():
-    from batchgen.parallel_declaration import check_requested_group_sizes
+    from batchgen.contracts.parallel_declaration import check_requested_group_sizes
 
     check_requested_group_sizes("M", _glm_like_layout(), {
         ("prefill", "attention"): 1, ("prefill", "moe"): 1,
@@ -262,7 +262,7 @@ def test_a_requested_group_size_the_model_resolved_to_is_accepted():
 def test_a_requested_group_size_the_model_did_not_resolve_to_is_refused_by_name(
     slot, value, flag, resolved
 ):
-    from batchgen.parallel_declaration import check_requested_group_sizes
+    from batchgen.contracts.parallel_declaration import check_requested_group_sizes
 
     with pytest.raises(UnsupportedLayoutError) as error:
         check_requested_group_sizes("GLM5ParallelStrategyManager", _glm_like_layout(), {slot: value})
@@ -308,7 +308,7 @@ def test_kimi_refuses_a_non_positive_group_size():
 
 # --- the record head-unit count (max implemented attention group size) ----- #
 def test_max_attention_group_size_reads_the_kimi_table():
-    from batchgen.parallel_declaration import max_supported_attention_group_size
+    from batchgen.contracts.parallel_declaration import max_supported_attention_group_size
 
     table = _kimi_table()
     # The kimi table admits divisor-rule TP attention, so the maximum on a
@@ -319,14 +319,14 @@ def test_max_attention_group_size_reads_the_kimi_table():
 
 
 def test_max_attention_group_size_of_a_pure_dp_family_is_one():
-    from batchgen.parallel_declaration import max_supported_attention_group_size
+    from batchgen.contracts.parallel_declaration import max_supported_attention_group_size
 
     table = replicated_prefill_world_ep_decode()
     assert max_supported_attention_group_size(table, 8) == 1
 
 
 def test_max_attention_group_size_counts_only_realizable_fixed_sizes():
-    from batchgen.parallel_declaration import (
+    from batchgen.contracts.parallel_declaration import (
         RESIDENCY_RESIDENT,
         SCHEME_DP,
         SCHEME_EP,
@@ -354,7 +354,7 @@ def test_max_attention_group_size_counts_only_realizable_fixed_sizes():
 
 
 def test_max_attention_group_size_refuses_a_missing_table_by_name():
-    from batchgen.parallel_declaration import max_supported_attention_group_size
+    from batchgen.contracts.parallel_declaration import max_supported_attention_group_size
 
     with pytest.raises(ParallelDeclarationError, match="SUPPORTED_LAYOUTS"):
         max_supported_attention_group_size(None, 8)

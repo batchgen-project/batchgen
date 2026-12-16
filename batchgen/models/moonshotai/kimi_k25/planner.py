@@ -28,7 +28,7 @@ def kimi_k25_server_layout(engine_config, world_size: int):
     """This family's layout, resolved before the model manager is built:
     every module replicated and streamed in prefill; in decode a resident
     attention per rank and the routed experts partitioned over the world."""
-    from batchgen.parallel_declaration import (
+    from batchgen.contracts.parallel_declaration import (
         planned_resident_experts,
         replicated_prefill_world_ep_decode_layout,
     )

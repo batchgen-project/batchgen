@@ -1,11 +1,19 @@
+"""Shared torch initialization, position-ID, and GPU memory cleanup utilities."""
+
 import gc
 import torch
 # import pynvml
-import logging
 import functools
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Callable
+
+MODULE_CONTRACT = {
+    "purpose": "Provide shared torch initialization context, GPU memory reporting, and model memory cleanup helpers.",
+    "state_lifetime": "process",
+    "owned_mutable_state": ("_preserve_module_shapes",),
+    "allowed_collaborators": (),
+}
 
 
 _preserve_module_shapes = ContextVar("preserve_module_shapes", default=False)

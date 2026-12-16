@@ -22,9 +22,9 @@ MODULE_CONTRACT = {
     "allowed_collaborators": (
         "batchgen.worker.bounded_collective",
         "batchgen.contracts.decode_step",
-        "batchgen.decode_dp_group",
+        "batchgen.distributed.decode_dp_group",
         "batchgen.kv_cache.dual_kv_cache_coordinator",
-        "batchgen.lifespan",
+        "batchgen.sequence.lifespan",
         "batchgen.sequence",
         "batchgen.worker.admission.boundary_planner",
         "batchgen.worker.admission.plan",
@@ -118,7 +118,7 @@ import torch
 import torch.distributed as dist
 
 from batchgen.contracts.decode_step import SequenceLifecycleObserver
-from batchgen.lifespan import SeqEvent
+from batchgen.sequence.lifespan import SeqEvent
 from batchgen.sequence import SequenceStatus
 from batchgen.worker.admission.plan import (
     StatusEdge,
@@ -483,7 +483,7 @@ class BoundaryExecutor:
                 # is remembered: the decoded suffix lives only in that group's
                 # node's trajectory book, so re-grouping must land on it. No-op
                 # for G==1 (the field is always None on the validated pure-DP path).
-                from batchgen.decode_dp_group import evict_from_decode_dp_group
+                from batchgen.distributed.decode_dp_group import evict_from_decode_dp_group
                 evict_from_decode_dp_group(seq)
             # None of the per-sequence steps above reads a status; the rows'
             # EVICTED transition was applied at the single planned point above.

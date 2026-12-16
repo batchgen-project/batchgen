@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 from packaging.requirements import Requirement
 
-from batchgen.kernel_compat import check_flashinfer_version
+from batchgen.runtime.kernel_compat import check_flashinfer_version
 
 
 @pytest.mark.parametrize(

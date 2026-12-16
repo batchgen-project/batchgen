@@ -78,7 +78,7 @@ def _build_probe_manager(monkeypatch, k, world_size=8):
         def __getattr__(self, name):
             return getattr(torch, name)
     monkeypatch.setattr(module, 'torch', CPUTorch())
-    import batchgen.sampling as sampling
+    import batchgen.ops.sampling as sampling
     monkeypatch.setattr(sampling, 'sample_tokens', lambda logits, **kw: logits.argmax(-1))
     layer = nn.Module()
     layer.mlp = moe(world=world_size)

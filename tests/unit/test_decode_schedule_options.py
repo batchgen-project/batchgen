@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from batchgen.deprecation import (
+from batchgen.contracts.deprecation import (
     LEGACY_DECODE_OPTIONS,
     LegacyDecodeScheduleDeprecated,
     reject_legacy_decode_options,

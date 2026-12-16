@@ -14,11 +14,11 @@ MODULE_CONTRACT = {
     "state_lifetime": "stateless",
     "owned_mutable_state": (),
     "allowed_collaborators": (
-        "batchgen.composition_root",
-        "batchgen.host_memory_preflight",
-        "batchgen.kernel_compat",
-        "batchgen.launch_readiness",
-        "batchgen.runtime_preflight",
+        "batchgen.worker.engine.composition_root",
+        "batchgen.runtime.host_memory_preflight",
+        "batchgen.runtime.kernel_compat",
+        "batchgen.runtime.launch_readiness",
+        "batchgen.runtime.runtime_preflight",
         "batchgen.server.http_server",
         "batchgen.server.server_args",
     ),
@@ -28,9 +28,9 @@ import logging
 import sys
 import traceback
 
-from batchgen.kernel_compat import check_kernels_version
+from batchgen.runtime.kernel_compat import check_kernels_version
 
-from batchgen.composition_root import ensure_kv_catalog_initialized
+from batchgen.worker.engine.composition_root import ensure_kv_catalog_initialized
 from batchgen.eventlog.process import (
     bound_logger_emissions,
     capture_and_flush_stdio_bounded,
@@ -44,12 +44,12 @@ from batchgen.eventlog.process import (
     recording_exit,
     write_formatted_stream_bounded,
 )
-from batchgen.host_memory_preflight import (
+from batchgen.runtime.host_memory_preflight import (
     HostMemoryPlanError,
     run_host_memory_preflight,
 )
-from batchgen.launch_readiness import LaunchReadinessError, run_launch_readiness
-from batchgen.runtime_preflight import RuntimePreflightError, run_runtime_preflight
+from batchgen.runtime.launch_readiness import LaunchReadinessError, run_launch_readiness
+from batchgen.runtime.runtime_preflight import RuntimePreflightError, run_runtime_preflight
 
 
 # Keep argument parsing injectable without importing native extensions before
@@ -141,9 +141,9 @@ def _serve(server_args) -> None:
 
     try:
         with bound_logger_emissions((
-            "batchgen.launch_readiness",
-            "batchgen.runtime_preflight",
-            "batchgen.host_memory_preflight",
+            "batchgen.runtime.launch_readiness",
+            "batchgen.runtime.runtime_preflight",
+            "batchgen.runtime.host_memory_preflight",
         ), timeout_s=0.25):
             # First of the three startup gates: the node-level environment this
             # launch depends on -- mount flags, kernel watermarks, port ownership

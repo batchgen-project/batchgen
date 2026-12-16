@@ -20,7 +20,7 @@ import time
 
 import torch
 
-from batchgen.phase_lifecycle import (
+from batchgen.contracts.phase_lifecycle import (
     AdmitContext,
     ExitMode,
     PhaseEnterContext,
@@ -29,12 +29,12 @@ from batchgen.phase_lifecycle import (
 from .model import DeepSeekV4FlashForCausalLM
 from .tensor_contract import build_v4_weight_contract, model_key_to_checkpoint_key
 from .wrappers import DeepSeekV4FlashAttnWrapper, DeepSeekV4FlashExpertWrapper
-from batchgen.parallel_declaration import replicated_prefill_world_ep_decode
+from batchgen.contracts.parallel_declaration import replicated_prefill_world_ep_decode
 
 
 class DeepSeekV4FlashParallelStrategyManager:
 
-    # The layouts this family implements (batchgen.parallel_declaration); a
+    # The layouts this family implements (batchgen.contracts.parallel_declaration); a
     # resolved layout outside this table is refused at start-up by name.
     SUPPORTED_LAYOUTS = replicated_prefill_world_ep_decode(
         decode_attention=("streamed",),
@@ -65,13 +65,13 @@ class DeepSeekV4FlashParallelStrategyManager:
         )
 
     def parallel_declaration(self, decode_graph_state=None):
-        """DeepSeek-V4-Flash's parallel layout (batchgen.parallel_declaration):
+        """DeepSeek-V4-Flash's parallel layout (batchgen.contracts.parallel_declaration):
         the one ``set_basic_config.deepseekv4_flash_server_layout`` resolves
         before this manager is built."""
         from batchgen.models.deepseek.deepseekv4_flash.set_basic_config import (
             deepseekv4_flash_server_layout,
         )
-        from batchgen.parallel_declaration import DecodeGraphDeclaration
+        from batchgen.contracts.parallel_declaration import DecodeGraphDeclaration
 
         return deepseekv4_flash_server_layout(self.world_size).declaration(
             DecodeGraphDeclaration.off()

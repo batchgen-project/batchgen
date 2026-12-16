@@ -67,7 +67,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from batchgen.decode_dp_group import assign_decode_dp_groups
+from batchgen.distributed.decode_dp_group import assign_decode_dp_groups
 
 torch.set_num_threads(1)
 

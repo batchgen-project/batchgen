@@ -104,7 +104,7 @@ class TestTamperRefusals:
 
 class TestDispatchIsolation:
     def test_flash_names_resolve_to_flash_stub(self):
-        from batchgen.get_initializer import get_initializer
+        from batchgen.models.get_initializer import get_initializer
         from batchgen.models.hy.hy_v4_flash.hy_v4_flash_initializer import (
             HyV4FlashInitializer,
         )
@@ -115,12 +115,12 @@ class TestDispatchIsolation:
             HyV4FlashInitializer(input_arguments=None)
 
     def test_a49b_names_still_resolve_to_a49b(self):
-        from batchgen.get_initializer import get_initializer
+        from batchgen.models.get_initializer import get_initializer
         from batchgen.models.hy.hy_v4.hy_v4_initializer import HyV4Initializer
         assert get_initializer("tencent/hy4") is HyV4Initializer
 
     def test_psm_dispatch(self):
-        from batchgen.get_parallel_strategy_manager import (
+        from batchgen.models.get_parallel_strategy_manager import (
             get_parallel_strategy_manager,
         )
         from batchgen.models.hy.hy_v4_flash.Parallel_Strategy_Manager import (
@@ -133,10 +133,10 @@ class TestDispatchIsolation:
 
     @pytest.mark.parametrize("name", ["hy4", "tencent/Hy4-flash-unknown"])
     def test_unknown_name_unsupported(self, name):
-        from batchgen.get_initializer import get_initializer
+        from batchgen.models.get_initializer import get_initializer
         with pytest.raises(ValueError, match="Unsupported"):
             get_initializer(name)
-        from batchgen.get_parallel_strategy_manager import get_parallel_strategy_manager
+        from batchgen.models.get_parallel_strategy_manager import get_parallel_strategy_manager
         with pytest.raises(ValueError, match="Unsupported"):
             get_parallel_strategy_manager(name)
 

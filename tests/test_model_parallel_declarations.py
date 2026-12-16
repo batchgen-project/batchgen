@@ -24,7 +24,7 @@ install_triton_cpu_stub()
 ROOT = Path(__file__).resolve().parents[1]
 
 # Every (source file, manager class) the registration seam
-# (batchgen/get_parallel_strategy_manager.py) can return.
+# (batchgen/models/get_parallel_strategy_manager.py) can return.
 REGISTERED_MANAGERS = {
     "minimax-m2.5": (
         "batchgen/models/minimax/minimax_m25/Parallel_Strategy_Manager.py",
@@ -61,7 +61,7 @@ REGISTERED_MANAGERS = {
 }
 
 def test_registration_seam_and_this_list_agree():
-    source = (ROOT / "batchgen/get_parallel_strategy_manager.py").read_text()
+    source = (ROOT / "batchgen/models/get_parallel_strategy_manager.py").read_text()
     for name, (_, cls) in REGISTERED_MANAGERS.items():
         assert cls in source, f"{name}: {cls} not in the registration seam"
     tree = ast.parse(source)
@@ -132,7 +132,7 @@ def rendered(declaration):
 
 
 def graph_decl(mode="graph", buckets=(1, 2, 4)):
-    from batchgen.parallel_declaration import DecodeGraphDeclaration
+    from batchgen.contracts.parallel_declaration import DecodeGraphDeclaration
 
     return DecodeGraphDeclaration(mode=mode, buckets=buckets)
 
@@ -233,7 +233,7 @@ def test_kimi_k3_declares_head_parallel_attention_and_resident_ep():
         "decode_attention": "tp8:resident",
         "decode_moe": "ep16:resident",
     }
-    from batchgen.parallel_declaration import server_layout_from_declaration
+    from batchgen.contracts.parallel_declaration import server_layout_from_declaration
 
     layout = server_layout_from_declaration(declared, pm.world_size)
     # Prefill: a DP worker is one attention group; decode EP spans the world.
@@ -257,7 +257,7 @@ def test_kimi_48b_default_is_resident_dp_attention():
 
 
 def test_kimi_streamed_prefill_and_unknown_modes():
-    from batchgen.parallel_declaration import ParallelDeclarationError
+    from batchgen.contracts.parallel_declaration import ParallelDeclarationError
 
     pm = _kimi_linear(8, 1, True, "streamed", "streamed")
     declared = rendered(pm.parallel_declaration())

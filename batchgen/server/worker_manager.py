@@ -14,11 +14,11 @@ MODULE_CONTRACT = {
     ),
     "allowed_collaborators": (
         'batchgen.worker.engine.batchgen_worker',
-        'batchgen.composition_root',
+        'batchgen.worker.engine.composition_root',
         'batchgen.kv_cache.dual_host_kv_coordinator',
         'batchgen.kv_cache.host_kv_mananger_config',
-        'batchgen.memfd',
-        'batchgen.parameter_server_client',
+        'batchgen.runtime.memfd',
+        'batchgen.server.parameter_server_client',
         'batchgen.prefix_reuse.config',
         'batchgen.server.gpu_arch',
         'batchgen.server.process_utils',
@@ -51,12 +51,12 @@ import torch
 import torch.multiprocessing as mp
 
 from batchgen.worker.engine.batchgen_worker import BatchGenWorkerArgs
-from batchgen.server_debug_state import DebugState
+from batchgen.contracts.server_debug_state import DebugState
 from batchgen.kv_cache.host_kv_mananger_config import build_host_kv_config
-from batchgen.native_loader import core_engine as bg_lib
-from batchgen.parameter_server_client import ParameterServerClient
+from batchgen.runtime.native_loader import core_engine as bg_lib
+from batchgen.server.parameter_server_client import ParameterServerClient
 from batchgen.server.gpu_arch import detect_gpu_arch  # noqa: F401  (re-export)
-from batchgen.memfd import create_memfd
+from batchgen.runtime.memfd import create_memfd
 from batchgen.eventlog import process as eventlog_process
 from batchgen.server.process_utils import (
     cleanup_shm_files,
@@ -78,7 +78,7 @@ from batchgen.server.server_args import (
     parse_host_port,
     validate_shared_runtime_capability,
 )
-from batchgen.utils import config_torch_module_initializer
+from batchgen.runtime.utils import config_torch_module_initializer
 from batchgen.worker.code_identity import CodeIdentity
 from batchgen.worker.server_config import ServerConfig
 from batchgen.worker.startup_phases import (
@@ -261,7 +261,7 @@ class WorkerManager:
         *,
         debug_state: DebugState,
     ):
-        from batchgen.composition_root import ensure_kv_catalog_initialized
+        from batchgen.worker.engine.composition_root import ensure_kv_catalog_initialized
 
         ensure_kv_catalog_initialized()
         self.args = server_args
@@ -2065,7 +2065,7 @@ class WorkerManager:
     # which is exactly what carries the map across pool restarts.
     def _get_kda_record_map_memfd_fd(self) -> int:
         if self._kda_record_map_memfd_fd < 0:
-            from batchgen.memfd import create_memfd
+            from batchgen.runtime.memfd import create_memfd
 
             self._kda_record_map_memfd_fd = create_memfd("kda_record_map")
         return self._kda_record_map_memfd_fd
@@ -2635,7 +2635,7 @@ class WorkerManager:
             )
 
     def _start_distributed_weight_daemon(self) -> None:
-        from batchgen.composition_root import (
+        from batchgen.worker.engine.composition_root import (
             get_model_launch_capabilities,
             load_distributed_weight_store_config,
         )
@@ -2669,7 +2669,7 @@ class WorkerManager:
         )
 
     def _load_model_from_distributed_store(self) -> None:
-        from batchgen.composition_root import get_distributed_weight_store_adapter
+        from batchgen.worker.engine.composition_root import get_distributed_weight_store_adapter
 
         config = self.distributed_weight_config
         if config is None:
@@ -2701,7 +2701,7 @@ class WorkerManager:
     def _load_model_locally(
         self, _hf_cache_dir: Path, converted_ckpt_dir: Path
     ) -> None:
-        from batchgen.composition_root import create_local_parameter_server
+        from batchgen.worker.engine.composition_root import create_local_parameter_server
         from batchgen.contracts.parameter_server import (
             LocalParameterServerRequest,
         )

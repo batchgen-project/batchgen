@@ -37,33 +37,33 @@ install_triton_cpu_stub()
 
 
 def _install_native_loader_stub() -> None:
-    """Serve ``batchgen.native_loader`` when the compiled runtime is absent.
+    """Serve ``batchgen.runtime.native_loader`` when the compiled runtime is absent.
 
     ``kv_capacity_engine`` imports the dual host-KV coordinator, which imports
     the native core engine at module scope. On a CPU-only box without the
     compiled extension that import chain needs a stand-in; no native call ever
     runs in these tests. Nothing is installed when the real module imports.
     """
-    if "batchgen.native_loader" in sys.modules:
+    if "batchgen.runtime.native_loader" in sys.modules:
         return
     try:
-        importlib.import_module("batchgen.native_loader")
+        importlib.import_module("batchgen.runtime.native_loader")
     except Exception:
-        stub = types.ModuleType("batchgen.native_loader")
+        stub = types.ModuleType("batchgen.runtime.native_loader")
         stub.core_engine = SimpleNamespace()
-        sys.modules["batchgen.native_loader"] = stub
+        sys.modules["batchgen.runtime.native_loader"] = stub
 
 
 _install_native_loader_stub()
 
-import batchgen.lifespan as lifespan  # noqa: E402
+import batchgen.sequence.lifespan as lifespan  # noqa: E402
 import batchgen.worker.admission.boundary_executor as boundary_executor_module  # noqa: E402
 import batchgen.worker.kv_capacity_engine as kv_capacity_engine_module  # noqa: E402
 from batchgen.worker.engine.continuous_batching import (  # noqa: E402
     BoundaryDecisions,
     FastBoundaryTimingStats,
 )
-from batchgen.lifespan import SeqEvent  # noqa: E402
+from batchgen.sequence.lifespan import SeqEvent  # noqa: E402
 from batchgen.sequence import SequenceBatch, SequenceEntry, SequenceStatus  # noqa: E402
 from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel  # noqa: E402
 from batchgen.worker.admission.boundary_executor import (  # noqa: E402

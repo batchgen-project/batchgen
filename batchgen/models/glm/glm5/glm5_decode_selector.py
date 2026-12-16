@@ -46,7 +46,7 @@ from batchgen.models.wrappers import AttnWrapperBase
 # (audit §A finding #8).
 from batchgen.models.glm.glm5.wrappers import GLM5AttnWrapper
 from batchgen.models.glm.glm5.qb_wqb_merge_policy import glm5_qb_wqb_merge_enabled
-from batchgen.timing import get_decode_timer
+from batchgen.profiling.timing import get_decode_timer
 from batchgen_kernels.attention.dsa.selected_page_table import (
     transform_selected_positions_out,
 )

@@ -1,7 +1,7 @@
 """Phase layout: the rank groups a phase's attention and MoE form (contract C1, C2)."""
 import pytest
 
-from batchgen.parallel_declaration import (
+from batchgen.contracts.parallel_declaration import (
     ModuleParallelism as M,
     ParallelDeclarationError,
     PhaseLayout,

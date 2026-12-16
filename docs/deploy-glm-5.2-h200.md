@@ -61,10 +61,10 @@ python -m batchgen.tools.convert_checkpoint \
 Use the first BatchGen release that includes this guide and its GLM-5.2 runtime
 dependencies; this deployment path is not present in v1.0.11. The server
 rejects a `batchgen_kernels` package older than its minimum required version
-(0.7.1 for this checkout, 0.6.0 for v1.1.0). The Triton modules used by
-`batchgen.ops` require 0.7.1. Since 0.6.0 the GLM-5 DSA indexer kernels and the FP8
-WGMMA MoE kernels are AOT extensions inside `batchgen_kernels`, and the startup
-preflight requires them, so an environment built for an earlier release must
+(0.7.2 for this checkout, 0.6.0 for v1.1.0). Since 0.6.0 the GLM-5 DSA
+indexer kernels and the FP8 WGMMA MoE kernels have shipped as AOT extensions
+inside `batchgen_kernels`. Startup preflight requires them, so an environment
+built for an earlier release must
 rebuild `batchgen_kernels` (re-run `install_deps.sh --all` from the new
 checkout).
 A full source installation is:

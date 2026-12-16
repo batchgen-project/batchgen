@@ -22,7 +22,7 @@ import pytest
 import torch
 
 import batchgen.worker.rank_sync_engine as rank_sync_engine
-from batchgen.decode_dp_group import (
+from batchgen.distributed.decode_dp_group import (
     DECODE_IN_PHASE_SYNCS,
     DECODE_OUT_OF_PHASE_SYNCS,
     DECODE_PHASE_ENTRY_SYNC,

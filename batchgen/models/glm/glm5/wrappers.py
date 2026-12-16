@@ -28,7 +28,7 @@ import torch.nn.functional as F
 
 from batchgen.models.glm.glm5.releases import SPARSE_PREFILL_MODEL_TYPES
 from batchgen.models.wrappers import ExpertWrapperBase, AttnWrapperBase
-from batchgen.timing import init_decode_timer
+from batchgen.profiling.timing import init_decode_timer
 
 
 def _quantize_indexer_k_pagesplit(
@@ -1731,7 +1731,7 @@ class GLM5AttnWrapper(AttnWrapperBase):
         )
         from batchgen.ops.attention.mla.fa3_backend import act_quant
         from batchgen.ops.gemm.w8a8_deepgemm import w8a8_deepgemm
-        from batchgen.timing import get_decode_timer
+        from batchgen.profiling.timing import get_decode_timer
 
         weight_scale = self.weight_dequant_scale
         dt = get_decode_timer()

@@ -37,8 +37,6 @@ except ImportError:
     # jit compile
     from core_engine import Parameter_Server
 
-    from batchgen.native_loader import core_engine
-
 
 class Mixtral_Parameter_Server:
     def __init__(self, huggingface_ckpt_name, cache_dir, converted_ckpt_dir, enable_hugetlbfs=False, enable_thp=False):

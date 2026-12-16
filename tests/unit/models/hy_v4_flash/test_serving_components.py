@@ -342,8 +342,8 @@ def worker_manager(tiny, monkeypatch):
 
 
 def test_worker_phase_contract(worker_manager):
-    from batchgen.phase_lifecycle import PhaseKey, AdmitContext, PhaseEnterContext, ExitMode, verify_phase_contract
-    from batchgen.model_hooks import verify_model_hooks
+    from batchgen.contracts.phase_lifecycle import PhaseKey, AdmitContext, PhaseEnterContext, ExitMode, verify_phase_contract
+    from batchgen.contracts.model_hooks import verify_model_hooks
     pm = worker_manager
     assert verify_phase_contract(pm) == verify_model_hooks(pm) == []
     p, d = (PhaseKey(k, "streamed") for k in ("prefill", "decode"))
@@ -416,7 +416,7 @@ def test_mapped_embedding_uses_registered_host_pointer(monkeypatch):
 
 @pytest.mark.parametrize("world_size", [1, 2])
 def test_startup_prewarm_and_rebind(worker_manager, monkeypatch, world_size):
-    from batchgen.phase_lifecycle import PhaseKey, PhaseEnterContext
+    from batchgen.contracts.phase_lifecycle import PhaseKey, PhaseEnterContext
     from unittest.mock import Mock
     pm = worker_manager
     key = PhaseKey("decode", "streamed")
@@ -502,7 +502,7 @@ def test_workspace_refuses_invalid_geometry(release, tp, ep, q, n):
 
 
 def test_admission_restores_host_prefix_before_decode(worker_manager, monkeypatch):
-    from batchgen.phase_lifecycle import AdmitContext, PhaseKey, PhaseEnterContext
+    from batchgen.contracts.phase_lifecycle import AdmitContext, PhaseKey, PhaseEnterContext
     from batchgen.models.wrappers.attention import AttnWrapperBase
     from batchgen.models.hy.hy_v4_flash.host_prefix import FlashHostPages
     from batchgen.models.hy.hy_v4_flash.wrappers import FlashPrefixState, PagedFlashBatch
@@ -559,7 +559,7 @@ def test_select_rows_int32_positions_with_padding():
 
 
 def test_resident_ep_prefill_requires_matching_attention_tp():
-    from batchgen.parallel_declaration import UnsupportedLayoutError
+    from batchgen.contracts.parallel_declaration import UnsupportedLayoutError
     from batchgen.models.hy.hy_v4_flash.Parallel_Strategy_Manager import FlashPhase
     layout = plan_layout(SimpleNamespace(world_size=8, prefill_moe_mode="resident_ep"))
     assert layout.prefill.attention.group_size == 1 and layout.decode.attention.group_size == 1
@@ -576,7 +576,7 @@ def test_resident_ep_prefill_requires_matching_attention_tp():
 
 
 def test_decode_completed_row_skip_and_boundary_retire(worker_manager, monkeypatch):
-    from batchgen.phase_lifecycle import AdmitContext, PhaseKey, PhaseEnterContext
+    from batchgen.contracts.phase_lifecycle import AdmitContext, PhaseKey, PhaseEnterContext
     from batchgen.models.wrappers.attention import AttnWrapperBase
     from batchgen.models.hy.hy_v4_flash.host_prefix import FlashHostPages
     from batchgen.models.hy.hy_v4_flash.wrappers import FlashPrefixState, PagedFlashBatch
@@ -698,7 +698,7 @@ def test_vectorized_carrier_matches_channel_loop(device, hidden, tiny, monkeypat
 
 
 def test_global_decode_bucket_and_regime(worker_manager, monkeypatch):
-    from batchgen.phase_lifecycle import PhaseEnterContext, PhaseKey
+    from batchgen.contracts.phase_lifecycle import PhaseEnterContext, PhaseKey
     from unittest.mock import Mock
     pm = worker_manager
     model, _ = pm.phase_enter(PhaseKey("decode", "streamed"), PhaseEnterContext(max_num_seq=13))

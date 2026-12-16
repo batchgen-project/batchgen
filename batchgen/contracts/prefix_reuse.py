@@ -130,7 +130,7 @@ def get_installed_prefix_reuse_catalog() -> PrefixReuseCatalog:
         if _INSTALLED_CATALOG is None:
             raise RuntimeError(
                 "Prefix reuse catalog has not been initialized; call "
-                "batchgen.composition_root.ensure_kv_catalog_initialized() at process startup"
+                "batchgen.worker.engine.composition_root.ensure_kv_catalog_initialized() at process startup"
             )
         return _INSTALLED_CATALOG
 

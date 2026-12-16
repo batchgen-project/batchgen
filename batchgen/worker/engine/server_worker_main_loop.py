@@ -15,11 +15,11 @@ MODULE_CONTRACT = {
     ),
     "allowed_collaborators": (
         "batchgen.worker.engine.batchgen_worker",
-        "batchgen.composition_root",
+        "batchgen.worker.engine.composition_root",
         "batchgen.contracts.phase_state",
-        "batchgen.deprecation",
+        "batchgen.contracts.deprecation",
         "batchgen.eventlog.process",
-        "batchgen.kernel_compat",
+        "batchgen.runtime.kernel_compat",
         "batchgen.worker.code_identity",
         "batchgen.worker.process_lifecycle",
         "batchgen.worker.readiness",
@@ -43,18 +43,18 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 
-from batchgen.kernel_compat import check_kernels_version
+from batchgen.runtime.kernel_compat import check_kernels_version
 
 # Spawned workers import this module to unpickle their target, so this runs
 # before batchgen_worker below loads any batchgen_kernels extension.
 check_kernels_version()
 
 from batchgen.worker.engine.batchgen_worker import BatchGenWorker, BatchGenWorkerArgs
-from batchgen.composition_root import runs_startup_before_readiness
+from batchgen.worker.engine.composition_root import runs_startup_before_readiness
 from batchgen.contracts.phase_state import release_process_phase_state
 from batchgen.contracts.run_lock import hold_run_lock
 from batchgen.contracts.watchdog import Watchdog
-from batchgen.deprecation import LegacyInferenceDeprecated
+from batchgen.contracts.deprecation import LegacyInferenceDeprecated
 from batchgen.eventlog import flight_recorder
 from batchgen.eventlog import process as eventlog_process
 from batchgen.eventlog.process import (
@@ -920,7 +920,7 @@ def server_worker_main(
 	rendezvous_flag: Optional[Any] = None,
 	phase_record: Optional[Any] = None,
 ):
-	from batchgen.composition_root import ensure_kv_catalog_initialized
+	from batchgen.worker.engine.composition_root import ensure_kv_catalog_initialized
 
 	ensure_kv_catalog_initialized()
 	try:

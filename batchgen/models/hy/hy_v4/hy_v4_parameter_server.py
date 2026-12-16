@@ -38,7 +38,7 @@ _EXPERT_PROJECTIONS = ("gate_proj.weight", "up_proj.weight", "down_proj.weight")
 def _true_module_shapes():
     """Suspend the server's torch module-initializer patch while building.
 
-    Inside the server process, ``batchgen.utils.config_torch_module_initializer``
+    Inside the server process, ``batchgen.runtime.utils.config_torch_module_initializer``
     wraps every ``torch.nn`` module ``__init__`` to replace each parameter with
     a ``zeros(1)`` placeholder (host weights come from the parameter server,
     never from nn init). The HY4 skeleton exists only to derive true names and
