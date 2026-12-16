@@ -37,7 +37,9 @@ MODULE_CONTRACT = {
     "owned_mutable_state": (),
     "allowed_collaborators": (
         "batchgen.hardware.meminfo",
+        "batchgen.hardware.numa",
         "batchgen.server.process_utils",
+        "batchgen.server.runtime_lease",
         "batchgen.contracts.server_launch",
     ),
 }
@@ -359,6 +361,34 @@ def build_plan(
     )
 
 
+def _shared_memory_limit(server_args: object) -> int:
+    from batchgen.hardware.numa import NumaPlacementError, numa_node_meminfo
+
+    from batchgen.server.runtime_lease import (
+        LaneLeaseError, read_lane_manifest, read_lane_memory_budget,
+    )
+
+    try:
+        manifest = read_lane_manifest(getattr(server_args, "lane_lease_manifest_fd", None))
+        nodes, reservation = read_lane_memory_budget(manifest)
+    except LaneLeaseError as exc:
+        raise HostMemoryPlanError(str(exc)) from exc
+    try:
+        capacity = sum(numa_node_meminfo(n).mem_total_bytes for n in nodes)
+    except (NumaPlacementError, ValueError, OSError) as exc:
+        raise HostMemoryPlanError(f"cannot read NUMA capacity for {nodes}: {exc}") from exc
+    if reservation > capacity:
+        raise HostMemoryPlanError(
+            f"lane host_memory_reservation_bytes={reservation} exceeds "
+            f"NUMA capacity {capacity} bytes for numa_nodes={nodes}"
+        )
+    logger.info(
+        "Shared host limit: numa_nodes=%s capacity_bytes=%d host_memory_reservation_bytes=%d",
+        nodes, capacity, reservation,
+    )
+    return reservation
+
+
 def read_mem_total_bytes() -> int:
     """MemTotal of this machine, through the shared ``/proc/meminfo`` reader.
 
@@ -411,7 +441,7 @@ def _checkpoint_index_bytes(cache_dir: Optional[Path]) -> Optional[int]:
         return None
 
 
-def resolve_weights_bytes(server_args: object) -> Tuple[int, str]:
+def resolve_weights_bytes(server_args: object, *, model_api=None) -> Tuple[int, str]:
     """Host weight footprint this launch reserves, and where the number is from.
 
     Never stats the weight files; every source is a number the loader already
@@ -449,12 +479,16 @@ def resolve_weights_bytes(server_args: object) -> Tuple[int, str]:
     if index_bytes is not None:
         return index_bytes, "checkpoint-index"
 
-    from batchgen.server.process_utils import get_model_byte_size
+    # The supervisor supplies the composition root without importing the HTTP stack.
+    if model_api is None:
+        from batchgen.server.process_utils import get_model_byte_size
+    else:
+        get_model_byte_size = model_api.get_model_byte_size
 
     return int(get_model_byte_size(model)), "host-weight-envelope"
 
 
-def resolve_aux_host_state(server_args: object) -> Optional[HostAuxStateModel]:
+def resolve_aux_host_state(server_args: object, *, model_api=None) -> Optional[HostAuxStateModel]:
     """The model's auxiliary host arena outside the host KV budget, or None.
 
     Declared by the model layer (``get_model_aux_host_state``) from the same
@@ -462,7 +496,11 @@ def resolve_aux_host_state(server_args: object) -> Optional[HostAuxStateModel]:
     arena with the exact allocator formula the workers size it by.
     """
 
-    from batchgen.server.process_utils import get_model_aux_host_state
+    # The supervisor supplies the composition root without importing the HTTP stack.
+    if model_api is None:
+        from batchgen.server.process_utils import get_model_aux_host_state
+    else:
+        get_model_aux_host_state = model_api.get_model_aux_host_state
 
     model = str(getattr(server_args, "model", ""))
     cache_dir = getattr(server_args, "cache_dir", None) or (
@@ -529,9 +567,11 @@ def run_host_memory_preflight(server_args: object) -> HostMemoryPlan:
             "--host-kv-cache-size is unset at the host memory plan; it is "
             "required before any host KV pool is created"
         )
+    shared = getattr(server_args, "runtime_mode", "exclusive") == "shared"
+    limit = _shared_memory_limit(server_args) if shared else read_mem_total_bytes()
     weights_bytes, weights_source = resolve_weights_bytes(server_args)
     plan = build_plan(
-        mem_total_bytes=read_mem_total_bytes(),
+        mem_total_bytes=limit,
         weights_bytes=weights_bytes,
         host_kv_bytes=int(host_kv_gib) * GIB,
         local_world_size=world_size // nnodes,
@@ -543,6 +583,12 @@ def run_host_memory_preflight(server_args: object) -> HostMemoryPlan:
     logger.info("%s", plan.render())
     _log_gpu_plan(server_args)
     if not plan.fits:
+        if shared:
+            raise HostMemoryPlanError(
+                f"shared host memory plan requires {plan.required_bytes} bytes, "
+                f"exceeds lane host_memory_reservation_bytes={limit}, "
+                f"maximum --host-kv-cache-size {plan.max_host_kv_gib} GiB"
+            )
         raise HostMemoryPlanError(plan.refusal())
     return plan
 

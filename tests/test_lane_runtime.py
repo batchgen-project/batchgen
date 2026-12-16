@@ -63,6 +63,7 @@ def _candidate(instance_id="lane-0", **overrides):
         "paths": {"storage": f"/lanes/{instance_id}/storage"},
     }
     value.update(overrides)
+    value.setdefault("dist_init_ports", [value["dist_init_port"]])
     return value
 
 
@@ -1307,6 +1308,7 @@ def test_spawn_intent_survives_pidfd_acquisition_failure(tmp_path, monkeypatch):
         pynccl_port_span=4,
         host_kv_cache_gb=1,
         host_memory_gb=160,
+        allow_cross_numa=False,
         shm_gb=96,
         safety_gb=64,
         checkpoint=checkpoint,
@@ -1317,6 +1319,7 @@ def test_spawn_intent_survives_pidfd_acquisition_failure(tmp_path, monkeypatch):
         o200k_base_file=tmp_path / "o200k_base.tiktoken",
         admission_timeout=1,
     )
+    monkeypatch.setattr(lane_runtime, "_placement", lambda args: ([0], [0]))
     monkeypatch.setattr(lane_runtime, "_check_memory", lambda *args: None)
     monkeypatch.setattr(lane_runtime, "_check_ports_free", lambda *args: None)
     monkeypatch.setattr(lane_runtime, "_check_gpus_free", lambda *args: None)
@@ -1413,6 +1416,7 @@ def test_server_command_carries_exact_shared_contract(tmp_path):
     candidate = _candidate(
         gpu_uuids=args.gpu_uuid,
         paths={
+            "logs": str(tmp_path / "logs"),
             "storage": str(tmp_path / "storage"),
             "converted_checkpoint": str(tmp_path / "converted"),
         },
@@ -1425,6 +1429,19 @@ def test_server_command_carries_exact_shared_contract(tmp_path):
     assert command[command.index("--world-size") + 1] == "2"
     assert "--fast-init" not in command
     assert "--enable-hugetlbfs" not in command
+
+    args.enable_cuda_graph = True
+    args.enable_ep_with_offloading = True
+    args.ep_offloading_ratio = 0.25
+    command = lane_runtime._server_command(args, candidate, manifest_fd=17)
+    assert "--enable-cuda-graph" in command
+    assert "--enable-ep-with-offloading" in command
+    assert command[command.index("--ep-offloading-ratio") + 1] == "0.25"
+    with pytest.raises(lane_runtime.LaneError, match="ep-offloading-ratio"):
+        lane_runtime._validate_start_args(args)
+    args.model = "unqualified"
+    with pytest.raises(lane_runtime.LaneError, match="unqualified"):
+        lane_runtime._validate_start_args(args)
 
 
 def test_memory_formula_charges_shmem_as_nonreclaimable():
@@ -1441,7 +1458,12 @@ def test_memory_formula_charges_shmem_as_nonreclaimable():
 
 
 def test_memory_admission_keeps_active_lane_safety_reserve(monkeypatch):
+    from batchgen.hardware import numa
+
     gib = 1024**3
+    monkeypatch.setattr(numa, "numa_node_meminfo", lambda n: SimpleNamespace(
+        mem_total_bytes=400 * gib, nonreclaimable_bytes=0,
+    ))
     monkeypatch.setattr(
         lane_runtime,
         "_parse_meminfo",
@@ -1463,6 +1485,7 @@ def test_memory_admission_keeps_active_lane_safety_reserve(monkeypatch):
     )
     lane_runtime._check_memory(
         {
+            "numa_nodes": [0],
             "host_memory_reservation_bytes": 100 * gib,
             "shm_reservation_bytes": 100 * gib,
             "safety_reserve_bytes": 64 * gib,
@@ -1471,12 +1494,14 @@ def test_memory_admission_keeps_active_lane_safety_reserve(monkeypatch):
     )
     active = [
         {
+            "numa_nodes": [0],
             "host_memory_reservation_bytes": 250 * gib,
             "shm_reservation_bytes": 100 * gib,
             "safety_reserve_bytes": 64 * gib,
         }
     ]
     candidate = {
+        "numa_nodes": [0],
         "host_memory_reservation_bytes": 100 * gib,
         "shm_reservation_bytes": 100 * gib,
         "safety_reserve_bytes": 1 * gib,
@@ -1509,7 +1534,7 @@ def test_gptoss_admission_rejects_underreported_lane_memory(tmp_path):
     with pytest.raises(lane_runtime.LaneError, match="host-memory reservation"):
         lane_runtime._validate_start_args(args)
 
-    args.host_memory_gb = 214
+    args.host_memory_gb = 223
     lane_runtime._validate_start_args(args)
 
     args.safety_gb = 1
@@ -1523,21 +1548,21 @@ def test_supervisor_bundle_is_accepted_by_core_lane_lease(
     core_lease = _load_core_lane_lease()
     lock_root = tmp_path / "locks"
     lock_root.mkdir(mode=0o700)
-    paths = {
-        "storage": str(tmp_path / "storage"),
-        "converted_checkpoint": str(tmp_path / "converted"),
-        "temp": str(tmp_path / "tmp"),
-        "torch_extensions": str(tmp_path / "torch-extensions"),
-        "triton": str(tmp_path / "triton"),
-        "torchinductor": str(tmp_path / "torchinductor"),
-        "cuda": str(tmp_path / "cuda"),
-    }
+    paths = lane_runtime._canonical_paths(tmp_path, tmp_path / "converted")
+    monkeypatch.setattr(core_lease.numa, "gpu_numa_nodes", lambda ids: dict.fromkeys(ids, 0))
+    monkeypatch.setattr(core_lease.numa, "node_cpulist", lambda n: (0,))
+    monkeypatch.setattr(core_lease.numa, "resolve_effective_numa_nodes", lambda: (0,))
+    monkeypatch.setattr(core_lease.numa, "bind_process_or_thread_to_numa", lambda nodes: True)
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0}, raising=False)
     env_names = {
         "TMPDIR": "temp",
         "TORCH_EXTENSIONS_DIR": "torch_extensions",
         "TRITON_CACHE_DIR": "triton",
         "TORCHINDUCTOR_CACHE_DIR": "torchinductor",
         "CUDA_CACHE_PATH": "cuda",
+        "XDG_CACHE_HOME": "xdg",
+        "DG_JIT_CACHE_DIR": "dg_jit",
+        "FLASHINFER_WORKSPACE_DIR": "flashinfer",
     }
     for env_name, path_name in env_names.items():
         monkeypatch.setenv(env_name, paths[path_name])
@@ -1551,7 +1576,13 @@ def test_supervisor_bundle_is_accepted_by_core_lane_lease(
         path = lock_root / lane_runtime._resource_filename(resource)
         resources[resource] = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
     manifest = {
-        "version": 1,
+        "version": 2,
+        "numa_nodes": [0],
+        "allowed_cpus": [0],
+        "num_islands": 1,
+        "allow_cross_numa": False,
+        "dist_init_ports": [12000],
+        "host_memory_reservation_bytes": 256 * 1024**3,
         "instance_id": "lane-0",
         "gpu_uuids": ["GPU-a", "GPU-b"],
         "listen_port": 11000,
@@ -1572,6 +1603,7 @@ def test_supervisor_bundle_is_accepted_by_core_lane_lease(
         dist_init_addr="localhost:12000",
         pynccl_port_base=21000,
         pynccl_port_span=4,
+        log_dir=Path(paths["logs"]),
         storage_path=Path(paths["storage"]),
         converted_ckpt_dir=Path(paths["converted_checkpoint"]),
     )
@@ -1636,7 +1668,11 @@ def test_manifest_admission_validates_live_ownership(
     paths = lane_runtime._canonical_paths(lane_root, lane_root / "converted")
     manifest = _candidate(paths=paths)
     manifest.update(
-        version=1,
+        version=2,
+        numa_nodes=[0],
+        allowed_cpus=[0],
+        allow_cross_numa=False,
+        num_islands=1,
         state="admitted",
         lane_root=str(lane_root),
         host_memory_reservation_bytes=192 * 1024**3,
@@ -1671,3 +1707,157 @@ def test_manifest_admission_validates_live_ownership(
     else:
         with pytest.raises(lane_runtime.LaneError, match="manifest"):
             lane_runtime._active_manifests(state_root)
+
+
+@pytest.mark.parametrize("resident,credit", [(20, 20), (20, 0), (100, 100), (100, 0)])
+def test_pending_reservations_cannot_spend_reclaimable_file_pss(resident, credit):
+    live = 120 + resident
+    assert live + 220 <= 512 and 250 + 220 <= 512
+    with pytest.raises(lane_runtime.LaneError, match="outstanding"):
+        lane_runtime._check_budget("test", 512, live, 220, [(250, credit)])
+    if resident == 100:
+        # Including 80 file-backed bytes would incorrectly admit this request.
+        assert live + (250 - resident - 80) + 220 <= 512
+
+
+@pytest.mark.parametrize("scope", ["NUMA", "host-memory"])
+@pytest.mark.parametrize("resident", [20, 100])
+def test_combined_limit_applies_to_both_scopes(monkeypatch, scope, resident):
+    from batchgen.hardware import numa
+
+    total = 576 if scope == "host-memory" else 1024
+    live = 120 + resident
+    monkeypatch.setattr(lane_runtime, "_parse_meminfo", lambda path: {
+        "MemTotal": total, "MemFree": total - live - 80, "Cached": 80,
+        "Buffers": 0, "Shmem": 0, "SReclaimable": 0,
+    })
+    monkeypatch.setattr(numa, "numa_node_meminfo", lambda node: SimpleNamespace(
+        mem_total_bytes=576, nonreclaimable_bytes=live,
+    ))
+    candidate = dict(numa_nodes=[0], host_memory_reservation_bytes=220, safety_reserve_bytes=64)
+    sibling = dict(candidate, host_memory_reservation_bytes=250, state="admitted")
+    with pytest.raises(lane_runtime.LaneError, match=scope):
+        lane_runtime._check_memory(candidate, [sibling])
+    if scope == "NUMA":
+        sibling["numa_nodes"] = [1]
+        lane_runtime._check_memory(candidate, [sibling])
+    else:
+        sibling["numa_nodes"] = [1]
+        with pytest.raises(lane_runtime.LaneError, match=scope):
+            lane_runtime._check_memory(candidate, [sibling])
+
+
+def test_split_numa_requires_opt_in(monkeypatch):
+    from batchgen.hardware import numa
+
+    args = SimpleNamespace(gpu_uuid=["GPU-a", "GPU-b"], allow_cross_numa=False)
+    monkeypatch.setattr(numa, "gpu_numa_nodes", lambda ids: dict(zip(ids, [1, 0])))
+    monkeypatch.setattr(numa, "resolve_effective_numa_nodes", lambda: (0, 1))
+    monkeypatch.setattr(numa, "node_cpulist", lambda node: (node, node + 2))
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0, 3}, raising=False)
+    with pytest.raises(lane_runtime.LaneError, match="allow-cross-numa"):
+        lane_runtime._placement(args)
+    args.allow_cross_numa = True
+    assert lane_runtime._placement(args) == ([0, 1], [0, 3])
+
+
+def test_flash_lane_launch_contract(tmp_path, monkeypatch):
+    from batchgen.hardware import numa
+    from batchgen.runtime import host_memory_preflight as memory
+    from batchgen.worker.engine import composition_root
+
+    from batchgen.models.hy.hy_v4_flash import config
+
+    monkeypatch.setattr(config, "load_serving_config", lambda directory: SimpleNamespace(
+        layer_types=["deepseek_sparse_attention", "sliding_attention"] * 21,
+    ))
+    core = _load_core_lane_lease()
+    lane = tmp_path / "lane"
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    flags = [
+        "--prefill-moe-mode", "streamed", "--prefill-attention-tp", "1",
+        "--decode-attention-tp", "1", "--prefill-moe-ep", "1",
+        "--decode-moe-ep", "2", "--kv-dtype", "bfloat16",
+    ]
+    args = lane_runtime._parser().parse_args([
+        "start", "--model", "tencent/Hy4-flash", "--instance-id", "lane",
+        "--gpu-uuid", "GPU-a", "--gpu-uuid", "GPU-b",
+        "--gpu-uuid", "GPU-c", "--gpu-uuid", "GPU-d",
+        "--listen-port", "11000", "--dist-port", "12000",
+        "--pynccl-port-base", "21000", "--host-kv-cache-gb", "16",
+        "--shm-gb", "128", "--host-memory-gb", "256",
+        "--checkpoint", str(checkpoint), "--converted-ckpt-dir", str(lane / "converted"),
+        "--worktree", str(_lane_worktree(tmp_path)), "--lane-root", str(lane),
+        "--python", sys.executable, *flags,
+    ])
+    with pytest.raises(lane_runtime.LaneError, match="config.json"):
+        lane_runtime._check_offline_checkpoint(checkpoint)
+    for name in ("config.json", "tokenizer_config.json", "tokenizer.json", "model.safetensors"):
+        (checkpoint / name).write_text("{}")
+    (checkpoint / "model.safetensors.index.json").write_text(json.dumps({
+        "weight_map": {"w": "model.safetensors"}, "metadata": {"total_size": 50 * 1024**3},
+    }))
+    for key in ("STATE_ROOT", "HOST_LOCK_ROOT", "LANE_LOCK_ROOT"):
+        monkeypatch.setattr(lane_runtime, key, tmp_path / key)
+    monkeypatch.setattr(numa, "gpu_numa_nodes", lambda ids: dict.fromkeys(ids, 0))
+    monkeypatch.setattr(numa, "resolve_effective_numa_nodes", lambda: (0,))
+    monkeypatch.setattr(numa, "node_cpulist", lambda node: (0,))
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: {0}, raising=False)
+    monkeypatch.setattr(numa, "bind_process_or_thread_to_numa", lambda nodes: True)
+    monkeypatch.setattr(numa, "numa_node_meminfo", lambda node: SimpleNamespace(
+        mem_total_bytes=512 * 1024**3, nonreclaimable_bytes=0,
+    ))
+    monkeypatch.setattr(lane_runtime, "_parse_meminfo", lambda path: {
+        "MemTotal": 512 * 1024**3, "MemFree": 512 * 1024**3, "Cached": 0,
+        "Buffers": 0, "Shmem": 0, "SReclaimable": 0,
+    })
+    monkeypatch.setattr(lane_runtime, "_check_gpus_free", lambda ids: None)
+    monkeypatch.setattr(lane_runtime, "_require_pidfd_signaling", lambda: None)
+    checked = []
+    monkeypatch.setattr(lane_runtime, "_check_ports_free", checked.extend)
+    monkeypatch.setitem(sys.modules, "batchgen.server.process_utils", composition_root)
+    monkeypatch.setitem(sys.modules, "batchgen.server.runtime_lease", core)
+    monkeypatch.setattr(memory, "_log_gpu_plan", lambda args: None)
+
+    class LaunchChecked(Exception):
+        pass
+
+    def inspect_launch(command, *, env, **kwargs):
+        assert 12001 in checked
+        assert "--enable-cuda-graph" not in command and "--disable-cuda-graphs" not in command
+        assert "--disable-cuda-graphs" in lane_runtime._server_command(
+            argparse.Namespace(**{**vars(args), "disable_cuda_graphs": True}),
+            {"paths": lane_runtime._canonical_paths(lane, lane / "converted")}, 17,
+        )
+        for name, value in zip(flags[::2], flags[1::2]):
+            assert command[command.index(name) + 1] == value
+        assert command[command.index("--log-dir") + 1] == str(lane / "logs")
+        for key in ("FLASHINFER_WORKSPACE_DIR", "DG_JIT_CACHE_DIR", "XDG_CACHE_HOME"):
+            assert Path(env[key]).parent == lane
+        assert env["HF_HUB_OFFLINE"] == "1"
+        monkeypatch.setattr(os, "environ", env)
+        fd = int(command[command.index("--lane-lease-manifest-fd") + 1])
+        manifest = core.read_lane_manifest(fd)
+        assert manifest["dist_init_ports"] == [12000, 12001]
+        assert "port:12001" in manifest["resources"]
+        other = _candidate("other", gpu_uuids=["GPU-z"], listen_port=12001)
+        with pytest.raises(lane_runtime.LaneError, match="TCP port"):
+            lane_runtime._check_no_overlap(other, [manifest])
+        server = SimpleNamespace(
+            runtime_mode="shared", lane_lease_manifest_fd=fd, model=args.model,
+            cache_dir=checkpoint, world_size=4, host_kv_cache_size=16,
+            instance_id="lane", listen_port=11000, dist_init_addr="localhost:12000",
+            pynccl_port_base=21000, pynccl_port_span=8, decode_moe_ep=2,
+            storage_path=lane / "storage", log_dir=lane / "logs",
+            converted_ckpt_dir=lane / "converted",
+        )
+        assert memory.run_host_memory_preflight(server).aux_host_state_bytes > 0
+        lease = core.LaneLease.acquire(server, lock_root=lane_runtime.LANE_LOCK_ROOT)
+        assert lease.numa_nodes == (0,)
+        # The fake child shares the parent FD table. start_lane closes it.
+        raise LaunchChecked
+
+    monkeypatch.setattr(subprocess, "Popen", inspect_launch)
+    with pytest.raises(LaunchChecked):
+        lane_runtime.start_lane(args)

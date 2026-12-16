@@ -349,3 +349,105 @@ def test_preflight_refuses_an_undefined_per_node_rank_count(monkeypatch):
         run_host_memory_preflight(
             _preflight_args(700, world_size=8, nnodes=3)
         )
+
+
+@pytest.mark.parametrize(
+    "capacity_delta,reservation_delta,error",
+    [(0, 0, None), (0, -1, "host_memory_reservation_bytes"), (-1, 0, "NUMA capacity")],
+)
+def test_shared_uses_only_leased_nodes_and_budget(
+    monkeypatch, tmp_path, capacity_delta, reservation_delta, error,
+):
+    import json
+
+    from batchgen.hardware import numa
+
+    _install_process_utils(monkeypatch)
+    _stub_sources(monkeypatch)
+    monkeypatch.setattr(
+        preflight, "read_mem_total_bytes", lambda: pytest.fail("used whole-host capacity")
+    )
+    required = _incident_plan(700).required_bytes
+    capacities = {1: 900 * GIB, 3: required - 900 * GIB + capacity_delta}
+    monkeypatch.setattr(
+        numa, "numa_node_meminfo",
+        lambda node: SimpleNamespace(mem_total_bytes=capacities[node]),
+    )
+    args = _preflight_args(700)
+    args.runtime_mode = "shared"
+    manifest = {
+        "version": 2,
+        "numa_nodes": [1, 3],
+        "host_memory_reservation_bytes": required + reservation_delta,
+    }
+    with (tmp_path / "manifest").open("w+") as handle:
+        json.dump(manifest, handle)
+        handle.flush()
+        args.lane_lease_manifest_fd = handle.fileno()
+        handle.seek(1)
+        if error:
+            with pytest.raises(HostMemoryPlanError, match=error):
+                run_host_memory_preflight(args)
+        else:
+            plan = run_host_memory_preflight(args)
+            assert plan.mem_total_bytes == required
+            assert plan.headroom_bytes == 0
+        assert handle.tell() == 1
+
+
+def test_shared_refuses_missing_lease(monkeypatch):
+    _install_process_utils(monkeypatch)
+    args = _preflight_args(700)
+    args.runtime_mode = "shared"
+    with pytest.raises(HostMemoryPlanError, match="lane-lease-manifest-fd"):
+        run_host_memory_preflight(args)
+
+
+def test_supervisor_can_supply_the_model_api_without_loading_the_server(monkeypatch):
+    monkeypatch.setitem(sys.modules, "batchgen.server.process_utils", None)
+    api = SimpleNamespace(
+        get_model_byte_size=lambda model: 20 * GIB,
+        get_model_aux_host_state=lambda model, cache_dir: None,
+    )
+    args = _preflight_args(700)
+    assert resolve_weights_bytes(args, model_api=api) == (20 * GIB, "host-weight-envelope")
+    assert preflight.resolve_aux_host_state(args, model_api=api) is None
+
+
+def test_shared_flash_planner_graphs_charge_host_pages(monkeypatch, tmp_path):
+    import json
+
+    from batchgen.hardware import numa
+    from batchgen.models.hy.hy_v4_flash import config
+
+    _install_process_utils(monkeypatch)
+    monkeypatch.setattr(preflight, "_log_gpu_plan", lambda args: None)
+    monkeypatch.setattr(
+        numa, "numa_node_meminfo", lambda node: SimpleNamespace(mem_total_bytes=512 * GIB)
+    )
+    monkeypatch.setattr(
+        config, "load_serving_config",
+        lambda directory: SimpleNamespace(
+            layer_types=["deepseek_sparse_attention", "sliding_attention"] * 21
+        ),
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {"total_size": 100 * GIB}})
+    )
+    args = _preflight_args(100, world_size=2)
+    args.model = "tencent/Hy4-flash"
+    args.cache_dir = tmp_path
+    args.disable_cuda_graphs = False
+    args.runtime_mode = "shared"
+    manifest = {
+        "version": 2,
+        "numa_nodes": [1],
+        "host_memory_reservation_bytes": 400 * GIB,
+    }
+    with (tmp_path / "manifest").open("w+") as handle:
+        json.dump(manifest, handle)
+        handle.flush()
+        args.lane_lease_manifest_fd = handle.fileno()
+        plan = run_host_memory_preflight(args)
+    assert plan.aux_host_state.exact and plan.aux_host_state_bytes > 0
+    assert plan.required_bytes == 338 * GIB + plan.aux_host_state_bytes
