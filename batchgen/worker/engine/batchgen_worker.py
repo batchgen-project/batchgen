@@ -1391,7 +1391,7 @@ class BatchGenWorker:
         # The server-owned FlashHostPages arena memfd, reachable from the
         # hy_v4_flash model through the same engine handle as the host KV view
         # it is indexed by ((-1, -1) = none published).
-        self.core_engine.flash_host_pages_memfd_identity = (
+        self.engine_config.Basic_Config.flash_host_pages_memfd_identity = (
             int(getattr(self.args, "flash_host_pages_memfd_pid", -1)),
             int(getattr(self.args, "flash_host_pages_memfd_fd", -1)),
         )

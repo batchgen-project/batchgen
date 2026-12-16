@@ -96,10 +96,15 @@ class FlashWorkerModel(nn.Module):
             token_bytes = self.config.compressed_kv_dim * 2
             if page_bytes % token_bytes:
                 raise ValueError("Invalid host MLA page stride")
+            basic_cfg = getattr(getattr(self.owner, "engine_config", None), "Basic_Config", None)
+            memfd_identity = (
+                getattr(basic_cfg, "flash_host_pages_memfd_identity", None)
+                or getattr(self.owner.core_engine, "flash_host_pages_memfd_identity", None)
+            )
             self.owner.host_pages = FlashHostPages.create(
                 view.get_stats().num_total_pages, page_bytes // token_bytes, layers,
                 self.owner.world_size, self.owner.rank,
-                memfd_identity=getattr(self.owner.core_engine, "flash_host_pages_memfd_identity", None))
+                memfd_identity=memfd_identity)
         if not hasattr(self.owner.host_pages, "address"):
             self.owner.host_pages.map_device(self.device)
         return view, self.owner.host_pages
