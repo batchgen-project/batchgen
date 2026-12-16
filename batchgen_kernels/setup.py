@@ -101,10 +101,10 @@ _build_sm120 = _build_arch == "sm120"
 # Explicit -gencode (not bare -arch=sm_90a): bare -arch makes torch cpp_extension
 # append its own arch flags (GPU-detection/TORCH_CUDA_ARCH_LIST based), which crashes
 # on no-GPU hosts and adds a plain compute_90 pass that ptxas rejects for wgmma.*.
-# C++ standard: Torch >= 2.15 headers require C++20; older lanes keep C++17.
+# C++ standard: Torch >= 2.14 headers require C++20; older lanes keep C++17.
 import torch as _torch_for_std
 _CXX_STD = "-std=c++17"
-if tuple(int(x) for x in _torch_for_std.__version__.split("+")[0].split(".")[:2]) >= (2, 15):
+if tuple(int(x) for x in _torch_for_std.__version__.split("+")[0].split(".")[:2]) >= (2, 14):
     _CXX_STD = "-std=c++20"
 
 _sm90a_flags = [_CXX_STD, "-gencode", "arch=compute_90a,code=sm_90a", "-O3", "--ptxas-options=-v",

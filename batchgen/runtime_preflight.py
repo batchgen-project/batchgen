@@ -287,9 +287,16 @@ _CONTRACTS: dict[str, RuntimeContract] = {
     ),
     "deepseek_v41": RuntimeContract(
         capabilities=((9, 0), (10, 0), (12, 0)),
-        modules=("flash_attn", "libucx"),
-        blackwell=RuntimeContract(modules=("flashinfer", "libucx")),
-        sm120=RuntimeContract(modules=("flashinfer", "libucx")),
+        modules=("libucx",),
+        extensions=_ext("moe._C_marlin_grouped_gemm"),
+        blackwell=RuntimeContract(
+            modules=("flashinfer", "libucx"),
+            extensions=_ext("moe._C_marlin_grouped_gemm"),
+        ),
+        sm120=RuntimeContract(
+            modules=("flashinfer", "libucx"),
+            extensions=_ext("moe._C_marlin_grouped_gemm"),
+        ),
     ),
     "deepseek_v4": RuntimeContract(
         modules=("flash_attn", "libucx"),
@@ -594,7 +601,7 @@ def _check_core_engine() -> None:
 
 # Pinned Torch per CUDA channel. Keep in sync with the check in
 # scripts/build_source_runtime.sh.
-_TORCH_PINS = {"cu128": "2.9.0", "cu130": "2.13.0", "cu132": "2.15.0"}
+_TORCH_PINS = {"cu128": ("2.9.0",), "cu130": ("2.13.0", "2.14."), "cu132": ("2.15.0",)}
 
 
 def _check_torch() -> None:
@@ -607,8 +614,9 @@ def _check_torch() -> None:
             f"expected one of {sorted(_TORCH_PINS)}"
         )
     if not version.startswith(pinned):
+        expected = " or ".join(p + "x" if p.endswith(".") else p for p in pinned)
         raise RuntimePreflightError(
-            f"Torch {version!r} is unsupported; expected {pinned} for "
+            f"Torch {version!r} is unsupported; expected {expected} for "
             f"{expected_channel} with the pinned CUDA ABI"
         )
     expected_cuda = (

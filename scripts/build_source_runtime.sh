@@ -58,13 +58,14 @@ channel = sys.argv[1]
 cuda = f"{channel[2:-1]}.{channel[-1]}"
 # Pinned Torch per CUDA channel. Keep in sync with
 # batchgen/runtime_preflight.py::_TORCH_PINS.
-pins = {"cu128": "2.9.0", "cu130": "2.13.0", "cu132": "2.15.0"}
+pins = {"cu128": ("2.9.0",), "cu130": ("2.13.0", "2.14."), "cu132": ("2.15.0",)}
 pin = pins.get(channel)
 print(f"[build-source-runtime] python={sys.executable} torch={torch.__version__} cuda={torch.version.cuda}")
 if pin is None:
     sys.exit(f"unsupported TORCH_CUDA_CHANNEL {channel}; expected one of {sorted(pins)}")
 if not torch.__version__.startswith(pin) or torch.version.cuda != cuda:
-    sys.exit(f"expected torch {pin} with CUDA {cuda} ({channel})")
+    expected = " or ".join(p + "x" if p.endswith(".") else p for p in pin)
+    sys.exit(f"expected torch {expected} with CUDA {cuda} ({channel})")
 PY
 
 # Optional compile cache: identical sources in another worktree hit the cache
