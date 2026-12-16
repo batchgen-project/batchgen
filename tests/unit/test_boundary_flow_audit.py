@@ -480,7 +480,10 @@ def test_only_the_group_mirror_sits_inside_the_carry_out_step():
         return [start < c.lineno < end for c in _calls(_BOUNDARY, name)]
 
     assert inside("_mirror_group_host_page_tables") == [True]
-    assert inside("rebuild_page_table_for_batch") == [False, False, False]
+    # Final publication and the exceptional order correction only. No
+    # intermediate publication of a batch that planning can still change.
+    rebuilds = _calls(_BOUNDARY, "rebuild_page_table_for_batch")
+    assert len(rebuilds) == 2 and all(c.lineno > end for c in rebuilds)
     assert inside("check_host_kv_watermark_trigger") == [False]
 
 

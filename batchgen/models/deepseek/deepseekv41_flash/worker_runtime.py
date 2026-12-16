@@ -116,7 +116,7 @@ class WorkerRuntime:
         self.host = self.primary = self.pool = None
         self._pending = self._step_lengths = self._global_rows = None
         self._table_key = self._slots = self._spec_verify_counts = None
-        self._bound = set()
+        self._bound = {}
 
     def attach_host(self, host):
         if self.host is not None and self.host is not host:
@@ -254,6 +254,23 @@ class WorkerRuntime:
                     max(c.num_experts_per_tok, c.dspark_num_experts_per_tok),
                     tp_size=self.layout.attention.group_size, graph_widths=shapes,
                 )
+                if torch.cuda.get_device_capability(self.device)[0] == 9:
+                    # Tune SM90 Humming W4A8 MoE once before graph capture and readiness.
+                    for layer in getattr(self, "layers", ()):
+                        backend = getattr(getattr(layer, "ffn", None), "backend", None)
+                        prewarm = getattr(backend, "prewarm_humming", None)
+                        if callable(prewarm):
+                            prewarm(max(widths))
+                    draft_experts = getattr(getattr(self, "draft", None), "experts", None)
+                    for backend in (draft_experts.values() if isinstance(draft_experts, dict) else (draft_experts or ())):
+                        prewarm = getattr(backend, "prewarm_humming", None)
+                        if callable(prewarm):
+                            prewarm(max(widths))
+                    # Exercise real TP projection shapes before capture. Zero
+                    # widths and slot zero are the graph's inactive inputs.
+                    for width in widths:
+                        zeros = torch.zeros(width, dtype=torch.long, device=self.device)
+                        self._graph_forward(zeros, zeros, zeros, zeros.bool())
             self.draft.prewarm(self.embed_tokens, self.lm_head, buckets=widths)
             self.graphs.capture(widths, self._graph_forward)
             if self.layout.attention.group_size > 1:
@@ -315,13 +332,16 @@ class WorkerRuntime:
     def _bind_rows(self, sids, positions):
         if self.pool is None or self._pending is not None or self._suspended:
             raise RuntimeError("V4.1 requires captured decode and resolved verification")
-        if len(set(sids)) != len(sids) or len(sids) > self.max_num_seq:
-            raise ValueError("invalid V4.1 active sequence IDs")
         key = (sids, self.primary.get_page_table_version())
         if key == self._table_key:
             return self._slots
+        bound = {sid: i + 1 for i, sid in enumerate(sids)}
+        if len(bound) != len(sids) or len(sids) > self.max_num_seq:
+            raise ValueError("invalid V4.1 active sequence IDs")
         pool = self.pool
-        slots = torch.arange(1, len(sids) + 1, device=self.device)
+        slots = self._slots
+        if slots is None or len(slots) != len(sids):
+            slots = torch.arange(1, len(sids) + 1, device=self.device)
         if sids:
             host = self.host.view.build_page_table(list(sids))
             page_count = sum(len(row) for row in host)
@@ -333,15 +353,20 @@ class WorkerRuntime:
                 raise ValueError("missing or shared V4.1 host page leases")
             cols = pool.table.size(1)
             native = self.primary.get_cuda_graph_page_table()
-            mapping = {sid: i for i, sid in enumerate(self.primary.page_table_slot_order)}
-            idx = _device_rows([mapping[s] for s in sids], self.device)
-            local = native.index_select(0, idx)[:, :cols].long()
-            remote = _device_rows(
+            order = self.primary.page_table_slot_order
+            local = native[:len(sids), :cols]
+            if tuple(order) != sids:
+                mapping = {sid: i for i, sid in enumerate(order)}
+                idx = _device_rows([mapping[s] for s in sids], self.device)
+                local = native[:, :cols].index_select(0, idx)
+            # Graph slots are consecutive after the private padding row.
+            rows = slice(1, len(sids) + 1)
+            remote = torch.tensor(
                 [list(row[:cols]) + [-1] * max(0, cols - len(row)) for row in host],
-                self.device,
+                dtype=pool.host_table.dtype, device="cpu", pin_memory=self.device.type == "cuda",
             )
-            pool.table.index_copy_(0, slots, local)
-            pool.host_table.index_copy_(0, slots, remote)
+            pool.table[rows].copy_(local)
+            pool.host_table[rows].copy_(remote, non_blocking=True)
             fresh = [i for i, sid in enumerate(sids) if sid not in self._bound]
             if fresh:
                 index = _device_rows(fresh, self.device)
@@ -349,7 +374,17 @@ class WorkerRuntime:
                     slots.index_select(0, index), positions.index_select(0, index),
                     columns=min(cols, max(len(host[i]) for i in fresh)),
                 )
-        self._slots, self._table_key, self._bound = slots, key, set(sids)
+            moved = [
+                i for i, sid in enumerate(sids)
+                if sid in self._bound and self._bound[sid] != i + 1
+            ]
+            if moved and getattr(pool, "v4_window", None) is not None:
+                index = _device_rows(moved, self.device)
+                pool.restore_v4_window(
+                    slots.index_select(0, index), positions.index_select(0, index),
+                    columns=min(cols, max(len(host[i]) for i in moved)),
+                )
+        self._slots, self._table_key, self._bound = slots, key, bound
         return slots
 
     def _interval(self, slots, positions, widths, width, *, verify=False):
@@ -377,6 +412,7 @@ class WorkerRuntime:
             self.config, starts, widths, width, self.max_length, table, pool.pages,
             pool.window, remote, self.host, window_ptrs=pool.window_ptrs,
             publish_host=self.rank % self.layout.attention.group_size == 0,
+            slots=slots,
         )
 
     def _graph_forward(self, input_ids, positions, slots, active):
@@ -423,9 +459,10 @@ class WorkerRuntime:
                 and self.rank % self.layout.attention.group_size == 0):
             # Borrowed graph outputs will be overwritten by the next replay.
             staging = result["window"].transpose(0, 1).clone(memory_format=torch.contiguous_format)
-            for i, window in enumerate(staging.unbind(0)):
-                payload = window.view(torch.float8_e4m3fn).view(n, 1, 1, -1)
-                ps.kv_append_callback(i, payload, None)
+            payloads = staging.view(torch.float8_e4m3fn).view(len(staging), n, 1, 1, -1)
+            append = ps.kv_append_callback
+            for i, payload in enumerate(payloads.unbind(0)):
+                append(i, payload, None)
         return SimpleNamespace(logits=result["logits"].unsqueeze(1))
 
     @torch.no_grad()

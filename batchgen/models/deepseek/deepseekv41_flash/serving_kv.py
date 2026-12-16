@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import inspect
+import logging
 import os
 import tempfile
 
 import torch
 
 from batchgen.cuda_graph.vmm_arena import VmmArena
+from batchgen_kernels.ue8m0 import ceil_to_ue8m0
+
+from .csa2 import QuantizedKV
 
 MODULE_CONTRACT = {
     "purpose": "Own V4.1 auxiliary KV pages and restore them across DP rank changes.",
@@ -26,12 +31,65 @@ MODULE_CONTRACT = {
         "PagedKV.host_table",
         "PagedKV.pages",
         "PagedKV.arena",
+        "PagedKV.v4_window",
+        "PagedKV.v4_compressed",
+        "SidePages.v4_meta_cache",
     ),
     "allowed_collaborators": (
         "batchgen.cuda_graph.vmm_arena",
+        "batchgen.models.deepseek.deepseekv41_flash.csa2",
+        "batchgen_kernels.ue8m0",
+        "flash_mla",
         "batchgen_kernels.triton.dsv41_microops",
     ),
 }
+
+
+def _sm90_flash_mla_ops(device):
+    if device.type != "cuda" or torch.cuda.get_device_capability(device)[0] != 9:
+        return None
+    try:
+        import flash_mla
+        from flash_mla.flash_mla_interface import FlashMLASchedMeta
+        from flash_mla import flash_mla_with_kvcache
+    except (ImportError, OSError) as exc:
+        logging.warning("SM90 FlashMLA unavailable, using Triton CSA2: %s", exc)
+        return None
+    probe = getattr(flash_mla, "has_legacy", None)
+    if not (probe() if probe else "use_legacy" in inspect.signature(flash_mla_with_kvcache).parameters):
+        logging.warning("FlashMLA lacks legacy SM90 support, using Triton CSA2")
+        return None
+    return flash_mla_with_kvcache, FlashMLASchedMeta
+
+
+def quantize_bf16_to_v4_parts(kv_bf16):
+    groups = kv_bf16[..., :448].float().unflatten(-1, (7, 64))
+    scale = ceil_to_ue8m0(groups.abs().amax(-1).clamp_min(1e-4) / 448)
+    nope = (groups / scale.unsqueeze(-1)).clamp(-448, 448).to(torch.float8_e4m3fn)
+    rope = kv_bf16[..., 448:].contiguous().view(torch.uint8)
+    data = torch.cat((nope.flatten(-2).view(torch.uint8), rope), -1)
+    exponent = (scale.view(torch.int32) >> 23).to(torch.uint8)
+    return data, torch.nn.functional.pad(exponent, (0, 1))
+
+
+def scatter_v4_rows(pool_v4, flat_rows, data_u8, scale_u8):
+    # The public token stride is nominal. Data and scales are separate per page.
+    pages = pool_v4.view(len(pool_v4), -1)
+    rows = flat_rows.flatten()
+    page, offset = rows // 64, rows % 64
+    pages[:, :64 * 576].view(-1, 64, 576)[page, offset] = data_u8.reshape(-1, 576)
+    pages[:, 64 * 576:].view(-1, 64, 8)[page, offset] = scale_u8.reshape(-1, 8)
+
+
+def convert_window_528_pages_to_v4(raw, pool_v4, rows):
+    values = QuantizedKV(raw[..., :512].view(torch.float8_e4m3fn),
+                         raw[..., 512:].view(torch.float8_e8m0fnu)).dequantize()
+    scatter_v4_rows(pool_v4, rows, *quantize_bf16_to_v4_parts(values))
+
+
+def convert_compressed_288_pages_to_v4(raw, pool_v4, rows):
+    values = QuantizedKV(raw[..., :256], raw[..., 256:].view(torch.float8_e4m3fn)).dequantize()
+    scatter_v4_rows(pool_v4, rows, *quantize_bf16_to_v4_parts(values))
 
 
 def page_layout(c, page_size):
@@ -87,6 +145,7 @@ class SidePages:
         }
         self.compressed = {i: fields["compressed", i] for i in c.kv_source_layer_ids}
         self.indexer = {i: fields["index", i] for i in c.kv_source_layer_ids}
+        self.v4_ops = self.v4_window = self.v4_compressed = self.v4_meta_cache = None
 
     @classmethod
     def empty(cls, c, page_size, count, device):
@@ -220,19 +279,45 @@ class PagedKV:
             (capacity + 1, cols), -1, dtype=torch.int64, device=device
         )
         self.host_table = torch.full_like(self.table, -1)
+        ops = _sm90_flash_mla_ops(device)
+        self.v4_window = self.v4_compressed = None
         if device.type == "cuda":
-            size = (self.num_pages + 1) * page_bytes(c, p)
+            count = self.num_pages + 1
+            size = side_bytes = count * page_bytes(c, p)
+            if ops is not None:
+                if p != 64 or c.head_dim != 512:
+                    raise ValueError("SM90 V4 requires 64-token pages and head_dim=512")
+                # Window attention reads at most sliding_window=128 tokens (<=3
+                # 64-token pages) per active slot. Ring-index v4_window by slot
+                # so HBM stays O(capacity) (~0.56 GiB) instead of O(num_pages).
+                win_pages = (self.capacity + 1) * 3
+                comp_pages = {
+                    i: (count * (64 // c.compress_ratios[i]) + 63) // 64
+                    for i in c.kv_source_layer_ids
+                }
+                # VmmArena aligns each carve to 256 bytes. V4 pages are aligned.
+                size += (-size % 256) + (win_pages * len(self.window) + sum(comp_pages.values())) * 37376
             self.arena = VmmArena(device, size, chunk_bytes=64 << 20)
             self.arena.map()
             try:
-                raw = self.arena.carve((size,), torch.uint8)
-                self.pages = SidePages(c, p, self.num_pages + 1, raw.zero_())
+                raw = self.arena.carve((side_bytes,), torch.uint8)
+                self.pages = SidePages(c, p, count, raw.zero_())
+                if ops is not None:
+                    def carve(n):
+                        return self.arena.carve((n, 64, 1, 584), torch.uint8)
+
+                    self.v4_window = [carve(win_pages) for _ in self.window]
+                    self.v4_compressed = {i: carve(n) for i, n in comp_pages.items()}
             except BaseException:
                 torch.cuda.synchronize(device)
                 self.suspend()
                 raise
         else:
             self.pages = SidePages.empty(c, p, self.num_pages + 1, device)
+        self.pages.v4_ops = ops
+        self.pages.v4_window = self.v4_window
+        self.pages.v4_compressed = self.v4_compressed
+        self.pages.v4_meta_cache = {} if ops is not None else None
 
     def suspend(self):
         # The owner has drained all outstanding graph work at phase exit.
@@ -291,6 +376,8 @@ class PagedKV:
                     a = remote[:, block].masked_fill(~live[:, block], self.host.scratch)
                     b = local[:, block].masked_fill(~live[:, block], self.num_pages)
                     pool.index_copy_(0, b.flatten(), old[layer].index_select(0, a.flatten()))
+        if self.v4_window is not None:
+            self._restore_v4(slots, local, positions, live)
         dst.lengths.index_copy_(0, head, positions.long())
         dst.history.index_copy_(
             0, head, torch.where((positions > 0)[:, None], src.history[first], -1)
@@ -301,3 +388,45 @@ class PagedKV:
                     (positions % 2 == 1)[:, None, None], src.tails[i][first], 0
                 )
             )
+
+    def restore_v4_window(self, slots, positions, *, columns=None):
+        """Refresh only the 3-page slot-ring V4 window after a slot move."""
+        if self.v4_window is None or not len(slots):
+            return
+        local = self.table.index_select(0, slots)[:, :columns]
+        self._restore_v4_window(slots, local, positions)
+
+    def _restore_v4_window(self, slots, local, positions):
+        # Mask unused bytes before dequantization. Partial pages can contain NaNs.
+        offsets = torch.arange(64, device=local.device)
+        columns = (positions[:, None] + 63) // 64 - 1 - offsets[:3]
+        pages = local.gather(1, columns.clamp_min(0))
+        valid = (columns[..., None] >= 0) & (
+            columns[..., None] * 64 + offsets < positions[:, None, None]
+        )
+        src = (pages[..., None] * 64 + offsets).masked_fill(~valid, 0).flatten()
+        ring_pages = slots[:, None] * 3 + (columns.clamp_min(0) % 3)
+        dst = (ring_pages[..., None] * 64 + offsets).masked_fill(~valid, 0)
+        for pool, v4 in zip(self.window, self.v4_window):
+            raw = pool.index_select(0, src).masked_fill_(~valid.reshape(-1, 1), 0)
+            convert_window_528_pages_to_v4(raw, v4, dst)
+
+    def _restore_v4(self, slots, local, positions, live):
+        self._restore_v4_window(slots, local, positions)
+        offsets = torch.arange(64, device=local.device)
+        ncols = local.size(1)
+        local, live = local.flatten(), live.flatten()
+        for i, pool in self.pages.compressed.items():
+            n = pool.size(1)
+            for start in range(0, local.numel(), 64):
+                block = slice(start, start + 64)
+                pages = local[block].masked_fill(~live[block], self.num_pages)
+                idx = torch.arange(start, start + len(pages), device=local.device)
+                ends = positions.index_select(0, idx // ncols)
+                valid = ((idx % ncols)[:, None] * n + offsets[:n]
+                         < ends[:, None] // (64 // n))
+                raw = pool.index_select(0, pages).masked_fill_(~valid[..., None], 0)
+                rows = pages[:, None] * n + offsets[:n]
+                convert_compressed_288_pages_to_v4(
+                    raw, self.v4_compressed[i], rows.masked_fill(~valid, self.num_pages * n)
+                )

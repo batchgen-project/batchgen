@@ -709,6 +709,48 @@ def _decoder(monkeypatch):
     return m, ps
 
 
+@pytest.mark.parametrize("major", [9, 10, 12])
+def test_decode_sm90_prewarm_before_capture(monkeypatch, major):
+    m = _runtime(_small(), "decode")
+    m.device = torch.device("cuda")
+    m.comm = m.embed_tokens = m.lm_head = None
+    events = []
+    m.draft = SimpleNamespace(prewarm=lambda *a, **kw: events.append("draft"))
+    m.graphs = SimpleNamespace(capture=lambda *a: events.append("capture"))
+    monkeypatch.setattr(worker_runtime, "PagedKV", Mock())
+    monkeypatch.setattr(worker_runtime, "prewarm_ep8", lambda *a, **kw: events.append("ep"))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (major, 0))
+    zeros = torch.zeros
+    monkeypatch.setattr(torch, "zeros", lambda n, *, dtype, device: zeros(n, dtype=dtype))
+
+    def forward(ids, positions, slots, active):
+        assert not slots.any() and not active.any()
+        events.append(len(ids))
+
+    m._graph_forward = forward
+    m.prewarm_decode_graphs(object(), (1, 2))
+    assert events == ["ep", *([1, 2] if major == 9 else []), "draft", "capture"]
+
+
+def test_decode_page_version_refresh_reuses_slots(monkeypatch):
+    m, _ = _decoder(monkeypatch)
+    positions = torch.zeros(2, dtype=torch.long)
+    sids = (77, 99)
+    slots = m._bind_rows(sids, positions)
+    assert m._bind_rows(sids, positions) is slots
+    assert m.host.view.build_page_table.call_count == 1
+    m.primary.get_page_table_version = lambda: 2
+    m.primary.get_cuda_graph_page_table()[0, 1] = 10
+    assert m._bind_rows(sids, positions) is slots
+    assert m.pool.table[1, 1] == 10
+    assert m.host.view.build_page_table.call_count == 2
+    assert m._bind_rows((99, 77), positions) is slots
+    assert m.pool.table[1:3, 0].tolist() == [7, 2]
+    assert m.pool.host_table[1:3, 0].tolist() == [8, 4]
+    with pytest.raises(ValueError, match="active sequence IDs"):
+        m._bind_rows((77, 77), positions)
+
+
 def test_decode_lifecycle_reorder_completed_row_and_empty_peer(monkeypatch):
     m, ps = _decoder(monkeypatch)
     assert m.model is m

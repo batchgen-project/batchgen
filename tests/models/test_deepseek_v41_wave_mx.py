@@ -79,8 +79,9 @@ _SHAPES = [
 
 
 @pytest.mark.parametrize("major", [9, 12])
-@pytest.mark.parametrize("m", [1, 2, 8, 32, 64, 128])
+@pytest.mark.parametrize("m", [1, 2, 4, 5, 8, 32, 64, 128])
 def test_block32_dispatch(monkeypatch, major, m):
+    monkeypatch.setitem(sys.modules, "deep_gemm", None)
     monkeypatch.setattr(mx, "_cuda_major", lambda _: major)
     monkeypatch.setattr(torch.cuda, "device", MagicMock())
     gemv, triton, native = (
@@ -100,7 +101,7 @@ def test_block32_dispatch(monkeypatch, major, m):
     w = torch.empty(32, 288, dtype=a.dtype)
     sw = torch.empty(1, 9, dtype=sa.dtype)
     out = mx.fp8_block32_gemm(a, sa, w, sw)
-    expected = native if major == 12 else gemv if m == 1 else triton
+    expected = native if major == 12 else gemv if m <= 4 else triton
     for backend in (gemv, triton, native):
         assert backend.call_count == int(backend is expected)
     aq, scales, weight, ws = expected.call_args.args
@@ -114,7 +115,36 @@ def test_block32_dispatch(monkeypatch, major, m):
         monkeypatch.setattr(mx, "act_quant_fp8_ue8m0", quant)
         mx.mxfp8_linear(x, w, sw)
         quant.assert_called_once_with(x)
-        assert (gemv.call_count, triton.call_count) == ((2, 0) if m == 1 else (0, 2))
+        assert (gemv.call_count, triton.call_count) == ((2, 0) if m <= 4 else (0, 2))
+
+
+def test_sm90_deepgemm_layout_and_scale_lifetime(monkeypatch):
+    monkeypatch.setattr(mx, "_cuda_major", lambda _: 9)
+    monkeypatch.setattr(torch.cuda, "device", MagicMock())
+    gemm = Mock()
+    monkeypatch.setitem(sys.modules, "deep_gemm", SimpleNamespace(fp8_gemm_nt=gemm))
+    a = torch.empty(2, 4, 64, dtype=torch.float8_e4m3fn)
+    w = torch.empty(32, 64, dtype=a.dtype)
+    sa = torch.arange(16, dtype=torch.uint8).reshape(2, 4, 2) + 120
+    sw = torch.full((1, 2), 127, dtype=torch.uint8)
+    out = mx.fp8_block32_gemm(a, sa, w, sw)
+    (_, scales), (_, blocks), dst = gemm.call_args.args
+    assert gemm.call_args.kwargs == {"recipe": (1, 32, 32)}
+    assert out.shape == (2, 4, 32) and dst.data_ptr() == out.data_ptr()
+    assert out.dtype == torch.bfloat16 and scales.stride() == (1, 8)
+    torch.testing.assert_close(scales, mx.decode_ue8m0(sa).reshape(8, 2))
+    torch.testing.assert_close(blocks, torch.ones(1, 2))
+    mx.fp8_block32_gemm(a, sa, w, sw)
+    assert gemm.call_args.args[1][1] is blocks
+    mx.fp8_block32_gemm(a.flatten(0, 1)[:5], sa.flatten(0, 1)[:5], w, sw)
+    narrow = gemm.call_args.args[0][1]
+    assert narrow.shape == (5, 2) and narrow.stride() == (1, 8)
+    sw.fill_(128)
+    mx.fp8_block32_gemm(a, sa, w, sw)
+    torch.testing.assert_close(gemm.call_args.args[1][1], torch.full((1, 2), 2.0))
+    gemm.side_effect = RuntimeError("kernel failure")
+    with pytest.raises(RuntimeError, match="kernel failure"):
+        mx.fp8_block32_gemm(a, sa, w, sw)
 
 
 def test_gemv_grid():
@@ -213,8 +243,8 @@ def test_sm90_dense_dispatch(kernel, sm90_gemv, m, n, k):
     expected = mx.reference_fp8_block32_gemm(a, sa, w, sw)
     actual = mx.fp8_block32_gemm(a, sa, w, sw)
     torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
-    backend = sm90_gemv if m == 1 else kernel.dsv41_fp8_block32_gemm
-    assert torch.equal(actual, backend(a, sa, w, sw))
+    if m <= 4:
+        assert torch.equal(actual, sm90_gemv(a, sa, w, sw))
     assert torch.equal(mx.mxfp8_linear(x[:, None], w, sw)[:, 0], actual)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):

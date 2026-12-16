@@ -9,12 +9,13 @@ from batchgen_kernels.ue8m0 import ceil_to_ue8m0, decode_ue8m0
 
 MODULE_CONTRACT = {
     "purpose": "Dispatch V4.1 block-32 FP8 projections by CUDA architecture.",
-    "state_lifetime": "stateless",
-    "owned_mutable_state": (),
+    "state_lifetime": "process",
+    "owned_mutable_state": ("weight_scale._dsv41_fp32",),
     "allowed_collaborators": (
         "batchgen.ops.moe.marlin_grouped_moe",
         "batchgen_kernels.triton.dsv41_mxfp8",
         "batchgen_kernels.ue8m0",
+        "deep_gemm",
     ),
 }
 
@@ -134,11 +135,40 @@ def _flashinfer_gemm(a, a_scale, weight, weight_scale):
     )
 
 
-def _fp8_backend(major):
-    if major == 9:
+_GEMV_MAX_M = 4
+
+
+def _sm90_gemm(a, a_scale, weight, weight_scale):
+    if not len(a):
+        return a.new_empty((0, len(weight)), dtype=torch.bfloat16)
+    try:
+        from deep_gemm import fp8_gemm_nt
+    except (ImportError, OSError):
         from batchgen_kernels.triton.dsv41_mxfp8 import dsv41_fp8_block32_gemm
 
-        return dsv41_fp8_block32_gemm
+        return dsv41_fp8_block32_gemm(a, a_scale, weight, weight_scale)
+
+    # Keep the decoded blocks with their owner, never keyed by a recycled
+    # allocator address. Bound inference weights are immutable and have no
+    # version counter. Ordinary tensors may be updated between calls.
+    version = None if weight_scale.is_inference() else weight_scale._version
+    cached = getattr(weight_scale, "_dsv41_fp32", None)
+    if cached is None or cached[0] != version:
+        cached = version, decode_ue8m0(weight_scale)
+        weight_scale._dsv41_fp32 = cached
+    # MN-major FP32 with a 16-byte aligned leading dimension for Hopper TMA.
+    sa = decode_ue8m0(a_scale)
+    aligned_m = (len(a) + 3) // 4 * 4
+    mn = sa.new_empty((sa.size(1), aligned_m)).t()[:len(a)]
+    mn.copy_(sa)
+    out = a.new_empty((len(a), len(weight)), dtype=torch.bfloat16)
+    fp8_gemm_nt((a, mn), (weight, cached[1]), out, recipe=(1, 32, 32))
+    return out
+
+
+def _fp8_backend(major):
+    if major == 9:
+        return _sm90_gemm
     if major >= 10:
         return _flashinfer_gemm
     raise RuntimeError(f"unsupported CUDA major {major} for V4.1 FP8")
@@ -165,7 +195,7 @@ def fp8_block32_gemm(a, a_scale, weight, weight_scale):
     """Multiply quantized A by W.T, preserving all token dimensions."""
     major = _cuda_major(a)
     m = prod(a.shape[:-1])
-    if major == 9 and m == 1:
+    if major == 9 and 0 < m <= _GEMV_MAX_M:
         from batchgen.ops.moe.marlin_grouped_moe import dsv41_sm90_mxfp8_gemv
 
         backend = dsv41_sm90_mxfp8_gemv

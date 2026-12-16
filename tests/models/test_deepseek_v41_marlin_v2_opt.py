@@ -1,5 +1,7 @@
 """Marlin v2 tile contracts, grouped split reductions and V4.1 EP8 parity."""
 
+import sys
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
@@ -90,6 +92,167 @@ def test_grouped_weights_and_foreign_tail():
     grouped = torch.zeros(capacity).scatter_(0, slots, routes.flatten())
     assert grouped[:3].tolist() == [3., 1., 6.]
     assert torch.equal(slots.view_as(ids) < ptr[-1], live)
+
+
+def test_humming_detection(monkeypatch):
+    def fused(*, use_wfp4afp8_humming):
+        pass
+
+    name = "flashinfer.fused_moe"
+    monkeypatch.setitem(sys.modules, name, None)
+    assert moe._sm90_humming_ops() is None
+    activation = SimpleNamespace(Swiglu=1)
+    module = SimpleNamespace(cutlass_fused_moe=fused, ActivationType=activation)
+    monkeypatch.setitem(sys.modules, name, module)
+    assert moe._sm90_humming_ops() is None
+    module.preprocess_moe_weights_for_sm90_mixed_gemm_humming = prep = Mock()
+    assert moe._sm90_humming_ops() == (fused, prep, activation)
+    module.cutlass_fused_moe = lambda input: None
+    assert moe._sm90_humming_ops() is None
+    module.cutlass_fused_moe = fused
+    del module.ActivationType
+    assert moe._sm90_humming_ops() is None
+
+
+@pytest.fixture
+def humming_layer(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
+    cls = moe.DeepSeekV41FP4MoEBackend
+    layer = cls.__new__(cls)
+    layer.device = torch.device("cpu")
+    layer._native_mx = layer._sm120 = False
+    layer.experts, layer.top_k = 16, 3
+    layer._humming_ops = Mock(), Mock(), SimpleNamespace(Swiglu=7)
+    layer._humming = tuple(torch.tensor(i) for i in range(8))
+    return layer
+
+
+def test_humming_owned_order(monkeypatch, humming_layer):
+    events = []
+
+    def preprocess(w, s):
+        events.append("humming")
+        return w.clone(), s.clone(), s.float()
+
+    def pack(self, w, s, owned):
+        assert owned
+        events.append("marlin")
+        return w.zero_(), s.zero_()
+
+    cls = type(humming_layer)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", True)
+    monkeypatch.setattr(torch.Tensor, "data_ptr", lambda _: 4096)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (9, 0))
+    monkeypatch.setattr(moe, "_fp4_backend", Mock())
+    monkeypatch.setattr(moe, "_sm90_humming_ops", lambda: humming_layer._humming_ops)
+    humming_layer._humming_ops[1].side_effect = preprocess
+    monkeypatch.setattr(cls, "_pack_projection", pack)
+    shapes = [(4608, 2560), (4608, 160), (5120, 1152), (5120, 72)]
+    with torch.device("meta"):
+        layer = cls.from_packed(*(torch.empty(16, *s, dtype=torch.uint8) for s in shapes))
+    assert layer._humming is not None
+    assert events == ["humming", "humming", "marlin", "marlin"]
+
+
+def test_humming_restore(humming_layer):
+    layer = humming_layer
+    layer._humming = None
+    layer._humming_ops[1].side_effect = lambda w, s: (w.clone(), s.clone(), s.float())
+    raw = [torch.arange(16, dtype=torch.uint8).view(1, 4, 4) + i for i in range(4)]
+    layer._gate_up, layer._down = raw[:2], raw[2:]
+    layer._prepare_sm90_humming(*raw)
+    original = layer._humming
+    pointers = [t.data_ptr() for t in original]
+
+    def check():
+        w, s, r, a, w2, s2, r2, limit = layer._humming
+        assert torch.equal(w, raw[0].roll(2, 1)) and torch.equal(w2, raw[2])
+        assert s.dtype == s2.dtype == torch.int32
+        assert torch.equal(s.view(torch.uint8), raw[1].roll(2, 1))
+        assert torch.equal(s2.view(torch.uint8), raw[3])
+        assert torch.equal(r, raw[1].roll(2, 1).float() * 64)
+        assert torch.equal(r2, raw[3].float() * 64)
+        assert a.shape == () and a == 1
+        assert torch.equal(limit, torch.full((16,), 10.0))
+
+    check()
+    for tensor in raw:
+        tensor.add_(20)
+    layer._pack_projection = Mock(side_effect=lambda w, s, owned: (w.zero_(), s.zero_()))
+    raw = [t.clone() for t in raw]
+    layer.restore_layout()
+    assert layer._pack_projection.call_count == 2
+    assert layer._humming is original
+    assert [t.data_ptr() for t in layer._humming] == pointers
+    check()
+
+
+@pytest.mark.parametrize("experts,k,ep", [(16, 3, 8), (48, 6, 8), (128, 3, 1), (384, 6, 1)])
+def test_humming_dispatch(humming_layer, experts, k, ep):
+    layer = humming_layer
+    layer.experts, layer.top_k = experts, k
+    x = torch.empty(17, 5120, dtype=torch.bfloat16)
+    ids = torch.arange(k).repeat(17, 1)
+    weights = torch.ones(17, k)
+    weights[0, 0] = 0
+    expected = ids.int()
+    if ep == 8:
+        ids[0, 1:3] = torch.tensor([-1, experts + 2])
+        expected[0, :3] = experts
+    out = layer(x, ids, weights, premasked=True)
+    args = layer._humming_ops[0].call_args.kwargs
+    assert args["output"] is out and args["input"] is x
+    assert (args["ep_size"], args["ep_rank"]) == (ep, 0)
+    selected = args["token_selected_experts"]
+    assert selected.dtype == torch.int32 and selected.is_contiguous()
+    assert torch.equal(selected, expected)
+    assert args["token_final_scales"] is weights
+    assert args["use_wfp4afp8_humming"] and args["use_fused_finalize"]
+    assert args["use_w4_group_scaling"] and args["activation_type"] == 7
+    assert args["tune_max_num_tokens"] == 128
+    assert args["quant_scales"] == [layer._humming[i] for i in (1, 2, 3, 5, 6)]
+    assert args["swiglu_limit"] is layer._humming[7]
+
+
+@pytest.mark.parametrize("batch,lanes", [(1, False), (16, False), (17, True), (128, True)])
+def test_humming_keeps_marlin(monkeypatch, humming_layer, batch, lanes):
+    layer = humming_layer
+    layer.experts = 128
+    layer._gate_up = layer._down = None
+    layer._project = Mock(return_value=torch.zeros(batch * 3, 5120, dtype=torch.bfloat16))
+    monkeypatch.setitem(sys.modules, "batchgen_kernels.triton.dsv41_mxfp8",
+                        SimpleNamespace(dsv41_moe_reduce_kernel=MagicMock()))
+    x = torch.empty(batch, 5120, dtype=torch.bfloat16)
+    layer(x, torch.arange(3).repeat(batch, 1), torch.ones(batch, 3), return_lanes=lanes)
+    assert layer._project.call_count == 2
+    layer._humming_ops[0].assert_not_called()
+
+
+def test_humming_prewarm(monkeypatch, humming_layer):
+    from copy import copy
+
+    monkeypatch.setattr(moe, "_HUMMING_TUNED_KEYS", set())
+    tune = MagicMock()
+    monkeypatch.setitem(sys.modules, "flashinfer.autotuner", SimpleNamespace(autotune=tune))
+    first = humming_layer
+    second = copy(first)
+    skipped = copy(first)
+    skipped._humming = None
+    skipped.prewarm_humming(64)
+    tune.assert_not_called()
+    first.prewarm_humming(64)
+    second.prewarm_humming(64)
+    assert first._humming_tune_max == second._humming_tune_max == 64
+    tune.assert_called_once_with(True)
+    tune.return_value.__enter__.assert_called_once()
+    fused = first._humming_ops[0]
+    fused.assert_called_once()
+    args = fused.call_args.kwargs
+    assert args["input"].shape == (64, 5120) and args["input"].dtype == torch.bfloat16
+    assert args["tune_max_num_tokens"] == 64 and args["ep_size"] == 8
+    assert moe._HUMMING_TUNED_KEYS == {(first.device, 16, 3, 64)}
+    first.prewarm_humming()
+    assert fused.call_count == 2
 
 
 sm90 = pytest.mark.skipif(
@@ -264,7 +427,9 @@ def test_persistent_grid_reuses_shared_memory():
 
 @sm90
 @pytest.mark.parametrize("experts,top_k", [(16, 3), (48, 6)])
-def test_serving_ep8(experts, top_k):
+def test_serving_ep8(monkeypatch, experts, top_k):
+    # Exact lane sums exercise Marlin even when FlashInfer is installed.
+    monkeypatch.setattr(moe, "_sm90_humming_ops", lambda: None)
     # Embed a 32-channel oracle in the final group of each full-size projection.
     # All other channels are zero, so independent group quantization is unchanged.
     torch.manual_seed(experts)

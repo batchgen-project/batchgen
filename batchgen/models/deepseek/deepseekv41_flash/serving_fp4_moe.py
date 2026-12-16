@@ -1,9 +1,10 @@
 """Routed V4.1 experts. Prepare packed matrices once, outside graph replay.
 
-Both backends use two grouped projections. The model applies the routing
-weight before BF16 rounding and the second activation quantization. A fused
-MoE that weights the final projection would change the quantized operand.
+Grouped projections apply routing weights before the second quantization.
+SM90 Humming uses fused finalization, so exact lanes stay on Marlin.
 """
+
+import inspect
 
 import torch
 import torch.nn.functional as F
@@ -22,6 +23,9 @@ MODULE_CONTRACT = {
     "owned_mutable_state": (
         "DeepSeekV41FP4MoEBackend._gate_up",
         "DeepSeekV41FP4MoEBackend._down",
+        "DeepSeekV41FP4MoEBackend._humming",
+        "DeepSeekV41FP4MoEBackend._humming_tune_max",
+        "_HUMMING_TUNED_KEYS",
     ),
     "allowed_collaborators": (
         "batchgen.models.deepseek.deepseekv41_flash.csa2",
@@ -129,6 +133,28 @@ def reference_eager_fp4_moe(
         down = reference_fp4_linear(act.bfloat16(), w2[e], s2[e])
         out.index_add_(0, tokens, down.float())
     return out.bfloat16()
+
+
+_HUMMING_TUNED_KEYS = set()
+
+
+def _sm90_humming_ops():
+    try:
+        from flashinfer.fused_moe import ActivationType, cutlass_fused_moe
+        from flashinfer.fused_moe import (
+            preprocess_moe_weights_for_sm90_mixed_gemm_humming as preprocess,
+        )
+
+        params = inspect.signature(cutlass_fused_moe).parameters
+    except (ImportError, OSError, TypeError, ValueError):
+        return None
+    if (
+        "use_wfp4afp8_humming" not in params
+        or not callable(preprocess)
+        or not hasattr(ActivationType, "Swiglu")
+    ):
+        return None
+    return cutlass_fused_moe, preprocess, ActivationType
 
 
 def _sm120_ops():
@@ -315,6 +341,8 @@ class DeepSeekV41FP4MoEBackend:
     """
 
     supports_premasked = True
+    _humming = None
+    _humming_tune_max = 128
 
     def __init__(self, w1, s1, w2, s2, w3, s3):
         experts, hidden, inter = _check_experts(w1, s1, w2, s2, w3, s3)
@@ -333,7 +361,7 @@ class DeepSeekV41FP4MoEBackend:
 
     @classmethod
     def from_packed(cls, gate_up, gate_scale, down, down_scale):
-        """Bind copy-engine destinations without duplicating resident experts."""
+        """Bind copy-engine destinations and prepare any extra Humming layout."""
         backend = cls.__new__(cls)
         backend._bind(gate_up, gate_scale, down, down_scale, owned=True)
         return backend
@@ -368,6 +396,12 @@ class DeepSeekV41FP4MoEBackend:
             self._gemm = _fp4_backend(major)
             self._native_mx = major >= 10
             self._sm120 = major == 12
+            self._humming_ops = _sm90_humming_ops() if major == 9 else None
+            self._humming = None
+            self._humming_tune_max = 128
+            if self._humming_ops is not None:
+                # Owned Marlin packing overwrites both checkpoint projections.
+                self._prepare_sm90_humming(gate_up, gate_scale, down, down_scale)
             self._gate_up = self._prepare(
                 gate_up, gate_scale, owned, swap_halves=self._sm120
             )
@@ -386,8 +420,82 @@ class DeepSeekV41FP4MoEBackend:
                     self._down[0], self._down[2], swap_halves=False, owned=True
                 )
                 return
+            if self._humming is not None:
+                self._prepare_sm90_humming(*self._gate_up[:2], *self._down[:2])
             for matrix in (self._gate_up, self._down):
                 self._pack_projection(*matrix[:2], owned=True)
+
+    def _prepare_sm90_humming(self, gate_up, gate_scale, down, down_scale):
+        _, preprocess, _ = self._humming_ops
+
+        def up_first(tensor):
+            half = tensor.shape[1] // 2
+            return torch.cat((tensor[:, half:], tensor[:, :half]), dim=1).contiguous()
+
+        w13, s13, r13 = preprocess(up_first(gate_up), up_first(gate_scale))
+        w2, s2, r2 = preprocess(down.contiguous(), down_scale.contiguous())
+        prepared = (
+            w13, s13.view(torch.int32), (r13 * 64.0).contiguous(),
+            torch.ones((), dtype=torch.float32, device=self.device),
+            w2, s2.view(torch.int32), (r2 * 64.0).contiguous(),
+            torch.full((self.experts,), 10.0, dtype=torch.float32, device=self.device),
+        )
+        if self._humming is None:
+            self._humming = prepared
+        else:
+            for dst, src in zip(self._humming, prepared, strict=True):
+                dst.copy_(src)
+
+    def _run_humming(self, x, ids, weights):
+        fused_moe, _, activation = self._humming_ops
+        w13, s13, r13, act_scale, w2, s2, r2, limit = self._humming
+        ep_size = 8 if self.experts in (48, 16) else 1
+        if ep_size == 8:
+            # Rank zero skips the first expert of rank one.
+            valid = (ids >= 0) & (ids < self.experts) & (weights != 0)
+            ids = torch.where(valid, ids, self.experts)
+        out = torch.empty_like(x)
+        fused_moe(
+            input=x,
+            token_selected_experts=ids.to(torch.int32).contiguous(),
+            token_final_scales=weights.contiguous(),
+            fc1_expert_weights=w13,
+            fc2_expert_weights=w2,
+            output_dtype=torch.bfloat16,
+            quant_scales=[s13, r13, act_scale, s2, r2],
+            ep_size=ep_size,
+            ep_rank=0,
+            swiglu_limit=limit,
+            use_w4_group_scaling=True,
+            activation_type=activation.Swiglu,
+            tune_max_num_tokens=self._humming_tune_max,
+            output=out,
+            use_fused_finalize=True,
+            use_wfp4afp8_humming=True,
+        )
+        return out
+
+    @torch.inference_mode()
+    def prewarm_humming(self, max_tokens: int = 128) -> None:
+        """Tune all token buckets from one maximum-size launch before readiness."""
+        if self._humming is None:
+            return
+        self._humming_tune_max = max_tokens
+        key = (self.device, self.experts, self.top_k, max_tokens)
+        if key in _HUMMING_TUNED_KEYS:
+            return
+        from flashinfer.autotuner import autotune
+
+        with torch.cuda.device(self.device):
+            x = torch.zeros((max_tokens, 5120), dtype=torch.bfloat16, device=self.device)
+            ids = torch.arange(max_tokens * self.top_k, dtype=torch.int32, device=self.device)
+            ids = ids.view(max_tokens, self.top_k) % self.experts
+            weights = torch.full(
+                ids.shape, 1.0 / self.top_k, dtype=torch.float32, device=self.device
+            )
+            with autotune(True):
+                self._run_humming(x, ids, weights)
+        _HUMMING_TUNED_KEYS.add(key)
 
     def _prepare(self, weight, scale, owned, *, swap_halves=False):
         if self._sm120:
@@ -485,6 +593,9 @@ class DeepSeekV41FP4MoEBackend:
             if return_lanes:
                 return x.new_empty((0, self.top_k, 5120))
             return torch.empty_like(x)
+        if self._humming is not None and not return_lanes and len(x) > 16:
+            with torch.cuda.device(x.device):
+                return self._run_humming(x, topk_indices, topk_weights)
         if not premasked and self.experts in (48, 16):
             foreign = (topk_indices < 0) | (topk_indices >= self.experts)
             topk_weights = topk_weights.masked_fill(foreign, 0)

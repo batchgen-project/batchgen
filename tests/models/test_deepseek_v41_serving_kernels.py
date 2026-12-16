@@ -179,6 +179,7 @@ def _unpack_scales(packed, rows, groups):
 
 @pytest.mark.parametrize("major", [9, 10, 12])
 def test_fp8_dispatch_and_native_scale_layout(monkeypatch, major):
+    monkeypatch.setitem(sys.modules, "deep_gemm", None)
     a = torch.zeros(2, 67, 256, dtype=_E4)
     sa = torch.randint(90, 140, (2, 67, 8), dtype=torch.uint8)
     w = torch.zeros(256, 256, dtype=_E4)
@@ -454,6 +455,8 @@ def test_moe_serving_dispatch_with_full_checkpoint_shapes(
         ),
     )
     hopper, hopper_v1 = Mock(), Mock()
+    humming = Mock(return_value=None)
+    monkeypatch.setattr(moe, "_sm90_humming_ops", humming)
     fused = Mock(side_effect=lambda ops, x, *args, **kw: torch.empty_like(x))
     monkeypatch.setattr(moe, "_sm120_ops", lambda: ("sm120_ops",))
     monkeypatch.setattr(moe, "_run_sm120_once", fused)
@@ -486,6 +489,8 @@ def test_moe_serving_dispatch_with_full_checkpoint_shapes(
         down = torch.empty(experts, 5120, 1152, dtype=_FP4)
         ds = torch.empty(experts, 5120, 72, dtype=_E8)
         layer = moe.DeepSeekV41FP4MoEBackend(gate, gs, down, ds, gate, gs)
+        assert humming.call_count == int(major == 9)
+        assert layer._humming is None
         x = torch.empty(2, 5120, dtype=_BF)
         ids = torch.empty(2, top_k, dtype=torch.int32)
         scores = torch.empty(2, top_k, dtype=torch.float32)

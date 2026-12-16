@@ -13,6 +13,12 @@ from batchgen_kernels.ue8m0 import round_fp8_groups
 from .csa2 import QuantizedKV, fp32_linear, sparse_attention
 from .csa2 import rotary as reference_rotary
 from .serving_ep8 import all_reduce_tp
+from .serving_kv import (
+    convert_compressed_288_pages_to_v4,
+    convert_window_528_pages_to_v4,
+    quantize_bf16_to_v4_parts,
+    scatter_v4_rows,
+)
 from .serving_mxfp8 import act_quant_fp8_ue8m0, fp8_block32_gemm, mxfp8_linear
 
 MODULE_CONTRACT = {
@@ -139,6 +145,7 @@ class CSA2Batch:
     offload: object = None
     window_ptrs: torch.Tensor | None = None
     publish_host: bool = True
+    slots: torch.Tensor | None = None
 
     def __post_init__(self):
         if self.width < 1 or self.context < 1 or self.width > self.context:
@@ -185,7 +192,24 @@ class CSA2Batch:
                 (len(self.primary), len(self.starts), self.width, self.primary[0].size(1))
             )
         self.source = self.indices = self.candidates = self.history = None
+        self.v4_window = None if self.prefill else getattr(self.pages, "v4_window", None)
+        self.v4_compressed = getattr(self.pages, "v4_compressed", None)
+        self.v4_meta_cache = getattr(self.pages, "v4_meta_cache", None)
         self.resolved = False
+
+    def v4_win_rows(self, counts):
+        live = self.lanes < counts[:, None]
+        if self.slots is not None:
+            ring_page = self.slots[:, None] * 3 + (self.positions // 64) % 3
+            rows = ring_page * 64 + (self.positions % 64)
+            return rows.masked_fill(~live, 0)
+        rows = _physical(self.table, self.positions, 64, 1)
+        return rows.masked_fill(~live, (self.pages.count - 1) * 64)
+
+    def v4_rows(self, counts, ratio):
+        live = (self.lanes < counts[:, None]) & (self.positions % ratio == ratio - 1)
+        rows = _physical(self.table, self.positions, 64, ratio)
+        return rows.masked_fill(~live, (self.pages.count - 1) * (64 // ratio))
 
     def read(self, pool, delta, positions, ratio=1):
         """Gather a visible row without first overwriting any old window slots."""
@@ -267,6 +291,14 @@ class CSA2Batch:
                     diff = raw.flatten(0, 1) - pool.index_select(0, dst)
                     pool.index_add_(0, dst, diff.masked_fill(~live.flatten()[:, None], 0))
             self._publish_side(self.pages, self.table, counts, self.pages.count - 1)
+            if self.width > 1 and self.v4_window is not None:
+                # Verify stages packed deltas. Publish only after acceptance.
+                rows = self.v4_win_rows(counts)
+                for i, raw in self.window.items():
+                    convert_window_528_pages_to_v4(raw, self.v4_window[i], rows)
+                for i, raw in self.compressed.items():
+                    rows = self.v4_rows(counts, self.config.compress_ratios[i])
+                    convert_compressed_288_pages_to_v4(raw, self.v4_compressed[i], rows)
         if self.publish_host:
             self._publish_side(self.host.mapped, self.host_table, counts, self.host.scratch)
         self.resolved = True
@@ -331,6 +363,9 @@ def _publish_source(x, batch, w, layer, ratio):
     pos = (batch.positions - ratio + 1).clamp_min(0)
     keys = rotary(k, pos, c, compressed=True)
     values = rotary(latent, pos, c, compressed=True)
+    if batch.width == 1 and batch.v4_window is not None:
+        scatter_v4_rows(batch.v4_compressed[layer], batch.v4_rows(batch.widths, ratio),
+                        *quantize_bf16_to_v4_parts(values))
     if x.is_cuda:
         from batchgen_kernels.triton.dsv41_microops import (
             dsv41_quantize_fp4_pack,
@@ -383,8 +418,22 @@ def rank_keys(scores, lengths, c, layer, candidates, *, premasked=False, key_ids
         keep.scatter_(-1, candidates, True)
         scores = scores.masked_fill(~keep.repeat_interleave(block, -1)[..., :width], -torch.inf)
     k = min(c.index_topk, width)
-    idx = scores.topk(k, dim=-1, sorted=False).indices.sort(-1).values
+    values, idx = scores.topk(k, dim=-1, sorted=False)
+    if premasked:
+        idx = idx.masked_fill(values == -torch.inf, width)
+    idx = idx.sort(-1).values
     return idx.masked_fill(idx >= lengths, -1), candidates
+
+
+def _filtered_selection(scores, selected):
+    # live_topk includes -inf ties and returns the whole prefix when live <= k.
+    # Stable compaction preserves chronological order without another sort.
+    valid = (selected >= 0) & (scores.gather(-1, selected.clamp_min(0)) != -torch.inf)
+    dest = valid.long().cumsum(-1) - 1
+    k = selected.size(-1)
+    out = selected.new_full((*selected.shape[:-1], k + 1), -1)
+    out = out.scatter(-1, dest.masked_fill(~valid, k), selected.masked_fill(~valid, -1))
+    return out[..., :k].contiguous()
 
 
 def _paged_tiles(batch):
@@ -463,12 +512,14 @@ def _index(x, qr, batch, weights, layer, ratio):
             else:
                 key_ids = None
                 scores = dsv41_paged_fp4_indexer_scores(*args, candidate_blocks=previous)
-            if not filtered and scores.is_cuda and 0 < c.index_topk <= 512:
+            if key_ids is None and scores.is_cuda and 0 < c.index_topk <= 512:
                 from batchgen_kernels.triton.dsv41_csa2 import dsv41_live_topk
 
                 selected = dsv41_live_topk(
                     scores, *metadata[1:], ratio, min(c.index_topk, width), chronological=True
                 )
+                if filtered:
+                    selected = _filtered_selection(scores, selected)
                 if layer == c.candidate_source_layer_id:
                     lengths = (batch.positions[sl, :, None] + 1) // ratio
                     candidates.append(_candidate_blocks(scores, lengths, c))
@@ -511,7 +562,55 @@ def _index(x, qr, batch, weights, layer, ratio):
         batch.candidates = torch.cat(candidates, 1)
 
 
+def _v4_indices(batch, positions, valid, ratio):
+    rows = _physical(batch.table, positions, 64, ratio)
+    return rows.masked_fill(~valid, -1).int().contiguous(), valid.sum(-1, dtype=torch.int32).view(-1)
+
+
+def _v4_win_indices(batch, positions, valid):
+    if batch.slots is not None:
+        ring_page = batch.slots[:, None, None] * 3 + (positions // 64) % 3
+        rows = ring_page * 64 + (positions % 64)
+        return rows.masked_fill(~valid, -1).int().contiguous(), valid.sum(-1, dtype=torch.int32).view(-1)
+    return _v4_indices(batch, positions, valid, 1)
+
+
+def _attend_v4(q, batch, layer, ratio, sink):
+    flash, metadata = batch.pages.v4_ops
+    win = batch.config.sliding_window
+    end = batch.positions[..., None]
+    pos = (end + 1 - win).clamp_min(0) + torch.arange(win, device=q.device)
+    active = batch.widths[:, None, None] > 0
+    indices, lengths = _v4_win_indices(batch, pos, active & (pos <= end))
+    extra = ext_indices = ext_lengths = None
+    k = 0
+    if ratio and batch.indices is not None and batch.indices.size(-1):
+        # Both rank_keys and chronological live_topk put padding last.
+        ids = batch.indices
+        k = ids.size(-1)
+        extra = batch.v4_compressed[batch.source]
+        ext_indices, ext_lengths = _v4_indices(
+            batch, (ids + 1) * ratio - 1, active & (ids >= 0), ratio
+        )
+    key = (len(q), extra is not None, k)
+    cache = batch.v4_meta_cache
+    if key not in cache:
+        cache[key] = metadata()
+    heads = q.size(2)
+    out, _ = flash(
+        F.pad(q, (0, 0, 0, 64 - heads)), batch.v4_window[layer], None, None,
+        head_dim_v=512, tile_scheduler_metadata=cache[key], num_splits=None,
+        softmax_scale=512**-0.5, is_fp8_kvcache=True, use_legacy=True,
+        attn_sink=F.pad(sink.float(), (0, 64 - heads)),
+        indices=indices, topk_length=lengths, extra_k_cache=extra,
+        extra_indices_in_kvcache=ext_indices, extra_topk_length=ext_lengths,
+    )
+    return out[:, :, :heads, :]
+
+
 def _attend(q, current, batch, layer, ratio, sink):
+    if batch.width == 1 and getattr(batch, "v4_window", None) is not None:
+        return _attend_v4(q, batch, layer, ratio, sink)
     c = batch.config
     old = None if batch.primary is None else batch.primary[layer]
     if (
@@ -594,6 +693,9 @@ class ServingCSA2Attention(nn.Module):
         kv = rms(kv, weights["kv_norm.weight"], c.rms_norm_eps)
         q = rotary(q, batch.positions, c, compressed=bool(ratio))
         kv = rotary(kv, batch.positions, c, compressed=bool(ratio))
+        if batch.width == 1 and batch.v4_window is not None:
+            scatter_v4_rows(batch.v4_window[i], batch.v4_win_rows(batch.widths),
+                            *quantize_bf16_to_v4_parts(kv))
         if kv.is_cuda:
             from batchgen_kernels.triton.dsv41_microops import (
                 dsv41_quantize_window_pack,

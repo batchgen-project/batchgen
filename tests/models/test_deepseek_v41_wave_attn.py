@@ -240,6 +240,8 @@ def test_live_topk_cpu(chronological):
     scores[4, 0, :3] = torch.tensor([torch.nan, torch.inf, -torch.inf])
     scores[5].fill_(-torch.inf)
     scores[6].round_()
+    scores[1, 0, 1:10] = -torch.inf
+    scores[3, 0, :1300] = -torch.inf
     ids = torch.full((len(live), 512), -2, dtype=torch.long)
     Kernel(ops._live_topk, tl)[(len(live),)](
         scores, live - 1, (live > 0).long(), live - 1, ids, 1, 1, 8192, 512, 512, chronological
@@ -255,6 +257,19 @@ def test_live_topk_cpu(chronological):
         ref = scores[row, 0, :length].topk(count).values
         torch.testing.assert_close(got, ref, atol=0, rtol=0, equal_nan=True)
     assert torch.equal(ids[5], torch.arange(512))
+    if chronological:
+        from types import SimpleNamespace
+
+        from batchgen.models.deepseek.deepseekv41_flash import serving_csa2 as serving
+
+        rows = [0, 1, 2, 3, 5]
+        config = SimpleNamespace(index_topk=512, candidate_block_size=8,
+                                 candidate_source_layer_id=20)
+        expected, _ = serving.rank_keys(
+            scores[rows], live[rows, None, None], config, 24, None, premasked=True
+        )
+        actual = serving._filtered_selection(scores[rows], ids[rows, None])
+        assert torch.equal(actual, expected)
 
 
 @_CUDA
