@@ -56,7 +56,7 @@ def test_index_rotary_fp4():
 @pytest.mark.parametrize("b", [1, 8, 16, 32, 64, 128])
 @_CUDA
 @pytest.mark.parametrize("heads,ratio", [(8, 2), (16, 1)])
-@pytest.mark.parametrize("block_n", [16, 32])
+@pytest.mark.parametrize("block_n", [16, 32, None])
 def test_paged_attention(b, heads, ratio, block_n, monkeypatch):
     pytest.importorskip("triton")
     from batchgen.models.deepseek.deepseekv41_flash.serving_csa2 import (
@@ -66,11 +66,12 @@ def test_paged_attention(b, heads, ratio, block_n, monkeypatch):
     from batchgen_kernels.triton import dsv41_csa2 as ops
 
     launch = ops.dsv41_paged_csa2_attend_kernel.run
+    compiled = []
 
     def checked(*args, **kwargs):
-        assert args[-2] == block_n
+        compiled.append(args[-2])
         binary = launch(*args, **kwargs)
-        assert binary.n_spills == 0, (b, heads, block_n, args[-1], binary.n_regs, binary.n_spills)
+        assert binary.n_spills == 0, (b, heads, args[-2], args[-1], binary.n_regs, binary.n_spills)
         return binary
 
     monkeypatch.setattr(ops.dsv41_paged_csa2_attend_kernel, "run", checked)
@@ -92,8 +93,11 @@ def test_paged_attention(b, heads, ratio, block_n, monkeypatch):
     actual = ops.dsv41_paged_csa2_attend(
         q, pack(window), pack(current), pack(pool), pack(delta), ids, table,
         starts, torch.ones_like(starts), starts[:, None], sink, ratio,
-        **({} if block_n == 16 else {"block_n": block_n}),
+        block_n=block_n,
     )
+    # One query and one head block per batch element.
+    production_n = 32 if torch.cuda.get_device_capability(q.device)[0] == 9 and b >= 32 else 16
+    assert compiled == [production_n if block_n is None else block_n]
     kv = torch.cat(
         [
             window.dequantize()[end - 127:end].expand(b, -1, -1),
@@ -123,9 +127,11 @@ def test_fp4_bits_and_splits():
     actual = np.asarray(ops._fp4(codes))
     np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
     assert [ops._attention_splits(b, 512, 128) for b in (1, 8, 16, 32, 64, 128)] == [
-        16, 16, 8, 2, 1, 1,
+        16, 16, 8, 4, 2, 1,
     ]
     assert ops._attention_splits(1, 0, 128) == 1
+    assert ops._attention_splits(1, 64, 64) == 1
+    assert ops._attention_splits(1, 65, 64) == 16
 
 
 def test_wave_attention_contract():

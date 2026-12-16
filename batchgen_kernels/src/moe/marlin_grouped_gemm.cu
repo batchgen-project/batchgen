@@ -13,6 +13,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "dsv41_sm90_gemv.cuh"
 #include <algorithm>
 #include <cstdint>
 
@@ -2209,7 +2210,159 @@ void silu_mul_dual_stride(
 // PyBind11 module
 // ============================================================================
 
+namespace dsv41 {
+using at::Tensor;
+
+static void check_tensor(const Tensor& t, const Tensor& ref, at::ScalarType dtype,
+                         at::IntArrayRef shape, const char* name) {
+    TORCH_CHECK(t.is_cuda() && t.device() == ref.device() && t.is_contiguous() &&
+                t.scalar_type() == dtype && t.sizes().equals(shape),
+                "expected contiguous colocated CUDA ", name, " of type ", dtype,
+                " and shape ", shape);
+}
+
+static const uint8_t* payload(const Tensor& q, const Tensor& ref, at::IntArrayRef shape,
+                              bool fp4 = false) {
+    check_tensor(q, ref, !fp4 && q.scalar_type() == at::kFloat8_e4m3fn ?
+                 at::kFloat8_e4m3fn : at::kByte, shape, "payload");
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(q.data_ptr()) % 16 == 0,
+                "GEMV payload must be 16-byte aligned");
+    return static_cast<const uint8_t*>(q.data_ptr());
+}
+
+static const uint8_t* scales(const Tensor& s, const Tensor& ref, at::IntArrayRef shape) {
+    check_tensor(s, ref, s.scalar_type() == at::kByte ? at::kByte :
+                 at::ScalarType::Float8_e8m0fnu, shape, "UE8M0 scales");
+    return static_cast<const uint8_t*>(s.data_ptr());
+}
+
+static void check_matrix(const Tensor& a) {
+    TORCH_CHECK(a.is_cuda() && a.dim() == 2 && a.size(0) <= INT32_MAX &&
+                a.size(1) > 0 && a.size(1) <= INT32_MAX && a.size(1) % 32 == 0,
+                "expected CUDA [M,K] with positive K divisible by 32");
+}
+
+static Tensor dsv41_sm90_mxfp8_gemv(Tensor a_q, Tensor a_s, Tensor w, Tensor w_s) {
+    check_matrix(a_q);
+    check_matrix(w);
+    TORCH_CHECK(w.size(0) > 0 && w.size(0) % 32 == 0, "N must be a positive multiple of 32");
+    const int m = a_q.size(0), n = w.size(0), k = a_q.size(1);
+    auto a = payload(a_q, a_q, {m, k});
+    auto sa = scales(a_s, a_q, {m, k / 32});
+    auto b = payload(w, a_q, {n, k});
+    auto sb = scales(w_s, a_q, {n / 32, k / 32});
+    const c10::cuda::CUDAGuard guard(a_q.device());
+    auto out = at::empty({m, n}, a_q.options().dtype(at::kBFloat16));
+    if (!m) return out;
+    auto launch = [&](auto tile) {
+        constexpr int rows = decltype(tile)::value;
+        dim3 grid(n / 4, std::min(65535, 1 + (m - 1) / rows));
+        dsv41_mxfp8_gemv_kernel<rows><<<grid, 128, 0, at::cuda::getCurrentCUDAStream()>>>(
+            a, sa, b, sb, static_cast<nv_bfloat16*>(out.data_ptr()), m, n, k);
+    };
+    if (m == 1) launch(std::integral_constant<int, 1>{});
+    else if (m <= 8) launch(std::integral_constant<int, 4>{});
+    else launch(std::integral_constant<int, 8>{});
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+
+static Tensor dsv41_sm90_mxfp4_ep8_gemv(
+    Tensor a_q, Tensor a_s, Tensor w, Tensor w_s, Tensor starts, Tensor counts,
+    Tensor active, Tensor count, std::optional<Tensor> routes, bool fused) {
+    check_matrix(a_q);
+    TORCH_CHECK(w.dim() == 3 && (w.size(0) == 16 || w.size(0) == 48) &&
+                w.size(1) > 0 && w.size(1) <= INT32_MAX && w.size(1) % 32 == 0,
+                "expected EP8 [16 or 48,N,K/2] with N divisible by 32");
+    const int cap = a_q.size(0), k = a_q.size(1), e = w.size(0), n = w.size(1);
+    const int width = fused ? n / 2 : n;
+    auto a = payload(a_q, a_q, {cap, k});
+    auto sa = scales(a_s, a_q, {cap, k / 32});
+    auto b = payload(w, a_q, {e, n, k / 2}, true);
+    auto sb = scales(w_s, a_q, {e, n, k / 32});
+    check_tensor(starts, a_q, at::kInt, {e}, "expert_starts");
+    check_tensor(counts, a_q, at::kInt, {e}, "expert_counts");
+    check_tensor(active, a_q, at::kInt, {e}, "active_experts");
+    check_tensor(count, a_q, at::kInt, {1}, "active_count");
+    TORCH_CHECK(!fused || routes.has_value(), "fused SwiGLU requires grouped_routes");
+    if (routes) check_tensor(*routes, a_q, at::kFloat, {cap}, "grouped_routes");
+    const c10::cuda::CUDAGuard guard(a_q.device());
+    auto out = at::empty({cap, width}, a_q.options().dtype(at::kBFloat16));
+    if (!cap) return out;
+    int grid = std::min<int64_t>(132 * 8, (int64_t(e) * width + 3) / 4);
+    auto launch = [&](auto mode) {
+        dsv41_mxfp4_ep8_gemv_kernel<decltype(mode)::value>
+            <<<grid, 128, 0, at::cuda::getCurrentCUDAStream()>>>(
+                a, sa, b, sb, starts.data_ptr<int>(), counts.data_ptr<int>(),
+                active.data_ptr<int>(), count.data_ptr<int>(),
+                routes ? routes->data_ptr<float>() : nullptr,
+                static_cast<nv_bfloat16*>(out.data_ptr()), cap, e, n, k);
+    };
+    if (fused) launch(std::true_type{});
+    else launch(std::false_type{});
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+
+static void check_quant(const Tensor& x, const Tensor& live) {
+    check_matrix(x);
+    TORCH_CHECK(x.scalar_type() == at::kBFloat16 && x.is_contiguous() &&
+                x.size(1) <= 65535 * 256, "expected contiguous BF16 input within grid limits");
+    TORCH_CHECK(live.device() == x.device() && live.numel() == 1 && live.is_contiguous() &&
+                live.scalar_type() == at::kInt, "expected colocated int32 live count");
+}
+
+static std::tuple<Tensor, Tensor, Tensor> dsv41_sm90_gather_quant_fp8(
+    Tensor x, Tensor slots, Tensor routes, Tensor live, int top_k) {
+    check_quant(x, live);
+    TORCH_CHECK(top_k > 0 && x.size(0) * top_k <= INT32_MAX, "invalid top_k or capacity");
+    const int cap = x.size(0) * top_k, k = x.size(1);
+    check_tensor(slots, x, at::kLong, {cap}, "slots");
+    check_tensor(routes, x, at::kFloat, {x.size(0), top_k}, "routes");
+    const c10::cuda::CUDAGuard guard(x.device());
+    auto q = at::empty({cap, k}, x.options().dtype(at::kFloat8_e4m3fn));
+    auto s = at::empty({cap, k / 32}, x.options().dtype(at::kByte));
+    auto grouped = at::empty({cap}, routes.options());
+    if (cap) {
+        dim3 grid(cap, div_ceil(k, 256));
+        dsv41_sm90_gather_quant_fp8_kernel<<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+            static_cast<const nv_bfloat16*>(x.data_ptr()), slots.data_ptr<int64_t>(),
+            routes.data_ptr<float>(), live.data_ptr<int>(), static_cast<uint8_t*>(q.data_ptr()),
+            s.data_ptr<uint8_t>(), grouped.data_ptr<float>(), k, top_k);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    return {q, s, grouped};
+}
+
+static std::tuple<Tensor, Tensor> dsv41_sm90_quant_fp8_live(Tensor x, Tensor live) {
+    check_quant(x, live);
+    const int cap = x.size(0), k = x.size(1);
+    const c10::cuda::CUDAGuard guard(x.device());
+    auto q = at::empty({cap, k}, x.options().dtype(at::kFloat8_e4m3fn));
+    auto s = at::empty({cap, k / 32}, x.options().dtype(at::kByte));
+    if (cap) {
+        dim3 grid(cap, div_ceil(k, 256));
+        dsv41_sm90_quant_fp8_live_kernel<<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+            static_cast<const nv_bfloat16*>(x.data_ptr()), live.data_ptr<int>(),
+            static_cast<uint8_t*>(q.data_ptr()), s.data_ptr<uint8_t>(), cap, k);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    return {q, s};
+}
+}  // namespace dsv41
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("dsv41_sm90_mxfp8_gemv", &dsv41::dsv41_sm90_mxfp8_gemv,
+          pybind11::arg("a_q"), pybind11::arg("a_s"), pybind11::arg("w"), pybind11::arg("w_s"));
+    m.def("dsv41_sm90_mxfp4_ep8_gemv", &dsv41::dsv41_sm90_mxfp4_ep8_gemv,
+          pybind11::arg("a_q"), pybind11::arg("a_s"), pybind11::arg("w"), pybind11::arg("w_s"),
+          pybind11::arg("expert_starts"), pybind11::arg("expert_counts"), pybind11::arg("active_experts"), pybind11::arg("active_count"),
+          pybind11::arg("grouped_routes") = pybind11::none(), pybind11::arg("fused_swiglu") = false);
+    m.def("dsv41_sm90_gather_quant_fp8", &dsv41::dsv41_sm90_gather_quant_fp8,
+          pybind11::arg("x"), pybind11::arg("slots"), pybind11::arg("routes"), pybind11::arg("total_live"),
+          pybind11::arg("top_k"));
+    m.def("dsv41_sm90_quant_fp8_live", &dsv41::dsv41_sm90_quant_fp8_live,
+          pybind11::arg("x"), pybind11::arg("total_live"));
     m.def("grouped_marlin_gemm", &grouped_marlin_gemm, "Marlin M8 grouped GEMM");
     m.def("grouped_marlin_gemm_m16", &grouped_marlin_gemm_m16, "Marlin M16 grouped GEMM with CTA M-tiling");
     m.def("grouped_marlin_gemm_m16_s1", &grouped_marlin_gemm_m16_s1, "Marlin M16 fused S1 (gate+up+SiLU)");

@@ -15,7 +15,7 @@ MODULE_CONTRACT = {
 def _hc_mixes_split_k(m: int) -> int:
     if not m:
         return 1
-    return 64 if m <= 4 else 32
+    return 128 if m <= 4 else 32
 
 
 @triton.jit
@@ -252,13 +252,13 @@ def dsv41_hc_mixes(x, hc_fn, hc_scale, hc_base):
             partials = pre.new_empty((m, split, 25))
             dsv41_hc_mixes_splitk_partial_kernel[(m, split)](
                 stream, hc_fn, partials, stream.stride(0), stream.stride(1),
-                D=_D, SPLIT_K=split, BLOCK_K=64 if split == 64 else 128,
+                D=_D, SPLIT_K=split, BLOCK_K=32 if split == 128 else 128,
                 num_warps=4,
             )
             dsv41_hc_mixes_splitk_sinkhorn_kernel[(m,)](
                 partials, hc_scale, hc_base, pre, post, comb,
                 D=_D, SPLIT_K=split, NORM_EPS=1e-20, HC_EPS=1e-6,
-                ITERS=20, num_warps=1,
+                ITERS=20, num_warps=2 if split == 128 else 1,
             )
     return pre, post, comb
 
@@ -321,6 +321,10 @@ def dsv41_hc_post(x, residual, post, comb):
 
 def dsv41_hc_post_pre_rms(x, residual, post, comb, next_pre, next_weight, eps):
     stream = _stream(residual)
+    # Tile post across D when one fused CTA per token leaves most SMs idle.
+    if 0 < len(stream) < 64:
+        h_out = dsv41_hc_post(x, residual, post, comb)
+        return h_out, dsv41_hc_pre_rms(h_out, next_pre, next_weight, eps)
     _check(x, residual.device, (*residual.shape[:-2], _D), torch.bfloat16)
     _check(post, residual.device, residual.shape[:-1])
     _check(comb, residual.device, (*residual.shape[:-1], 4))

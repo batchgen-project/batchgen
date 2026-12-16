@@ -1,5 +1,7 @@
 """V4.1 CUDA routing parity and graph replay."""
 
+from unittest.mock import patch
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -55,16 +57,16 @@ def test_router_ties_and_empty_rows():
 
 
 @requires_cuda
-@pytest.mark.parametrize("rows", [1, 8, 16, 32, 64])
-@pytest.mark.parametrize("experts,k", [(384, 6), (128, 3)])
+@pytest.mark.parametrize("rows", [0, 1, 2, 8, 16, 32, 64, 128])
+@pytest.mark.parametrize("experts,k", [(384, 6), (128, 3), (48, 6), (16, 3)])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("vision", [False, True])
 def test_router_linear_replay(rows, experts, k, dtype, vision):
     from batchgen.models.deepseek.deepseekv41_flash.serving_moe import route
-    from batchgen_kernels.triton.dsv41_router import dsv41_router_linear
+    from batchgen_kernels.triton import dsv41_router as kernels
 
     torch.manual_seed(4112)
-    # Use the CPU FP32 projection as the oracle regardless of the CUDA TF32 setting.
+    # Direct split-K always accumulates into FP32, including for BF16 gates.
     gate = (torch.randn(experts, 5120) / 5120**0.5).to(dtype)
     bias = torch.randn(experts) * 0.1
     params = {"gate.weight": gate, "gate.bias": bias, "gate.bias_vl": -bias}
@@ -76,16 +78,34 @@ def test_router_linear_replay(rows, experts, k, dtype, vision):
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream):
-        actual = dsv41_router_linear(
+        actual = kernels.dsv41_router_linear(
             buf, gpu["gate.weight"], gpu["gate.bias"], k, 1.5, image, gpu["gate.bias_vl"]
         )
 
-        def check(pair):
-            ids, weights = route(x, params, k, 1.5, mask)
+        def check(pair, *, serving=False):
+            if serving and rows != 1 and dtype == torch.bfloat16:
+                # Match cuBLAS rounding at the BF16 output boundary.
+                logits = torch.nn.functional.linear(buf, gpu["gate.weight"]).float().cpu()
+            else:
+                logits = torch.nn.functional.linear(x.float(), gate.float())
+            scores = torch.nn.functional.softplus(logits).sqrt()
+            correction = torch.where(mask[:, None], -bias, bias) if vision else bias
+            selected = (scores + correction).topk(k).indices
+            raw = scores.gather(1, selected)
+            ids, order = selected.sort(1)
+            weights = (raw / (raw.sum(1, keepdim=True) + 1e-20) * 1.5).gather(1, order)
             torch.testing.assert_close(pair[0].cpu(), ids, atol=0, rtol=0)
             torch.testing.assert_close(pair[1].cpu(), weights, atol=1e-4, rtol=1e-4)
 
         check(actual)
+        with (
+            patch.object(kernels, "dsv41_router_linear", wraps=kernels.dsv41_router_linear) as gemv,
+            patch.object(kernels, "dsv41_router", wraps=kernels.dsv41_router) as router,
+        ):
+            check(route(buf, gpu, k, 1.5, image), serving=True)
+            assert (gemv.call_count, router.call_count) == ((1, 0) if rows == 1 else (0, 1))
+        if not rows:
+            return
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
             captured = route(buf, gpu, k, 1.5, image)
@@ -93,7 +113,7 @@ def test_router_linear_replay(rows, experts, k, dtype, vision):
             x.normal_()
             buf.copy_(x)
             graph.replay()
-            check(captured)
+            check(captured, serving=True)
     torch.cuda.current_stream().wait_stream(stream)
 
 
@@ -106,3 +126,5 @@ def test_router_cpu_modality():
     ids, weights = route(x, params, 3, 1.5, torch.tensor([True, False]))
     torch.testing.assert_close(ids, torch.tensor([[0, 1, 2], [13, 14, 15]]))
     torch.testing.assert_close(weights, torch.full((2, 3), 0.5))
+    empty = route(x[:0], params, 3, 1.5, None)
+    assert all(t.shape == (0, 3) for t in empty)

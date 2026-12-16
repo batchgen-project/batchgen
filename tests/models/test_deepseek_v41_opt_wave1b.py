@@ -114,7 +114,7 @@ def test_hc_dispatch():
     select = _dispatch("hc", "_hc_mixes_split_k")
     for split, batches in (
         (1, (0,)),
-        (64, (1, 2, 4)),
+        (128, (1, 2, 4)),
         (32, (5, 8, 9, 16, 17, 32, 33, 64, 65, 128, 512)),
     ):
         for m in batches:

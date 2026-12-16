@@ -433,6 +433,8 @@ def _attention_splits(blocks, k, window):
     if blocks <= 16:
         return 8
     if blocks <= 32:
+        return 4
+    if blocks <= 64:
         return 2
     return 1
 
@@ -440,10 +442,10 @@ def _attention_splits(blocks, k, window):
 def dsv41_paged_csa2_attend(
     q, primary_window, current_window, compressed_pool, current_compressed,
     indices, table, starts, widths, positions, attn_sink, ratio,
-    sliding_window=128, page_size=64, *, block_n=16,
+    sliding_window=128, page_size=64, *, block_n=None,
 ):
     """Attend to visible rows. Absent pools use clamped private rows as in CSA2Batch.read."""
-    if block_n not in (16, 32):
+    if block_n is not None and block_n not in (16, 32):
         raise ValueError("expected block_n=16 or 32")
     heads = q.size(2) if q.ndim == 4 else 0
     if heads not in (8, 16, 32, 64):
@@ -470,6 +472,8 @@ def dsv41_paged_csa2_attend(
             _check(current_compressed, "current_compressed", q.device, (b, n, 288), (torch.uint8,))
     if not q.is_cuda:
         raise ValueError("expected CUDA tensors")
+    if block_n is None:
+        block_n = 32 if torch.cuda.get_device_capability(q.device)[0] == 9 and b * n * h_blocks >= 32 else 16
     out = torch.empty_like(q)
     with torch.cuda.device(q.device):
         # Stripe both sources across CTAs. Merge FP32 numerators and

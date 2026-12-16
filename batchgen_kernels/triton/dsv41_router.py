@@ -114,7 +114,7 @@ def _router_gemv_splitk(
         else:
             ptr = X + (start + lane[:, None]) * stride_m + k[None, :] * stride_k
             x = tl.load(ptr, valid[:, None], 0.).to(tl.float32)
-            acc = tl.dot(x, tl.trans(w), acc, input_precision="ieee")
+            acc = tl.dot(x, tl.trans(w), acc, input_precision="tf32x3")
     if BLOCK_M == 1:
         tl.store(dst + expert, acc, expert < E)
     else:

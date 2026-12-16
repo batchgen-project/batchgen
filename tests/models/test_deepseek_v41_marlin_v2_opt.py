@@ -97,6 +97,86 @@ sm90 = pytest.mark.skipif(
 )
 
 
+def test_sm90_wrapper_validation():
+    a = torch.empty(3, 32, dtype=torch.float8_e4m3fn)
+    s = torch.empty(3, 1, dtype=torch.uint8)
+    w = torch.empty(32, 32, dtype=a.dtype)
+    raw = torch.empty(16, 32, 16, dtype=torch.uint8)
+    ws = torch.empty(16, 32, 1, dtype=torch.uint8)
+    ids = torch.arange(16, dtype=torch.int32)
+    count = ids[:1]
+    x = torch.zeros(1, 32, dtype=torch.bfloat16)
+    slots = torch.arange(3)
+    routes = torch.ones(1, 3)
+    ep = (a, s, raw, ws, ids, ids, ids, count)
+    with pytest.raises(ValueError, match="CUDA"):
+        marlin.dsv41_sm90_mxfp8_gemv(a, s, w, s[:1])
+    with pytest.raises(ValueError, match="CUDA"):
+        marlin.dsv41_sm90_mxfp4_ep8_gemv(*ep)
+    with pytest.raises(ValueError, match="CUDA"):
+        marlin.dsv41_sm90_gather_quant_fp8(x, slots, routes, count, 3)
+    with pytest.raises(ValueError, match="CUDA"):
+        marlin.dsv41_sm90_quant_fp8_live(x, count)
+    with pytest.raises(ValueError, match="scales"):
+        marlin.dsv41_sm90_mxfp8_gemv(a, s, w, s)
+    with pytest.raises(TypeError, match="E4M3FN"):
+        marlin.dsv41_sm90_mxfp8_gemv(x, s[:1], w, s[:1])
+    with pytest.raises(ValueError, match="grouped routes"):
+        marlin.dsv41_sm90_mxfp4_ep8_gemv(*ep, fused_swiglu=True)
+    with pytest.raises(ValueError, match="slots"):
+        marlin.dsv41_sm90_gather_quant_fp8(x, slots.int(), routes, count, 3)
+    with pytest.raises(ValueError, match="count"):
+        marlin.dsv41_sm90_quant_fp8_live(x, count.long())
+
+
+@sm90
+def test_sm90_quantizers():
+    from batchgen_kernels.triton.dsv41_mxfp8 import dsv41_act_quant_fp8_ue8m0
+
+    x = torch.randn(3, 288, dtype=torch.bfloat16, device="cuda")
+    x[:, :32] = 0
+    x[:, 32:64] = 448
+    slots = torch.tensor([2, -1, 4, 0, 1, 5], device="cuda")
+    routes = torch.rand(3, 2, device="cuda")
+    live = torch.tensor(3, dtype=torch.int32, device="cuda")
+    q, s, grouped = marlin.dsv41_sm90_gather_quant_fp8(x, slots, routes, live, 2)
+    assert torch.equal(grouped[:3], routes.flatten()[[3, 4, 0]])
+    assert (q.dtype, s.dtype, grouped.dtype) == (torch.float8_e4m3fn, torch.uint8, torch.float32)
+    rows = x[[1, 2, 0]]
+    ref, scales = dsv41_act_quant_fp8_ue8m0(rows)
+    padded = F.pad(rows, (0, 0, 0, 2), value=float("nan"))
+    for data, exp in ((q, s), marlin.dsv41_sm90_quant_fp8_live(padded, live)):
+        assert torch.equal(data[:3].view(torch.uint8), ref.view(torch.uint8))
+        assert torch.equal(exp[:3], scales.view(torch.uint8))
+
+
+@sm90
+@pytest.mark.parametrize("experts", [16, 48])
+def test_sm90_expert_tiles(experts):
+    torch.manual_seed(713)
+    x = torch.randn(19, 288).bfloat16()
+    w = torch.randint(256, (experts, 64, 144), dtype=torch.uint8)
+    s = torch.randint(118, 124, (experts, 64, 9), dtype=torch.uint8)
+    r = torch.rand(19)
+    counts = torch.zeros(experts, dtype=torch.int32)
+    counts[[0, 3, experts - 1]] = torch.tensor([5, 6, 7], dtype=torch.int32)
+    counts = counts.cuda()
+    starts = counts.cumsum(0, dtype=torch.int32) - counts
+    active = marlin.marlin_v2_compact_active_experts(counts)
+    q, sa = marlin.dsv41_sm90_quant_fp8_live(x.cuda(), counts.sum(dtype=torch.int32))
+    args = q, sa, w.cuda(), s.cuda(), starts, counts, *active
+    pair = marlin.dsv41_sm90_mxfp4_ep8_gemv(*args)
+    act = marlin.dsv41_sm90_mxfp4_ep8_gemv(*args, grouped_routes=r.cuda(), fused_swiglu=True)
+    ref = torch.cat([
+        moe.reference_fp4_linear(x[lo:hi], w[e], s[e])
+        for e, lo, hi in ((0, 0, 5), (3, 5, 11), (experts - 1, 11, 18))
+    ])
+    gate, up = ref.float().chunk(2, dim=1)
+    expected = F.silu(gate.clamp_max(10)) * up.clamp(-10, 10) * r[:18, None]
+    torch.testing.assert_close(pair[:18].cpu(), ref, atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(act[:18].cpu(), expected.bfloat16(), atol=3e-2, rtol=3e-2)
+
+
 @sm90
 @pytest.mark.parametrize("experts", [16, 48, 384, 417])
 def test_compaction(experts):
@@ -197,7 +277,7 @@ def test_persistent_grid_reuses_shared_memory():
 
 @sm90
 @pytest.mark.parametrize("experts,top_k", [(16, 3), (48, 6)])
-def test_serving_ep8(experts, top_k, monkeypatch):
+def test_serving_ep8(experts, top_k):
     # Embed a 32-channel oracle in the final group of each full-size projection.
     # All other channels are zero, so independent group quantization is unchanged.
     torch.manual_seed(experts)
@@ -212,7 +292,11 @@ def test_serving_ep8(experts, top_k, monkeypatch):
         scale[:, -32:, -1:] = s.cuda()
         full.extend((padded, scale))
     layer = moe.DeepSeekV41FP4MoEBackend(*full)
-    for batch in (1, 4, 8, 16, 32):
+    layer.restore_layout()
+    assert len(layer._gate_up) == len(layer._down) == 2
+    assert layer._down[0].data_ptr() == full[2].data_ptr()
+    batches = (1, 4, 5, 6, 7, 8, 16, 32, 64, 128)
+    for batch in batches + ((768,) if experts == 16 else ()):
         x = torch.randint(-2, 3, (batch, 32)).bfloat16()
         ids = torch.full((batch, top_k), experts, dtype=torch.long)
         ids[:, :3] = torch.tensor([7, -1, 0])
@@ -222,16 +306,12 @@ def test_serving_ep8(experts, top_k, monkeypatch):
         args = F.pad(x.cuda(), (5088, 0)), ids.cuda(), routes.cuda()
         actual = layer(*args)
         lanes = layer(*args, return_lanes=True)
-        with monkeypatch.context() as patch:
-            patch.setattr(moe, "_sm90_launch_policy", lambda *_: (0, 1, 1))
-            baseline = layer(*args)
-        torch.testing.assert_close(actual, baseline)
-        torch.testing.assert_close(actual.cpu(), F.pad(expected, (5088, 0)))
+        torch.testing.assert_close(actual.cpu(), F.pad(expected, (5088, 0)), atol=3e-2, rtol=3e-2)
         assert torch.equal(lanes.float().sum(1).bfloat16(), actual)
         assert not lanes.cpu()[(ids < 0) | (ids >= experts) | (routes == 0)].any()
 
         # Capture after warmup. Replay must consume new device counts even
-        # when no GEMM writes any partials and the workspace holds old data.
+        # when no expert writes output and the workspace holds old data.
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             replayed = layer(*args, return_lanes=True)

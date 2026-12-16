@@ -375,6 +375,8 @@ class DeepSeekV41FP4MoEBackend:
 
     def restore_layout(self):
         """Repack fresh DMA bytes without replacing graph-captured pointers."""
+        if not self._native_mx and self.experts in (48, 16):
+            return
         with torch.cuda.device(self.device):
             if self._sm120:
                 _pack_sm120_projection(
@@ -393,7 +395,7 @@ class DeepSeekV41FP4MoEBackend:
                 weight, scale, swap_halves=swap_halves, owned=owned
             )
         weight, scale = self._pack_projection(weight, scale, owned)
-        if self._native_mx:
+        if self._native_mx or self.experts in (48, 16):
             return weight, scale
         return weight, scale, _expert_ptrs(weight), _expert_ptrs(scale)
 
@@ -401,6 +403,8 @@ class DeepSeekV41FP4MoEBackend:
         if self._native_mx:
             swizzled = interleave_mx_scales(scale).view_as(scale)
             return weight, scale.copy_(swizzled) if owned else swizzled
+        if len(weight) in (48, 16):
+            return weight, scale
         from batchgen_kernels.triton.dsv41_marlin import pack_marlin
 
         lo, hi = torch.aminmax(scale)
@@ -420,6 +424,25 @@ class DeepSeekV41FP4MoEBackend:
 
         ptr, rows, sf_rows, capacity, sf_capacity = layout
         weight, scales = matrix[:2]
+        if not self._native_mx and self.experts in (48, 16):
+            from batchgen.ops.moe.marlin_grouped_moe import (
+                dsv41_sm90_gather_quant_fp8,
+                dsv41_sm90_mxfp4_ep8_gemv,
+                dsv41_sm90_quant_fp8_live,
+            )
+
+            # EP8 fuses SwiGLU into the gate/up store, before down quantization.
+            if swiglu:
+                a, sa = dsv41_sm90_quant_fp8_live(x, ptr[-1])
+                grouped_routes = None
+            else:
+                a, sa, grouped_routes = dsv41_sm90_gather_quant_fp8(
+                    x, rows, routes, ptr[-1], self.top_k
+                )
+            return dsv41_sm90_mxfp4_ep8_gemv(
+                a, sa, weight, scales, ptr[:-1], counts, active[0], active[1],
+                grouped_routes=grouped_routes, fused_swiglu=not swiglu,
+            )
         _, n, half_k = weight.shape
         k = 2 * half_k
         variant, gate_splits, down_splits = _sm90_launch_policy(len(routes), self.experts)

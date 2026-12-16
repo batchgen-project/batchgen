@@ -3,7 +3,7 @@
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import torch
@@ -17,6 +17,7 @@ MODULE_CONTRACT = {
     "owned_mutable_state": (),
     "allowed_collaborators": (
         "batchgen.models.deepseek.deepseekv41_flash.serving_mxfp8",
+        "batchgen.ops.moe.marlin_grouped_moe",
         "batchgen_kernels.triton.dsv41_mxfp8",
     ),
 }
@@ -77,6 +78,38 @@ _SHAPES = [
 ]
 
 
+@pytest.mark.parametrize("major", [9, 12])
+@pytest.mark.parametrize("m", [1, 32, 33])
+def test_block32_dispatch(monkeypatch, major, m):
+    monkeypatch.setattr(mx, "_cuda_major", lambda _: major)
+    monkeypatch.setattr(torch.cuda, "device", MagicMock())
+    gemv, triton, native = (
+        Mock(return_value=torch.empty(m, 32, dtype=torch.bfloat16)) for _ in range(3)
+    )
+    monkeypatch.setitem(
+        sys.modules, "batchgen.ops.moe.marlin_grouped_moe",
+        SimpleNamespace(dsv41_sm90_mxfp8_gemv=gemv),
+    )
+    monkeypatch.setitem(
+        sys.modules, "batchgen_kernels.triton.dsv41_mxfp8",
+        SimpleNamespace(dsv41_fp8_block32_gemm=triton),
+    )
+    monkeypatch.setattr(mx, "_flashinfer_gemm", native)
+    a = torch.empty(1, m, 288, dtype=torch.float8_e4m3fn)
+    sa = torch.empty(1, m, 9, dtype=torch.float8_e8m0fnu)
+    w = torch.empty(32, 288, dtype=a.dtype)
+    sw = torch.empty(1, 9, dtype=sa.dtype)
+    out = mx.fp8_block32_gemm(a, sa, w, sw)
+    expected = native if major == 12 else gemv if m <= 32 else triton
+    for backend in (gemv, triton, native):
+        assert backend.call_count == int(backend is expected)
+    aq, scales, weight, ws = expected.call_args.args
+    assert aq.shape == (m, 288) and scales.shape == (m, 9)
+    assert aq.data_ptr() == a.data_ptr() and scales.data_ptr() == sa.data_ptr()
+    assert weight is w and ws is sw
+    assert out.shape == (1, m, 32) and out.data_ptr() == expected.return_value.data_ptr()
+
+
 def test_gemv_grid():
     path = Path(__file__).resolve().parents[2] / "batchgen_kernels/triton/dsv41_mxfp8.py"
     config = functions(path, ["_select_fp8_gemm_config"], {})._select_fp8_gemm_config
@@ -87,7 +120,7 @@ def test_gemv_grid():
     assert config(1, 25600, 6144)[3] == 1
 
 
-@pytest.mark.parametrize("major,m", [(9, 1), (9, 16), (9, 17), (12, 1), (12, 16)])
+@pytest.mark.parametrize("major,m", [(9, 1), (9, 16), (9, 17), (9, 32), (9, 33), (12, 1), (12, 16)])
 def test_linear_dispatch(monkeypatch, major, m):
     x = torch.empty(1, m, 32, dtype=torch.bfloat16)
     weight, scale = object(), object()
@@ -103,15 +136,10 @@ def test_linear_dispatch(monkeypatch, major, m):
     monkeypatch.setattr(mx, "act_quant_fp8_ue8m0", quant)
     monkeypatch.setattr(mx, "fp8_block32_gemm", gemm)
     out = mx.mxfp8_linear(x, weight, scale)
-    if major == 9 and m <= 16:
-        assert out is fused.return_value
-        fused.assert_called_once_with(x, weight, scale)
-        assert not (quant.called or swizzled.called or gemm.called)
-    else:
-        used, unused = (swizzled, quant) if major == 12 else (quant, swizzled)
-        used.assert_called_once_with(x)
-        gemm.assert_called_once_with(*used.return_value, weight, scale)
-        assert out is gemm.return_value and not (unused.called or fused.called)
+    used, unused = (swizzled, quant) if major == 12 else (quant, swizzled)
+    used.assert_called_once_with(x)
+    gemm.assert_called_once_with(*used.return_value, weight, scale)
+    assert out is gemm.return_value and not (unused.called or fused.called)
 
 
 @pytest.mark.parametrize("n,k", _SHAPES)
@@ -141,7 +169,7 @@ def test_sm90_fused_linear(kernel, monkeypatch, m, n, k):
     if kernel._select_fp8_gemm_config(m, n, k)[3] == 1:
         monkeypatch.setattr(kernel.dsv41_fp8_splitk_reduce_kernel, "run",
                             Mock(side_effect=AssertionError("unexpected split reduction")))
-    actual = mx.mxfp8_linear(x[:, None], w, sw)
+    actual = kernel.dsv41_fp8_block32_linear_bf16(x[:, None], w, sw)
     assert actual.shape == (m, 1, n)
     assert torch.equal(actual[:, 0], expected)
     assert len(compiled) == 1 and compiled[0].n_spills == 0
@@ -154,3 +182,53 @@ def test_sm90_fused_linear(kernel, monkeypatch, m, n, k):
         narrow = kernel.dsv41_fp8_block32_linear_bf16(x, w, sw)
         assert torch.equal(narrow, expected)
         assert compiled[-1].n_spills == 0
+
+
+@pytest.fixture
+def sm90_gemv():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip("requires Hopper")
+    from batchgen.ops.moe import marlin_grouped_moe as marlin
+
+    if not marlin.is_marlin_available():
+        pytest.skip("requires the Marlin extension")
+    return marlin.dsv41_sm90_mxfp8_gemv
+
+
+@pytest.mark.parametrize("n,k", [*_SHAPES, (5120, 288), (1280, 5120), (4096, 1280)])
+@pytest.mark.parametrize("m", [1, 4, 8, 16, 32])
+def test_sm90_dense_gemv(kernel, sm90_gemv, monkeypatch, m, n, k):
+    torch.manual_seed(712)
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16).to(torch.float8_e4m3fn)
+    sw = torch.randint(119, 128, (n // 32, k // 32), device="cuda", dtype=torch.uint8)
+    a, sa = kernel.dsv41_act_quant_fp8_ue8m0(x)
+    expected = mx.reference_fp8_block32_gemm(a, sa, w, sw)
+    actual = sm90_gemv(a, sa, w, sw)
+    torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
+    monkeypatch.setattr(kernel, "_select_fp8_gemm_config",
+                        Mock(side_effect=AssertionError("unexpected Triton GEMM")))
+    assert torch.equal(mx.mxfp8_linear(x[:, None], w, sw)[:, 0], actual)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        replay = mx.mxfp8_linear(x, w, sw)
+    graph.replay()
+    assert torch.equal(replay, actual)
+    x.zero_()
+    graph.replay()
+    assert not replay.any()
+
+
+def test_sm90_dense_bytes_and_empty(sm90_gemv):
+    gemv = sm90_gemv
+    a = torch.ones(33, 32, device="cuda").to(torch.float8_e4m3fn)
+    s = torch.full((33, 1), 127, device="cuda", dtype=torch.uint8)
+    w = a[:32].view(torch.uint8)
+    assert gemv(a[:0], s[:0], w, s[:1]).shape == (0, 32)
+    s[-1] = 255
+    out = gemv(a.view(torch.uint8), s, w, s[:1].view(torch.float8_e8m0fnu))
+    assert out[:-1].eq(32).all() and out[-1].isnan().all()
+    # A zero exponent byte is 2**-127, even with fast math enabled.
+    s[0] = 0
+    s[1] = 254
+    assert gemv(a[:1], s[:1], w, s[1:2]).eq(32).all()

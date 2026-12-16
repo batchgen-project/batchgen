@@ -1,5 +1,7 @@
 """Compare shifted HC decode kernels with independent FP32 operations."""
 
+from unittest.mock import patch
+
 import pytest
 import torch
 
@@ -18,7 +20,7 @@ MODULE_CONTRACT = {
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9,
     reason="requires SM90 or newer",
 )
-@pytest.mark.parametrize("m", [1, 8, 9, 16, 17, 32, 33, 64, 65, 128])
+@pytest.mark.parametrize("m", [1, 4, 5, 8, 9, 16, 17, 32, 33, 64, 65, 128])
 def test_shifted_hc(m):
     pytest.importorskip("triton")
     from batchgen.models.deepseek.deepseekv41_flash import serving_hc as hc
@@ -34,7 +36,8 @@ def test_shifted_hc(m):
 
         x = rand(m, 1, 4, 5120).bfloat16()
         args = (x, rand(24, 20480) / 20480**0.5, rand(3), rand(24))
-        mixes = kernels.dsv41_hc_mixes(*args)
+        assert kernels._hc_mixes_split_k(m) == (128 if m <= 4 else 32)
+        mixes = hc.hc_mixes(*args)
         torch.testing.assert_close(mixes, hc.reference_hc_mixes(*args), atol=1e-4, rtol=0)
 
         pre, post, comb = mixes
@@ -57,9 +60,10 @@ def test_shifted_hc(m):
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9,
     reason="requires SM90 or newer",
 )
-@pytest.mark.parametrize("m", [0, 1, 8, 9, 16, 17, 32, 33, 64, 65, 128])
+@pytest.mark.parametrize("m", [0, 1, 8, 9, 16, 17, 32, 33, 63, 64, 65, 128])
 def test_hc_post_pre_rms(m):
     pytest.importorskip("triton")
+    from batchgen.models.deepseek.deepseekv41_flash import serving_hc as hc
     from batchgen_kernels.triton import dsv41_hc as kernels
 
     gen = torch.Generator(device="cuda").manual_seed(4110)
@@ -72,9 +76,23 @@ def test_hc_post_pre_rms(m):
     post, comb, pre, weight = rand(m, 4), rand(m, 4, 4), rand(m, 4), rand(5120)
     h = kernels.dsv41_hc_post(x, residual, post, comb)
     expected = kernels.dsv41_hc_pre_rms(h, pre, weight, 1e-6)
-    h_out, x_out = kernels.dsv41_hc_post_pre_rms(x, residual, post, comb, pre, weight, 1e-6)
-    assert torch.equal(torch.nextafter(h, h_out), h_out)
-    assert torch.equal(torch.nextafter(expected, x_out), x_out)
+
+    def check(h_out, x_out):
+        assert torch.equal(torch.nextafter(h, h_out), h_out)
+        assert torch.equal(torch.nextafter(expected, x_out), x_out)
+
+    with patch.object(kernels, "dsv41_hc_post", wraps=kernels.dsv41_hc_post) as tiled:
+        check(*hc.hc_post_pre_rms(x, residual, post, comb, pre, weight, 1e-6))
+        assert tiled.call_count == int(0 < m < 64)
+
+    if m:
+        h_out, x_out = torch.empty_like(h), torch.empty_like(expected)
+        kernels.dsv41_hc_post_pre_rms_kernel[(m,)](
+            x, residual, post, comb, pre, weight, h_out, x_out,
+            residual.stride(0), residual.stride(1), 1e-6,
+            D=5120, BLOCK=1024, num_warps=8, enable_fp_fusion=False,
+        )
+        check(h_out, x_out)
 
 
 def test_hc_post_pre_rms_cpu():

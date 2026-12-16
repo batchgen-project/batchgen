@@ -12,6 +12,7 @@ MODULE_CONTRACT = {
     "state_lifetime": "stateless",
     "owned_mutable_state": (),
     "allowed_collaborators": (
+        "batchgen.ops.moe.marlin_grouped_moe",
         "batchgen_kernels.triton.dsv41_mxfp8",
         "batchgen_kernels.ue8m0",
     ),
@@ -162,7 +163,14 @@ def act_quant_fp8_ue8m0(x):
 
 def fp8_block32_gemm(a, a_scale, weight, weight_scale):
     """Multiply quantized A by W.T, preserving all token dimensions."""
-    backend = _fp8_backend(_cuda_major(a))
+    major = _cuda_major(a)
+    m = prod(a.shape[:-1])
+    if major == 9 and 1 <= m <= 32:
+        from batchgen.ops.moe.marlin_grouped_moe import dsv41_sm90_mxfp8_gemv
+
+        backend = dsv41_sm90_mxfp8_gemv
+    else:
+        backend = _fp8_backend(major)
     _check_fp8(a, a_scale, weight, weight_scale, allow_packed=backend is _flashinfer_gemm)
     with torch.cuda.device(a.device):
         out = backend(
@@ -177,12 +185,6 @@ def fp8_block32_gemm(a, a_scale, weight, weight_scale):
 def mxfp8_linear(x, weight, weight_scale):
     """BF16 to BF16 projection using V4.1's dynamic block-32 activations."""
     major = _cuda_major(x)
-    if major == 9 and 1 <= prod(x.shape[:-1]) <= 16:
-        from batchgen_kernels.triton.dsv41_mxfp8 import (
-            dsv41_fp8_block32_linear_bf16,
-        )
-
-        return dsv41_fp8_block32_linear_bf16(x, weight, weight_scale)
     if major == 12:
         from batchgen_kernels.triton.dsv41_mxfp8 import (
             dsv41_act_quant_fp8_ue8m0_swizzled,

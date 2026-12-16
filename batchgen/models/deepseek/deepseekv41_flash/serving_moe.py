@@ -24,7 +24,7 @@ MODULE_CONTRACT = {
 def route(x, weights, top_k, route_scale, image_mask):
     gate = weights["gate.weight"]
     if (x.is_cuda and x.dtype == torch.bfloat16 and x.size(1) == 5120
-            and x.size(0) <= 64 and gate.dtype in (torch.float32, torch.bfloat16)):
+            and x.size(0) == 1 and gate.dtype in (torch.float32, torch.bfloat16)):
         from batchgen_kernels.triton.dsv41_router import dsv41_router_linear
 
         return dsv41_router_linear(
