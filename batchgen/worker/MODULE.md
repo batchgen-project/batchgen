@@ -119,7 +119,47 @@ options are rejected before startup; there is no synchronous scheduler toggle.
    `state_lifetime` (`process` | `batch` | `phase` | `round` | `stateless`),
    `owned_mutable_state`, and `allowed_collaborators`.
 
+## Decode graph lifetime
+
+`GraphRuntime` tracks `cuda_graph_manager` and `whole_model_segment` alongside
+provider-owned verify graphs. `record_capture(owner=None)` remembers the live
+worker fields and counts the capture. A provider registers a frozen
+`CapturedGraphOwner(name, is_alive, release)` with a unique name and a live
+graph. `CapturedGraphOwner.verify(name, provider)` reads the provider's
+`has_captured_verify_graphs` on each probe and binds its `release_verify_graphs()`.
+
+On decode-to-prefill transitions, `_phase_exit_mode(live, desired)` selects
+`ExitMode.SUSPEND` only when the manager holds the instance and both
+`prefill_moe_mode` and `profile_overrides` are unchanged. After capture,
+`assert_state_kept(context="phase", *, rank)` requires every recorded field and
+owner to survive. Persistent phases keep the KV region mapped. Other suspended
+instances release the KV pool.
+
+Speculative decode skips vanilla graph capture at wave configuration.
+`_prewarm_startup_spec_graphs(*, can_suspend=True)` requires a resumable decode
+instance if the manager requests verify graphs (`verify_graphs_requested`) or
+the speculative runtime captures them. Without it, the worker rejects the
+manager request up front or releases a new runtime capture before raising.
+Eager verification alone permits `ExitMode.RETIRE`.
+
+On retirement, release graphs before freeing model storage or destroying the
+KV pool. Replay uses captured addresses and the adapter context retains static
+KV buffers. `release_decode_instance()` releases providers, checks that none
+remain live before discarding their probes, clears worker graphs, releases the
+adapter context and resets the capture count last. The worker then checks
+`assert_no_live_graphs(context, *, rank)` on exit from decode.
+Shutdown calls `drop_refs_for_shutdown()`
+after engine termination and before dropping model, KV, buffer and state
+references. It applies the same provider release check.
+
 ## DMA and rollback lifecycle
+
+In `core/KV_Storage/host_paged_kv_worker_view.h`, copy tasks arm
+`CopyStreamDrainGuard` before enqueue. `SynchronizeWithEvent` disarms it only
+after event recording and synchronization succeed. On an armed exit the
+destructor calls `cudaStreamSynchronize(stream)` before the future reports
+failure. If that drain fails, tracked resources stay alive for the process
+lifetime because DMA may still reference them.
 
 `DecodeRoundAsyncChannel` retains append tasks, their tensors, deferred wait
 errors, and async-load pointers through shutdown. Deferred/readback drains

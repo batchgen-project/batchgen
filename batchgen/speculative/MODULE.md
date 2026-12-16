@@ -171,11 +171,45 @@ separate CPU numerical tests cover norm/RoPE math and target attention seams.
 These checks establish schema and execution contracts, not trained-weight
 generation quality or GPU kernel parity.
 
+## Prefill history and verification
+
+`SpecCapability.prefill_history_mode` determines what `ServingSpecRuntime.bind_rows`
+restores for new or resumed rows. All modes keep input IDs in the host store
+for prefix matching.
+
+- `anchor_only` (DFly) keeps the latest committed tap and selection per layer.
+  Full history restore is unavailable. Algorithms with draft KV cannot use this
+  mode because resume must rebuild that KV.
+- `hidden_history` (DFlash and DFlash2) retains hidden and selection history.
+  Restore skips the padded input ID tensor.
+- `hidden_and_token_history` (default, EAGLE-3 and native MTP) also restores
+  `input_ids` for draft prefill.
+
+`SpecHiddenTapStore.configure_retention` accepts repeated settings but rejects
+changes once entries, prefix snapshots or a staging reservation exist.
+`reserve_staging` fixes the geometry and capture spec. `stage` leases one of
+two slots and fails if both are busy. After copy completion, `retire` validates
+the lease, copies committed data into owned storage and returns the slot.
+
+For sparse layers, `ServingVerifyContexts.bind_rows` requires captured selections
+when the context exceeds `index_topk`. For shorter or equal lengths with no
+selection, it synthesizes only the committed row and, if replay is enabled,
+stores `_CausalSelectionHistory(length, topk_width)`. During prefill replay,
+`selected` calls `slice(first, width)` with `first = max(0, prefill_start - 1)`
+and pads missing rows with `-1`. Replay requires retained selection history.
+
+The worker registers runtime captures as `spec_runtime.verify` and requested
+manager graphs as `parallel_manager.verify` through `CapturedGraphOwner.verify`.
+Both follow the [worker graph lifetime](../worker/MODULE.md#decode-graph-lifetime)
+and must survive suspension until release.
+
 ## Draft state and alignment
 
-Prefill/resume requires complete, right-padded target taps `[B,T,H]` and device
-context lengths in `view.state.cache_seqlens`. EAGLE-3 and native MTP also need
-`view.input_ids [B,T]`. The target's first sampled output is the next proposal's
+Prefill/resume supplies device context lengths in `view.state.cache_seqlens`.
+With `anchor_only_taps=True`, `AlgorithmBase._prime` takes one tap per nonempty
+batch row and uses `history_width` for the logical context width. Providers that
+replay history receive right-padded host taps separately.
+The target's first sampled output is the next proposal's
 anchor, provided through `last_tokens`; it is not pre-committed to draft KV.
 The caller supplies identical row epochs to prefill, proposal and commit.
 
