@@ -26,8 +26,8 @@ MODULE_CONTRACT = {
 import logging
 import threading
 import time
-from collections import deque
-from collections.abc import Mapping
+from collections import OrderedDict, deque
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, fields
 from enum import IntEnum
 from typing import Any, Deque, Dict, List, Optional, Tuple, cast
@@ -49,6 +49,46 @@ class IntakeEntry:
     raw_request: Dict[str, Any]   # Worker inputs: input_ids (int32 prompt token ids), max_tokens, etc.
     priority: Priority
     created_at: float = field(default_factory=time.time)
+    prefix_block_hash: int | None = field(default=None, init=False, compare=False)
+
+
+class _PrefixQueue:
+    """One priority tier. Keep first-seen prefix order and FIFO within each group."""
+
+    def __init__(self) -> None:
+        self.groups: OrderedDict[int, Deque[IntakeEntry]] = OrderedDict()
+        self.count = 0
+
+    def __len__(self) -> int:
+        return self.count
+
+    def __iter__(self) -> Iterator[IntakeEntry]:
+        for group in self.groups.values():
+            yield from group
+
+    def append(self, entry: IntakeEntry, *, front: bool = False) -> None:
+        key = entry.prefix_block_hash
+        assert key is not None
+        if key not in self.groups:
+            self.groups[key] = deque()
+        if front:
+            self.groups.move_to_end(key, last=False)
+            self.groups[key].appendleft(entry)
+        else:
+            self.groups[key].append(entry)
+        self.count += 1
+
+    def appendleft(self, entry: IntakeEntry) -> None:
+        self.append(entry, front=True)
+
+    def popleft(self) -> IntakeEntry:
+        key = next(iter(self.groups))
+        group = self.groups[key]
+        entry = group.popleft()
+        if not group:
+            del self.groups[key]
+        self.count -= 1
+        return entry
 
 
 @dataclass
@@ -217,14 +257,20 @@ class IntakePool:
     Args:
         max_capacity: Maximum total entries across all priorities.
             Default 1,000,000. Set to 0 for unlimited (not recommended).
+        prefix_block_size: Leading token count used for grouping. Zero keeps FIFO.
     """
 
-    def __init__(self, max_capacity: int = 1_000_000) -> None:
-        self._high: Deque[IntakeEntry] = deque()
-        self._normal: Deque[IntakeEntry] = deque()
+    def __init__(self, max_capacity: int = 1_000_000, *, prefix_block_size: int = 0) -> None:
+        _require_non_negative_int("prefix_block_size", prefix_block_size)
+        self._prefix_block_size = prefix_block_size
+        self._high = self._new_queue()
+        self._normal = self._new_queue()
         self._lock = threading.Lock()
         self._batch_info: Dict[str, IntakeBatchInfo] = {}
         self._max_capacity = max_capacity
+
+    def _new_queue(self) -> _PrefixQueue | Deque[IntakeEntry]:
+        return _PrefixQueue() if self._prefix_block_size else deque()
 
     @property
     def max_capacity(self) -> int:
@@ -259,6 +305,12 @@ class IntakePool:
                     f"would exceed capacity ({current}/{self._max_capacity})"
                 )
                 return False
+
+            if self._prefix_block_size:
+                # Only an affinity hint. The worker verifies actual cache matches.
+                for entry in entries:
+                    block = entry.raw_request["input_ids"][:self._prefix_block_size]
+                    entry.prefix_block_hash = hash(tuple(map(int, block)))
 
             self._batch_info[batch_id] = IntakeBatchInfo(
                 batch_id=batch_id,
@@ -392,8 +444,11 @@ class IntakePool:
         """Drop every queued entry of *batch_id*. Caller must hold _lock."""
         removed = 0
         for name in ("_high", "_normal"):
-            entries: Deque[IntakeEntry] = getattr(self, name)
-            kept = deque(e for e in entries if e.batch_id != batch_id)
+            entries = getattr(self, name)
+            kept = self._new_queue()
+            for entry in entries:
+                if entry.batch_id != batch_id:
+                    kept.append(entry)
             removed += len(entries) - len(kept)
             setattr(self, name, kept)
         return removed
