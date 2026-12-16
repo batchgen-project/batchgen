@@ -166,6 +166,67 @@ def hy4_flash_prefill_prefix_pool_workspace_bytes(
     return ((total + gi - 1) // gi) * gi
 
 
+_ATTN_SHARDED_PREFIXES = (
+    "q_b_proj.", "kv_b_proj.", "linear_gate.", "o_proj.", "learnable_sink_param",
+)
+
+
+def resident_gpu_weight_bytes(schema, tp: int, ep: int) -> int:
+    """Exact per-GPU resident weight bytes for one Flash phase."""
+    engram_host = 0
+    experts = 0
+    sharded = 0
+    other = 0
+    for name, entry in schema.items():
+        size = entry.byte_size
+        if name.endswith(".multi_head_embedding.embedding.weight"):
+            engram_host += size
+        elif ".mlp.experts." in name:
+            experts += size
+        elif (".self_attn." in name
+              and name.split(".self_attn.", 1)[1].startswith(_ATTN_SHARDED_PREFIXES)):
+            sharded += size
+        elif (".engram_layer." in name
+              and (".key_projs." in name or ".value_proj." in name)
+              and name.endswith(".weight")):
+            sharded += size
+        else:
+            other += size
+    return other + sharded // tp + experts // ep
+
+
+def resident_ep_prefill_token_cap_for_device(
+    rich, schema, prefill_layout, *, default_cap: int,
+    device_total_bytes: int, gpu_memory_frac: float,
+) -> int:
+    """Return a tighter resident-EP prefill micro-batch cap when default_cap overflows GPU HBM.
+
+    Returns 0 when default_cap fits (no override needed), or the largest power-of-2
+    cap <= default_cap whose resident weights + K3 prefill workspace fit inside
+    int(device_total_bytes * gpu_memory_frac).
+    """
+    tp = prefill_layout.attention.group_size
+    ep = prefill_layout.moe.group_size
+    budget = int(device_total_bytes * gpu_memory_frac) - resident_gpu_weight_bytes(schema, tp, ep)
+    cap = default_cap
+    while cap >= 8_192:
+        ws = hy4_flash_prefill_prefix_pool_workspace_bytes(rich, tp, ep, rich.quantization, cap)
+        if ws <= budget:
+            return 0 if cap == default_cap else cap
+        cap //= 2
+    return 8_192
+
+
+def _device_total_memory_bytes(device_index: int) -> int | None:
+    if not torch.cuda.is_available():
+        return None
+    count = torch.cuda.device_count()
+    if count <= 0:
+        return None
+    idx = device_index if 0 <= device_index < count else 0
+    return int(torch.cuda.get_device_properties(idx).total_memory)
+
+
 class HyV4FlashInitializer:
     def __init__(self, input_arguments):
         if input_arguments is None:
@@ -207,7 +268,18 @@ class HyV4FlashInitializer:
             basic.kv_dtype = kv_dtype
             basic.kv_dtype_torch = torch.uint8
             row_width = FP8_DS_MLA_BYTES_PER_TOKEN
+        schema = text_schema(self.loaded_model_config)
         batching = self.engine_config.Module_Batching_Config
+        if basic.prefill_moe_mode == "resident_ep":
+            dev_total = _device_total_memory_bytes(basic.device)
+            if dev_total is not None:
+                frac = float(getattr(input_arguments, "gpu_memory_frac", 0.90) or 0.90)
+                batching.resident_ep_prefill_token_cap = resident_ep_prefill_token_cap_for_device(
+                    rich, schema, self.server_layout.prefill,
+                    default_cap=batching.prefill_micro_batch_token_cap,
+                    device_total_bytes=dev_total,
+                    gpu_memory_frac=frac,
+                )
         batching.prefill_prefix_pool_workspace_bytes = hy4_flash_prefill_prefix_pool_workspace_bytes(
             rich, self.server_layout.prefill.attention.group_size,
             self.server_layout.prefill.moe.group_size, rich.quantization,
@@ -221,7 +293,6 @@ class HyV4FlashInitializer:
         buffers = self.engine_config.GPU_Buffer_Config
         buffers.num_prefill_module_buffer = {}
         buffers.num_decoding_module_buffer = {}
-        schema = text_schema(self.loaded_model_config)
         self.engram_table_bytes = sum(v.byte_size for n, v in schema.items()
                                       if n.endswith(".multi_head_embedding.embedding.weight"))
         self.transformer_bytes = sum(v.byte_size for v in schema.values()) - self.engram_table_bytes

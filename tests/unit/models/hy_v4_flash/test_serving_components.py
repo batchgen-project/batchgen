@@ -595,6 +595,28 @@ def test_workspace_refuses_invalid_geometry(release, tp, ep, q, n):
         hy4_flash_prefill_prefix_pool_workspace_bytes(release, tp, ep, q, n)
 
 
+@pytest.mark.parametrize("world_size,device_gib,expected_cap,expected_ws_gib", [
+    (4, 71.12, 65_536, 15),
+    (8, 71.12, 0, 21),
+    (4, 141.0, 0, 21),
+])
+def test_resident_ep_prefill_token_cap_scales_with_device_memory(
+    release, tmp_path, monkeypatch, world_size, device_gib, expected_cap, expected_ws_gib
+):
+    from batchgen.models.hy.hy_v4_flash import hy_v4_flash_initializer as module
+    cfg = replace(release, quantization="fp8")
+    monkeypatch.setattr(module, "load_serving_config", lambda _: cfg)
+    monkeypatch.setattr(module, "_device_total_memory_bytes", lambda _: int(device_gib * (1 << 30)))
+    init = module.HyV4FlashInitializer(SimpleNamespace(
+        world_size=world_size, cache_dir=tmp_path,
+        prefill_attention_tp=1, decode_attention_tp=1,
+        prefill_moe_mode="resident_ep", gpu_memory_frac=0.90,
+    ))
+    batching = init.engine_config.Module_Batching_Config
+    assert batching.resident_ep_prefill_token_cap == expected_cap
+    assert batching.prefill_prefix_pool_workspace_bytes == expected_ws_gib << 30
+
+
 def test_admission_restores_host_prefix_before_decode(worker_manager, monkeypatch):
     from batchgen.phase_lifecycle import AdmitContext, PhaseKey, PhaseEnterContext
     from batchgen.models.wrappers.attention import AttnWrapperBase
