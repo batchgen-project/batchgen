@@ -189,7 +189,7 @@ def compose_model_decode_executor(
         verify=verify, metadata=verify_metadata,
         capture_layer_indices=algorithm.capability.hidden_state_layers,
         capture_spec=algorithm.capability.capture_spec,
-        require_transaction=linear,
+        require_transaction=linear or algorithm_name == "dspark",
     )
 
     def forward(view, proposal):
@@ -276,7 +276,7 @@ class TargetVerifyAdapter:
             if self.require_transaction and (
                 transaction is None or not callable(getattr(transaction, "abort", None))
             ):
-                raise ValueError("KDA target must return a commit/abort transaction")
+                raise ValueError("stateful target must return a commit/abort transaction")
             if isinstance(result, tuple):
                 logits, taps = result
             else:

@@ -32,6 +32,9 @@ MODULE_CONTRACT = {
         "DeepSeekV41FlashServingModel.layers",
         "DeepSeekV41FlashServingModel.expert_store",
         "DeepSeekV41FlashServingModel.draft",
+        "DeepSeekV41FlashServingModel._spec_target",
+        "_PrefillTarget.draft",
+        "DeepSeekV41FlashServingModel._verify_requested",
         "DeepSeekV41FlashServingModel.graphs",
         "DeepSeekV41FlashServingModel.hash_state",
         "DeepSeekV41FlashServingModel.vision",
@@ -144,12 +147,64 @@ class _Head(nn.Module):
         return local.float() if self.tp_size == 1 else all_gather_tp_vocab(local, self.comm)
 
 
+class _PrefillTarget:
+    """Keep provider bindings valid when runtime setup precedes decode."""
+
+    has_linear_attention_state = False
+
+    def __init__(self, decode, config, device, weights):
+        self.decode = decode
+        self.config, self.device = config, device
+        self.weights = {
+            k: v for k, v in weights.items() if k.startswith("mtp.") and ".ffn." not in k
+        }
+        self.draft = None
+
+    def mtp_head(self, cfg, draft_type):
+        model = self.decode()
+        if model is not None:
+            return model.mtp_head(cfg, draft_type)
+        if self.draft is None:
+            self.draft = DraftWeights(self.config, self.weights, self.device)
+        return self.draft.get(cfg, draft_type)
+
+    def _target(self):
+        model = self.decode()
+        if model is None or model.expert_store is None or not model.expert_store.arena.is_mapped:
+            raise RuntimeError("DSpark requires resident decode experts")
+        return model
+
+    def embed_tokens(self, ids):
+        return self._target().embed_tokens(ids)
+
+    def lm_head(self, hidden):
+        return self._target().lm_head(hidden)
+
+    def verify_forward(self, **kwargs):
+        return self._target().verify_forward(**kwargs)
+
+    def prewarm_verify_graphs(self, **kwargs):
+        return self._target().prewarm_verify_graphs(**kwargs)
+
+    @property
+    def has_captured_verify_graphs(self):
+        model = self.decode()
+        return model is not None and model.has_captured_verify_graphs
+
+    def release_verify_graphs(self):
+        model = self.decode()
+        if model is not None:
+            model.release_verify_graphs()
+
+
 class DeepSeekV41FlashServingModel(WorkerRuntime, nn.Module):
     """All weight binding precedes graph capture. The CPU model is never a backend."""
 
     model_name = "deepseek_v41"
     dtype = torch.bfloat16
     has_linear_attention_state = False
+    _spec_target = None
+    _verify_requested = False
 
     @preserve_module_shapes()
     def __init__(self, *, config, layout, rank, device, comm, max_num_seq, weights):
@@ -230,23 +285,48 @@ class DeepSeekV41FlashServingModel(WorkerRuntime, nn.Module):
                 shared[prefix + "engram.wkv.scale"] = engram.scale
                 shared[prefix + "engram.q_weight"] = engram.q_weight
                 shared[prefix + "engram.k_weight"] = engram.k_weight
+        if self._spec_target is not None and self._spec_target.draft is not None:
+            shared.update(self._spec_target.draft.dense)
         return shared
 
+    def attach_decode_provider(self, decode, weights):
+        self._spec_target = _PrefillTarget(decode, self.config, self.device, weights)
+
+    def adopt_staged_draft(self, prefill):
+        staged = prefill.get_spec_target_interface().draft
+        if staged is not None:
+            if staged.bound or staged.config != self.config:
+                raise RuntimeError("incompatible staged DSpark head")
+            staged.experts = self.draft.experts
+            self.draft = staged
+            self._verify_requested = True
+
     def get_spec_target_interface(self):
-        return self
+        if self.layout.phase == "decode":
+            return self
+        if self._spec_target is None:
+            raise RuntimeError("DSpark requires a decode provider for prefill")
+        return self._spec_target
 
     @property
     def draft_expert_weights(self):
         return self.draft.experts
 
     def bind_draft_experts(self):
-        self.draft.bind(self.expert_store, self.comm, self.parallel_width,
+        self.draft.bind(self.expert_store, self.comm, self.draft_parallel_width,
                         tp_size=self.layout.attention.group_size)
 
     def mtp_head(self, cfg, draft_type):
-        if self.draft is None:
-            raise RuntimeError("DSpark requires the decode phase")
-        return self.draft.get(cfg, draft_type)
+        if self.layout.phase == "prefill":
+            return self.get_spec_target_interface().mtp_head(cfg, draft_type)
+        head = self.draft.get(cfg, draft_type)
+        self._verify_requested = True
+        return head
+
+    def seal(self):
+        if self._verify_requested and not self.has_captured_verify_graphs:
+            raise RuntimeError("DSpark verify graphs must be captured before readiness")
+        super().seal()
 
     def create_dspark_executor(
         self, *, state, prefill_view, compact_fn, event_factory, kv_offload,
@@ -290,6 +370,8 @@ class DeepSeekV41FlashServingModel(WorkerRuntime, nn.Module):
         # The local active count can be zero while peers draft. Respect the
         # cohort vote so every peer enters the same three draft collectives.
         executor.policy = ServingSpecPolicy(control, self.draft.cfg.block_size)
+        if sampling == "stochastic":
+            executor.algorithm.uniform = control.uniform
         return executor
 
     def _bind_vision(self, weights):

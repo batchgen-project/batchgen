@@ -264,6 +264,10 @@ class DeepSeekV41FlashParallelStrategyManager:
                 f"deepseek_v41 prefill_moe_mode={mode!r}"
             )
 
+    def _held_decode(self):
+        instance = self._instances.get("decode")
+        return instance[2] if instance is not None else None
+
     def _build(self, layout, ctx):
         # The eager CPU reference cannot execute grouped MoE or paged CSA2.
         factory = getattr(self.config, "serving_model_factory", None)
@@ -297,6 +301,11 @@ class DeepSeekV41FlashParallelStrategyManager:
             weights=other,
         )
         try:
+            if layout.phase == "prefill" and hasattr(model, "attach_decode_provider"):
+                model.attach_decode_provider(self._held_decode, other)
+            if (layout.phase == "decode" and "prefill" in self._instances
+                    and hasattr(model, "adopt_staged_draft")):
+                model.adopt_staged_draft(peer)
             bind_layer_weights(model, layers, layout, self.device)
             if hasattr(model, "attach_host"):
                 if self.host_pages is None:

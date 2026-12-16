@@ -34,9 +34,11 @@ def _rows(Pool, Delta, Table, b, pos, start, width, valid,
 
 @triton.jit
 def _fp4(code):
-    mag = (code & 7).to(tl.float32)
-    value = tl.where(mag < 4., mag * 0.5, tl.where(mag == 7., 6., mag - 2.))
-    return tl.where((code & 8) != 0, -value, value)
+    m = (code & 7).to(tl.int32)
+    normal = ((m + 252) << 22).to(tl.float32, bitcast=True)
+    value = tl.where(m < 2, m.to(tl.float32) * 0.5, normal)
+    sign = (code & 8).to(tl.int32) << 28
+    return (value.to(tl.int32, bitcast=True) | sign).to(tl.float32, bitcast=True)
 
 
 # Both grids specialize this kernel. Each candidate CTA expands four block
@@ -61,7 +63,7 @@ def dsv41_paged_fp4_indexer_scores_kernel(
         slot = (base + lane) // BLOCK_SIZE
         block = tl.load(Blocks + t * C + slot, slot < C, -1).to(tl.int64)
         k = block * BLOCK_SIZE + lane % BLOCK_SIZE
-        active = (width > 0) & (block >= 0) & (block < tl.cdiv(MAX_K, BLOCK_SIZE)) & (k < live)
+        active = (width > 0) & (block >= 0) & (block < ((MAX_K + BLOCK_SIZE - 1) // BLOCK_SIZE)) & (k < live)
         if KeyIds is None:
             if tl.sum(active.to(tl.int32), 0) == 0:
                 return
@@ -105,32 +107,37 @@ def _kv(ptr, valid, OFFSET: tl.constexpr, COMPRESSED: tl.constexpr):
         packed = tl.load(p + pair[None, :], mask, 0)
         raw = tl.load(p + 256 + pair[None, :] // 8, mask, 0)
         scale = raw.to(tl.float8e4nv, bitcast=True).to(tl.float32)
-        even = _fp4(packed & 15) * scale
-        odd = _fp4(packed >> 4) * scale
-        return tl.reshape(tl.join(even, odd), (ptr.shape[0], 256)).to(tl.bfloat16)
+        even = _fp4(packed & 15)
+        odd = _fp4(packed >> 4)
     else:
-        d = OFFSET + tl.arange(0, 256)
+        d = OFFSET + 2 * tl.arange(0, 128)
         raw = tl.load(p + d[None, :], mask, 0)
-        data = raw.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+        even = raw.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+        raw_odd = tl.load(p + d[None, :] + 1, mask, 0)
+        odd = raw_odd.to(tl.float8e4nv, bitcast=True).to(tl.float32)
         scale = decode_ue8m0_bytes(tl.load(p + 512 + d[None, :] // 32, mask, 127))
-        return (data * scale).to(tl.bfloat16)
+    return (even * scale).to(tl.bfloat16), (odd * scale).to(tl.bfloat16)
 
 
 @triton.jit
-def _update(q0, q1, ptr, valid, m, l, a0, a1, COMPRESSED: tl.constexpr):
-    k0 = _kv(ptr, valid, 0, COMPRESSED)
-    score = tl.dot(q0, tl.trans(k0), out_dtype=tl.float32)
-    k1 = _kv(ptr, valid, 256, COMPRESSED)
-    score += tl.dot(q1, tl.trans(k1), out_dtype=tl.float32)
+def _update(q0e, q0o, q1e, q1o, ptr, valid, m, l, a0e, a0o, a1e, a1o, COMPRESSED: tl.constexpr):
+    k0e, k0o = _kv(ptr, valid, 0, COMPRESSED)
+    score = tl.dot(q0e, tl.trans(k0e), out_dtype=tl.float32)
+    score += tl.dot(q0o, tl.trans(k0o), out_dtype=tl.float32)
+    k1e, k1o = _kv(ptr, valid, 256, COMPRESSED)
+    score += tl.dot(q1e, tl.trans(k1e), out_dtype=tl.float32)
+    score += tl.dot(q1o, tl.trans(k1o), out_dtype=tl.float32)
     score = tl.where(valid[None, :], score * (512 ** -0.5), -float("inf"))
     new_m = tl.maximum(m, tl.max(score, 1))
     alpha = tl.exp(m - new_m)
     p = tl.exp(score - new_m[:, None])
     new_l = l * alpha + tl.sum(p, 1)
     prob = p.to(tl.bfloat16)
-    a0 = tl.dot(prob, k0, a0 * alpha[:, None], out_dtype=tl.float32)
-    a1 = tl.dot(prob, k1, a1 * alpha[:, None], out_dtype=tl.float32)
-    return new_m, new_l, a0, a1
+    a0e = tl.dot(prob, k0e, a0e * alpha[:, None], out_dtype=tl.float32)
+    a0o = tl.dot(prob, k0o, a0o * alpha[:, None], out_dtype=tl.float32)
+    a1e = tl.dot(prob, k1e, a1e * alpha[:, None], out_dtype=tl.float32)
+    a1o = tl.dot(prob, k1o, a1o * alpha[:, None], out_dtype=tl.float32)
+    return new_m, new_l, a0e, a0o, a1e, a1o
 
 
 # Single stage, no double buffering. BF16 operand budget per CTA:
@@ -168,18 +175,25 @@ def dsv41_paged_csa2_attend_kernel(
         return
     start = tl.load(Starts + b).to(tl.int64)
     end = tl.load(Positions + t).to(tl.int64)
-    q0 = tl.load(Query + q_offsets, h_mask[:, None], 0.)
-    q1 = tl.load(Query + q_offsets + 256, h_mask[:, None], 0.)
+    qp = Query + (t * H + h[:, None]) * 512 + 2 * tl.arange(0, 128)[None, :]
+    q0e = tl.load(qp, h_mask[:, None], 0.)
+    q0o = tl.load(qp + 1, h_mask[:, None], 0.)
+    q1e = tl.load(qp + 256, h_mask[:, None], 0.)
+    q1o = tl.load(qp + 257, h_mask[:, None], 0.)
     m = tl.full((BLOCK_H,), -1.e30, tl.float32)
     l = tl.zeros((BLOCK_H,), tl.float32)
-    a0 = tl.zeros((BLOCK_H, 256), tl.float32)
-    a1 = tl.zeros((BLOCK_H, 256), tl.float32)
+    a0e = tl.zeros((BLOCK_H, 128), tl.float32)
+    a0o = tl.zeros((BLOCK_H, 128), tl.float32)
+    a1e = tl.zeros((BLOCK_H, 128), tl.float32)
+    a1o = tl.zeros((BLOCK_H, 128), tl.float32)
     for i in range(part * BLOCK_N, WIN, SPLIT_N * BLOCK_N):
         pos = end + 1 - WIN + i + tl.arange(0, BLOCK_N)
         wp, wvalid = _rows(Window, Current, Table, b, pos, start, width, pos <= end,
                            Q, PAGES, PAGE, 1, 528, WROWS)
         if tl.sum(wvalid.to(tl.int32), 0) > 0:
-            m, l, a0, a1 = _update(q0, q1, wp, wvalid, m, l, a0, a1, False)
+            m, l, a0e, a0o, a1e, a1o = _update(
+                q0e, q0o, q1e, q1o, wp, wvalid, m, l, a0e, a0o, a1e, a1o, False
+            )
     if K > 0:
         for j in range(part * BLOCK_N, K, SPLIT_N * BLOCK_N):
             slot = j + tl.arange(0, BLOCK_N)
@@ -189,7 +203,11 @@ def dsv41_paged_csa2_attend_kernel(
             if tl.sum(active.to(tl.int32), 0) > 0:
                 cp, cvalid = _rows(Pool, Delta, Table, b, last, start, width, active,
                                    Q, PAGES, PAGE, R, 288, CROWS)
-                m, l, a0, a1 = _update(q0, q1, cp, cvalid, m, l, a0, a1, True)
+                m, l, a0e, a0o, a1e, a1o = _update(
+                    q0e, q0o, q1e, q1o, cp, cvalid, m, l, a0e, a0o, a1e, a1o, True
+                )
+    a0 = tl.reshape(tl.join(a0e, a0o), (BLOCK_H, 256))
+    a1 = tl.reshape(tl.join(a1e, a1o), (BLOCK_H, 256))
     if SPLIT_N > 1:
         tl.store(Out + out_offsets, a0, h_mask[:, None])
         tl.store(Out + out_offsets + 256, a1, h_mask[:, None])
@@ -319,6 +337,110 @@ def dsv41_paged_fp4_indexer_scores(
                   max_k, ratio, page_size, candidate_blocks, candidate_block_size)
 
 
+def _score_key(value):
+    # Float flip, with both zeroes equal and all NaNs ranked above +inf.
+    bits = value.to(tl.uint32, bitcast=True)
+    mag = bits & 0x7fffffff
+    bits = tl.where(mag == 0, 0, bits).to(tl.uint32)
+    key = bits ^ tl.where(bits >> 31 != 0, 0xffffffff, 0x80000000).to(tl.uint32)
+    return tl.where(mag > 0x7f800000, 0xffffffff, key).to(tl.uint32)
+
+
+_score_key = triton.jit(_score_key)
+
+
+def _live_topk(Scores, Starts, Widths, Positions, Out, Q: tl.constexpr,
+               R: tl.constexpr, WIDTH: tl.constexpr, K: tl.constexpr, TILE: tl.constexpr,
+               CHRONOLOGICAL: tl.constexpr):
+    row = tl.program_id(0)
+    b = row // Q
+    start = tl.load(Starts + b).to(tl.int64)
+    width = tl.load(Widths + b).to(tl.int64)
+    end = tl.load(Positions + row).to(tl.int64) + 1
+    live = tl.minimum(tl.minimum(end, start + width) // R, WIDTH)
+    live = tl.where(width > 0, tl.maximum(live, 0), 0).to(tl.int32)
+    out = Out + row * K
+    lane = tl.arange(0, TILE)
+    if live <= K:
+        tl.store(out + lane, tl.where(lane < live, lane, -1), lane < K)
+        return
+
+    src = Scores + row * WIDTH
+    bins = tl.arange(0, 256)
+    prefix = tl.full((), 0, tl.uint32)
+    mask = tl.full((), 0, tl.uint32)
+    rank = tl.full((), K, tl.int32)
+    # rank is one-based within the surviving prefix. Bin zero is largest.
+    for shift in tl.static_range(24, -1, -8):
+        counts = tl.zeros((256,), tl.int32)
+        for base in range(0, live, TILE):
+            i = base + lane
+            key = _score_key(tl.load(src + i, i < live, 0.))
+            bucket = 255 - ((key >> shift) & 255).to(tl.int32)
+            match = (i < live) & ((key & mask) == prefix)
+            # Extra votes in the last bin cannot move a valid one-based rank.
+            counts += tl.histogram(tl.where(match, bucket, 255), 256)
+        ends = tl.cumsum(counts, 0)
+        chosen = tl.sum((ends < rank).to(tl.int32), 0)
+        rank -= tl.sum(tl.where(bins < chosen, counts, 0), 0)
+        prefix = prefix | ((255 - chosen).to(tl.uint32) << shift)
+        mask = mask | (tl.full((), 255, tl.uint32) << shift)
+
+    # Exactly K-rank keys exceed the threshold. Fill the remaining slots
+    # with equal keys in increasing index order, including live -inf keys.
+    written = tl.full((), 0, tl.int32)
+    equal = K - rank
+    for base in range(0, live, TILE):
+        i = base + lane
+        key = _score_key(tl.load(src + i, i < live, 0.))
+        gt = (i < live) & (key > prefix)
+        eq = (i < live) & (key == prefix)
+        dst_eq = equal + tl.cumsum(eq.to(tl.int32), 0) - 1
+        tie = eq & (dst_eq < K)
+        if CHRONOLOGICAL:
+            # Compact in KV order directly, avoiding a separate serving sort.
+            take = gt | tie
+        else:
+            tl.store(out + dst_eq, i, tie)
+            take = gt
+        dst = written + tl.cumsum(take.to(tl.int32), 0) - 1
+        tl.store(out + dst, i, take)
+        written += tl.sum(take.to(tl.int32), 0)
+        equal += tl.sum(eq.to(tl.int32), 0)
+
+
+dsv41_live_topk_kernel = triton.jit(_live_topk)
+
+
+def dsv41_live_topk(scores, starts, widths, positions, ratio, k=512, *, chronological=False):
+    """Select live indices per row in threshold or chronological order, padding the tail with -1."""
+    if not scores.is_cuda or scores.ndim != 3 or ratio not in (1, 2) or not 1 <= k <= 512:
+        raise ValueError("expected CUDA [B,Q,width], ratio 1 or 2 and k in 1..512")
+    b, q, width = scores.shape
+    _check(scores, "scores", scores.device, (b, q, width), (torch.float32,))
+    _check(starts, "starts", scores.device, (b,), _INT)
+    _check(widths, "widths", scores.device, (b,), _INT)
+    _check(positions, "positions", scores.device, (b, q), _INT)
+    out = scores.new_empty((b, q, k), dtype=torch.int64)
+    if b and q:
+        with torch.cuda.device(scores.device):
+            dsv41_live_topk_kernel[(b * q,)](
+                scores, starts, widths, positions, out, q, ratio, width, k, 512, chronological,
+                num_warps=4,
+            )
+    return out
+
+
+def _attention_splits(blocks, k, window):
+    if not k or k + window <= 128:
+        return 1
+    if blocks <= 16:
+        return 16
+    if blocks <= 32:
+        return 8
+    return 4 if blocks <= 128 else 1
+
+
 def dsv41_paged_csa2_attend(
     q, primary_window, current_window, compressed_pool, current_compressed,
     indices, table, starts, widths, positions, attn_sink, ratio,
@@ -354,14 +476,7 @@ def dsv41_paged_csa2_attend(
     with torch.cuda.device(q.device):
         # Stripe both sources across CTAs. Merge FP32 numerators and
         # softmax statistics per head, adding the sink only once.
-        splits = 1
-        blocks = b * n * h_blocks
-        if k > 0 and blocks == 64:
-            splits = 4
-        elif k > 0 and blocks < 128:
-            tiles = triton.cdiv(max(k, sliding_window), 32)
-            splits = min(16 if blocks <= 8 else 8, triton.next_power_of_2(triton.cdiv(128, blocks)),
-                         triton.next_power_of_2(max(2, tiles)))
+        splits = _attention_splits(b * n * h_blocks, k, sliding_window)
         partial = out if splits == 1 else q.new_empty((b * n, heads, splits, 516), dtype=torch.float32)
         dsv41_paged_csa2_attend_kernel[(b * n, h_blocks, splits)](
             q, primary_window, current_window, compressed_pool, current_compressed,

@@ -176,7 +176,14 @@ def fp8_block32_gemm(a, a_scale, weight, weight_scale):
 
 def mxfp8_linear(x, weight, weight_scale):
     """BF16 to BF16 projection using V4.1's dynamic block-32 activations."""
-    if _cuda_major(x) == 12:
+    major = _cuda_major(x)
+    if major == 9 and 1 <= prod(x.shape[:-1]) <= 16:
+        from batchgen_kernels.triton.dsv41_mxfp8 import (
+            dsv41_fp8_block32_linear_bf16,
+        )
+
+        return dsv41_fp8_block32_linear_bf16(x, weight, weight_scale)
+    if major == 12:
         from batchgen_kernels.triton.dsv41_mxfp8 import (
             dsv41_act_quant_fp8_ue8m0_swizzled,
         )

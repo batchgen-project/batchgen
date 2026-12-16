@@ -604,14 +604,34 @@ class DSparkDraft(nn.Module):
         )
 
 
+class _DSparkCapability(SpecCapability):
+    # Retention is derived from the checkpoint contract. Preserve value
+    # comparisons with the public, frozen SpecCapability record.
+    def __eq__(self, other):
+        if not isinstance(other, SpecCapability):
+            return NotImplemented
+        return vars(self) == vars(other)
+
+    __hash__ = SpecCapability.__hash__
+
+    @property
+    def retains_selection_history(self):
+        # Sliding MLA consumes only target hidden states, never DSA selections.
+        return False
+
+
 class DSparkAlgorithm(AlgorithmBase):
     name = "dspark"
     config_type = DSparkConfig
 
     @property
     def capability(self):
-        c = self.cfg if self.cfg is not None else DSparkConfig()
-        return SpecCapability(
+        return self.capture_capability(self.cfg)
+
+    @staticmethod
+    def capture_capability(cfg):
+        c = cfg if cfg is not None else DSparkConfig()
+        return _DSparkCapability(
             max_draft_k=c.block_size,
             requires_hidden_states=True,
             hidden_state_layers=c.target_layer_ids,
@@ -639,10 +659,13 @@ class DSparkAlgorithm(AlgorithmBase):
         ):
             self.cfg = DSparkConfig()
         state = self._configure(engine, cfg)
-        if self.device.type == "cuda":
-            factory = getattr(engine, "mtp_head", None)
+        factory = getattr(engine, "mtp_head", None)
+        if self.device.type == "cuda" or (
+            self.device.type == "cpu" and callable(factory) and state is None
+            and getattr(engine, "mtp_state_dict", None) is None
+        ):
             if state is not None or not callable(factory) or self.dtype != torch.bfloat16:
-                raise ValueError("CUDA DSpark requires a bound BF16 target mtp_head")
+                raise ValueError("DSpark requires a bound BF16 target mtp_head")
             self.head = factory(self.cfg, DSparkDraft)
             self.cache = MLADraftKVCacheStore(self.cfg.sliding_window, rollback_tokens=1)
         elif self.device.type == "cpu":

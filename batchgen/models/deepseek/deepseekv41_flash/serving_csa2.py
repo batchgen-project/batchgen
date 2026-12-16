@@ -344,6 +344,20 @@ def _publish_source(x, batch, w, layer, ratio):
     batch.source = layer
 
 
+def _candidate_blocks(scores, lengths, c):
+    width = scores.size(-1)
+    device = scores.device
+    block = c.candidate_block_size
+    padded = F.pad(scores, (0, -width % block), value=-torch.inf)
+    blocks = padded.unflatten(-1, (-1, block)).amax(-1)
+    newest = (lengths - 1) // block
+    blocks.masked_fill_(
+        torch.arange(blocks.size(-1), device=device) == newest, torch.inf
+    )
+    # Retain block IDs instead of a quadratic boolean mask across layers.
+    return blocks.topk(min(c.candidate_topk_blocks, blocks.size(-1)), -1).indices
+
+
 def rank_keys(scores, lengths, c, layer, candidates, *, premasked=False, key_ids=None, width=None):
     """Keep the newest reachable block. Filtering begins after the source."""
     if key_ids is not None:
@@ -358,14 +372,7 @@ def rank_keys(scores, lengths, c, layer, candidates, *, premasked=False, key_ids
     scores = scores.masked_fill(ids >= lengths, -torch.inf)
     block = c.candidate_block_size
     if layer == c.candidate_source_layer_id:
-        padded = F.pad(scores, (0, -width % block), value=-torch.inf)
-        blocks = padded.unflatten(-1, (-1, block)).amax(-1)
-        newest = (lengths - 1) // block
-        blocks.masked_fill_(
-            torch.arange(blocks.size(-1), device=device) == newest, torch.inf
-        )
-        # Retain block IDs instead of a quadratic boolean mask across layers.
-        candidates = blocks.topk(min(c.candidate_topk_blocks, blocks.size(-1)), -1).indices
+        candidates = _candidate_blocks(scores, lengths, c)
     elif not premasked and 0 <= c.candidate_source_layer_id < layer:
         if candidates is None:
             raise RuntimeError("missing CSA2 candidate source")
@@ -456,13 +463,24 @@ def _index(x, qr, batch, weights, layer, ratio):
             else:
                 key_ids = None
                 scores = dsv41_paged_fp4_indexer_scores(*args, candidate_blocks=previous)
-            lengths = (batch.positions[sl, :, None] + 1) // ratio
-            selected, keep = rank_keys(
-                scores, lengths, c, layer, previous, premasked=filtered, key_ids=key_ids, width=width
-            )
+            if not filtered and scores.is_cuda and 0 < c.index_topk <= 512:
+                from batchgen_kernels.triton.dsv41_csa2 import dsv41_live_topk
+
+                selected = dsv41_live_topk(
+                    scores, *metadata[1:], ratio, min(c.index_topk, width), chronological=True
+                )
+                if layer == c.candidate_source_layer_id:
+                    lengths = (batch.positions[sl, :, None] + 1) // ratio
+                    candidates.append(_candidate_blocks(scores, lengths, c))
+            else:
+                lengths = (batch.positions[sl, :, None] + 1) // ratio
+                selected, keep = rank_keys(
+                    scores, lengths, c, layer, previous, premasked=filtered, key_ids=key_ids,
+                    width=width,
+                )
+                if layer == c.candidate_source_layer_id:
+                    candidates.append(keep)
             results.append(selected)
-            if layer == c.candidate_source_layer_id:
-                candidates.append(keep)
         batch.indices = _join_tiles(results)
         if candidates:
             batch.candidates = _join_tiles(candidates)

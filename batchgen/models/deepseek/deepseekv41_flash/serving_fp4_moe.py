@@ -89,7 +89,10 @@ def _check_routing(x, indices, weights, experts, hidden):
         raise ValueError(
             "expected colocated expert IDs and FP32 weights [tokens, top_k]"
         )
-    if x.device.type != "cuda" or not torch.cuda.is_current_stream_capturing():
+    # EP8 IDs outside the local range are foreign and never enter a GEMM.
+    if experts not in (48, 16) and (
+        x.device.type != "cuda" or not torch.cuda.is_current_stream_capturing()
+    ):
         torch._assert_async(
             ((indices >= 0) & (indices < experts)).all(), "invalid expert ID"
         )
@@ -285,6 +288,18 @@ def _route_layout(ids, experts, native_mx, *, live=None):
     )
 
 
+def _sm90_launch_policy(tokens, experts):
+    """Return variant, gate/up splits and down splits for grouped Marlin."""
+    # The sparse EP8 workload has far fewer live experts than full DP.
+    if experts in (384, 128):
+        return (2 if tokens <= 4 else 0), 1, 1
+    if tokens <= 4:
+        return 4, 4, 2
+    if tokens <= 16:
+        return 4, 2, 2
+    return 0, 1, 1
+
+
 def _expert_ptrs(tensor):
     offset = torch.arange(len(tensor), dtype=torch.int64, device=tensor.device)
     return (
@@ -412,39 +427,57 @@ class DeepSeekV41FP4MoEBackend:
         sa = None
         if self._native_mx:
             sa = x.new_empty((sf_capacity, k // 32), dtype=torch.uint8)
+        variant, gate_splits, down_splits = _sm90_launch_policy(len(routes), self.experts)
+        split_k = down_splits if swiglu else gate_splits
+        # The fused reduction has already applied SwiGLU and the route weight.
+        # Quantize its grouped BF16 rows through the same FP8 format as before.
+        grouped = not self._native_mx and swiglu and gate_splits > 1
+        quant_rows = torch.arange(capacity, device=x.device) if grouped else rows
         dsv41_moe_quantize_kernel[(len(rows), k // 256)](
             x,
-            rows,
+            quant_rows,
             sf_rows,
             routes,
             a,
             sa,
             ptr[-1],
             k,
-            self.top_k,
+            1 if grouped else self.top_k,
             8,
-            swiglu,
+            swiglu and not grouped,
             self._native_mx,
         )
         if self._native_mx:
             return self._gemm(
                 a, weight, sa, scales, ptr, out_dtype=torch.bfloat16
             )
-        # Marlin takes absolute C bases per expert.
-        # Its workspace argument is unused. All offsets stay on the GPU.
-        output = a.new_empty((capacity, n))
         starts = ptr[:-1]
-        outputs = starts.long() * (n * output.element_size()) + output.data_ptr()
+        workspace = ptr.new_empty(0)
+        partials = None
+        if split_k > 1:
+            partials = a.new_empty((split_k, capacity, n), dtype=torch.float32)
+            outputs = rows[:0]  # Split-K uses starts directly, no C pointer table.
+        else:
+            output = a.new_empty((capacity, n))
+            outputs = starts.long() * (n * output.element_size()) + output.data_ptr()
         # Top-k selects each expert at most once per token. The down
         # projection's x is already expanded, so count tokens via routes.
         max_m_blocks = max(1, (len(routes) + 15) // 16)
         self._gemm(
             a, matrix[2], outputs, matrix[3], starts, counts,
-            self.experts, n, k, ptr.new_empty(0), self.experts, n // 256,
-            max_m_blocks,
-            variant=2 if len(routes) <= 4 else 0,
+            self.experts, n, k, workspace, self.experts, n // 256,
+            max_m_blocks, variant=variant, split_k=split_k, partials=partials,
         )
-        return output
+        if split_k == 1:
+            return output
+        from batchgen.ops.moe.marlin_grouped_moe import (
+            marlin_v2_splitk_reduce_bf16,
+            marlin_v2_splitk_reduce_swiglu_clamp,
+        )
+
+        if swiglu:
+            return marlin_v2_splitk_reduce_bf16(partials, ptr[-1])
+        return marlin_v2_splitk_reduce_swiglu_clamp(partials, ptr[-1], rows, routes)
 
     @torch.inference_mode()
     def forward(self, x, topk_indices, topk_weights, *, return_lanes=False):
@@ -460,6 +493,9 @@ class DeepSeekV41FP4MoEBackend:
             if return_lanes:
                 return x.new_empty((0, self.top_k, 5120))
             return torch.empty_like(x)
+        if self.experts in (48, 16):
+            foreign = (topk_indices < 0) | (topk_indices >= self.experts)
+            topk_weights = topk_weights.masked_fill(foreign, 0)
         if self._sm120:
             with torch.cuda.device(x.device):
                 if return_lanes:

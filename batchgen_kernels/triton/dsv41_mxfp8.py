@@ -199,14 +199,19 @@ def dsv41_fp8_block32_gemm_splitk_kernel(
     acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
     for block in range(split, K // 32, SPLIT_K):
         k = block * 32 + tl.arange(0, 32)
-        a = tl.load(A + m[:, None] * K + k[None, :], m[:, None] < M, 0.0)
+        x = tl.load(A + m[:, None] * K + k[None, :], m[:, None] < M, 0.0)
         w = tl.load(W + n[:, None] * K + k[None, :], n[:, None] < N, 0.0)
-        sa = tl.load(AS + m * (K // 32) + block, m < M, 127)
+        if AS is None:
+            a, scale = _quantize_groups(x.to(tl.float32))
+        else:
+            a = x
+            sa = tl.load(AS + m * (K // 32) + block, m < M, 127)
+            scale = decode_ue8m0_bytes(sa)
         sw = tl.load(WS + (n // 32) * (K // 32) + block, n < N, 127)
         dot = tl.dot(a, tl.trans(w), out_dtype=tl.float32)
         acc += (
             dot
-            * decode_ue8m0_bytes(sa)[:, None]
+            * scale[:, None]
             * decode_ue8m0_bytes(sw)[None, :]
         )
     mask = (m[:, None] < M) & (n[None, :] < N)
@@ -227,17 +232,45 @@ def dsv41_fp8_block32_gemv_splitk_kernel(
     acc = tl.zeros((BLOCK_N,), tl.float32)
     for tile in range(split, K // 128, SPLIT_K):
         k = tile * 128 + tl.arange(0, 128)
-        a = tl.load(A + k).to(tl.float32)
+        x = tl.load(A + k).to(tl.float32)
+        group = tile * 4 + tl.arange(0, 4)
+        if AS is None:
+            q, scale = _quantize_groups(tl.reshape(x, (4, 32)))
+            a = tl.reshape(q.to(tl.float32), (128,))
+        else:
+            a = x
+            scale = decode_ue8m0_bytes(tl.load(AS + group))
         w = tl.load(W + n[:, None] * K + k[None, :], n[:, None] < N, 0.)
         products = tl.reshape(w.to(tl.float32) * a[None, :], (BLOCK_N, 4, 32))
         dot = tl.sum(products, axis=2)
-        group = tile * 4 + tl.arange(0, 4)
-        sa = tl.load(AS + group)
         sw = tl.load(WS + (n[:, None] // 32) * (K // 32) + group[None, :],
                      n[:, None] < N, 127)
-        scales = decode_ue8m0_bytes(sa)[None, :] * decode_ue8m0_bytes(sw)
+        scales = scale[None, :] * decode_ue8m0_bytes(sw)
         acc += tl.sum(dot * scales, axis=1)
-    tl.store(DST + split.to(tl.int64) * N + n, acc, n < N)
+    if SPLIT_K == 1:
+        tl.store(DST + n, acc.to(tl.bfloat16), n < N)
+    else:
+        tl.store(DST + split.to(tl.int64) * N + n, acc, n < N)
+
+
+# AS=None specializes the same reduction at compile time, preserving the
+# prequantized path's group order and FP32 split boundaries.
+@triton.jit
+def dsv41_fp8_block32_gemv_bf16_splitk_kernel(
+    X, W, WS, DST, N: tl.constexpr, K: tl.constexpr,
+    BLOCK_N: tl.constexpr, SPLIT_K: tl.constexpr,
+):
+    dsv41_fp8_block32_gemv_splitk_kernel(X, None, W, WS, DST, N, K, BLOCK_N, SPLIT_K)
+
+
+@triton.jit
+def dsv41_fp8_block32_gemm_bf16_splitk_kernel(
+    X, W, WS, DST, M, N: tl.constexpr, K: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, SPLIT_K: tl.constexpr,
+):
+    dsv41_fp8_block32_gemm_splitk_kernel(
+        X, None, W, WS, DST, M, N, K, BLOCK_M, BLOCK_N, SPLIT_K
+    )
 
 
 @triton.jit
@@ -251,7 +284,26 @@ def dsv41_fp8_splitk_reduce_kernel(
     tl.store(OUT + i, acc.to(tl.bfloat16), i < size)
 
 
+def dsv41_fp8_block32_linear_bf16(x, weight, weight_scale):
+    """Fuse activation quantization into the small-M Hopper projection."""
+    if x.ndim < 2 or weight.ndim != 2 or not x.is_cuda or x.dtype != torch.bfloat16:
+        raise ValueError("expected CUDA BF16 [..., K] and weight [N, K]")
+    n, k = weight.shape
+    if (not n or not k or n % 32 or k % 32 or x.size(-1) != k
+            or not 1 <= x.numel() // k <= 16 or weight_scale.shape != (n // 32, k // 32)
+            or any(t.device != x.device or not t.is_contiguous() for t in (x, weight, weight_scale))):
+        raise ValueError("expected contiguous block-32 operands on one device and 1..16 rows")
+    if weight.dtype != torch.float8_e4m3fn or weight_scale.dtype not in (torch.uint8, torch.float8_e8m0fnu):
+        raise TypeError("expected E4M3FN weight and UE8M0 scales")
+    out = _launch_block32(x.flatten(0, -2), None, weight, weight_scale)
+    return out.view(*x.shape[:-1], n)
+
+
 def dsv41_fp8_block32_gemm(a, a_scale, weight, weight_scale):
+    return _launch_block32(a, a_scale, weight, weight_scale)
+
+
+def _launch_block32(a, a_scale, weight, weight_scale):
     """Launch on validated contiguous [M,K] and [N,K] E4M3FN operands."""
     m, k = a.shape
     n = weight.size(0)
@@ -263,18 +315,19 @@ def dsv41_fp8_block32_gemm(a, a_scale, weight, weight_scale):
             dst = out
             if split > 1:
                 dst = out.new_empty((split, m, n), dtype=torch.float32)
-            sa = a_scale.view(torch.uint8)
             sw = weight_scale.view(torch.uint8)
-            if mode == "gemv":
-                dsv41_fp8_block32_gemv_splitk_kernel[grid](
-                    a, sa, weight, sw, dst, n, k, bn, split,
-                    num_warps=warps, num_stages=stages,
-                )
+            if a_scale is None:
+                gemv = dsv41_fp8_block32_gemv_bf16_splitk_kernel
+                gemm = dsv41_fp8_block32_gemm_bf16_splitk_kernel
+                args = (a, weight, sw, dst)
             else:
-                dsv41_fp8_block32_gemm_splitk_kernel[grid](
-                    a, sa, weight, sw, dst, m, n, k, bm, bn, split,
-                    num_warps=warps, num_stages=stages,
-                )
+                gemv = dsv41_fp8_block32_gemv_splitk_kernel
+                gemm = dsv41_fp8_block32_gemm_splitk_kernel
+                args = (a, a_scale.view(torch.uint8), weight, sw, dst)
+            if mode == "gemv":
+                gemv[grid](*args, n, k, bn, split, num_warps=warps, num_stages=stages)
+            else:
+                gemm[grid](*args, m, n, k, bm, bn, split, num_warps=warps, num_stages=stages)
             if split > 1:
                 dsv41_fp8_splitk_reduce_kernel[(triton.cdiv(m * n, 256),)](
                     dst, out, m * n, split, 256, num_warps=4,

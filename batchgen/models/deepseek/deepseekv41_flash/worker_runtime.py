@@ -30,6 +30,7 @@ MODULE_CONTRACT = {
         "WorkerRuntime._table_key",
         "WorkerRuntime._slots",
         "WorkerRuntime._pending",
+        "WorkerRuntime._suspended",
     ),
     "allowed_collaborators": (
         "batchgen.contracts.spec_algorithm",
@@ -47,6 +48,10 @@ def _device_rows(data, device):
     if device.type == "cuda":
         rows = rows.pin_memory()
     return rows.to(device, non_blocking=True)
+
+
+def _retired_width():
+    raise RuntimeError("cannot draft with a retired V4.1 decode phase")
 
 
 def _offload(view, sid, start, layer, window):
@@ -107,6 +112,7 @@ class _Verification:
 
 class WorkerRuntime:
     def _init_runtime(self):
+        self._suspended = False
         self.host = self.primary = self.pool = None
         self._pending = self._step_lengths = self._global_rows = None
         self._table_key = self._slots = self._spec_verify_counts = None
@@ -119,6 +125,7 @@ class WorkerRuntime:
 
     def suspend(self):
         self.on_decode_round_cleanup()
+        self._suspended = True
         if self.layout.phase == "prefill":
             # Binding may have failed between the attention and expert passes.
             for module in (self.layers[0].attn, self.layers[0].ffn):
@@ -141,6 +148,7 @@ class WorkerRuntime:
             self.expert_store.resume()
         if self.pool is not None:
             self.pool.resume()
+        self._suspended = False
 
     def close(self):
         self.suspend()
@@ -149,7 +157,7 @@ class WorkerRuntime:
             if self.device.type == "cuda":
                 release_ep8(self.comm)
         if self.draft is not None and self.draft.head is not None:
-            self.draft.head.parallel_width = None
+            self.draft.head.parallel_width = _retired_width
         for block in self.layers:
             if block.engram is not None:
                 block.engram.table.close()
@@ -184,6 +192,14 @@ class WorkerRuntime:
             raise RuntimeError("V4.1 requires the worker's synchronized EP8 batch maximum")
         return self._global_rows
 
+    def draft_parallel_width(self):
+        if self._suspended:
+            raise RuntimeError("cannot draft with suspended V4.1 experts")
+        rows = self.parallel_width()
+        if not 0 < rows <= self.max_num_seq:
+            raise ValueError("invalid V4.1 EP8 draft batch")
+        return self.graphs.bucketing.get_padded_size(rows)
+
     def on_decode_step_metadata(self, cache_seqlens, index_topk):
         if self.layout.phase != "decode" or index_topk not in (None, self.config.index_topk):
             raise ValueError("unexpected V4.1 decode metadata")
@@ -212,7 +228,7 @@ class WorkerRuntime:
 
     @torch.no_grad()
     def prewarm_decode_graphs(self, gpu_manager, decode_buckets=None):
-        if self.layout.phase != "decode" or self.host is None:
+        if self.layout.phase != "decode" or self.host is None or self._suspended:
             raise RuntimeError("V4.1 prewarm requires attached decode pools")
         widths = decode_widths(self.max_num_seq, decode_buckets)
         primary = getattr(gpu_manager, "primary", gpu_manager)
@@ -229,13 +245,16 @@ class WorkerRuntime:
             self._global_rows = 1
             if self.device.type == "cuda":
                 c = self.config
-                rows = max(widths[-1], self.max_num_seq * (c.dspark_block_size + 1))
+                # TP reductions see flattened queries, including bucket padding.
+                shapes = sorted({
+                    b * q for b in widths for q in range(1, c.dspark_block_size + 2)
+                })
                 prewarm_ep8(
-                    self.comm, self.device, rows, c.hidden_size,
+                    self.comm, self.device, shapes[-1], c.hidden_size,
                     max(c.num_experts_per_tok, c.dspark_num_experts_per_tok),
-                    tp_size=self.layout.attention.group_size, graph_widths=widths,
+                    tp_size=self.layout.attention.group_size, graph_widths=shapes,
                 )
-            self.draft.prewarm(self.embed_tokens, self.lm_head)
+            self.draft.prewarm(self.embed_tokens, self.lm_head, buckets=widths)
             self.graphs.capture(widths, self._graph_forward)
             if self.layout.attention.group_size > 1:
                 rebind_tp_stream(self.comm)
@@ -250,8 +269,45 @@ class WorkerRuntime:
             self._global_rows = old_width
         return widths
 
+    @property
+    def has_captured_verify_graphs(self):
+        return self.graphs is not None and self.graphs.verify_manager is not None
+
+    def release_verify_graphs(self):
+        if self._pending is not None:
+            self._pending.abort()
+        if self.graphs is not None:
+            self.graphs.release_verify()
+
+    @torch.no_grad()
+    def prewarm_verify_graphs(
+        self, *, primary, auxiliary, max_seqlen, width, max_batch, capture_spec=None,
+    ):
+        if (
+            self.layout.phase != "decode" or self.pool is None or self._suspended
+            or primary is not self.primary or auxiliary is not None
+        ):
+            raise RuntimeError("V4.1 verify requires the captured decode KV pool")
+        if (
+            type(width) is not int or not 1 <= width <= self.config.dspark_block_size + 1
+            or type(max_batch) is not int or not 1 <= max_batch <= self.max_num_seq
+            or type(max_seqlen) is not int or not width <= max_seqlen <= self.max_length
+            or capture_spec not in (None, self.capture_spec)
+        ):
+            raise ValueError("invalid V4.1 verify geometry or capture spec")
+        if self.has_captured_verify_graphs:
+            if max(self.graphs.verifiers) != width:
+                raise RuntimeError("cannot change captured V4.1 verify width")
+            return True
+        try:
+            self.graphs.capture_verify(width, self._verify_graph_forward, self.capture_spec)
+        finally:
+            if self.layout.attention.group_size > 1:
+                rebind_tp_stream(self.comm)
+        return True
+
     def _bind_rows(self, sids, positions):
-        if self.pool is None or self._pending is not None:
+        if self.pool is None or self._pending is not None or self._suspended:
             raise RuntimeError("V4.1 requires captured decode and resolved verification")
         if len(set(sids)) != len(sids) or len(sids) > self.max_num_seq:
             raise ValueError("invalid V4.1 active sequence IDs")
@@ -330,6 +386,16 @@ class WorkerRuntime:
             "window": batch.decode_window(positions, active),
         }
 
+    def _verify_graph_forward(self, input_ids, positions, slots, widths):
+        if self.layout.attention.group_size > 1:
+            rebind_tp_stream(self.comm)
+        batch = self._interval(slots, positions, widths, input_ids.size(1), verify=True)
+        ids = input_ids.masked_fill(batch.lanes >= batch.widths[:, None], 0)
+        logits, taps = self._network(ids.flatten(), [batch])
+        # Candidate sets are scratch, never part of the accepted prefix.
+        batch.indices = batch.candidates = None
+        return batch, logits, taps
+
     def _decode(self, input_ids, positions, ps):
         sids = tuple(ps.cur_batch)
         ids = input_ids.reshape(-1).long()
@@ -395,14 +461,18 @@ class WorkerRuntime:
                 size = max(counts, default=0) // width
         if not n <= size <= self.max_num_seq or size == 0:
             raise ValueError("invalid V4.1 EP8 verification batch")
-        pad = size - n
-        batch = self._interval(
-            F.pad(slots, (0, pad)), F.pad(starts, (0, pad)),
-            F.pad(valid_token_widths.long(), (0, pad)), width, verify=True,
-        )
-        ids = F.pad(input_ids.long(), (0, 0, 0, pad))
-        ids.masked_fill_(batch.lanes >= batch.widths[:, None], 0)
-        logits, taps = self._network(ids.flatten(), [batch])
+        if self.device.type == "cuda":
+            batch, logits, taps = self.graphs.replay_verify(
+                size, input_ids=input_ids.long(), positions=starts, slots=slots,
+                widths=valid_token_widths.long(),
+            )
+        else:
+            # CPU reference fixtures exercise the identical transaction body.
+            pad = size - n
+            batch, logits, taps = self._verify_graph_forward(
+                F.pad(input_ids.long(), (0, 0, 0, pad)), F.pad(starts, (0, pad)),
+                F.pad(slots, (0, pad)), F.pad(valid_token_widths.long(), (0, pad)),
+            )
         self._pending = _Verification(self, batch, n, logits, taps, kv_capture)
         return self._pending
 

@@ -149,10 +149,16 @@ def test_short_interval(monkeypatch, b, n, prefill, ratio):
             assert pool is delta is ids is None
         return q
 
+    def live_topk(scores, starts, widths, pos, ratio, k, *, chronological=True):
+        vals, idx = scores.topk(k, dim=-1)
+        idx = idx.masked_fill(torch.isneginf(vals), -1)
+        return idx.sort(dim=-1).values if chronological else idx
+
     kernels = SimpleNamespace(
         dsv41_paged_fp4_indexer_scores=Mock(side_effect=score),
         dsv41_paged_fp4_indexer_candidate_scores_compact=Mock(side_effect=score),
         dsv41_paged_csa2_attend=Mock(side_effect=attend),
+        dsv41_live_topk=Mock(side_effect=live_topk),
     )
     monkeypatch.setitem(sys.modules, "batchgen_kernels.triton.dsv41_csa2", kernels)
     monkeypatch.setitem(

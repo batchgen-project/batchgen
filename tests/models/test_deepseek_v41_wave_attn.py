@@ -1,7 +1,18 @@
-"""Wave 7A fused rotary and eight-head paged attention parity."""
+"""Wave 7 fused rotary and paged attention and live selection parity."""
 
+import ast
+from pathlib import Path
+
+import numpy as np
 import pytest
 import torch
+
+from tests.unit.test_ue8m0_quantization import (
+    Kernel,
+    Language,
+    Value,
+    functions,
+)
 
 MODULE_CONTRACT = {
     "purpose": "Check fused rotary and paged attention against separate operations.",
@@ -14,10 +25,11 @@ MODULE_CONTRACT = {
     ),
 }
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+_CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 
 
 @pytest.mark.parametrize("compressed", [False, True])
+@_CUDA
 def test_inverse_rotary_fp8(compressed):
     pytest.importorskip("triton")
     from batchgen_kernels.triton import dsv41_microops as ops
@@ -29,6 +41,7 @@ def test_inverse_rotary_fp8(compressed):
     assert torch.equal(actual, ops.dsv41_round_fp8_groups(rotated))
 
 
+@_CUDA
 def test_index_rotary_fp4():
     pytest.importorskip("triton")
     from batchgen_kernels.triton import dsv41_microops as ops
@@ -40,35 +53,49 @@ def test_index_rotary_fp4():
     assert torch.equal(actual, ops.dsv41_round_fp4_uncompressed(rotated))
 
 
-@pytest.mark.parametrize("b", [1, 16, 64, 128])
-def test_paged_eight_head_attention(b):
+@pytest.mark.parametrize("b", [1, 8, 16, 32, 64, 128])
+@_CUDA
+@pytest.mark.parametrize("heads,ratio", [(8, 2), (16, 1)])
+@pytest.mark.parametrize("block_n", [16, 32])
+def test_paged_attention(b, heads, ratio, block_n, monkeypatch):
     pytest.importorskip("triton")
     from batchgen.models.deepseek.deepseekv41_flash.serving_csa2 import (
         QuantizedKV,
         pack,
     )
-    from batchgen_kernels.triton.dsv41_csa2 import dsv41_paged_csa2_attend
+    from batchgen_kernels.triton import dsv41_csa2 as ops
+
+    launch = ops.dsv41_paged_csa2_attend_kernel.run
+
+    def checked(*args, **kwargs):
+        # BLOCK_N is the penultimate constexpr, before SPLIT_N.
+        binary = launch(*args[:-2], block_n, args[-1], **kwargs)
+        assert binary.n_spills == 0, (binary.n_regs, binary.n_spills)
+        return binary
+
+    monkeypatch.setattr(ops.dsv41_paged_csa2_attend_kernel, "run", checked)
 
     def rand(*shape):
         return torch.randn(*shape, 512, device="cuda", dtype=torch.bfloat16)
 
-    # Share committed pages, with private window and compressed rows at 1023.
-    q = rand(b, 1, 8)
+    # Share committed pages, with private window and compressed rows at the last position.
+    q = rand(b, 1, heads)
+    end = 512 * ratio - 1
     window = QuantizedKV.window(rand(1024))
     current = QuantizedKV.window(rand(b, 1))
     pool = QuantizedKV.fp4(rand(512), compressed=True)
     delta = QuantizedKV.fp4(rand(b, 1), compressed=True)
-    sink = torch.linspace(-2, 7, 8, device="cuda")
-    starts = torch.full((b,), 1023, device="cuda", dtype=torch.long)
+    sink = torch.linspace(-2, 7, heads, device="cuda")
+    starts = torch.full((b,), end, device="cuda", dtype=torch.long)
     ids = torch.arange(512, device="cuda").repeat(b, 1, 1)
     table = torch.arange(16, device="cuda").repeat(b, 1)
-    actual = dsv41_paged_csa2_attend(
+    actual = ops.dsv41_paged_csa2_attend(
         q, pack(window), pack(current), pack(pool), pack(delta), ids, table,
-        starts, torch.ones_like(starts), starts[:, None], sink, 2,
+        starts, torch.ones_like(starts), starts[:, None], sink, ratio,
     )
     kv = torch.cat(
         [
-            window.dequantize()[896:1023].expand(b, -1, -1),
+            window.dequantize()[end - 127:end].expand(b, -1, -1),
             current.dequantize(),
             pool.dequantize()[:511].expand(b, -1, -1),
             delta.dequantize(),
@@ -79,3 +106,159 @@ def test_paged_eight_head_attention(b):
     logits = torch.cat([score, sink[None, :, None].expand(b, -1, -1)], dim=-1)
     expected = logits.softmax(-1)[..., :-1] @ kv
     torch.testing.assert_close(actual[:, 0], expected.bfloat16(), atol=1e-2, rtol=1e-2)
+
+
+_ROOT = Path(__file__).resolve().parents[2]
+_KERNEL = _ROOT / "batchgen_kernels/triton/dsv41_csa2.py"
+
+
+def test_fp4_bits_and_splits():
+    tl = Language()
+    tl.int32 = np.int32
+    ops = functions(_KERNEL, ["_fp4", "_attention_splits"], {"tl": tl})
+    codes = Value(np.arange(16, dtype=np.uint8))
+    mag = np.array([0, .5, 1, 1.5, 2, 3, 4, 6], dtype=np.float32)
+    expected = np.concatenate([mag, -mag])
+    actual = np.asarray(ops._fp4(codes))
+    np.testing.assert_array_equal(actual.view(np.uint32), expected.view(np.uint32))
+    assert [ops._attention_splits(b, 512, 128) for b in (1, 8, 16, 32, 64, 128)] == [
+        16, 16, 16, 8, 4, 4,
+    ]
+    assert ops._attention_splits(1, 0, 128) == 1
+
+
+def test_wave_attention_contract():
+    tree = ast.parse(_KERNEL.read_text())
+    fns = {f.name: f for f in tree.body if isinstance(f, ast.FunctionDef)}
+    for name in ("_kv", "_update", "dsv41_paged_csa2_attend_kernel"):
+        fn = fns[name]
+        parts = [n for n in ast.walk(fn) if isinstance(n, ast.For)] or [fn]
+        for part in parts:
+            assert "tl.join" not in ast.unparse(part)
+            assert "tl.reshape" not in ast.unparse(part)
+    assert "range(0, live, TILE)" in ast.unparse(fns["_live_topk"])
+    serving = _ROOT / "batchgen/models/deepseek/deepseekv41_flash/serving_csa2.py"
+    index = next(n for n in ast.parse(serving.read_text()).body
+                 if isinstance(n, ast.FunctionDef) and n.name == "_index")
+    calls = {ast.unparse(n.func) for n in ast.walk(index) if isinstance(n, ast.Call)}
+    assert {"dsv41_live_topk", "rank_keys", "_candidate_blocks"} <= calls
+
+
+@_CUDA
+def test_cuda_fp4_bits():
+    triton = pytest.importorskip("triton")
+    import triton.language as tl
+
+    from batchgen_kernels.triton.dsv41_csa2 import _fp4
+
+    @triton.jit
+    def decode(out):
+        tl.store(out + tl.arange(0, 16), _fp4(tl.arange(0, 16).to(tl.uint8)))
+
+    actual = torch.empty(16, device="cuda")
+    decode[(1,)](actual)
+    mag = torch.tensor([0., .5, 1., 1.5, 2., 3., 4., 6.], device="cuda")
+    assert torch.equal(actual.view(torch.int32), torch.cat([mag, -mag]).view(torch.int32))
+
+
+@_CUDA
+@pytest.mark.parametrize("chronological", [False, True])
+@pytest.mark.parametrize("ratio", [1, 2])
+def test_live_topk_graph(ratio, chronological):
+    pytest.importorskip("triton")
+    from batchgen_kernels.triton.dsv41_csa2 import dsv41_live_topk
+
+    lengths = [0, 13, 512, 1541, 8192, 1025, 1541]
+    scores = torch.randn(len(lengths), 2, 16384, device="cuda")
+    scores[3].abs_().neg_()
+    scores[4, :, :3] = torch.tensor([torch.inf, -torch.inf, torch.nan], device="cuda")
+    scores[5].fill_(-torch.inf)
+    scores[6].round_()
+    starts = torch.tensor(lengths, device="cuda") * ratio - 1
+    widths = torch.ones_like(starts)
+    widths[0] = 0
+    positions = torch.stack([starts, starts + 32], 1)
+    args = scores, starts, widths, positions, ratio
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        dsv41_live_topk(*args, chronological=chronological)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        indices = dsv41_live_topk(*args, chronological=chronological)
+    graph.replay()
+    for row, live in enumerate(lengths):
+        for q in range(2):
+            idx = indices[row, q]
+            if live <= 512:
+                assert torch.equal(idx[:live], torch.arange(live, device="cuda"))
+                assert (idx[live:] == -1).all()
+            else:
+                assert idx.unique().numel() == 512 and ((idx >= 0) & (idx < live)).all()
+                if chronological:
+                    assert (idx[1:] > idx[:-1]).all()
+                ref = scores[row, q, :live].topk(512).values
+                got = scores[row, q, idx].sort(descending=True).values
+                torch.testing.assert_close(got, ref, atol=0, rtol=0, equal_nan=True)
+    positions.fill_(0)
+    graph.replay()
+    assert (indices[..., 1:] == -1).all()
+
+
+@pytest.mark.parametrize("chronological", [False, True])
+def test_live_topk_cpu(chronological):
+    # Run the actual radix loop with the same CPU simulator as the quantizer.
+    tl = Language()
+    tl.int32 = np.int32
+    tl.static_range = range
+    tl.full = lambda shape, value, dtype: Value(np.full(shape, value, dtype=dtype))
+    tl.cumsum = lambda x, axis: Value(np.cumsum(x, axis=axis, dtype=np.int32))
+    tl.histogram = lambda x, n: Value(np.bincount(x, minlength=n).astype(np.int32))
+    ops = functions(_KERNEL, ["_score_key", "_live_topk"], {"tl": tl})
+    live = torch.tensor([0, 13, 512, 1541, 8192, 1025, 1025])
+    scores = torch.randn(len(live), 1, 8192, generator=torch.Generator().manual_seed(17))
+    scores[3].abs_().neg_()
+    scores[4, 0, :3] = torch.tensor([torch.nan, torch.inf, -torch.inf])
+    scores[5].fill_(-torch.inf)
+    scores[6].round_()
+    ids = torch.full((len(live), 512), -2, dtype=torch.long)
+    Kernel(ops._live_topk, tl)[(len(live),)](
+        scores, live - 1, (live > 0).long(), live - 1, ids, 1, 1, 8192, 512, 512, chronological
+    )
+    for row, length in enumerate(map(int, live)):
+        count = min(length, 512)
+        idx = ids[row, :count]
+        assert (ids[row, count:] == -1).all()
+        assert idx.unique().numel() == count and ((idx >= 0) & (idx < length)).all()
+        if chronological:
+            assert (idx[1:] > idx[:-1]).all()
+        got = scores[row, 0, idx].sort(descending=True).values
+        ref = scores[row, 0, :length].topk(count).values
+        torch.testing.assert_close(got, ref, atol=0, rtol=0, equal_nan=True)
+    assert torch.equal(ids[5], torch.arange(512))
+
+
+@_CUDA
+def test_indexer_tile_resources():
+    pytest.importorskip("triton")
+    from batchgen_kernels.triton import dsv41_csa2 as ops
+
+    q = torch.randn(1, 1, 32, 128, device="cuda", dtype=torch.bfloat16)
+    coeff = torch.randn(1, 1, 32, device="cuda")
+    pool = torch.randint(256, (512, 68), device="cuda", dtype=torch.uint8)
+    pool[:, 64:] = 127
+    delta = pool[-1:].view(1, 1, 68)
+    table = torch.arange(8, device="cuda")[None]
+    starts = torch.tensor([511], device="cuda")
+    widths = torch.ones_like(starts)
+    outputs = []
+    for block_k in (32, 64):
+        out = torch.empty(1, 1, 512, device="cuda")
+        binary = ops.dsv41_paged_fp4_indexer_scores_kernel[(1, 512 // block_k)](
+            q, coeff, pool, delta, table, starts, widths, starts[:, None], None, out, None,
+            1, 8, 64, 1, 512, 512, 0, block_k, 8, num_warps=4, num_stages=2,
+        )
+        assert binary.n_spills == 0, (block_k, binary.n_regs, binary.n_spills)
+        outputs.append(out)
+    torch.testing.assert_close(*outputs, rtol=1e-4, atol=1e-4)
