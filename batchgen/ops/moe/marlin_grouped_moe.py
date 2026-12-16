@@ -287,7 +287,7 @@ _warned_mxfp4_v2 = False
 _warned_mxfp4_v3 = False
 
 # v2 variant -> (TM 16-row m-blocks per CTA, TN 16-column n-blocks per CTA).
-MXFP4_V2_VARIANTS = {0: (1, 16), 1: (2, 16), 2: (2, 8), 3: (1, 8), 4: (1, 4)}
+MXFP4_V2_VARIANTS = {0: (1, 16), 1: (2, 16), 2: (2, 8), 3: (1, 8), 4: (1, 4), 5: (1, 8)}
 # The v2 kernels fold the E2M1 2^126 rebias into the scale (bf16 2^(e-1));
 # byte 129 would reach the bf16 Inf/NaN exponent.
 MXFP4_V2_MAX_SCALE_BYTE = 128
@@ -609,7 +609,7 @@ def marlin_mxfp4_v2_launch_config(variant: int, fused: bool = False):
     _check_v2_variant(variant, 256)
     tm, tn = MXFP4_V2_VARIANTS[variant]
     threads = 128 if tn == 4 else 256
-    budget = (56 if tn == 4 else 112) * 1024
+    budget = (56 if variant in (4, 5) else 112) * 1024
     staging = (2 * tn + 1) * 16 * tm
     for stages in range(8, 2, -1):
         b = max(stages * 64 * tn, 4 * threads, staging)
@@ -651,15 +651,37 @@ def marlin_v2_splitk_reduce_bf16(partials, total_live):
     return out
 
 
-def marlin_v2_splitk_reduce_swiglu_clamp(partials, total_live, slots, routes):
+def marlin_v2_splitk_reduce_swiglu_clamp(partials, total_live, slots, routes, round_fp8=False):
     """slots maps each flattened route to its grouped output row."""
     out = _reduce_output(partials, total_live, True)
     if (slots.shape != (len(out),) or slots.dtype != torch.int64
             or routes.ndim != 2 or routes.numel() != len(out) or routes.dtype != torch.float32
             or any(t.device != out.device or not t.is_contiguous() for t in (slots, routes))):
         raise ValueError("expected colocated int64 slots and FP32 [tokens, top_k] routes")
-    _load_module().marlin_v2_splitk_reduce_swiglu_clamp(partials, total_live, out, slots, routes)
+    if round_fp8 and out.size(1) % 32:
+        raise ValueError("FP8 requires group-32 width")
+    _load_module().marlin_v2_splitk_reduce_swiglu_clamp(
+        partials, total_live, out, slots, routes, round_fp8)
     return out
+
+
+def marlin_v2_compact_active_experts(expert_counts: torch.Tensor):
+    """Return ascending positive-count expert IDs (unused tail undefined) and device count."""
+    _check_counts("expert_counts", expert_counts, expert_counts.numel())
+    if expert_counts.ndim != 1 or not expert_counts.is_contiguous():
+        raise ValueError("expected contiguous expert_counts [E]")
+    return _load_module().marlin_v2_compact_active_experts(expert_counts)
+
+
+def _check_v2_active(A, experts, matrices, active_experts, active_count):
+    if active_experts is None and active_count is None:
+        return
+    if active_experts is None or active_count is None or experts != matrices:
+        raise ValueError("provide both active vectors and one matrix per expert")
+    for t, length in ((active_experts, experts), (active_count, 1)):
+        if (t.shape != (length,) or t.dtype != torch.int32 or t.device != A.device
+                or not t.is_contiguous()):
+            raise ValueError("expected colocated contiguous int32 active vectors [E] and [1]")
 
 
 def marlin_grouped_m16_mxfp4_v2(
@@ -680,6 +702,8 @@ def marlin_grouped_m16_mxfp4_v2(
     variant: int = 2,
     split_k: int = 1,
     partials: torch.Tensor | None = None,
+    active_experts: torch.Tensor | None = None,
+    active_count: torch.Tensor | None = None,
 ) -> None:
     """K3 MXFP4 grouped GEMM v2 (S3 down projection / standalone): same
     contract and checks as marlin_grouped_m16_mxfp4, plus `variant`.
@@ -693,6 +717,7 @@ def marlin_grouped_m16_mxfp4_v2(
     _check_counts("expert_starts", expert_starts, E)
     _check_ptr_array("B_ptrs", B_ptrs, num_matrices)
     _check_v2_split(A, split_k, partials, prob_n, prob_k, E, num_matrices)
+    _check_v2_active(A, E, num_matrices, active_experts, active_count)
     if split_k == 1:
         _check_ptr_array("C_ptrs", C_ptrs, num_matrices)
     _check_ptr_array("scales_ptrs", scales_ptrs, num_matrices)
@@ -701,12 +726,15 @@ def marlin_grouped_m16_mxfp4_v2(
         raise ValueError(f"n_tiles={n_tiles} != prob_n//256={prob_n // 256}")
     _check_v2_variant(variant, prob_n)
 
+    extra = (split_k, partials) if split_k > 1 else ()
+    if active_count is not None:
+        extra = (split_k, partials, active_experts, active_count)
     mod = _load_module()
     mod.grouped_marlin_gemm_m16_mxfp4_v2(
         A, B_ptrs, C_ptrs, scales_ptrs,
         expert_starts, expert_counts,
         E, prob_n, prob_k, workspace, num_matrices, n_tiles, max_m_tiles,
-        variant, *((split_k, partials) if split_k > 1 else ()),
+        variant, *extra,
     )
 
 

@@ -41,8 +41,7 @@ def _fp4(code):
     return (value.to(tl.int32, bitcast=True) | sign).to(tl.float32, bitcast=True)
 
 
-# Both grids specialize this kernel. Each candidate CTA expands four block
-# IDs to 32 keys. Q and K together occupy 16 KiB in BF16, with no K loop.
+# Each 64-key CTA reuses Q across eight 8-key candidate blocks.
 @triton.jit
 def dsv41_paged_fp4_indexer_scores_kernel(
     Query, Coeff, Pool, Delta, Table, Starts, Widths, Positions, Blocks, Out, KeyIds,
@@ -107,37 +106,32 @@ def _kv(ptr, valid, OFFSET: tl.constexpr, COMPRESSED: tl.constexpr):
         packed = tl.load(p + pair[None, :], mask, 0)
         raw = tl.load(p + 256 + pair[None, :] // 8, mask, 0)
         scale = raw.to(tl.float8e4nv, bitcast=True).to(tl.float32)
-        even = _fp4(packed & 15)
-        odd = _fp4(packed >> 4)
+        even = _fp4(packed & 15) * scale
+        odd = _fp4(packed >> 4) * scale
+        return tl.reshape(tl.join(even, odd), (ptr.shape[0], 256)).to(tl.bfloat16)
     else:
-        d = OFFSET + 2 * tl.arange(0, 128)
+        d = OFFSET + tl.arange(0, 256)
         raw = tl.load(p + d[None, :], mask, 0)
-        even = raw.to(tl.float8e4nv, bitcast=True).to(tl.float32)
-        raw_odd = tl.load(p + d[None, :] + 1, mask, 0)
-        odd = raw_odd.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+        data = raw.to(tl.float8e4nv, bitcast=True).to(tl.float32)
         scale = decode_ue8m0_bytes(tl.load(p + 512 + d[None, :] // 32, mask, 127))
-    return (even * scale).to(tl.bfloat16), (odd * scale).to(tl.bfloat16)
+        return (data * scale).to(tl.bfloat16)
 
 
 @triton.jit
-def _update(q0e, q0o, q1e, q1o, ptr, valid, m, l, a0e, a0o, a1e, a1o, COMPRESSED: tl.constexpr):
-    k0e, k0o = _kv(ptr, valid, 0, COMPRESSED)
-    score = tl.dot(q0e, tl.trans(k0e), out_dtype=tl.float32)
-    score += tl.dot(q0o, tl.trans(k0o), out_dtype=tl.float32)
-    k1e, k1o = _kv(ptr, valid, 256, COMPRESSED)
-    score += tl.dot(q1e, tl.trans(k1e), out_dtype=tl.float32)
-    score += tl.dot(q1o, tl.trans(k1o), out_dtype=tl.float32)
+def _update(q0, q1, ptr, valid, m, l, a0, a1, COMPRESSED: tl.constexpr):
+    k0 = _kv(ptr, valid, 0, COMPRESSED)
+    score = tl.dot(q0, tl.trans(k0), out_dtype=tl.float32)
+    k1 = _kv(ptr, valid, 256, COMPRESSED)
+    score += tl.dot(q1, tl.trans(k1), out_dtype=tl.float32)
     score = tl.where(valid[None, :], score * (512 ** -0.5), -float("inf"))
     new_m = tl.maximum(m, tl.max(score, 1))
     alpha = tl.exp(m - new_m)
     p = tl.exp(score - new_m[:, None])
     new_l = l * alpha + tl.sum(p, 1)
     prob = p.to(tl.bfloat16)
-    a0e = tl.dot(prob, k0e, a0e * alpha[:, None], out_dtype=tl.float32)
-    a0o = tl.dot(prob, k0o, a0o * alpha[:, None], out_dtype=tl.float32)
-    a1e = tl.dot(prob, k1e, a1e * alpha[:, None], out_dtype=tl.float32)
-    a1o = tl.dot(prob, k1o, a1o * alpha[:, None], out_dtype=tl.float32)
-    return new_m, new_l, a0e, a0o, a1e, a1o
+    a0 = tl.dot(prob, k0, a0 * alpha[:, None], out_dtype=tl.float32)
+    a1 = tl.dot(prob, k1, a1 * alpha[:, None], out_dtype=tl.float32)
+    return new_m, new_l, a0, a1
 
 
 # Single stage, no double buffering. At BLOCK_N=16 the BF16 operands
@@ -174,24 +168,20 @@ def dsv41_paged_csa2_attend_kernel(
         return
     start = tl.load(Starts + b).to(tl.int64)
     end = tl.load(Positions + t).to(tl.int64)
-    qp = Query + (t * H + h[:, None]) * 512 + 2 * tl.arange(0, 128)[None, :]
-    q0e = tl.load(qp, h_mask[:, None], 0.)
-    q0o = tl.load(qp + 1, h_mask[:, None], 0.)
-    q1e = tl.load(qp + 256, h_mask[:, None], 0.)
-    q1o = tl.load(qp + 257, h_mask[:, None], 0.)
+    qp = Query + (t * H + h[:, None]) * 512 + tl.arange(0, 256)[None, :]
+    q0 = tl.load(qp, h_mask[:, None], 0.)
+    q1 = tl.load(qp + 256, h_mask[:, None], 0.)
     m = tl.full((BLOCK_H,), -1.e30, tl.float32)
     l = tl.zeros((BLOCK_H,), tl.float32)
-    a0e = tl.zeros((BLOCK_H, 128), tl.float32)
-    a0o = tl.zeros((BLOCK_H, 128), tl.float32)
-    a1e = tl.zeros((BLOCK_H, 128), tl.float32)
-    a1o = tl.zeros((BLOCK_H, 128), tl.float32)
+    a0 = tl.zeros((BLOCK_H, 256), tl.float32)
+    a1 = tl.zeros((BLOCK_H, 256), tl.float32)
     for i in range(part * BLOCK_N, WIN, SPLIT_N * BLOCK_N):
         pos = end + 1 - WIN + i + tl.arange(0, BLOCK_N)
         wp, wvalid = _rows(Window, Current, Table, b, pos, start, width, pos <= end,
                            Q, PAGES, PAGE, 1, 528, WROWS)
         if tl.sum(wvalid.to(tl.int32), 0) > 0:
-            m, l, a0e, a0o, a1e, a1o = _update(
-                q0e, q0o, q1e, q1o, wp, wvalid, m, l, a0e, a0o, a1e, a1o, False
+            m, l, a0, a1 = _update(
+                q0, q1, wp, wvalid, m, l, a0, a1, False
             )
     if K > 0:
         for j in range(part * BLOCK_N, K, SPLIT_N * BLOCK_N):
@@ -202,11 +192,10 @@ def dsv41_paged_csa2_attend_kernel(
             if tl.sum(active.to(tl.int32), 0) > 0:
                 cp, cvalid = _rows(Pool, Delta, Table, b, last, start, width, active,
                                    Q, PAGES, PAGE, R, 288, CROWS)
-                m, l, a0e, a0o, a1e, a1o = _update(
-                    q0e, q0o, q1e, q1o, cp, cvalid, m, l, a0e, a0o, a1e, a1o, True
+                m, l, a0, a1 = _update(
+                    q0, q1, cp, cvalid, m, l, a0, a1, True
                 )
-    # Form output addresses only after both KV loops. Consume the softmax
-    # statistics before interleaving each pair of accumulators for its store.
+    # Form output addresses only after both KV loops.
     if SPLIT_N > 1:
         base = ((t * H + h) * SPLIT_N + part) * 516
         tl.store(Out + base + 512, m, h_mask)
@@ -216,11 +205,9 @@ def dsv41_paged_csa2_attend_kernel(
         sink = tl.load(Sink + h, h_mask, 0.).to(tl.float32)
         denom = tl.where(l > 0., l + tl.exp(sink - m), 1.)
     out_offsets = base[:, None] + tl.arange(0, 256)[None, :]
-    a0 = tl.reshape(tl.join(a0e, a0o), (BLOCK_H, 256))
     if SPLIT_N == 1:
         a0 = (a0 / denom[:, None]).to(tl.bfloat16)
     tl.store(Out + out_offsets, a0, h_mask[:, None])
-    a1 = tl.reshape(tl.join(a1e, a1o), (BLOCK_H, 256))
     if SPLIT_N == 1:
         a1 = (a1 / denom[:, None]).to(tl.bfloat16)
     tl.store(Out + out_offsets + 256, a1, h_mask[:, None])
@@ -277,7 +264,10 @@ def _pool(pool, name, device, size):
 
 
 def _scores(q, coeff, indexer_pool, delta_keys, table, starts, widths, positions,
-            max_k, ratio, page_size, candidate_blocks, candidate_block_size, *, compact=False):
+            max_k, ratio, page_size, candidate_blocks, candidate_block_size, *,
+            compact=False, block_k=64):
+    if block_k not in (32, 64):
+        raise ValueError("expected block_k=32 or 64")
     b, n = _metadata(q, 32, 128, table, starts, widths, positions, page_size)
     if ratio not in (1, 2) or not 0 <= max_k <= 16384 // ratio or candidate_block_size != 8:
         raise ValueError("invalid ratio, max_k or candidate_block_size")
@@ -295,7 +285,6 @@ def _scores(q, coeff, indexer_pool, delta_keys, table, starts, widths, positions
     size = c * candidate_block_size if compact else max_k
     out = q.new_empty((b, n, size), dtype=torch.float32)
     key_ids = torch.empty_like(out, dtype=torch.int64) if compact else None
-    block_k = 32
     tiles = triton.cdiv(max_k, block_k)
     if candidate_blocks is not None:
         if not compact:
@@ -450,9 +439,11 @@ def _attention_splits(blocks, k, window):
 def dsv41_paged_csa2_attend(
     q, primary_window, current_window, compressed_pool, current_compressed,
     indices, table, starts, widths, positions, attn_sink, ratio,
-    sliding_window=128, page_size=64,
+    sliding_window=128, page_size=64, *, block_n=16,
 ):
     """Attend to visible rows. Absent pools use clamped private rows as in CSA2Batch.read."""
+    if block_n not in (16, 32):
+        raise ValueError("expected block_n=16 or 32")
     heads = q.size(2) if q.ndim == 4 else 0
     if heads not in (8, 16, 32, 64):
         raise ValueError("expected 8, 16, 32 or 64 heads")
@@ -488,7 +479,7 @@ def dsv41_paged_csa2_attend(
             q, primary_window, current_window, compressed_pool, current_compressed,
             indices, table, starts, widths, positions, attn_sink, partial,
             n, table.size(1), page_size, ratio, wrows, crows, sliding_window, k,
-            heads, 16, 16, splits, num_warps=8, num_stages=1,
+            heads, 16, block_n, splits, num_warps=8, num_stages=1,
         )
         if splits > 1:
             dsv41_csa2_reduce_kernel[(b * n * heads,)](partial, attn_sink, out, heads, splits)

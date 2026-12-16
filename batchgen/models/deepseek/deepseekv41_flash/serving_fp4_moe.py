@@ -295,8 +295,10 @@ def _sm90_launch_policy(tokens, experts):
         return (2 if tokens <= 4 else 0), 1, 1
     if tokens <= 4:
         return 4, 4, 2
-    if tokens <= 16:
+    if tokens <= 8:
         return 4, 2, 2
+    if tokens <= 16:
+        return 4, 1, 1
     return 0, 1, 1
 
 
@@ -413,7 +415,7 @@ class DeepSeekV41FP4MoEBackend:
             weight, scale = packed, permuted
         return weight, scale
 
-    def _project(self, x, routes, layout, matrix, *, swiglu, counts):
+    def _project(self, x, routes, layout, matrix, *, swiglu, counts, active):
         from batchgen_kernels.triton.dsv41_mxfp8 import (
             dsv41_moe_quantize_kernel,
         )
@@ -422,31 +424,21 @@ class DeepSeekV41FP4MoEBackend:
         weight, scales = matrix[:2]
         _, n, half_k = weight.shape
         k = 2 * half_k
-        dtype = torch.float8_e4m3fn if self._native_mx else torch.bfloat16
-        a = x.new_empty((capacity, k), dtype=dtype)
-        sa = None
-        if self._native_mx:
-            sa = x.new_empty((sf_capacity, k // 32), dtype=torch.uint8)
         variant, gate_splits, down_splits = _sm90_launch_policy(len(routes), self.experts)
         split_k = down_splits if swiglu else gate_splits
-        # The fused reduction has already applied SwiGLU and the route weight.
-        # Quantize its grouped BF16 rows through the same FP8 format as before.
-        grouped = not self._native_mx and swiglu and gate_splits > 1
-        quant_rows = torch.arange(capacity, device=x.device) if grouped else rows
-        dsv41_moe_quantize_kernel[(len(rows), k // 256)](
-            x,
-            quant_rows,
-            sf_rows,
-            routes,
-            a,
-            sa,
-            ptr[-1],
-            k,
-            1 if grouped else self.top_k,
-            8,
-            swiglu and not grouped,
-            self._native_mx,
-        )
+        sa = None
+        if not self._native_mx and swiglu and gate_splits > 1:
+            # The split reduction already wrote FP8-rounded BF16 in grouped order.
+            a = x
+        else:
+            dtype = torch.float8_e4m3fn if self._native_mx else torch.bfloat16
+            a = x.new_empty((capacity, k), dtype=dtype)
+            if self._native_mx:
+                sa = x.new_empty((sf_capacity, k // 32), dtype=torch.uint8)
+            dsv41_moe_quantize_kernel[(len(rows), k // 256)](
+                x, rows, sf_rows, routes, a, sa, ptr[-1], k, self.top_k, 8,
+                swiglu, self._native_mx,
+            )
         if self._native_mx:
             return self._gemm(
                 a, weight, sa, scales, ptr, out_dtype=torch.bfloat16
@@ -459,7 +451,7 @@ class DeepSeekV41FP4MoEBackend:
             outputs = rows[:0]  # Split-K uses starts directly, no C pointer table.
         else:
             output = a.new_empty((capacity, n))
-            outputs = starts.long() * (n * output.element_size()) + output.data_ptr()
+            outputs = starts.to(torch.int64).mul_(n * 2).add_(output.data_ptr())
         # Top-k selects each expert at most once per token. The down
         # projection's x is already expanded, so count tokens via routes.
         max_m_blocks = max(1, (len(routes) + 15) // 16)
@@ -467,6 +459,7 @@ class DeepSeekV41FP4MoEBackend:
             a, matrix[2], outputs, matrix[3], starts, counts,
             self.experts, n, k, workspace, self.experts, n // 256,
             max_m_blocks, variant=variant, split_k=split_k, partials=partials,
+            active_experts=active[0], active_count=active[1],
         )
         if split_k == 1:
             return output
@@ -477,7 +470,7 @@ class DeepSeekV41FP4MoEBackend:
 
         if swiglu:
             return marlin_v2_splitk_reduce_bf16(partials, ptr[-1])
-        return marlin_v2_splitk_reduce_swiglu_clamp(partials, ptr[-1], rows, routes)
+        return marlin_v2_splitk_reduce_swiglu_clamp(partials, ptr[-1], rows, routes, round_fp8=True)
 
     @torch.inference_mode()
     def forward(self, x, topk_indices, topk_weights, *, return_lanes=False):
@@ -540,8 +533,15 @@ class DeepSeekV41FP4MoEBackend:
                 )
                 if not self._native_mx:
                     counts = layout[0].diff()
-            pair = self._project(x, routes, layout, self._gate_up, swiglu=False, counts=counts)
-            down = self._project(pair, routes, layout, self._down, swiglu=True, counts=counts)
+            active = (None, None)
+            if not self._native_mx and self.experts in (48, 16) and counts.is_cuda:
+                from batchgen.ops.moe.marlin_grouped_moe import (
+                    marlin_v2_compact_active_experts,
+                )
+
+                active = marlin_v2_compact_active_experts(counts)
+            pair = self._project(x, routes, layout, self._gate_up, swiglu=False, counts=counts, active=active)
+            down = self._project(pair, routes, layout, self._down, swiglu=True, counts=counts, active=active)
             total_live = layout[0][-1]
             if return_lanes:
                 if live is not None:

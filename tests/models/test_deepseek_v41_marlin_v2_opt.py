@@ -16,6 +16,7 @@ from batchgen.ops.moe import marlin_grouped_moe as marlin
         (2, (2, 8), (6, 101376), (6, 110080)),
         (3, (1, 8), (8, 102400), (8, 106752)),
         (4, (1, 4), (6, 50688), (6, 52992)),
+        (5, (1, 8), (4, 51200), (4, 55552)),
     ],
 )
 def test_layout(variant, tile, plain, fused):
@@ -26,7 +27,7 @@ def test_layout(variant, tile, plain, fused):
             assert marlin._module.marlin_mxfp4_v2_launch_config(variant, bool(flag)) == expected
 
 
-@pytest.mark.parametrize("variant", [-1, 5, 1.5, True])
+@pytest.mark.parametrize("variant", [-1, 6, 1.5, True])
 def test_invalid_variant(variant):
     with pytest.raises(ValueError, match="variant"):
         marlin.marlin_mxfp4_v2_launch_config(variant)
@@ -36,7 +37,8 @@ def test_invalid_variant(variant):
 
 @pytest.mark.parametrize("tokens", [1, 4, 8, 16, 32, 64, 128])
 def test_policy_and_workspace(tokens):
-    expected = (4, 4, 2) if tokens <= 4 else (4, 2, 2) if tokens <= 16 else (0, 1, 1)
+    expected = {1: (4, 4, 2), 4: (4, 4, 2), 8: (4, 2, 2), 16: (4, 1, 1)}.get(
+        tokens, (0, 1, 1))
     for experts, lanes in ((48, 6), (16, 3)):
         assert moe._sm90_launch_policy(tokens, experts) == expected
         for splits, n, k in ((expected[1], 4608, 5120), (expected[2], 5120, 2304)):
@@ -45,6 +47,25 @@ def test_policy_and_workspace(tokens):
             marlin._check_v2_split(a, splits, p, n, k, experts, experts)
     for experts in (384, 128):
         assert moe._sm90_launch_policy(tokens, experts) == (2 if tokens <= 4 else 0, 1, 1)
+
+
+def test_active_contract():
+    a = torch.empty(1, 512, dtype=torch.bfloat16)
+    ids = torch.arange(16, dtype=torch.int32)
+    count = ids[:1]
+    marlin._check_v2_active(a, 16, 32, None, None)
+    marlin._check_v2_active(a, 16, 16, ids, count)
+    with pytest.raises(ValueError, match="CUDA"):
+        marlin.marlin_v2_compact_active_experts(ids)
+    with pytest.raises(ValueError, match="active"):
+        marlin._check_v2_active(a, 16, 32, ids, count)
+    for bad_ids, bad_count in (
+        (None, count), (ids, None), (ids.long(), count), (ids, count.long()),
+        (ids[:-1], count), (ids, ids[:2]), (ids[:, None], count), (ids, count[0]),
+        (ids.repeat(2)[::2], count), (ids.to("meta"), count), (ids, count.to("meta")),
+    ):
+        with pytest.raises(ValueError, match="active"):
+            marlin._check_v2_active(a, 16, 16, bad_ids, bad_count)
 
 
 def test_invalid_workspace():
@@ -77,9 +98,23 @@ sm90 = pytest.mark.skipif(
 
 
 @sm90
+@pytest.mark.parametrize("experts", [16, 48, 384, 417])
+def test_compaction(experts):
+    counts = torch.arange(experts, dtype=torch.int32, device="cuda") % 5 - 1
+    for values in (counts, torch.zeros_like(counts)):
+        ids, count = marlin.marlin_v2_compact_active_experts(values)
+        expected = torch.where(values > 0)[0].int()
+        assert ids.shape == (experts,) and count.shape == (1,)
+        assert ids.dtype == count.dtype == torch.int32
+        assert count.item() == len(expected)
+        assert torch.equal(ids[:len(expected)], expected)
+
+
+@sm90
 @pytest.mark.parametrize("batch", [1, 4, 8, 16, 32])
 def test_split_gemm_and_reductions(batch):
     from batchgen_kernels.triton.dsv41_marlin import pack_marlin
+    from batchgen_kernels.triton.dsv41_mxfp8 import dsv41_moe_quantize_kernel
 
     torch.manual_seed(batch)
     e, n, k = 16, 256, 18 * 128
@@ -94,13 +129,16 @@ def test_split_gemm_and_reductions(batch):
     )
     wp, sp = moe._expert_ptrs(w), moe._expert_ptrs(scales)
 
-    def run(variant, splits):
+    active = marlin.marlin_v2_compact_active_experts(counts)
+
+    def run(variant, splits, schedule=(None, None)):
         out = a.new_empty((capacity, n))
         cp = ptr[:-1].long() * (2 * n) + out.data_ptr()
         p = a.new_empty((splits, capacity, n), dtype=torch.float32) if splits > 1 else None
         marlin.marlin_grouped_m16_mxfp4_v2(
             a, wp, cp, sp, ptr[:-1], counts, e, n, k, ptr.new_empty(0), e, 1,
             (batch + 15) // 16, variant=variant, split_k=splits, partials=p,
+            active_experts=schedule[0], active_count=schedule[1],
         )
         if p is not None:
             out = marlin.marlin_v2_splitk_reduce_bf16(p, ptr[-1])
@@ -110,13 +148,51 @@ def test_split_gemm_and_reductions(batch):
     gate, up = baseline.float().chunk(2, dim=1)
     weights = routes.flatten()[slots.argsort()[:2 * batch]]
     expected = F.silu(gate.clamp_max(10)) * up.clamp(-10, 10) * weights[:, None]
-    for variant in (3, 4):
+    for variant in (3, 4, 5):
         for splits in (1, 2, 4):
-            actual, p = run(variant, splits)
+            actual, p = run(variant, splits, active)
             assert torch.equal(actual, baseline)
+            assert torch.equal(run(variant, splits)[0], actual)
             if p is not None:
                 fused = marlin.marlin_v2_splitk_reduce_swiglu_clamp(p, ptr[-1], slots, routes)
                 torch.testing.assert_close(fused[:2 * batch], expected.bfloat16())
+                rounded = marlin.marlin_v2_splitk_reduce_swiglu_clamp(
+                    p, ptr[-1], slots, routes, round_fp8=True)
+                reference = torch.empty_like(fused)
+                dsv41_moe_quantize_kernel[(capacity, 1)](
+                    fused, torch.arange(capacity, device="cuda"), None, routes, reference,
+                    None, ptr[-1], n // 2, 1, 4, False, False,
+                )
+                assert torch.equal(rounded[:2 * batch], reference[:2 * batch])
+
+
+@sm90
+def test_persistent_grid_reuses_shared_memory():
+    from batchgen_kernels.triton.dsv41_marlin import pack_marlin
+
+    # 288 live experts x 2 N tiles exceeds the 528-CTA grid even without splits.
+    e, n, k = 384, 256, 512
+    counts = (torch.arange(e, device="cuda") % 4 != 0).int()
+    starts = counts.cumsum(0, dtype=torch.int32) - counts
+    ids, count = marlin.marlin_v2_compact_active_experts(counts)
+    a = torch.randint(-2, 3, (288, k), device="cuda").bfloat16()
+    w, s = pack_marlin(
+        torch.randint(256, (e, n, k // 2), device="cuda", dtype=torch.uint8),
+        torch.full((e, n, k // 32), 127, device="cuda", dtype=torch.uint8),
+    )
+    wp, sp = moe._expert_ptrs(w), moe._expert_ptrs(s)
+    for splits in (1, 2, 4):
+        results = []
+        for active, size in ((None, None), (ids, count)):
+            out = a.new_empty((len(a), n))
+            cp = starts.long() * (2 * n) + out.data_ptr()
+            p = torch.empty(splits, len(a), n, device="cuda") if splits > 1 else None
+            marlin.marlin_grouped_m16_mxfp4_v2(
+                a, wp, cp, sp, starts, counts, e, n, k, starts.new_empty(0), e, 1, 1,
+                variant=5, split_k=splits, partials=p, active_experts=active, active_count=size,
+            )
+            results.append(out if p is None else p)
+        assert torch.equal(*results)
 
 
 @sm90
@@ -154,14 +230,16 @@ def test_serving_ep8(experts, top_k, monkeypatch):
         assert torch.equal(lanes.float().sum(1).bfloat16(), actual)
         assert not lanes.cpu()[(ids < 0) | (ids >= experts) | (routes == 0)].any()
 
-        if batch == 4:
-            # Capture after warmup. Replay must consume new device counts even
-            # when no GEMM writes any partials and the workspace holds old data.
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph):
-                replayed = layer(*args, return_lanes=True)
-            graph.replay()
-            assert torch.equal(replayed, lanes)
-            args[2].zero_()
-            graph.replay()
-            assert not replayed.any()
+        # Capture after warmup. Replay must consume new device counts even
+        # when no GEMM writes any partials and the workspace holds old data.
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            replayed = layer(*args, return_lanes=True)
+        graph.replay()
+        assert torch.equal(replayed, lanes)
+        args[2].zero_()
+        graph.replay()
+        assert not replayed.any()
+        args[2].copy_(routes)
+        graph.replay()
+        assert torch.equal(replayed, lanes)

@@ -68,14 +68,9 @@ def test_paged_attention(b, heads, ratio, block_n, monkeypatch):
     launch = ops.dsv41_paged_csa2_attend_kernel.run
 
     def checked(*args, **kwargs):
-        # Exercise the production launch unchanged. Override only the wider tile.
-        production_n, splits = args[-2:]
-        assert production_n == 16
-        if block_n != production_n:
-            args = (*args[:-2], block_n, splits)
+        assert args[-2] == block_n
         binary = launch(*args, **kwargs)
-        if block_n == production_n:
-            assert binary.n_spills == 0, (b, heads, block_n, splits, binary.n_regs, binary.n_spills)
+        assert binary.n_spills == 0, (b, heads, block_n, args[-1], binary.n_regs, binary.n_spills)
         return binary
 
     monkeypatch.setattr(ops.dsv41_paged_csa2_attend_kernel, "run", checked)
@@ -97,6 +92,7 @@ def test_paged_attention(b, heads, ratio, block_n, monkeypatch):
     actual = ops.dsv41_paged_csa2_attend(
         q, pack(window), pack(current), pack(pool), pack(delta), ids, table,
         starts, torch.ones_like(starts), starts[:, None], sink, ratio,
+        **({} if block_n == 16 else {"block_n": block_n}),
     )
     kv = torch.cat(
         [
@@ -135,13 +131,15 @@ def test_fp4_bits_and_splits():
 def test_wave_attention_contract():
     tree = ast.parse(_KERNEL.read_text())
     fns = {f.name: f for f in tree.body if isinstance(f, ast.FunctionDef)}
-    for name in ("_kv", "_update", "dsv41_paged_csa2_attend_kernel"):
-        fn = fns[name]
-        parts = [n for n in ast.walk(fn) if isinstance(n, ast.For)] or [fn]
-        for part in parts:
-            assert "tl.join" not in ast.unparse(part)
-            assert "tl.reshape" not in ast.unparse(part)
+    kv = fns["_kv"]
+    compressed = next(n for n in kv.body if isinstance(n, ast.If))
+    assert ast.unparse(compressed.test) == "COMPRESSED"
+    assert ast.unparse(kv).count("tl.join(") == 1
+    assert "tl.reshape(tl.join(even, odd)" in ast.unparse(compressed.body[-1])
+    assert "d = OFFSET + tl.arange(0, 256)" in ast.unparse(compressed.orelse)
+    assert ast.unparse(fns["_update"]).count("tl.dot(") == 4
     attend = fns["dsv41_paged_csa2_attend_kernel"]
+    assert "tl.join" not in ast.unparse(attend)
     last_loop = max(n.end_lineno for n in ast.walk(attend) if isinstance(n, ast.For))
     for stmt in attend.body:
         if isinstance(stmt, ast.If) and ast.unparse(stmt.test) == "width == 0":
@@ -254,7 +252,8 @@ def test_live_topk_cpu(chronological):
 
 
 @_CUDA
-def test_indexer_tile_resources():
+@pytest.mark.parametrize("width,ratio", [(512, 1), (509, 1), (509, 2)])
+def test_indexer_tile_resources(monkeypatch, width, ratio):
     pytest.importorskip("triton")
     from batchgen_kernels.triton import dsv41_csa2 as ops
 
@@ -263,16 +262,33 @@ def test_indexer_tile_resources():
     pool = torch.randint(256, (512, 68), device="cuda", dtype=torch.uint8)
     pool[:, 64:] = 127
     delta = pool[-1:].view(1, 1, 68)
-    table = torch.arange(8, device="cuda")[None]
-    starts = torch.tensor([511], device="cuda")
+    table = torch.arange(8 * ratio, device="cuda")[None]
+    starts = torch.tensor([width * ratio - 1], device="cuda")
     widths = torch.ones_like(starts)
-    outputs = []
-    for block_k in (32, 64):
-        out = torch.empty(1, 1, 512, device="cuda")
-        binary = ops.dsv41_paged_fp4_indexer_scores_kernel[(1, 512 // block_k)](
-            q, coeff, pool, delta, table, starts, widths, starts[:, None], None, out, None,
-            1, 8, 64, 1, 512, 512, 0, block_k, 8, num_warps=4, num_stages=2,
-        )
-        assert binary.n_spills == 0, (block_k, binary.n_regs, binary.n_spills)
-        outputs.append(out)
-    torch.testing.assert_close(*outputs, rtol=1e-4, atol=1e-4)
+    args = (q, coeff, pool, delta, table, starts, widths, starts[:, None], width, ratio, 64)
+    # Put the last block and invalid IDs in a partially filled CTA.
+    blocks = torch.tensor([[[5, 1, 32, 7, 0, 20, 13, 8, 63, -1, 64]]], device="cuda")
+    keys = (blocks[..., None] * 8 + torch.arange(8, device="cuda")).flatten(-2)
+    valid = (keys >= 0) & (keys < width)
+    launch = ops.dsv41_paged_fp4_indexer_scores_kernel.run
+    compiled = []
+
+    def checked(*args, **kwargs):
+        binary = launch(*args, **kwargs)
+        compiled.append(args[-2])
+        assert binary.n_spills == 0, (args[-2], binary.n_regs, binary.n_spills)
+        return binary
+
+    monkeypatch.setattr(ops.dsv41_paged_fp4_indexer_scores_kernel, "run", checked)
+    reference = ops._scores(*args, None, 8, block_k=32)
+    assert torch.equal(ops._scores(*args, None, 8), reference)
+    expected = torch.full_like(reference, -torch.inf)
+    expected[..., keys[valid]] = reference[..., keys[valid]]
+    compact_ref = reference.gather(-1, keys.clamp(0, width - 1)).masked_fill(~valid, -torch.inf)
+    for tile in ({"block_k": 32}, {}):
+        routed = ops._scores(*args, blocks, 8, **tile)
+        compact, ids = ops._scores(*args, blocks, 8, compact=True, **tile)
+        assert torch.equal(routed, expected)
+        assert torch.equal(ids, keys.masked_fill(~valid, width))
+        assert torch.equal(compact, compact_ref)
+    assert compiled == [32, 64, 32, 32, 64, 64]
