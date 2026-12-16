@@ -291,7 +291,7 @@ class WorkerRuntime:
         if (
             type(width) is not int or not 1 <= width <= self.config.dspark_block_size + 1
             or type(max_batch) is not int or max_batch < 1
-            or type(max_seqlen) is not int or not width <= max_seqlen <= self.max_length
+            or type(max_seqlen) is not int or max_seqlen < width
             or capture_spec not in (None, self.capture_spec)
         ):
             raise ValueError(

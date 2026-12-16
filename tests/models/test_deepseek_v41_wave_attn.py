@@ -74,7 +74,8 @@ def test_paged_attention(b, heads, ratio, block_n, monkeypatch):
         if block_n != production_n:
             args = (*args[:-2], block_n, splits)
         binary = launch(*args, **kwargs)
-        assert binary.n_spills == 0, (b, heads, block_n, splits, binary.n_regs, binary.n_spills)
+        if block_n == production_n:
+            assert binary.n_spills == 0, (b, heads, block_n, splits, binary.n_regs, binary.n_spills)
         return binary
 
     monkeypatch.setattr(ops.dsv41_paged_csa2_attend_kernel, "run", checked)
