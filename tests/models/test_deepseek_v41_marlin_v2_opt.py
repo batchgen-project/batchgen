@@ -152,6 +152,14 @@ def test_humming_owned_order(monkeypatch, humming_layer):
         layer = cls.from_packed(*(torch.empty(16, *s, dtype=torch.uint8) for s in shapes))
     assert layer._humming is not None
     assert events == ["humming", "humming", "marlin", "marlin"]
+    events.clear()
+    with torch.device("meta"):
+        streamed = cls.from_packed(
+            *(torch.empty(384, *s, dtype=torch.uint8) for s in shapes),
+            prepare_humming=False,
+        )
+    assert streamed._humming is None
+    assert events == ["marlin", "marlin"]
 
 
 def test_humming_restore(humming_layer):

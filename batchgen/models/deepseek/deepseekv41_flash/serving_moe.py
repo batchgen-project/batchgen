@@ -129,8 +129,11 @@ class ServingMoE(nn.Module):
         ids, scales = route(x, weights, self.top_k, self.route_scale, image_mask)
         backend = self.backend
         if backend is None:
-            # A streamed slot is refilled for every use, including the scales.
-            backend = DeepSeekV41FP4MoEBackend.from_packed(*weights["packed"])
+            # A streamed slot is transient (one prefill forward), so skip
+            # persistent dual Humming weight preparation on all 384 experts.
+            backend = DeepSeekV41FP4MoEBackend.from_packed(
+                *weights["packed"], prepare_humming=False
+            )
         if weights["gate.weight"].size(0) != backend.experts * (
             8 if backend.experts in (48, 16) else 1
         ):

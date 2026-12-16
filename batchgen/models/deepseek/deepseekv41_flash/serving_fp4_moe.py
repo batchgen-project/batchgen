@@ -360,17 +360,41 @@ class DeepSeekV41FP4MoEBackend:
         )
 
     @classmethod
-    def from_packed(cls, gate_up, gate_scale, down, down_scale):
-        """Bind copy-engine destinations and prepare any extra Humming layout."""
+    def from_packed(
+        cls,
+        gate_up,
+        gate_scale,
+        down,
+        down_scale,
+        *,
+        prepare_humming=True,
+    ):
+        """Bind copy-engine destinations and optionally prepare Humming layout."""
         backend = cls.__new__(cls)
-        backend._bind(gate_up, gate_scale, down, down_scale, owned=True)
+        backend._bind(
+            gate_up,
+            gate_scale,
+            down,
+            down_scale,
+            owned=True,
+            prepare_humming=prepare_humming,
+        )
         return backend
 
     @property
     def native_mx(self):
         return self._native_mx
 
-    def _bind(self, gate_up, gate_scale, down, down_scale, *, owned=False):
+    def _bind(
+        self,
+        gate_up,
+        gate_scale,
+        down,
+        down_scale,
+        *,
+        owned=False,
+        prepare_humming=True,
+    ):
         if not gate_up.is_cuda:
             raise RuntimeError("V4.1 FP4 serving requires CUDA")
         self.experts = len(gate_up)
@@ -396,7 +420,9 @@ class DeepSeekV41FP4MoEBackend:
             self._gemm = _fp4_backend(major)
             self._native_mx = major >= 10
             self._sm120 = major == 12
-            self._humming_ops = _sm90_humming_ops() if major == 9 else None
+            self._humming_ops = (
+                _sm90_humming_ops() if major == 9 and prepare_humming else None
+            )
             self._humming = None
             self._humming_tune_max = 128
             if self._humming_ops is not None:
@@ -432,8 +458,29 @@ class DeepSeekV41FP4MoEBackend:
             half = tensor.shape[1] // 2
             return torch.cat((tensor[:, half:], tensor[:, :half]), dim=1).contiguous()
 
-        w13, s13, r13 = preprocess(up_first(gate_up), up_first(gate_scale))
-        w2, s2, r2 = preprocess(down.contiguous(), down_scale.contiguous())
+        def preprocess_chunked(weight, scale, *, swap_halves=False):
+            n = weight.shape[0]
+            if n <= 16:
+                w = up_first(weight) if swap_halves else weight.contiguous()
+                s = up_first(scale) if swap_halves else scale.contiguous()
+                return preprocess(w, s)
+            ws, ss, rs = [], [], []
+            for start in range(0, n, 16):
+                end = min(start + 16, n)
+                w = up_first(weight[start:end]) if swap_halves else weight[start:end].contiguous()
+                s = up_first(scale[start:end]) if swap_halves else scale[start:end].contiguous()
+                wc, sc, rc = preprocess(w, s)
+                ws.append(wc)
+                ss.append(sc)
+                rs.append(rc)
+            return (
+                torch.cat(ws, dim=0).contiguous(),
+                torch.cat(ss, dim=0).contiguous(),
+                torch.cat(rs, dim=0).contiguous(),
+            )
+
+        w13, s13, r13 = preprocess_chunked(gate_up, gate_scale, swap_halves=True)
+        w2, s2, r2 = preprocess_chunked(down, down_scale, swap_halves=False)
         prepared = (
             w13, s13.view(torch.int32), (r13 * 64.0).contiguous(),
             torch.ones((), dtype=torch.float32, device=self.device),
