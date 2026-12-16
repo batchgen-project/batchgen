@@ -33,7 +33,7 @@ def test_rank_major_exchange(monkeypatch, experts, k):
         return (x.float() * weights.sum(dim=1, keepdim=True)).bfloat16()
 
     def scatter(out, partial):
-        assert partial.dtype == out.dtype == torch.float32
+        assert partial.dtype == out.dtype == torch.bfloat16
         partials.append(partial)
         out.copy_(partial.chunk(8)[rank])
 
@@ -47,7 +47,7 @@ def test_rank_major_exchange(monkeypatch, experts, k):
         result = ep.routed_ep8(rows[batch], ids[batch], scales[batch], backend, comm)
         assert torch.equal(result, partials[-1][batch])
     expected = rows.float() * scales.sum(1, keepdim=True)
-    torch.testing.assert_close(sum(partials), expected, rtol=0.004, atol=0)
+    torch.testing.assert_close(sum(p.float() for p in partials), expected, rtol=0.004, atol=0)
 
 
 def test_capture_requires_prewarmed_symmetric_memory(monkeypatch):
@@ -63,7 +63,7 @@ def test_capture_requires_prewarmed_symmetric_memory(monkeypatch):
 def test_sm90_reuses_symmetric_buffers_for_smaller_draft(monkeypatch):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (9, 0))
     ag = torch.empty(32, ep._columns(8, 6), dtype=torch.bfloat16)
-    rs = torch.empty(32, 8, dtype=torch.float32)
+    rs = torch.empty(32, 8, dtype=torch.bfloat16)
     comm = SimpleNamespace(
         world_size=8, rank=0, available=True,
         _v41_ep8=(ag, rs, "ep", None, None),
@@ -90,7 +90,7 @@ def test_sm90_reuses_symmetric_buffers_for_smaller_draft(monkeypatch):
     x = torch.arange(16).view(2, 8).bfloat16()
     ids = torch.arange(6).view(2, 3)
     result = ep.routed_ep8(x, ids, ids.float(), backend, comm)
-    torch.testing.assert_close(result, x.float())
+    torch.testing.assert_close(result, x)
     ep.release_ep8(comm)
     with pytest.raises(RuntimeError, match="prewarmed"):
         ep.routed_ep8(x, ids, ids.float(), backend, comm)

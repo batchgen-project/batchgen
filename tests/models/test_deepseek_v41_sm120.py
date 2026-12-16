@@ -157,4 +157,12 @@ def test_sm120_gpu_parity_and_graph_replay():
     gx.copy_(x.cuda())
     graph.replay()
     torch.cuda.synchronize()
-    torch.testing.assert_close(gout.cpu(), actual, atol=1e-2, rtol=1e-2)
+    # WG_SCATTER uses non-deterministic BF16 atomicAdd across experts on the
+    # same token, so graph replay can differ by up to 1 BF16 ULP (0.015625).
+    gcos = F.cosine_similarity(
+        gout[live_rows].cpu().float().flatten(),
+        actual[live_rows].float().flatten(),
+        dim=0,
+    ).item()
+    assert gcos >= 0.99999, f"SM120 graph replay cos={gcos:.6f}"
+    torch.testing.assert_close(gout.cpu(), actual, atol=2e-2, rtol=2e-2)

@@ -197,6 +197,10 @@ def test_fp8_dispatch_and_native_scale_layout(monkeypatch, major):
             "use_8x4_sf_layout": False,
             "backend": "auto",
         }
+        mx.fp8_block32_gemm(a, sa, w, bs)
+        assert native.call_args.args[3] is bs
+        with pytest.raises(ValueError, match="weight blocks"):
+            mx.fp8_block32_gemm(a, sa, w, bs[:-1])
         native.side_effect = RuntimeError("native MXFP8 launch failed")
         with pytest.raises(RuntimeError, match="native MXFP8 launch failed"):
             mx.fp8_block32_gemm(a, sa, w, sw)
@@ -344,7 +348,7 @@ def test_grouped_swiglu_quantization_and_reduce_kernels(cpu_mx, native):
     a = torch.zeros(m, 256, dtype=_E4 if native else _BF)
     sa = torch.zeros(sm, 8, dtype=torch.uint8) if native else None
     cpu_mx["dsv41_moe_quantize_kernel"][(6, 1)](
-        pair, rows, sf_rows, scores, a, sa, 256, 3, 8, True, native
+        pair, rows, sf_rows, scores, a, sa, torch.tensor(m), 256, 3, 8, True, native
     )
     gate, up = pair[rows].float().chunk(2, -1)
     h = F.silu(gate.clamp_max(10)) * up.clamp(-10, 10)
@@ -357,8 +361,38 @@ def test_grouped_swiglu_quantization_and_reduce_kernels(cpu_mx, native):
         assert torch.equal(a[rows], q.float() * s.repeat_interleave(32, -1))
     y = torch.empty(2, 256, dtype=_BF)
     down = pair[:, :256].contiguous()
-    cpu_mx["dsv41_moe_reduce_kernel"][(2, 1)](down, rows, y, 256, 3, 256)
+    cpu_mx["dsv41_moe_reduce_kernel"][(2, 1)](down, rows, y, torch.tensor(m), 256, 3, 256)
     assert torch.equal(y, down[rows.view(2, 3)].float().sum(1).bfloat16())
+
+
+def test_marlin_scale_bounds(monkeypatch):
+    monkeypatch.setitem(
+        sys.modules, "batchgen_kernels.triton.dsv41_marlin",
+        SimpleNamespace(pack_marlin=lambda w, s: (w, s)),
+    )
+    backend = moe.DeepSeekV41FP4MoEBackend.__new__(moe.DeepSeekV41FP4MoEBackend)
+    backend._native_mx = False
+    weight = torch.empty(2, dtype=torch.uint8)
+    scale = torch.tensor([1, 128], dtype=torch.uint8)
+    backend._pack_projection(weight, scale, owned=False)
+    for invalid in (0, 129):
+        scale[0] = invalid
+        with pytest.raises(RuntimeError, match="unsupported Marlin"):
+            backend._pack_projection(weight, scale, owned=False)
+
+
+def test_idle_peer_skips_uninitialized_rows(cpu_mx):
+    rows = torch.arange(3)
+    live = torch.tensor(0, dtype=torch.int32)
+    pair = torch.full((3, 512), torch.nan, dtype=_BF)
+    a = torch.ones(3, 256, dtype=_BF)
+    cpu_mx["dsv41_moe_quantize_kernel"][(3, 1)](
+        pair, rows, None, torch.zeros(3), a, None, live, 256, 3, 8, True, False
+    )
+    assert torch.all(a == 1)
+    y = torch.empty(1, 256, dtype=_BF)
+    cpu_mx["dsv41_moe_reduce_kernel"][(1, 1)](pair, rows, y, live, 256, 3, 256)
+    assert torch.all(y == 0)
 
 
 class _Launch:
@@ -399,7 +433,7 @@ def test_moe_serving_dispatch_with_full_checkpoint_shapes(
             dsv41_moe_quantize_kernel=quant, dsv41_moe_reduce_kernel=reduce
         ),
     )
-    hopper = Mock()
+    hopper, hopper_v1 = Mock(), Mock()
     fused = Mock(side_effect=lambda ops, x, *args, **kw: torch.empty_like(x))
     monkeypatch.setattr(moe, "_sm120_ops", lambda: ("sm120_ops",))
     monkeypatch.setattr(moe, "_run_sm120_once", fused)
@@ -417,7 +451,8 @@ def test_moe_serving_dispatch_with_full_checkpoint_shapes(
         _MARLIN,
         SimpleNamespace(
             _require_mxfp4_kernels=lambda version: None,
-            marlin_grouped_m16_mxfp4=hopper,
+            marlin_grouped_m16_mxfp4=hopper_v1,
+            marlin_grouped_m16_mxfp4_v2=hopper,
         ),
     )
     monkeypatch.setitem(
@@ -466,6 +501,13 @@ def test_moe_serving_dispatch_with_full_checkpoint_shapes(
             assert w.dtype == scales.dtype == out_ptr.dtype == torch.int64
             assert starts.shape == counts.shape == (experts,)
             assert call.args[-1] == 1
+        hopper_v1.assert_not_called()
+        with torch.device("meta"):
+            for tokens in (16, 17):
+                layer(x[:1].repeat(tokens, 1), ids[:1].repeat(tokens, 1),
+                      scores[:1].repeat(tokens, 1))
+        assert [c.args[-1] for c in hopper.call_args_list] == [1, 1, 1, 1]
+        assert [c.args[-1] for c in hopper_v1.call_args_list] == [2, 2]
     else:
         hopper.assert_not_called()
         assert native.call_count == 2
@@ -489,7 +531,7 @@ def test_moe_serving_dispatch_with_full_checkpoint_shapes(
         pytest.raises(RuntimeError, match="launch failed"),
     ):
         layer(x, ids, scores)
-    assert len(reduce.calls) == 1
+    assert len(reduce.calls) == (3 if major == 9 else 1)
     (native if major == 9 else hopper).assert_not_called()
 
 
@@ -503,6 +545,7 @@ def test_experts_refuse_missing_or_incompatible_backends(monkeypatch):
         SimpleNamespace(
             _require_mxfp4_kernels=Mock(side_effect=RuntimeError),
             marlin_grouped_m16_mxfp4=wrong,
+            marlin_grouped_m16_mxfp4_v2=wrong,
         ),
     )
     with pytest.raises(RuntimeError, match="Marlin"):
@@ -753,8 +796,8 @@ _SIGNATURES = {
     "mxfp8": {
         "act_quant_fp8_ue8m0": (4, "BLOCK"),
         "fp8_block32_gemm": (6, "N K BLOCK_M BLOCK_N"),
-        "moe_quantize": (6, "K TOP_K GROUPS SWIGLU NATIVE_MX"),
-        "moe_reduce": (3, "H TOP_K BLOCK"),
+        "moe_quantize": (7, "K TOP_K GROUPS SWIGLU NATIVE_MX"),
+        "moe_reduce": (4, "H TOP_K BLOCK"),
     },
     "engram": {
         "engram_lookup_fp8_ue8m0": (8, "HASH_COLS HEAD_DIM"),

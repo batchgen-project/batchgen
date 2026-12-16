@@ -5,7 +5,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .serving_fp4_moe import DeepSeekV41FP4MoEBackend
-from .serving_mxfp8 import mxfp8_linear
+from .serving_mxfp8 import act_quant_fp8_ue8m0, fp8_block32_gemm, mxfp8_linear
 
 MODULE_CONTRACT = {
     "purpose": "Route tokens, exchange EP8 rows and reduce experts in checkpoint order.",
@@ -46,7 +46,7 @@ def route(x, weights, top_k, route_scale, image_mask):
 
 
 def routed_rows(x, ids, scales, backend, comm):
-    """Accumulate in FP32 until the shared expert is added."""
+    """Return an FP32 local sum or the BF16 EP8 collective result."""
     if backend.experts in (384, 128):
         total = torch.zeros_like(x, dtype=torch.float32)
         lanes = backend(x, ids, scales, return_lanes=True)
@@ -59,15 +59,20 @@ def routed_rows(x, ids, scales, backend, comm):
 
 
 def shared_expert(x, weights, limit):
-    def linear(x, name):
+    a, sa = act_quant_fp8_ue8m0(x)
+
+    def linear(name):
         prefix = "shared_experts." + name
-        return mxfp8_linear(
-            x, weights[prefix + ".weight"], weights[prefix + ".scale"]
+        return fp8_block32_gemm(
+            a, sa, weights[prefix + ".weight"], weights[prefix + ".scale"]
         )
 
-    gate = linear(x, "w1").float().clamp_max(limit)
-    up = linear(x, "w3").float().clamp(-limit, limit)
-    return linear((F.silu(gate) * up).bfloat16(), "w2")
+    gate = linear("w1").float().clamp_max(limit)
+    up = linear("w3").float().clamp(-limit, limit)
+    return mxfp8_linear(
+        (F.silu(gate) * up).bfloat16(),
+        weights["shared_experts.w2.weight"], weights["shared_experts.w2.scale"],
+    )
 
 
 class ServingMoE(nn.Module):

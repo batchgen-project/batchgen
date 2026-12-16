@@ -5,6 +5,8 @@ from torch import nn
 
 from batchgen.cuda_graph.vmm_arena import VmmArena
 
+from .serving_mxfp8 import interleave_mx_scales
+
 MODULE_CONTRACT = {
     "purpose": "Own phase-local weight buffers and order pinned copies against layer execution.",
     "state_lifetime": "phase",
@@ -22,6 +24,7 @@ MODULE_CONTRACT = {
     "allowed_collaborators": (
         "batchgen.cuda_graph.vmm_arena",
         "batchgen.models.deepseek.deepseekv41_flash.serving_fp4_moe",
+        "batchgen.models.deepseek.deepseekv41_flash.serving_mxfp8",
     ),
 }
 
@@ -54,6 +57,15 @@ def _expert_views(weights, allocate):
     return tuple(packed), views
 
 
+def _pack_dense_scales(resident, device):
+    """Cache FlashInfer tiles once per resident layer, before graph capture."""
+    if torch.device(device).type == "cuda" and torch.cuda.get_device_capability(device)[0] == 12:
+        for name, scale in resident.items():
+            if name.endswith(".scale") and scale.ndim == 2:
+                resident[name] = interleave_mx_scales(scale, block_rows=32)
+    return resident
+
+
 class ResidentExperts:
     """Drop the physical EP shard at suspend while keeping graph addresses."""
 
@@ -81,7 +93,7 @@ class ResidentExperts:
             self.copies.append((dst, src))
         module.bind_resident(packed)
         self.backends.append(module.backend)
-        return {
+        resident = {
             name: src.to(
                 device=self.device,
                 dtype=torch.float32 if name == "gate.weight" else src.dtype,
@@ -90,6 +102,7 @@ class ResidentExperts:
             for name, src in weights.items()
             if name not in views
         }
+        return _pack_dense_scales(resident, self.device)
 
     def suspend(self):
         if self.arena.is_mapped:
@@ -277,6 +290,8 @@ def bind_layer_weights(model, layers, layout, device):
                     k: v.to(device=device, non_blocking=True)
                     for k, v in weights[i].items()
                 }
+                if name == "attn":
+                    _pack_dense_scales(resident, device)
             wrapped = wrapper(
                 getattr(block, name), i, resident=resident, copies=copies
             )

@@ -89,9 +89,10 @@ def _check_routing(x, indices, weights, experts, hidden):
         raise ValueError(
             "expected colocated expert IDs and FP32 weights [tokens, top_k]"
         )
-    torch._assert_async(
-        ((indices >= 0) & (indices < experts)).all(), "invalid expert ID"
-    )
+    if x.device.type != "cuda" or not torch.cuda.is_current_stream_capturing():
+        torch._assert_async(
+            ((indices >= 0) & (indices < experts)).all(), "invalid expert ID"
+        )
 
 
 def reference_fp4_linear(x, weight, scale):
@@ -219,11 +220,13 @@ def _fp4_backend(major):
             from batchgen.ops.moe.marlin_grouped_moe import (
                 _require_mxfp4_kernels,
                 marlin_grouped_m16_mxfp4,
+                marlin_grouped_m16_mxfp4_v2,
             )
             _require_mxfp4_kernels(1)
+            _require_mxfp4_kernels(2)
         except (ImportError, OSError, RuntimeError) as exc:
-            raise RuntimeError("SM90 requires Marlin MXFP4 v1") from exc
-        return marlin_grouped_m16_mxfp4
+            raise RuntimeError("SM90 requires Marlin MXFP4 v1 and v2") from exc
+        return marlin_grouped_m16_mxfp4, marlin_grouped_m16_mxfp4_v2
     if major == 12:
         return _sm120_ops()
     if major == 10:
@@ -385,7 +388,7 @@ class DeepSeekV41FP4MoEBackend:
         from batchgen_kernels.triton.dsv41_marlin import pack_marlin
 
         lo, hi = torch.aminmax(scale)
-        torch._assert_async((lo > 0) & (hi < 255), "unsupported Marlin UE8M0 scale")
+        torch._assert_async((lo > 0) & (hi <= 128), "unsupported Marlin UE8M0 scale")
         packed, permuted = pack_marlin(weight, scale)
         if owned:
             weight.copy_(packed)
@@ -404,10 +407,10 @@ class DeepSeekV41FP4MoEBackend:
         _, n, half_k = weight.shape
         k = 2 * half_k
         dtype = torch.float8_e4m3fn if self._native_mx else torch.bfloat16
-        a = x.new_zeros((capacity, k), dtype=dtype)
+        a = x.new_empty((capacity, k), dtype=dtype)
         sa = None
         if self._native_mx:
-            sa = x.new_zeros((sf_capacity, k // 32), dtype=torch.uint8)
+            sa = x.new_empty((sf_capacity, k // 32), dtype=torch.uint8)
         dsv41_moe_quantize_kernel[(len(rows), k // 256)](
             x,
             rows,
@@ -415,6 +418,7 @@ class DeepSeekV41FP4MoEBackend:
             routes,
             a,
             sa,
+            ptr[-1],
             k,
             self.top_k,
             8,
@@ -425,15 +429,20 @@ class DeepSeekV41FP4MoEBackend:
             return self._gemm(
                 a, weight, sa, scales, ptr, out_dtype=torch.bfloat16
             )
-        # The standalone v1 entry takes absolute C bases per expert.
+        # Both standalone entries take absolute C bases per expert.
         # Its workspace argument is unused. All offsets stay on the GPU.
         output = a.new_empty((capacity, n))
         starts = ptr[:-1]
         outputs = starts.long() * (n * output.element_size()) + output.data_ptr()
-        self._gemm(
+        # Top-k selects each expert at most once per token. The down
+        # projection's x is already expanded, so count tokens via routes.
+        v1, v2 = self._gemm
+        gemm = v2 if len(routes) <= 16 else v1
+        max_m_blocks = max(1, (len(routes) + 15) // 16)
+        gemm(
             a, matrix[2], outputs, matrix[3], starts, ptr.diff(),
             self.experts, n, k, ptr.new_empty(0), self.experts, n // 256,
-            (capacity + 15) // 16,
+            max_m_blocks,
         )
         return output
 
@@ -485,17 +494,12 @@ class DeepSeekV41FP4MoEBackend:
                 topk_indices, self.experts, self._native_mx, live=live
             )
             pair = self._project(x, routes, layout, self._gate_up, swiglu=False)
-            if live is not None:
-                if len(pair) != layout[3]:
-                    raise RuntimeError("gate/up projection changed grouped row capacity")
-                unused = torch.arange(len(pair), device=x.device) >= layout[0][-1]
-                pair.masked_fill_(unused[:, None], 0)
             down = self._project(pair, routes, layout, self._down, swiglu=True)
-            if live is not None:
-                if len(down) != layout[3]:
-                    raise RuntimeError("down projection changed grouped row capacity")
-                down.masked_fill_(unused[:, None], 0)
+            total_live = layout[0][-1]
             if return_lanes:
+                if live is not None:
+                    unused = torch.arange(len(down), device=x.device) >= total_live
+                    down.masked_fill_(unused[:, None], 0)
                 return down.index_select(0, layout[1]).view(
                     len(x), self.top_k, 5120
                 )
@@ -504,7 +508,7 @@ class DeepSeekV41FP4MoEBackend:
             # global expert order even when top-k returns a different order.
             rows = layout[1].view_as(topk_indices).sort(dim=1).values
             dsv41_moe_reduce_kernel[(len(x), 5120 // 256)](
-                down, rows, out, 5120, self.top_k, 256
+                down, rows, out, total_live, 5120, self.top_k, 256
             )
         return out
 

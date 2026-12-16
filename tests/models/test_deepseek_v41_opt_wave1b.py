@@ -111,6 +111,9 @@ def test_fp8_dispatch(n, k):
         if not m:
             assert split == 1
             continue
+        if m <= 16 and (n, k) == (5120, 8192):
+            assert (mode, bm, bn, split) == ("gemm", 16, 32, 1)
+            continue
         if m == 1:
             assert (mode, bm, bn) == ("gemm", 16, 64)
             limit, target = 16, 128
@@ -118,7 +121,7 @@ def test_fp8_dispatch(n, k):
             assert mode == "gemm"
             assert bm == (16 if m <= 16 else 32)
             assert bn == (128 if m > 32 and n > 15 * 128 else 64)
-            limit, target = 8, 256 if k >= 2048 else 128
+            limit, target = 8, 256 if m > 16 and k >= 2048 else 128
         else:
             assert (mode, bm, bn) == ("gemm", 64, 128)
             limit, target = 2, 128

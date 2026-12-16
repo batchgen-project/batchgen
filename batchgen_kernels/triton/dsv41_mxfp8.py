@@ -103,13 +103,18 @@ def dsv41_act_quant_fp8_ue8m0(x):
 def _select_fp8_gemm_config(m: int, n: int, k: int):
     """Return mode, M/N tile sizes, split count, warps and stages."""
     blocks = k // 32
+    # wo_b has enough independent N tiles to avoid a partials buffer.
+    if 0 < m <= 16 and (n, k) == (5120, 8192):
+        return "gemm", 16, 32, 1, 4, 4
     if m == 1:
         bm, bn = 16, 64
         target, limit = 128, 16
     elif m <= 64:
         bm = 16 if m <= 16 else 32
         bn = 128 if m > 32 and (n + 127) // 128 >= 16 else 64
-        target, limit = (256 if blocks >= 64 else 128), 8
+        # Keep a single M16 tile near one wave before adding more
+        # partials. Larger M tiles still target two waves on long K.
+        target, limit = (256 if m > 16 and blocks >= 64 else 128), 8
     else:
         bm, bn = 64, 128
         target, limit = 128, 2
@@ -198,6 +203,7 @@ def dsv41_moe_quantize_kernel(
     ROUTES,
     Y,
     S,
+    TOTAL_LIVE,
     K: tl.constexpr,
     TOP_K: tl.constexpr,
     GROUPS: tl.constexpr,
@@ -208,6 +214,8 @@ def dsv41_moe_quantize_kernel(
     # GEMM output, even when the backend requires padding between experts.
     slot = tl.program_id(0).to(tl.int64)
     row = tl.load(ROWS + slot).to(tl.int64)
+    if row >= tl.load(TOTAL_LIVE):
+        return
     g = tl.program_id(1) * GROUPS + tl.arange(0, GROUPS)
     col = g[:, None] * 32 + tl.arange(0, 32)[None, :]
     if SWIGLU:
@@ -235,12 +243,13 @@ def dsv41_moe_quantize_kernel(
 
 @triton.jit
 def dsv41_moe_reduce_kernel(
-    X, ROWS, OUT, H: tl.constexpr, TOP_K: tl.constexpr, BLOCK: tl.constexpr
+    X, ROWS, OUT, TOTAL_LIVE, H: tl.constexpr, TOP_K: tl.constexpr, BLOCK: tl.constexpr
 ):
     token = tl.program_id(0).to(tl.int64)
     col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
     total = tl.zeros((BLOCK,), tl.float32)
+    total_live = tl.load(TOTAL_LIVE)
     for lane in tl.static_range(TOP_K):
         row = tl.load(ROWS + token * TOP_K + lane).to(tl.int64)
-        total += tl.load(X + row * H + col).to(tl.float32)
+        total += tl.load(X + row * H + col, row < total_live, 0.0).to(tl.float32)
     tl.store(OUT + token * H + col, total.to(tl.bfloat16))

@@ -16,10 +16,15 @@ MODULE_CONTRACT = {
 }
 
 
-def _check_fp8(a, a_scale, weight, weight_scale):
+def _check_fp8(a, a_scale, weight, weight_scale, *, allow_packed=False):
     if a.ndim < 2 or weight.ndim != 2:
         raise ValueError("expected activations [..., K] and weight [N, K]")
     n, k = weight.shape
+    packed = (
+        allow_packed
+        and weight_scale.dtype == torch.uint8
+        and weight_scale.shape == (((n + 127) // 128) * ((k + 127) // 128) * 512,)
+    )
     if (
         not n
         or not k
@@ -27,7 +32,7 @@ def _check_fp8(a, a_scale, weight, weight_scale):
         or k % 32
         or a.size(-1) != k
         or a_scale.shape != (*a.shape[:-1], k // 32)
-        or weight_scale.shape != (n // 32, k // 32)
+        or (not packed and weight_scale.shape != (n // 32, k // 32))
     ):
         raise ValueError(
             "expected activation groups of 32 and 32x32 weight blocks"
@@ -112,7 +117,8 @@ def _flashinfer_gemm(a, a_scale, weight, weight_scale):
         a,
         weight.t(),
         interleave_mx_scales(a_scale),
-        interleave_mx_scales(weight_scale, block_rows=32),
+        weight_scale if weight_scale.ndim == 1
+        else interleave_mx_scales(weight_scale, block_rows=32),
         out_dtype=torch.bfloat16,
         use_8x4_sf_layout=False,
         backend="auto",
@@ -148,8 +154,8 @@ def act_quant_fp8_ue8m0(x):
 
 def fp8_block32_gemm(a, a_scale, weight, weight_scale):
     """Multiply quantized A by W.T, preserving all token dimensions."""
-    _check_fp8(a, a_scale, weight, weight_scale)
     backend = _fp8_backend(_cuda_major(a))
+    _check_fp8(a, a_scale, weight, weight_scale, allow_packed=backend is _flashinfer_gemm)
     with torch.cuda.device(a.device):
         out = backend(
             a.flatten(0, -2), a_scale.flatten(0, -2), weight, weight_scale

@@ -57,7 +57,7 @@ def prewarm_ep8(comm, device, rows, hidden, top_k):
     if group is None or group.size() != 8 or group.rank() != comm.rank:
         raise RuntimeError("V4.1 EP8 requires matching c10d and worker ranks")
     ag = symm_mem.empty((8 * rows, cols), device=device, dtype=torch.bfloat16)
-    rs = symm_mem.empty((8 * rows, hidden), device=device, dtype=torch.float32)
+    rs = symm_mem.empty((8 * rows, hidden), device=device, dtype=torch.bfloat16)
     comm._v41_ep8 = (
         ag, rs, group.group_name, symm_mem.rendezvous(ag, group), symm_mem.rendezvous(rs, group)
     )
@@ -92,11 +92,10 @@ def routed_ep8(x, ids, scales, backend, comm):
 
     args = _local(gathered, hidden, k, comm.rank, backend.experts)
     subtotal = backend(*args, return_lanes=False)
-    # Preserve the backend's BF16 subtotal rounding, but sum peers in FP32.
-    result = x.new_empty(x.shape, dtype=torch.float32)
+    result = x.new_empty(x.shape)
     if workspace is None:
         with comm.change_state(enable=True):
-            comm.reduce_scatter(result, subtotal.float().contiguous())
+            comm.reduce_scatter(result, subtotal.contiguous())
     else:
         rs = workspace[1][:8*rows]
         rs.copy_(subtotal)

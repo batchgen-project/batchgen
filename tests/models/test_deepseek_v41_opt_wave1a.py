@@ -139,7 +139,7 @@ def test_peer_reduction(monkeypatch, local, k):
         loc_ids = torch.where(owned, all_ids % local, 0)
         loc_w = torch.where(owned, all_scales, 0)
         per_peer.append(_ordered_sum(lanes(all_x, loc_ids + peer * local, loc_w)).bfloat16())
-    reduced = sum(p.float() for p in per_peer)
+    reduced = sum(p.float() for p in per_peer).bfloat16()
 
     for rank, x in enumerate(xs):
         def gather(out, local_pkt, r=rank):
@@ -150,8 +150,8 @@ def test_peer_reduction(monkeypatch, local, k):
             out.copy_(packets)
 
         def scatter(out, partial, r=rank):
-            assert partial.dtype == out.dtype == torch.float32
-            assert torch.equal(partial, per_peer[r].float())
+            assert partial.dtype == out.dtype == torch.bfloat16
+            assert torch.equal(partial, per_peer[r])
             out.copy_(reduced[r * b : (r + 1) * b])
 
         comm = SimpleNamespace(
@@ -168,7 +168,6 @@ def test_peer_reduction(monkeypatch, local, k):
         actual = moe.routed_rows(x, ids, scales, backend, comm)
         expected = reduced[rank * b : (rank + 1) * b]
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-        torch.testing.assert_close(actual.bfloat16(), expected.bfloat16(), atol=0, rtol=0)
 
     # The DP path keeps the low bits of each lane until after the shared addition.
     def dp(a, indices, weights, *, return_lanes):
@@ -219,10 +218,27 @@ def test_peer_rounding_and_shared_expert(monkeypatch, local, k):
     model = moe.ServingMoE(config, comm, draft=k == 3)
     model.backend = backend
     result = model(x, weights={"gate.weight": torch.empty(local * 8, 1)})
-    # Peer zero rounds 1 + 1/512 to 1. The peer-one term survives cancellation
-    # only if the global sum remains FP32 until the shared expert is added.
-    torch.testing.assert_close(result, x / 256, rtol=0, atol=0)
+    # The BF16 collective rounds 1 + 1/256 to 1 before shared cancellation.
+    torch.testing.assert_close(result, torch.zeros_like(x), rtol=0, atol=0)
     total = moe.routed_rows(x, ids, scales, backend, comm)
-    old = _ordered_sum((x[:, None] * scales[..., None]).bfloat16())
-    torch.testing.assert_close(total, old, rtol=0, atol=1 / 512)
-    torch.testing.assert_close(total.bfloat16(), old.bfloat16(), rtol=0, atol=1 / 128)
+    torch.testing.assert_close(total, x, rtol=0, atol=0)
+
+
+def test_shared_expert_reuses_quantized_input(monkeypatch):
+    from unittest.mock import Mock
+
+    x = torch.ones(2, 32, dtype=torch.bfloat16)
+    q, sa = object(), object()
+    quant = Mock(return_value=(q, sa))
+    gemm = Mock(return_value=x)
+    monkeypatch.setattr(moe, "act_quant_fp8_ue8m0", quant)
+    monkeypatch.setattr(moe, "fp8_block32_gemm", gemm)
+    monkeypatch.setattr(moe, "mxfp8_linear", lambda h, w, s: h)
+    weights = {
+        f"shared_experts.w{i}.{kind}": object()
+        for i in (1, 2, 3) for kind in ("weight", "scale")
+    }
+    moe.shared_expert(x, weights, 10)
+    quant.assert_called_once_with(x)
+    assert gemm.call_count == 2
+    assert all(c.args[:2] == (q, sa) for c in gemm.call_args_list)
