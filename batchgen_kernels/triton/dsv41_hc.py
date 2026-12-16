@@ -15,35 +15,7 @@ MODULE_CONTRACT = {
 def _hc_mixes_split_k(m: int) -> int:
     if not m:
         return 1
-    if m <= 4:
-        return 64
-    if m <= 32:
-        return 32
-    return 16 if m <= 64 else 8
-
-
-@triton.jit
-def dsv41_hc_mixes_tiled_partial_kernel(
-    X, FN, PARTIALS, stride_token, stride_copy, M,
-    D: tl.constexpr, SPLIT_K: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_K: tl.constexpr,
-):
-    token = (tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
-    split = tl.program_id(1)
-    width: tl.constexpr = 4 * D // SPLIT_K
-    tl.static_assert(4 * D % (SPLIT_K * BLOCK_K) == 0)
-    row = tl.arange(0, 32)
-    sq = tl.zeros((BLOCK_M,), tl.float32)
-    proj = tl.zeros((BLOCK_M, 32), tl.float32)
-    for start in range(0, width, BLOCK_K):
-        k = split * width + start + tl.arange(0, BLOCK_K)
-        offsets = token[:, None] * stride_token + (k // D * stride_copy + k % D)[None, :]
-        x = tl.load(X + offsets, token[:, None] < M, other=0.0).to(tl.float32)
-        fn = tl.load(FN + row[:, None] * (4 * D) + k[None, :], row[:, None] < 24, other=0.0)
-        sq += tl.sum(x * x, axis=1)
-        proj = tl.dot(x, tl.trans(fn), proj, input_precision="ieee")
-    dst = PARTIALS + (token * SPLIT_K + split) * 25
-    tl.store(dst, sq, token < M)
-    tl.store(dst[:, None] + 1 + row[None, :], proj, (token[:, None] < M) & (row[None, :] < 24))
+    return 64 if m <= 4 else 32
 
 
 @triton.jit
@@ -236,19 +208,11 @@ def dsv41_hc_mixes(x, hc_fn, hc_scale, hc_base):
     if m:
         with torch.cuda.device(x.device):
             partials = pre.new_empty((m, split, 25))
-            if m <= 8:
-                dsv41_hc_mixes_splitk_partial_kernel[(m, split)](
-                    stream, hc_fn, partials, stream.stride(0), stream.stride(1),
-                    D=_D, SPLIT_K=split, BLOCK_K=64 if split == 64 else 128,
-                    num_warps=4,
-                )
-            else:
-                block_m = 16 if m <= 16 else 32 if m <= 32 else 64
-                grid = (triton.cdiv(m, block_m), split)
-                dsv41_hc_mixes_tiled_partial_kernel[grid](
-                    stream, hc_fn, partials, stream.stride(0), stream.stride(1), m,
-                    D=_D, SPLIT_K=split, BLOCK_M=block_m, BLOCK_K=64, num_warps=4,
-                )
+            dsv41_hc_mixes_splitk_partial_kernel[(m, split)](
+                stream, hc_fn, partials, stream.stride(0), stream.stride(1),
+                D=_D, SPLIT_K=split, BLOCK_K=64 if split == 64 else 128,
+                num_warps=4,
+            )
             dsv41_hc_mixes_splitk_sinkhorn_kernel[(m,)](
                 partials, hc_scale, hc_base, pre, post, comb,
                 D=_D, SPLIT_K=split, NORM_EPS=1e-20, HC_EPS=1e-6,

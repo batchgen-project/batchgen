@@ -826,7 +826,6 @@ _SIGNATURES = {
     },
     "hc": {
         "hc_mixes_splitk_partial": (5, "D SPLIT_K BLOCK_K"),
-        "hc_mixes_tiled_partial": (6, "D SPLIT_K BLOCK_M BLOCK_K"),
         "hc_mixes_splitk_sinkhorn": (6, "D SPLIT_K NORM_EPS HC_EPS ITERS"),
         "hc_pre_rms": (7, "D BLOCK"),
         "hc_pre": (5, "D BLOCK"),

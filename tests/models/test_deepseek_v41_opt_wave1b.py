@@ -115,9 +115,7 @@ def test_hc_dispatch():
     for split, batches in (
         (1, (0,)),
         (64, (1, 2, 4)),
-        (32, (5, 8, 9, 16, 17, 32)),
-        (16, (33, 64)),
-        (8, (65, 128, 512)),
+        (32, (5, 8, 9, 16, 17, 32, 33, 64, 65, 128, 512)),
     ):
         for m in batches:
             assert select(m) == split

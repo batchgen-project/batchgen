@@ -30,7 +30,7 @@ def dsv41_act_quant_fp8_ue8m0_kernel(
     first = tl.program_id(0).to(tl.int64) * BLOCK
     i = first + tl.arange(0, BLOCK)
     if SWIZZLE:
-        stride: tl.constexpr = tl.cdiv(GROUPS, 4) * 4
+        stride: tl.constexpr = ((GROUPS + 3) // 4) * 4
         r, g = i // stride, i % stride
         tile = (r // 128) * (stride // 4) + g // 4
         dst = tile * 512 + (r % 32) * 16 + ((r // 32) % 4) * 4 + g % 4

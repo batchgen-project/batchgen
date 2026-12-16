@@ -594,7 +594,7 @@ class ServingCSA2Attention(nn.Module):
             batch.offload(i, current)
         else:
             batch.window[i] = current
-        if out.is_cuda:
+        if out.is_cuda and out.size(-1) == 512:
             from batchgen_kernels.triton.dsv41_microops import (
                 dsv41_rotary_inv_round_fp8,
             )
@@ -604,7 +604,15 @@ class ServingCSA2Attention(nn.Module):
             )
         else:
             out = rotary(out, batch.positions, c, compressed=bool(ratio), inverse=True)
-            rounded = round_fp8_groups(out.reshape(*x.shape[:2], self.local_o_groups, -1))
+            grouped = out.reshape(*x.shape[:2], self.local_o_groups, -1)
+            if grouped.is_cuda:
+                from batchgen_kernels.triton.dsv41_microops import (
+                    dsv41_round_fp8_groups,
+                )
+
+                rounded = dsv41_round_fp8_groups(grouped)
+            else:
+                rounded = round_fp8_groups(grouped)
         wo = weights["wo_a.weight"].view(self.local_o_groups, c.o_lora_rank, -1)
         if self.local_o_groups == 1:
             out = F.linear(rounded.view(*x.shape[:2], -1), wo[0])

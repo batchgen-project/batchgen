@@ -367,7 +367,7 @@ def dsv41_paged_csa2_attend(
             q, primary_window, current_window, compressed_pool, current_compressed,
             indices, table, starts, widths, positions, attn_sink, partial,
             n, table.size(1), page_size, ratio, wrows, crows, sliding_window, k,
-            heads, 16, 32, splits, num_warps=4 if splits >= 4 else 8, num_stages=1,
+            heads, 16, 32, splits, num_warps=8, num_stages=1,
         )
         if splits > 1:
             dsv41_csa2_reduce_kernel[(b * n * heads,)](partial, attn_sink, out, heads, splits)
