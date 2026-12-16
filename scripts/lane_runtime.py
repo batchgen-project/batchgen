@@ -889,7 +889,13 @@ def _server_command(
         "--world-size",
         str(len(args.gpu_uuid)),
     ]
-    for flag in ("disable-cuda-graphs", "enable-cuda-graph", "enable-ep-with-offloading"):
+    for flag in (
+        "disable-cuda-graphs",
+        "enable-cuda-graph",
+        "enable-ep-with-offloading",
+        "enable-prefix-cache",
+        "enable-prepack",
+    ):
         if getattr(args, flag.replace("-", "_"), False):
             command.append("--" + flag)
     for flag in _VALUE_FLAGS:
@@ -1334,6 +1340,8 @@ _VALUE_FLAGS = {
     "prefill-moe-ep": int,
     "decode-moe-ep": int,
     "kv-dtype": str,
+    "max-model-len": int,
+    "gpu-memory-frac": float,
 }
 
 
@@ -1361,6 +1369,8 @@ def _parser() -> argparse.ArgumentParser:
     graphs.add_argument("--enable-cuda-graph", action="store_true")
     graphs.add_argument("--disable-cuda-graphs", action="store_true")
     start.add_argument("--enable-ep-with-offloading", action="store_true")
+    start.add_argument("--enable-prefix-cache", action="store_true")
+    start.add_argument("--enable-prepack", action="store_true")
     for flag, kind in _VALUE_FLAGS.items():
         start.add_argument("--" + flag, type=kind)
     start.add_argument("--converted-ckpt-dir", type=Path, required=True)
