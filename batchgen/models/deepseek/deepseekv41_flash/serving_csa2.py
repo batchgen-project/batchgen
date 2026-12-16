@@ -12,6 +12,7 @@ from batchgen_kernels.ue8m0 import round_fp8_groups
 
 from .csa2 import QuantizedKV, fp32_linear, sparse_attention
 from .csa2 import rotary as reference_rotary
+from .serving_ep8 import all_reduce_tp
 from .serving_mxfp8 import act_quant_fp8_ue8m0, fp8_block32_gemm, mxfp8_linear
 
 MODULE_CONTRACT = {
@@ -32,6 +33,7 @@ MODULE_CONTRACT = {
     "allowed_collaborators": (
         "batchgen.models.deepseek.deepseekv41_flash.csa2",
         "batchgen.models.deepseek.deepseekv41_flash.serving_kv",
+        "batchgen.models.deepseek.deepseekv41_flash.serving_ep8",
         "batchgen.models.deepseek.deepseekv41_flash.serving_mxfp8",
         "batchgen_kernels.triton.dsv41_csa2",
         "batchgen_kernels.triton.dsv41_microops",
@@ -124,6 +126,7 @@ class CSA2Batch:
     prefill: bool = False
     offload: object = None
     window_ptrs: torch.Tensor | None = None
+    publish_host: bool = True
 
     def __post_init__(self):
         if self.width < 1 or self.context < 1 or self.width > self.context:
@@ -252,7 +255,8 @@ class CSA2Batch:
                     diff = raw.flatten(0, 1) - pool.index_select(0, dst)
                     pool.index_add_(0, dst, diff.masked_fill(~live.flatten()[:, None], 0))
             self._publish_side(self.pages, self.table, counts, self.pages.count - 1)
-        self._publish_side(self.host.mapped, self.host_table, counts, self.host.scratch)
+        if self.publish_host:
+            self._publish_side(self.host.mapped, self.host_table, counts, self.host.scratch)
         self.resolved = True
 
     def decode_window(self, positions, active):
@@ -482,7 +486,7 @@ def _attend(q, current, batch, layer, ratio, sink):
     old = None if batch.primary is None else batch.primary[layer]
     if (
         _paged_supported(q, batch) and ratio in (0, 1, 2)
-        and (c.num_attention_heads, c.head_dim) == (64, 512)
+        and q.size(2) in (8, 16, 32, 64) and c.head_dim == 512
         and 1 <= c.sliding_window <= 128
         and (not ratio or batch.indices is None or batch.indices.size(-1) <= 512)
     ):
@@ -539,10 +543,15 @@ def _attend(q, current, batch, layer, ratio, sink):
 
 
 class ServingCSA2Attention(nn.Module):
-    """One replicated attention layer. KV/index/candidate sources are distinct."""
+    """Attention over rank-local heads with replicated KV. KV/index/candidate sources are distinct."""
 
-    def __init__(self, config, layer):
+    def __init__(self, config, layer, *, tp_size=1, comm=None):
         super().__init__()
+        if tp_size < 1 or config.num_attention_heads % tp_size or config.o_groups % tp_size:
+            raise ValueError("TP must divide both attention heads and output groups")
+        self.tp_size, self.comm = tp_size, comm
+        self.local_heads = config.num_attention_heads // tp_size
+        self.local_o_groups = config.o_groups // tp_size
         self.config = config
         self.layer = layer
         self.ratio = config.compress_ratios[layer]
@@ -551,7 +560,7 @@ class ServingCSA2Attention(nn.Module):
         c, i, ratio = self.config, self.layer, self.ratio
         qa, kv = _project_q_kv(x, weights)
         qr = rms(qa, weights["q_norm.weight"], c.rms_norm_eps)
-        q = linear(qr, weights, "wq_b").unflatten(-1, (c.num_attention_heads, c.head_dim))
+        q = linear(qr, weights, "wq_b").unflatten(-1, (self.local_heads, c.head_dim))
         kv = rms(kv, weights["kv_norm.weight"], c.rms_norm_eps)
         q = rotary(q, batch.positions, c, compressed=bool(ratio))
         kv = rotary(kv, batch.positions, c, compressed=bool(ratio))
@@ -575,11 +584,12 @@ class ServingCSA2Attention(nn.Module):
         else:
             batch.window[i] = current
         out = rotary(out, batch.positions, c, compressed=bool(ratio), inverse=True)
-        grouped = out.reshape(*x.shape[:2], c.o_groups, -1)
-        wo = weights["wo_a.weight"].view(c.o_groups, c.o_lora_rank, -1)
+        grouped = out.reshape(*x.shape[:2], self.local_o_groups, -1)
+        wo = weights["wo_a.weight"].view(self.local_o_groups, c.o_lora_rank, -1)
         rounded = dsv41_round_fp8_groups(grouped) if grouped.is_cuda else round_fp8_groups(grouped)
         out = torch.einsum("bsgd,grd->bsgr", rounded, wo)
-        return linear(out.flatten(2), weights, "wo_b")
+        out = linear(out.flatten(2), weights, "wo_b")
+        return all_reduce_tp(out, self.comm) if self.tp_size > 1 else out
 
     def forward(self, x, batches, *, weights):
         result = []

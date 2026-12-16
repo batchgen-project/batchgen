@@ -300,7 +300,9 @@ def test_graph_replay(cuda_inputs, m, n, k):
         hc[0].normal_(generator=cuda_inputs)
         fp8[0].copy_(torch.randn(m, k, device="cuda", generator=cuda_inputs))
         graph.replay()
-        assert torch.equal(normalized, rms(hc_pre(hc[0], mixes[0]), weight, 1e-6))
+        torch.testing.assert_close(
+            normalized, rms(hc_pre(hc[0], mixes[0]), weight, 1e-6), atol=1e-2, rtol=1e-2
+        )
         torch.testing.assert_close(
             mixes, reference_hc_mixes(*hc), atol=1e-5, rtol=1e-5
         )

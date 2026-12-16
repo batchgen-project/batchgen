@@ -80,9 +80,10 @@ def shared_expert(x, weights, limit):
 
 
 class ServingMoE(nn.Module):
-    def __init__(self, config, comm, *, draft=False):
+    def __init__(self, config, comm, *, draft=False, tp_size=1):
         super().__init__()
         self.comm = comm
+        self.draft, self.tp_size = draft, tp_size
         self.top_k = (
             config.dspark_num_experts_per_tok if draft else config.num_experts_per_tok
         )
@@ -105,6 +106,14 @@ class ServingMoE(nn.Module):
             8 if backend.experts in (48, 16) else 1
         ):
             raise ValueError("router and expert layout disagree")
+        if self.tp_size == 8 and backend.experts in (48, 16):
+            from .serving_ep8 import routed_tp_ep8
+
+            partial = None if self.draft else shared_expert(x, weights, self.limit)
+            total = routed_tp_ep8(x, ids, scales, backend, self.comm, shared_partial=partial)
+            if self.draft:
+                total.add_(shared_expert(x, weights, self.limit))
+            return total.bfloat16().view(original)
         total = routed_rows(x, ids, scales, backend, self.comm)
         # Preserve the DP FP32 accumulator and the EP8 BF16 result dtype.
         total.add_(shared_expert(x, weights, self.limit))

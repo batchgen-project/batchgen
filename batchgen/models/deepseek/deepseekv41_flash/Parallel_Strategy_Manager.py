@@ -4,7 +4,10 @@ from batchgen.hardware.machine_family import MachineFamily
 from batchgen.parallel_declaration import (
     DecodeGraphDeclaration,
     LayoutSupport,
+    ModuleParallelism,
     ModuleSupport,
+    PhaseLayout,
+    ServerLayout,
     UnsupportedLayoutError,
     check_planned_server_layout,
     check_requested_group_sizes,
@@ -24,6 +27,7 @@ MODULE_CONTRACT = {
         "DeepSeekV41FlashParallelStrategyManager._graph",
         "DeepSeekV41FlashParallelStrategyManager._sealed",
         "DeepSeekV41FlashParallelStrategyManager._comm",
+        "DeepSeekV41FlashParallelStrategyManager._group_rows",
         "DeepSeekV41FlashParallelStrategyManager._rows_per_rank",
         "DeepSeekV41FlashParallelStrategyManager.host_pages",
         "DeepSeekV41FlashParallelStrategyManager.model",
@@ -43,8 +47,9 @@ MODULE_CONTRACT = {
 
 def plan_layout(args, machine_family):
     """Check launch overrides before a worker publishes or allocates any tensors."""
+    decode_tp = getattr(args, "decode_attention_tp", None)
     layout = DeepSeekV41FlashParallelStrategyManager.resolve_layout(
-        machine_family, args.world_size
+        machine_family, args.world_size, decode_attention_tp=1 if decode_tp is None else decode_tp
     )
     if getattr(args, "nnodes", 1) != 1 or getattr(
         args, "distributed_weight_config", None
@@ -83,10 +88,27 @@ def plan_layout(args, machine_family):
     return layout
 
 
+_TP_DIMS = {
+    "attn.attn_sink": 0,
+    "attn.wo_a.weight": 0,
+    **{
+        f"{prefix}.{field}": dim
+        for prefix, dim in (
+            ("attn.wq_b", 0), ("attn.wo_b", 1),
+            ("ffn.shared_experts.w1", 0), ("ffn.shared_experts.w3", 0),
+            ("ffn.shared_experts.w2", 1),
+        )
+        for field in ("weight", "scale")
+    },
+}
+
+
 def _rank_weights(config, layout, rank, weights):
-    """Replicate DP projections, keep global expert names and shard only routed experts."""
+    """Shard backbone projections by TP and routed experts by EP."""
     layers = [{"attn": {}, "ffn": {}} for _ in range(config.num_hidden_layers)]
     other = {}
+    tp = layout.attention.group_size
+    tp_rank = rank % tp
     ep = layout.moe.group_size
     for name, spec in build_v41_weight_contract(config).items():
         if spec.codec == "wo_a_scale":
@@ -107,7 +129,15 @@ def _rank_weights(config, layout, rank, weights):
             _, i, suffix = name.split(".", 2)
             module, _, leaf = suffix.partition(".")
             if module in ("attn", "ffn"):
-                layers[int(i)][module][leaf] = weights[name]
+                value = weights[name]
+                if tp > 1 and suffix in _TP_DIMS:
+                    dim = _TP_DIMS[suffix]
+                    size = value.size(dim)
+                    if size % tp:
+                        raise UnsupportedLayoutError(f"{name} cannot be split across TP{tp}")
+                    piece = size // tp
+                    value = value.narrow(dim, tp_rank * piece, piece).contiguous()
+                layers[int(i)][module][leaf] = value
                 continue
         other[name] = weights[name]
     return layers, other
@@ -127,9 +157,14 @@ class DeepSeekV41FlashParallelStrategyManager:
                 ModuleSupport("dp", ("resident",)),
                 ModuleSupport("ep", ("resident",), 8),
             ),
+            LayoutSupport(
+                ModuleSupport("tp", ("resident",), 8),
+                ModuleSupport("ep", ("resident",), 8),
+            ),
         ),
     }
     decode_prewarm_compiles_kernels = True
+    rank_token_counts_on_cpu = True
 
     @classmethod
     def _validate_machine(cls, machine_family, world_size):
@@ -143,11 +178,19 @@ class DeepSeekV41FlashParallelStrategyManager:
             )
 
     @classmethod
-    def resolve_layout(cls, machine_family, world_size=8):
+    def resolve_layout(cls, machine_family, world_size=8, *, decode_attention_tp=1):
         cls._validate_machine(machine_family, world_size)
         layout = replicated_prefill_world_ep_decode_layout(
             world_size, decode_moe_fully_resident=True
         )
+        if type(decode_attention_tp) is not int or decode_attention_tp not in (1, 8):
+            raise UnsupportedLayoutError(f"deepseek_v41 --decode-attention-tp={decode_attention_tp}")
+        if decode_attention_tp == 8:
+            layout = ServerLayout(
+                prefill=layout.prefill,
+                decode=PhaseLayout("decode", ModuleParallelism("tp", "resident", 8),
+                                   layout.decode.moe, world_size),
+            )
         check_planned_server_layout(cls, layout, world_size)
         return layout
 
@@ -174,6 +217,8 @@ class DeepSeekV41FlashParallelStrategyManager:
             raise UnsupportedLayoutError(
                 "deepseek_v41 requires CUDA graphs for resident EP8 decode"
             )
+        self.attn_tp_size = self.server_layout.decode.attention.group_size
+        self._group_rows = None
         self.config = loaded_model_config
         self.device = basic.device_torch
         self.rank = global_rank
@@ -305,11 +350,12 @@ class DeepSeekV41FlashParallelStrategyManager:
             )
         if self._active is None and hasattr(model, "resume"):
             model.resume()
+        rows = self._group_rows if self.attn_tp_size > 1 else self._rows_per_rank
         if (
-            key.phase == "decode" and self._rows_per_rank is not None
+            key.phase == "decode" and rows is not None
             and hasattr(model, "set_num_tokens_per_rank")
         ):
-            model.set_num_tokens_per_rank(self._rows_per_rank)
+            model.set_num_tokens_per_rank(rows)
         self._active = key
         self.model = model
         # Wrappers own the copy stream, so no native weight-pass tasks are queued.
@@ -334,6 +380,8 @@ class DeepSeekV41FlashParallelStrategyManager:
             model.close()
         elif mode is ExitMode.SUSPEND and hasattr(model, "suspend"):
             model.suspend()
+        if key.phase == "decode":
+            self._group_rows = None
         if key == self._active:
             self._active = self.model = None
             if key.phase == "decode":
@@ -399,8 +447,21 @@ class DeepSeekV41FlashParallelStrategyManager:
         if type(num_tokens_per_rank) is not int or num_tokens_per_rank < 0:
             raise ValueError("invalid V4.1 peer token count")
         self._rows_per_rank = num_tokens_per_rank
+        if self.attn_tp_size > 1:
+            return
         if self._active is not None and self._active.phase == "decode":
             self.model.set_num_tokens_per_rank(num_tokens_per_rank)
+
+    def set_rank_token_counts(self, all_rank_counts):
+        if self.attn_tp_size == 1:
+            return
+        if hasattr(all_rank_counts, "numel"):
+            rows = int(all_rank_counts.max().item()) if all_rank_counts.numel() else 0
+        else:
+            rows = int(max(all_rank_counts, default=0))
+        self._group_rows = rows
+        if self._active is not None and self._active.phase == "decode":
+            self.model.set_num_tokens_per_rank(rows)
 
     def prepare_model_attention_for_phase(self, model, phase):
         if (
@@ -419,6 +480,7 @@ class DeepSeekV41FlashParallelStrategyManager:
         self.model.on_decode_step_empty()
 
     def on_decode_round_cleanup(self):
+        self._group_rows = None
         self._rows_per_rank = None
         if self._active is not None and self._active.phase == "decode":
             self.model.on_decode_round_cleanup()

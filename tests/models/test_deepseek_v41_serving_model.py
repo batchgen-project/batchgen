@@ -141,7 +141,8 @@ def _runtime(c, phase):
     # methods directly, including their real page, metadata and commit code.
     m = DeepSeekV41FlashServingModel.__new__(DeepSeekV41FlashServingModel)
     nn.Module.__init__(m)
-    m.device, m.config, m.layout = CPU, c, SimpleNamespace(phase=phase)
+    m.device, m.config, m.rank = CPU, c, 0
+    m.layout = SimpleNamespace(phase=phase, attention=SimpleNamespace(group_size=1))
     m.max_num_seq, m.max_length = 2, 16
     m.capture_spec = CaptureSpec(
         c.dspark_target_layer_ids, "pre_layer_hc_mean", c.hidden_size, "deepseek-v41-dspark"

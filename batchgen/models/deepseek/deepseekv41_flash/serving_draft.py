@@ -73,14 +73,14 @@ class DraftWeights:
                 device, torch.float32 if fp32 else src.dtype, non_blocking=True
             )
 
-    def bind(self, store, comm, parallel_width):
+    def bind(self, store, comm, parallel_width, *, tp_size=1):
         if self.head is not None:
             raise RuntimeError("DSpark is already bound")
         with torch.device("meta"):
             head = DSparkDraft(self.cfg)
         for i, block in enumerate(head.mtp):
             block.hc = serving_hc
-            module = ServingMoE(self.config, comm, draft=True)
+            module = ServingMoE(self.config, comm, draft=True, tp_size=tp_size)
             block.ffn = DeepSeekV41FlashExpertWrapper(
                 module, i, resident=store.bind(module, self.experts[i])
             )

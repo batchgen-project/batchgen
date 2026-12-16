@@ -61,8 +61,8 @@ def test_jit_signatures_and_bodies():
         "_kv": "COMPRESSED",
         "_update": "COMPRESSED",
         _NAMES[0] + "_kernel": "Q PAGES PAGE R ROWS MAX_K C BLOCK_K BLOCK_SIZE",
-        _NAMES[2] + "_kernel": "Q PAGES PAGE R WROWS CROWS WIN K BLOCK_H BLOCK_N SPLIT_N",
-        "dsv41_csa2_reduce_kernel": "SPLIT_N",
+        _NAMES[2] + "_kernel": "Q PAGES PAGE R WROWS CROWS WIN K H BLOCK_H BLOCK_N SPLIT_N",
+        "dsv41_csa2_reduce_kernel": "H SPLIT_N",
     }
     assert {f.name for f in functions.values() if f.decorator_list} == constants.keys()
     for name, suffix in constants.items():

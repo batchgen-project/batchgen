@@ -181,14 +181,26 @@ def _fp4_scale(amax):
 @triton.jit
 def dsv41_round_fp4_uncompressed_kernel(X, Y):
     i = tl.program_id(0).to(tl.int64) * 128 + tl.arange(0, 128)
-    x = tl.reshape(tl.load(X + i).to(tl.float32), (4, 32))
+    raw = tl.reshape(tl.load(X + i).to(tl.uint16, bitcast=True), (4, 32))
+    x = (raw.to(tl.uint32) << 16).to(tl.float32, bitcast=True)
     scale = _fp4_scale(tl.max(tl.abs(x), 1))[:, None]
-    code = _e2m1(tl.div_rn(x, scale))
+    # Reconstruct subnormal magnitudes in units of the smallest normal.
+    # Division can flush their numerator. Restore the sign even for zero.
+    mag_bits = raw & 0x7fff
+    tiny = mag_bits < 128
+    # Only the two lowest scales can round a subnormal to a nonzero level.
+    units = mag_bits.to(tl.float32) * (2. ** -7)
+    small = tl.where(scale == 2. ** -126, units,
+                     tl.where(scale == 2. ** -125, units * 0.5, 0.))
+    ratio = tl.div_rn(tl.where(tiny, 0., tl.abs(x)), scale)
+    code = _e2m1(tl.where(tiny, small, ratio)) | ((raw >> 12).to(tl.uint8) & 8)
     mag = (code & 7).to(tl.float32)
     level = tl.where(mag < 4, mag * 0.5, tl.where(mag == 7, 6., mag - 2.))
     # Preserve negative zero when small negative values round to zero.
-    bits = (level * scale).to(tl.uint32, bitcast=True) | ((code.to(tl.uint32) & 8) << 28)
-    tl.store(Y + i, tl.reshape(bits.to(tl.float32, bitcast=True), (128,)))
+    product = (level * scale).to(tl.uint32, bitcast=True)
+    product = tl.where((level == 0.5) & (scale == 2. ** -126), 0x00400000, product)
+    bits = product | ((code.to(tl.uint32) & 8) << 28)
+    tl.store(Y + i, tl.reshape((bits >> 16).to(tl.uint16).to(tl.bfloat16, bitcast=True), (128,)))
 
 
 @triton.jit

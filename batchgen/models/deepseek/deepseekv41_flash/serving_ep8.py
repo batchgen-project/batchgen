@@ -1,11 +1,13 @@
 """Rank-major decode exchange for the V4.1 backbone and draft on one stream."""
 
+import logging
+
 import torch
 
 MODULE_CONTRACT = {
-    "purpose": "Gather token rows and reduce expert subtotals to the source rank.",
+    "purpose": "Exchange DP token rows or all-reduce TP attention and expert partials.",
     "state_lifetime": "phase",
-    "owned_mutable_state": ("comm._v41_ep8",),
+    "owned_mutable_state": ("comm._v41_ep8", "comm._v41_tp8", "comm._v41_warned"),
     "allowed_collaborators": ("batchgen_kernels.triton.dsv41_microops",),
 }
 
@@ -46,24 +48,65 @@ def _local(packet, hidden, k, rank, experts):
     )
 
 
-def prewarm_ep8(comm, device, rows, hidden, top_k):
+def _warn_fallback(comm, reason):
+    if not getattr(comm, "_v41_warned", False):
+        logging.getLogger(__name__).warning("V4.1 TP8 using PyNccl: %s", reason)
+        comm._v41_warned = True
+
+
+def _prepare_pcie(comm, group, rows, hidden, graph_widths):
+    pcie_rows = max(graph_widths) if graph_widths else rows
+    try:
+        from flashinfer.comm import PcieIpcAllReduceWorkspace
+
+        ws = PcieIpcAllReduceWorkspace(
+            group=group, max_numel=pcie_rows * hidden, dtype=torch.bfloat16
+        )
+    except (ImportError, AttributeError, TypeError, RuntimeError, ValueError, OSError) as exc:
+        _warn_fallback(comm, exc)
+        return
+    if not all(callable(getattr(ws, method, None))
+               for method in ("prepare", "supports", "all_reduce", "rebind_stream", "destroy")):
+        if callable(getattr(ws, "destroy", None)):
+            ws.destroy()
+        _warn_fallback(comm, "incompatible FlashInfer PCIe workspace")
+        return
+    shapes = sorted(set(graph_widths or ()) | {w for w in (1, 6, 16) if w <= pcie_rows})
+    try:
+        ws.prepare([(w, hidden) for w in shapes], dtype=torch.bfloat16)
+    except Exception as exc:
+        ws.destroy()
+        raise RuntimeError(f"cannot prepare TP8 PCIe graph shapes {shapes}") from exc
+    comm._v41_tp8 = ("pcie_ipc", ws)
+
+
+def prewarm_ep8(comm, device, rows, hidden, top_k, *, tp_size=1, graph_widths=None):
     """Reserve one symmetric arena shared by graph, verify and draft forwards."""
     if comm is None or not comm.available or comm.world_size != 8:
         raise RuntimeError("V4.1 EP8 requires the worker's eight-rank communicator")
-    if torch.cuda.get_device_capability(device) != (9, 0):
+    capability = torch.cuda.get_device_capability(device)
+    if capability != (9, 0) and not (tp_size == 8 and capability == (12, 0)):
         return None
-    cols = _columns(hidden, top_k)
-    if hasattr(comm, "_v41_ep8"):
+    if hasattr(comm, "_v41_ep8") or hasattr(comm, "_v41_tp8"):
         raise RuntimeError("V4.1 EP8 workspace already allocated")
     if torch.cuda.is_current_stream_capturing():
         raise RuntimeError("warm V4.1 EP8 buffers before graph capture")
-    import torch.distributed._symmetric_memory as symm_mem
 
     # RankSyncEngine builds PyNccl with a StatelessProcessGroup. Symmetric
     # memory needs the c10d group with the same global rank ordering.
     group = torch.distributed.group.WORLD
     if group is None or group.size() != 8 or group.rank() != comm.rank:
         raise RuntimeError("V4.1 EP8 requires matching c10d and worker ranks")
+    if capability == (12, 0):
+        return _prepare_pcie(comm, group, rows, hidden, graph_widths)
+
+    import torch.distributed._symmetric_memory as symm_mem
+
+    if tp_size == 8:
+        ar = symm_mem.empty((rows, hidden), device=device, dtype=torch.bfloat16)
+        comm._v41_tp8 = ("symm_mem", ar, group.group_name, symm_mem.rendezvous(ar, group))
+        return
+    cols = _columns(hidden, top_k)
     ag = symm_mem.empty((8 * rows, cols), device=device, dtype=torch.bfloat16)
     rs = symm_mem.empty((8 * rows, hidden), device=device, dtype=torch.bfloat16)
     comm._v41_ep8 = (
@@ -71,9 +114,58 @@ def prewarm_ep8(comm, device, rows, hidden, top_k):
     )
 
 
+def rebind_tp_stream(comm):
+    """Only at ordered boundaries between warmup, capture and eager execution."""
+    workspace = getattr(comm, "_v41_tp8", None)
+    if workspace is not None and workspace[0] == "pcie_ipc":
+        workspace[1].rebind_stream()
+
+
 def release_ep8(comm):
     if hasattr(comm, "_v41_ep8"):
         del comm._v41_ep8
+    if hasattr(comm, "_v41_warned"):
+        del comm._v41_warned
+    if hasattr(comm, "_v41_tp8"):
+        workspace = comm._v41_tp8
+        del comm._v41_tp8
+        if workspace[0] == "pcie_ipc":
+            workspace[1].destroy()
+
+
+def all_reduce_tp(x, comm):
+    """Sum replicated-token partials on the caller's current stream."""
+    if x.ndim not in (2, 3) or not x.is_contiguous() or x.dtype != torch.bfloat16:
+        raise ValueError("TP8 expects contiguous 2D or 3D BF16 partials")
+    rows = x.view(-1, x.size(-1))
+    workspace = getattr(comm, "_v41_tp8", None)
+    if workspace is not None:
+        if workspace[0] == "symm_mem":
+            _, arena, group_name, _ = workspace
+            buf = arena[:len(rows)]
+            buf.copy_(rows)
+            torch.ops.symm_mem.multimem_all_reduce_(buf, "sum", group_name)
+            return buf.clone().view_as(x)
+        ws = workspace[1]
+        if ws.supports(rows):
+            return ws.all_reduce(rows).view_as(x)
+        _warn_fallback(comm, f"unsupported PCIe shape {tuple(rows.shape)}")
+    out = rows.clone()
+    with comm.change_state(enable=True):
+        comm.all_reduce(out)
+    return out.view_as(x)
+
+
+def routed_tp_ep8(x, ids, scales, backend, comm, *, shared_partial=None):
+    local = ids.long() - comm.rank * backend.experts
+    foreign = (local < 0) | (local >= backend.experts)
+    subtotal = backend(
+        x, local.masked_fill(foreign, 0), scales.masked_fill(foreign, 0),
+        return_lanes=False,
+    )
+    if shared_partial is not None:
+        subtotal.add_(shared_partial)
+    return all_reduce_tp(subtotal, comm)
 
 
 def routed_ep8(x, ids, scales, backend, comm):

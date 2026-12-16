@@ -13,7 +13,7 @@ from batchgen.models.wrappers.attention import AttnWrapperBase
 
 from .decode_cuda_graph import decode_widths
 from .serving_csa2 import CSA2Batch
-from .serving_ep8 import prewarm_ep8, release_ep8
+from .serving_ep8 import prewarm_ep8, rebind_tp_stream, release_ep8
 from .serving_kv import PagedKV
 
 MODULE_CONTRACT = {
@@ -83,7 +83,8 @@ class _Verification:
             or counts.dtype not in (torch.int32, torch.int64)
         ):
             raise ValueError("expected one device acceptance count per sequence")
-        if self.capture is not None and self.rows:
+        if (self.capture is not None and self.rows
+                and self.owner.rank % self.owner.layout.attention.group_size == 0):
             # Stage the offload before publishing pages. A failed writer must
             # leave a transaction the scheduler can still abort.
             torch._assert_async(
@@ -232,9 +233,12 @@ class WorkerRuntime:
                 prewarm_ep8(
                     self.comm, self.device, rows, c.hidden_size,
                     max(c.num_experts_per_tok, c.dspark_num_experts_per_tok),
+                    tp_size=self.layout.attention.group_size, graph_widths=widths,
                 )
             self.draft.prewarm(self.embed_tokens, self.lm_head)
             self.graphs.capture(widths, self._graph_forward)
+            if self.layout.attention.group_size > 1:
+                rebind_tp_stream(self.comm)
         except BaseException:
             if self.device.type == "cuda":
                 torch.cuda.synchronize(self.device)
@@ -310,9 +314,14 @@ class WorkerRuntime:
         return CSA2Batch(
             self.config, starts, widths, width, self.max_length, table, pool.pages,
             pool.window, remote, self.host, window_ptrs=pool.window_ptrs,
+            publish_host=self.rank % self.layout.attention.group_size == 0,
         )
 
     def _graph_forward(self, input_ids, positions, slots, active):
+        # Graph manager synchronizes before warmup and capture. Capture may
+        # use a different stream. Replay executes no Python callbacks.
+        if self.layout.attention.group_size > 1:
+            rebind_tp_stream(self.comm)
         batch = self._interval(slots, positions, active.long(), 1)
         logits, _ = self._network(input_ids.masked_fill(batch.widths == 0, 0), [batch])
         batch.commit(batch.widths)
@@ -338,7 +347,8 @@ class WorkerRuntime:
             self.parallel_width(), input_ids=ids, slots=slots,
             positions=positions, active=positions >= 0,
         )
-        if n and ps.kv_append_callback is not None:
+        if (n and ps.kv_append_callback is not None
+                and self.rank % self.layout.attention.group_size == 0):
             # Borrowed graph outputs will be overwritten by the next replay.
             staging = result["window"].transpose(0, 1).clone(memory_format=torch.contiguous_format)
             for i, window in enumerate(staging.unbind(0)):

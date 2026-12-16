@@ -141,33 +141,34 @@ def dsv41_paged_csa2_attend_kernel(
     Query, Window, Current, Pool, Delta, Ids, Table, Starts, Widths, Positions, Sink, Out,
     Q: tl.constexpr, PAGES: tl.constexpr, PAGE: tl.constexpr, R: tl.constexpr,
     WROWS: tl.constexpr, CROWS: tl.constexpr, WIN: tl.constexpr, K: tl.constexpr,
-    BLOCK_H: tl.constexpr, BLOCK_N: tl.constexpr, SPLIT_N: tl.constexpr,
+    H: tl.constexpr, BLOCK_H: tl.constexpr, BLOCK_N: tl.constexpr, SPLIT_N: tl.constexpr,
 ):
     t = tl.program_id(0).to(tl.int64)
     b = t // Q
     h = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
-    q_offsets = (t * 64 + h[:, None]) * 512 + tl.arange(0, 256)[None, :]
+    h_mask = h < H
+    q_offsets = (t * H + h[:, None]) * 512 + tl.arange(0, 256)[None, :]
     width = tl.load(Widths + b).to(tl.int64)
     part = tl.program_id(2)
     if SPLIT_N > 1:
-        base = ((t * 64 + h) * SPLIT_N + part) * 516
+        base = ((t * H + h) * SPLIT_N + part) * 516
         out_offsets = base[:, None] + tl.arange(0, 256)[None, :]
     else:
         out_offsets = q_offsets
     if width == 0:
         if SPLIT_N > 1:
-            tl.store(Out + base + 512, -1.e30)
-            tl.store(Out + base + 513, 0.)
+            tl.store(Out + base + 512, -1.e30, h_mask)
+            tl.store(Out + base + 513, 0., h_mask)
             zero = tl.zeros((BLOCK_H, 256), tl.float32)
         else:
             zero = tl.zeros((BLOCK_H, 256), tl.bfloat16)
-        tl.store(Out + out_offsets, zero)
-        tl.store(Out + out_offsets + 256, zero)
+        tl.store(Out + out_offsets, zero, h_mask[:, None])
+        tl.store(Out + out_offsets + 256, zero, h_mask[:, None])
         return
     start = tl.load(Starts + b).to(tl.int64)
     end = tl.load(Positions + t).to(tl.int64)
-    q0 = tl.load(Query + q_offsets)
-    q1 = tl.load(Query + q_offsets + 256)
+    q0 = tl.load(Query + q_offsets, h_mask[:, None], 0.)
+    q1 = tl.load(Query + q_offsets + 256, h_mask[:, None], 0.)
     m = tl.full((BLOCK_H,), -1.e30, tl.float32)
     l = tl.zeros((BLOCK_H,), tl.float32)
     a0 = tl.zeros((BLOCK_H, 256), tl.float32)
@@ -189,24 +190,24 @@ def dsv41_paged_csa2_attend_kernel(
                                    Q, PAGES, PAGE, R, 288, CROWS)
                 m, l, a0, a1 = _update(q0, q1, cp, cvalid, m, l, a0, a1, True)
     if SPLIT_N > 1:
-        tl.store(Out + out_offsets, a0)
-        tl.store(Out + out_offsets + 256, a1)
-        tl.store(Out + base + 512, m)
-        tl.store(Out + base + 513, l)
+        tl.store(Out + out_offsets, a0, h_mask[:, None])
+        tl.store(Out + out_offsets + 256, a1, h_mask[:, None])
+        tl.store(Out + base + 512, m, h_mask)
+        tl.store(Out + base + 513, l, h_mask)
         return
-    sink = tl.load(Sink + h).to(tl.float32)
+    sink = tl.load(Sink + h, h_mask, 0.).to(tl.float32)
     denom = tl.where(l > 0., l + tl.exp(sink - m), 1.)
-    tl.store(Out + out_offsets, (a0 / denom[:, None]).to(tl.bfloat16))
-    tl.store(Out + out_offsets + 256, (a1 / denom[:, None]).to(tl.bfloat16))
+    tl.store(Out + out_offsets, (a0 / denom[:, None]).to(tl.bfloat16), h_mask[:, None])
+    tl.store(Out + out_offsets + 256, (a1 / denom[:, None]).to(tl.bfloat16), h_mask[:, None])
 
 
 @triton.jit
-def dsv41_csa2_reduce_kernel(Partial, Sink, Out, SPLIT_N: tl.constexpr):
+def dsv41_csa2_reduce_kernel(Partial, Sink, Out, H: tl.constexpr, SPLIT_N: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     base = (row * SPLIT_N + tl.arange(0, SPLIT_N)) * 516
     m = tl.load(Partial + base + 512)
     l = tl.load(Partial + base + 513)
-    sink = tl.load(Sink + row % 64).to(tl.float32)
+    sink = tl.load(Sink + row % H).to(tl.float32)
     peak = tl.maximum(tl.max(m, 0), sink)
     scale = tl.exp(m - peak)
     denom = tl.sum(l * scale, 0) + tl.exp(sink - peak)
@@ -323,7 +324,11 @@ def dsv41_paged_csa2_attend(
     sliding_window=128, page_size=64,
 ):
     """Attend to visible rows. Absent pools use clamped private rows as in CSA2Batch.read."""
-    b, n = _metadata(q, 64, 512, table, starts, widths, positions, page_size)
+    heads = q.size(2) if q.ndim == 4 else 0
+    if heads not in (8, 16, 32, 64):
+        raise ValueError("expected 8, 16, 32 or 64 heads")
+    h_blocks = triton.cdiv(heads, 16)
+    b, n = _metadata(q, heads, 512, table, starts, widths, positions, page_size)
     if ratio not in (0, 1, 2) or not 1 <= sliding_window <= 128:
         raise ValueError("invalid ratio or sliding_window")
     if primary_window is not None and primary_window.ndim == 4:
@@ -332,7 +337,7 @@ def dsv41_paged_csa2_attend(
         primary_window = primary_window.view(-1, 528)
     wrows = _pool(primary_window, "primary_window", q.device, 528)
     _check(current_window, "current_window", q.device, (b, n, 528), (torch.uint8,))
-    _check(attn_sink, "attn_sink", q.device, (64,), _REAL)
+    _check(attn_sink, "attn_sink", q.device, (heads,), _REAL)
     k = crows = 0
     if ratio and indices is not None:
         k = indices.size(-1)
@@ -349,17 +354,17 @@ def dsv41_paged_csa2_attend(
         # Stripe both sources across CTAs. Merge FP32 numerators and
         # softmax statistics per head, adding the sink only once.
         splits = 1
-        if k > 0 and b * n * 4 < 128:
+        if k > 0 and b * n * h_blocks < 128:
             tiles = triton.cdiv(max(k, sliding_window), 32)
-            splits = min(8, triton.next_power_of_2(triton.cdiv(128, b * n * 4)),
+            splits = min(8, triton.next_power_of_2(triton.cdiv(128, b * n * h_blocks)),
                          triton.next_power_of_2(max(2, tiles)))
-        partial = out if splits == 1 else q.new_empty((b * n, 64, splits, 516), dtype=torch.float32)
-        dsv41_paged_csa2_attend_kernel[(b * n, 4, splits)](
+        partial = out if splits == 1 else q.new_empty((b * n, heads, splits, 516), dtype=torch.float32)
+        dsv41_paged_csa2_attend_kernel[(b * n, h_blocks, splits)](
             q, primary_window, current_window, compressed_pool, current_compressed,
             indices, table, starts, widths, positions, attn_sink, partial,
             n, table.size(1), page_size, ratio, wrows, crows, sliding_window, k,
-            16, 32, splits, num_warps=8, num_stages=1,
+            heads, 16, 32, splits, num_warps=8, num_stages=1,
         )
         if splits > 1:
-            dsv41_csa2_reduce_kernel[(b * n * 64,)](partial, attn_sink, out, splits)
+            dsv41_csa2_reduce_kernel[(b * n * heads,)](partial, attn_sink, out, heads, splits)
     return out

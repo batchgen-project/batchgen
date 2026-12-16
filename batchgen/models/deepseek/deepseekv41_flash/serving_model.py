@@ -61,9 +61,11 @@ def _subset(weights, prefix):
 def _check_layout(layout, rank, comm):
     if (
         layout.world_size != 8 or type(rank) is not int or not 0 <= rank < 8
-        or layout.attention.group_size != 1 or layout.attention.scheme != "dp"
+        or (layout.attention.scheme, layout.attention.group_size) not in (
+            (("dp", 1), ("tp", 8)) if layout.phase == "decode" else (("dp", 1),)
+        )
     ):
-        raise ValueError("V4.1 requires eight ranks and replicated attention")
+        raise ValueError("V4.1 requires eight ranks and replicated DP or decode TP8 attention")
     expected = {"prefill": ("dp", 1, "streamed"), "decode": ("ep", 8, "resident")}
     if (
         expected.get(layout.phase)
@@ -78,11 +80,12 @@ def _check_layout(layout, rank, comm):
 
 
 class _Block(nn.Module):
-    def __init__(self, c, index, weights, device, comm):
+    def __init__(self, c, index, weights, device, comm, tp_size=1, tp_rank=0):
         super().__init__()
+        self.tp_rank = tp_rank
         self.eps = c.rms_norm_eps
-        self.attn = ServingCSA2Attention(c, index)
-        self.ffn = ServingMoE(c, comm)
+        self.attn = ServingCSA2Attention(c, index, tp_size=tp_size, comm=comm)
+        self.ffn = ServingMoE(c, comm, tp_size=tp_size)
         self.capture = index in c.dspark_target_layer_ids
         self.engram = None
         if index in c.engram_layer_ids:
@@ -147,6 +150,8 @@ class DeepSeekV41FlashServingModel(WorkerRuntime, nn.Module):
             raise RuntimeError("V4.1 serving requires SM90 or SM120")
         _check_layout(layout, rank, comm)
         self.layout, self.rank, self.comm = layout, rank, comm
+        tp_size = layout.attention.group_size
+        tp_rank = rank % tp_size
         c = self.config = BackboneConfig.from_config(config)
         if c != BackboneConfig():
             raise ValueError("V4.1 serving requires the complete pinned 1214 geometry")
@@ -163,7 +168,8 @@ class DeepSeekV41FlashServingModel(WorkerRuntime, nn.Module):
         self.norm = weights["norm.weight"].to(self.device, torch.float32, non_blocking=True)
         self.hash_state = build_hash_state(c, self.device)
         self.layers = nn.ModuleList(
-            _Block(c, i, _subset(weights, f"layers.{i}."), self.device, comm)
+            _Block(c, i, _subset(weights, f"layers.{i}."), self.device, comm,
+                   tp_size, tp_rank)
             for i in range(c.num_hidden_layers)
         )
         self.vision = self.aligner = None
@@ -217,7 +223,8 @@ class DeepSeekV41FlashServingModel(WorkerRuntime, nn.Module):
         return self.draft.experts
 
     def bind_draft_experts(self):
-        self.draft.bind(self.expert_store, self.comm, self.parallel_width)
+        self.draft.bind(self.expert_store, self.comm, self.parallel_width,
+                        tp_size=self.layout.attention.group_size)
 
     def mtp_head(self, cfg, draft_type):
         if self.draft is None:
