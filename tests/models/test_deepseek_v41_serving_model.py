@@ -78,7 +78,8 @@ MODULE_CONTRACT = {
         "batchgen.models.deepseek.deepseekv41_flash.vision",
         "batchgen.models.deepseek.deepseekv41_flash.worker_runtime",
         "batchgen.models.deepseek.deepseekv41_flash.wrappers",
-        "batchgen.ops.moe.fused_wgmma_grouped",
+        "batchgen.ops.moe.marlin_weight_prep",
+        "batchgen_kernels.triton.dsv41_marlin",
         "batchgen.phase_lifecycle",
         "batchgen.speculative.algorithms.dspark",
         "batchgen.speculative.composition",
@@ -180,7 +181,7 @@ def test_factory_and_parallel_layout_fail_closed():
 
 
 @pytest.mark.parametrize("local,top_k", [(48, 6), (16, 3)])
-def test_ep8_dispatch_combine_agrees_with_all_experts(local, top_k):
+def test_ep8_route_agrees_with_all_experts(local, top_k):
     torch.manual_seed(13)
     hidden, tokens = 32, 5
     x = torch.randn(8, tokens, hidden).bfloat16()
@@ -190,7 +191,6 @@ def test_ep8_dispatch_combine_agrees_with_all_experts(local, top_k):
         "gate.bias_vl": torch.randn(local * 8),
     }
     mask = torch.tensor([True, False, False, True, True])
-    routes, scales, packets = [], [], []
     for part in x:
         idx, scale = serving_moe.route(part, weights, top_k, 1.5, mask)
         assert (idx.diff(dim=1) > 0).all()
@@ -200,24 +200,6 @@ def test_ep8_dispatch_combine_agrees_with_all_experts(local, top_k):
         assert torch.equal(idx, expected)
         raw = score.gather(1, idx)
         torch.testing.assert_close(scale, 1.5 * raw / raw.sum(-1, True))
-        routes.append(idx)
-        scales.append(scale)
-        packets.append(serving_moe.dispatch(part, idx, scale, local))
-    inbound = torch.stack(packets).transpose(0, 1)
-    outputs = []
-    for peer, packet in enumerate(inbound):
-        rows, ids, s = serving_moe.unpack(packet, hidden)
-        assert rows.shape == (8 * tokens, hidden)
-        assert ((ids >= 0) & (ids < local)).all()
-        # Each expert multiplies by a distinct scalar. Zero-weight padding
-        # cannot contribute even when all routes pick the same rank.
-        result = rows.float()[:, None] * ((1 + ids + peer * local) * s)[..., None]
-        outputs.append(result.unflatten(0, (8, tokens)))
-    returned = torch.stack(outputs).transpose(0, 1)
-    for i, out in enumerate(returned):
-        lanes = serving_moe.combine(out, routes[i], local)
-        expected = x[i].float()[:, None] * ((1 + routes[i]) * scales[i])[..., None]
-        torch.testing.assert_close(lanes, expected, atol=0, rtol=0)
 
 
 @pytest.mark.parametrize("experts,k", [(48, 6), (16, 3)])
@@ -238,25 +220,6 @@ def test_ep8_padding_does_not_enter_grouped_gemm(experts, k, native):
         assert rows.unique().numel() == ids.numel()
         assert (rows[~live.flatten()] >= ptr[-1]).all()
         assert (rows[live.flatten()] < ptr[-1]).all()
-
-
-def test_ep8_grouped_send_recv_and_error_cleanup():
-    comm = Mock(available=True, world_size=8)
-    comm.change_state.return_value = nullcontext()
-    send = torch.arange(24).view(8, 3)
-    comm.recv.side_effect = lambda dst, peer: dst.copy_(send[7 - peer])
-    actual = serving_moe._all_to_all(comm, send)
-    assert torch.equal(actual, send.flip(0))
-    assert [call.args[1] for call in comm.send.call_args_list] == list(range(8))
-    comm.group_start.assert_called_once()
-    comm.group_end.assert_called_once()
-    comm.recv.side_effect = RuntimeError("peer lost")
-    with pytest.raises(RuntimeError, match="peer lost"):
-        serving_moe._all_to_all(comm, send)
-    assert comm.group_end.call_count == 2
-    comm.available = False
-    with pytest.raises(RuntimeError, match="EP8"):
-        serving_moe._all_to_all(comm, send)
 
 
 @pytest.mark.parametrize("device,available", [("cuda:1", True), ("cpu", True), ("cuda:1", False)])
@@ -353,25 +316,33 @@ def test_grouped_copy_destinations_and_streamed_prefill_forward(monkeypatch):
     assert torch.equal(restarted[0][0, :4], layers[0]["experts.4.w1.weight"])
 
 
-def test_hopper_graph_descriptors_share_the_same_activation_storage(monkeypatch):
-    create = Mock(side_effect=lambda tensor: tensor.data_ptr())
-    gemm = Mock()
-    monkeypatch.setitem(
-        sys.modules, "batchgen.ops.moe.fused_wgmma_grouped",
-        SimpleNamespace(
-            create_tma_descriptor=create,
-            fused_mxfp4_grouped_stage2_inplace=gemm,
-        ),
-    )
-    workspace = serving_fp4_moe.HopperGraphWorkspace(CPU, (1, 2, 4))
-    assert workspace.gemm is gemm
-    assert create.call_count == 6
-    assert workspace.storage.numel() == 192 * 5120
-    for rows in (64, 96, 192):
-        for k in (5120, 2304):
-            tensor, descriptor = workspace.descriptors[rows, k]
-            assert tensor.shape == (rows, k) and tensor.dtype == torch.bfloat16
-            assert tensor.data_ptr() == descriptor == workspace.storage.data_ptr()
+def test_resident_resume_repacks_fresh_bytes_once():
+    store = wrappers.ResidentExperts.__new__(wrappers.ResidentExperts)
+    store.arena = SimpleNamespace(is_mapped=False)
+    store.arena.map = lambda: setattr(store.arena, "is_mapped", True)
+    source = torch.arange(8, dtype=torch.uint8)
+    dest = torch.zeros_like(source)
+    store.copies = [(dest, source)]
+    restore = Mock(side_effect=lambda: dest.add_(1))
+    store.backends = [SimpleNamespace(restore_layout=restore)]
+    store.resume()
+    store.resume()
+    restore.assert_called_once_with()
+    assert torch.equal(dest, source + 1)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_hopper_marlin_pack_matches_checkpoint_permutation():
+    from batchgen.ops.moe.marlin_weight_prep import repack_mxfp4_to_marlin_gs32
+    from batchgen_kernels.triton.dsv41_marlin import pack_marlin
+
+    raw = torch.randint(256, (2, 256, 128), dtype=torch.uint8)
+    scales = torch.randint(1, 255, (2, 256, 8), dtype=torch.uint8)
+    packed, permuted = pack_marlin(raw.cuda(), scales.cuda())
+    for e in range(2):
+        w, s = repack_mxfp4_to_marlin_gs32(raw[e], scales[e], 256, 256)
+        assert torch.equal(packed[e].cpu().view(torch.int32).reshape_as(w), w)
+        assert torch.equal(permuted[e].cpu().reshape_as(s), s)
 
 
 def test_graph_ladder_static_replay_and_pre_readiness(monkeypatch):

@@ -22,14 +22,12 @@ MODULE_CONTRACT = {
     "owned_mutable_state": (
         "DeepSeekV41FP4MoEBackend._gate_up",
         "DeepSeekV41FP4MoEBackend._down",
-        "DeepSeekV41FP4MoEBackend.graph_workspace",
-        "HopperGraphWorkspace.storage",
-        "HopperGraphWorkspace.descriptors",
     ),
     "allowed_collaborators": (
         "batchgen.models.deepseek.deepseekv41_flash.csa2",
         "batchgen.models.deepseek.deepseekv41_flash.serving_mxfp8",
-        "batchgen.ops.moe.fused_wgmma_grouped",
+        "batchgen.ops.moe.marlin_grouped_moe",
+        "batchgen_kernels.triton.dsv41_marlin",
         "batchgen_kernels.triton.dsv41_mxfp8",
         "batchgen_kernels.ue8m0",
     ),
@@ -129,27 +127,106 @@ def reference_eager_fp4_moe(
     return out.bfloat16()
 
 
+def _sm120_ops():
+    try:
+        from flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_mxfp8_mxfp4_fc1_act_q1 import (
+            cute_dsl_sm12x_fc1_act_q1_mxfp8_mxfp4,
+            out_sf_shape,
+        )
+        from flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_mxfp8_mxfp4_fc2_finalize import (
+            cute_dsl_sm12x_fc2_finalize_mxfp8_mxfp4,
+        )
+        from flashinfer.fused_moe.cute_dsl.blackwell_sm12x.moe_mxfp8_q0_route_triton import (
+            make_mxfp8_q0_route_workspace,
+            mxfp8_q0_route_triton,
+        )
+        from flashinfer.tllm_enums import ActivationType
+    except (ImportError, OSError) as exc:
+        raise RuntimeError(
+            "SM120 requires FlashInfer SM12x CuTe-DSL MXFP8xMXFP4 MoE kernels"
+        ) from exc
+    return (
+        make_mxfp8_q0_route_workspace,
+        mxfp8_q0_route_triton,
+        out_sf_shape,
+        cute_dsl_sm12x_fc1_act_q1_mxfp8_mxfp4,
+        cute_dsl_sm12x_fc2_finalize_mxfp8_mxfp4,
+        ActivationType.Swiglu,
+    )
+
+
+def _pack_sm120_projection(weight, scale, *, swap_halves, owned):
+    """Pack [gate, up] -> [up, gate] and transpose scales to [E, K//128, 4*N]."""
+    experts, n, groups = scale.shape
+    if groups % 4:
+        raise ValueError("SM120 MXFP4 scales require K divisible by 128")
+    if swap_halves:
+        half = n // 2
+        if owned:
+            gate = weight[:, :half].clone()
+            weight[:, :half].copy_(weight[:, half:])
+            weight[:, half:].copy_(gate)
+            gate_s = scale[:, :half].clone()
+            scale[:, :half].copy_(scale[:, half:])
+            scale[:, half:].copy_(gate_s)
+        else:
+            weight = torch.cat((weight[:, half:], weight[:, :half]), dim=1).contiguous()
+            scale = torch.cat((scale[:, half:], scale[:, :half]), dim=1).contiguous()
+    transposed = (
+        scale.view(experts, n, groups // 4, 4)
+        .permute(0, 2, 1, 3)
+        .contiguous()
+    )
+    if owned:
+        scale.copy_(transposed.view_as(scale))
+        scale_view = scale.view(experts, groups // 4, 4 * n)
+    else:
+        scale_view = transposed.view(experts, groups // 4, 4 * n)
+    return weight, scale_view, scale
+
+
+def _run_sm120_once(ops, x, ids, weights, gate_up, down, experts):
+    make_ws, route_q0, out_sf_shape, fc1, fc2, swiglu = ops
+    sm120_ids = torch.where(weights != 0, ids, -1).to(torch.int32).contiguous()
+    route_w = weights.contiguous()
+    workspace = make_ws(x, sm120_ids, experts)
+    offsets, token_map, pair_scales, a_q, a_scale = route_q0(
+        x, sm120_ids, route_w, experts, workspace=workspace, enable_pdl=False
+    )
+    total_pairs = x.shape[0] * sm120_ids.shape[1]
+    inter = gate_up[0].shape[1] // 2
+    q1 = torch.empty((total_pairs, inter), dtype=torch.float8_e4m3fn, device=x.device)
+    sf1 = torch.zeros(
+        out_sf_shape(total_pairs, inter, experts), dtype=torch.int32, device=x.device
+    )
+    output = torch.zeros_like(x)
+    fc1(
+        a_q, a_scale, gate_up[0], gate_up[1], offsets,
+        tune=False, enable_pdl=False,
+        activation=swiglu, swiglu_limit=10.0,
+        out_q=q1, out_sf=sf1,
+    )
+    fc2(
+        q1, sf1, down[0], down[1], offsets, token_map, pair_scales,
+        x.shape[0], tune=False, enable_pdl=False, out=output,
+    )
+    return output
+
+
 def _fp4_backend(major):
     if major == 9:
         try:
-            from batchgen.ops.moe.fused_wgmma_grouped import (
-                fused_mxfp4_grouped_stage2,
-                is_grouped_wgmma_available,
+            from batchgen.ops.moe.marlin_grouped_moe import (
+                _require_mxfp4_kernels,
+                marlin_grouped_m16_mxfp4,
             )
-        except (ImportError, OSError) as exc:
-            raise RuntimeError(
-                "SM90 requires the grouped MXFP4 WGMMA extension"
-            ) from exc
-        if not is_grouped_wgmma_available() or not callable(
-            fused_mxfp4_grouped_stage2
-        ):
-            raise RuntimeError(
-                "SM90 requires the grouped MXFP4 WGMMA extension"
-            )
-        # Only the plain projection has the required semantics. The fused
-        # stage-one epilogue implements a different model's activation.
-        return fused_mxfp4_grouped_stage2
-    if major >= 10:
+            _require_mxfp4_kernels(1)
+        except (ImportError, OSError, RuntimeError) as exc:
+            raise RuntimeError("SM90 requires Marlin MXFP4 v1") from exc
+        return marlin_grouped_m16_mxfp4
+    if major == 12:
+        return _sm120_ops()
+    if major == 10:
         try:
             from flashinfer.gemm import group_gemm_mxfp8_mxfp4_nt_groupwise
         except (ImportError, OSError) as exc:
@@ -166,12 +243,12 @@ def _fp4_backend(major):
 
 def _route_layout(ids, experts, native_mx, *, live=None):
     """Map each original top-k slot to a grouped row without reading GPU counts."""
-    if not native_mx and ids.numel() > 65535 * 64:
-        # WGMMA launches ceil(total_rows / 64) blocks along CUDA grid.z.
-        raise ValueError("too many routed rows for the WGMMA launch grid")
+    # Marlin v1 uses signed int indexing into the BF16 output (int4 units).
+    if not native_mx and ids.numel() * (5120 // 8) >= 2**31:
+        raise ValueError("too many routed rows for the Marlin launch grid")
     flat = ids.flatten()
     if live is not None:
-        # A sentinel after the last expert keeps fixed-size AllToAll packets
+        # A sentinel after the last expert keeps non-local routes
         # out of the grouped GEMMs. The kernel still has one valid scratch
         # destination for every quantizer lane, even on an idle peer.
         flat = flat.masked_fill(~live.flatten(), experts)
@@ -181,8 +258,7 @@ def _route_layout(ids, experts, native_mx, *, live=None):
     rank = torch.empty_like(order)
     rank.scatter_(0, order, torch.arange(len(order), device=ids.device))
     if not native_mx:
-        # WGMMA tensor-map descriptors require at least one full M tile.
-        return starts.int(), rank, None, max(len(order), 64), 0
+        return starts.int(), rank, None, len(order), 0
 
     # FlashInfer requires 4-row activation alignment. Each nonempty expert
     # adds at most three rows. The result is itself a multiple of four.
@@ -212,33 +288,6 @@ def _expert_ptrs(tensor):
     )
 
 
-class HopperGraphWorkspace:
-    """Share one BF16 input buffer across the serial grouped projections.
-
-    The CUDA driver builds TMA descriptors on the host. Every bucket and
-    projection must have its own descriptor before the first capture.
-    """
-
-    def __init__(self, device, widths):
-        from batchgen.ops.moe.fused_wgmma_grouped import (
-            create_tma_descriptor,
-            fused_mxfp4_grouped_stage2_inplace,
-        )
-
-        self.gemm = fused_mxfp4_grouped_stage2_inplace
-        # Eight senders per rank, six lanes per token. Even the smallest
-        # operand must expose one full 64-row WGMMA tile.
-        capacities = sorted({max(64, 8 * 6 * n) for n in widths})
-        self.storage = torch.empty(
-            capacities[-1] * 5120, dtype=torch.bfloat16, device=device
-        )
-        self.descriptors = {}
-        for capacity in capacities:
-            for k in (5120, 2304):
-                a = self.storage[:capacity * k].view(capacity, k)
-                self.descriptors[capacity, k] = (a, create_tma_descriptor(a))
-
-
 class DeepSeekV41FP4MoEBackend:
     """One packed backbone or DSpark routed layer, bound to its CUDA device.
 
@@ -265,25 +314,17 @@ class DeepSeekV41FP4MoEBackend:
     def from_packed(cls, gate_up, gate_scale, down, down_scale):
         """Bind copy-engine destinations without duplicating resident experts."""
         backend = cls.__new__(cls)
-        backend._bind(gate_up, gate_scale, down, down_scale)
-        # Only this constructor owns the destination bytes. The ordinary
-        # constructor must not change a caller's checkpoint scale layout.
-        if backend.native_mx:
-            gate_scale.copy_(backend._gate_up[1])
-            down_scale.copy_(backend._down[1])
-            backend._gate_up = (gate_up, gate_scale)
-            backend._down = (down, down_scale)
+        backend._bind(gate_up, gate_scale, down, down_scale, owned=True)
         return backend
 
     @property
     def native_mx(self):
         return self._native_mx
 
-    def _bind(self, gate_up, gate_scale, down, down_scale):
+    def _bind(self, gate_up, gate_scale, down, down_scale, *, owned=False):
         if not gate_up.is_cuda:
             raise RuntimeError("V4.1 FP4 serving requires CUDA")
         self.experts = len(gate_up)
-        self.graph_workspace = None
         self.device = gate_up.device
         if self.experts not in (384, 128, 48, 16):
             raise ValueError("expected DP or EP8 routed experts")
@@ -305,19 +346,53 @@ class DeepSeekV41FP4MoEBackend:
             major = torch.cuda.get_device_capability(self.device)[0]
             self._gemm = _fp4_backend(major)
             self._native_mx = major >= 10
-            self._gate_up = self._prepare(gate_up, gate_scale)
-            self._down = self._prepare(down, down_scale)
+            self._sm120 = major == 12
+            self._gate_up = self._prepare(
+                gate_up, gate_scale, owned, swap_halves=self._sm120
+            )
+            self._down = self._prepare(
+                down, down_scale, owned, swap_halves=False
+            )
 
-    def _prepare(self, weight, scale):
+    def restore_layout(self):
+        """Repack fresh DMA bytes without replacing graph-captured pointers."""
+        with torch.cuda.device(self.device):
+            if self._sm120:
+                _pack_sm120_projection(
+                    self._gate_up[0], self._gate_up[2], swap_halves=True, owned=True
+                )
+                _pack_sm120_projection(
+                    self._down[0], self._down[2], swap_halves=False, owned=True
+                )
+                return
+            for matrix in (self._gate_up, self._down):
+                self._pack_projection(*matrix[:2], owned=True)
+
+    def _prepare(self, weight, scale, owned, *, swap_halves=False):
+        if self._sm120:
+            return _pack_sm120_projection(
+                weight, scale, swap_halves=swap_halves, owned=owned
+            )
+        weight, scale = self._pack_projection(weight, scale, owned)
         if self._native_mx:
-            return weight, interleave_mx_scales(scale).view_as(scale)
-        # The Hopper decoder clamps these edge bytes. Reject them before
-        # launching it. Keep the backing tensors alive for its pointer arrays.
-        lo, hi = torch.aminmax(scale)
-        torch._assert_async(
-            (lo > 0) & (hi < 255), "unsupported WGMMA UE8M0 scale"
-        )
+            return weight, scale
         return weight, scale, _expert_ptrs(weight), _expert_ptrs(scale)
+
+    def _pack_projection(self, weight, scale, owned):
+        if self._native_mx:
+            swizzled = interleave_mx_scales(scale).view_as(scale)
+            return weight, scale.copy_(swizzled) if owned else swizzled
+        from batchgen_kernels.triton.dsv41_marlin import pack_marlin
+
+        lo, hi = torch.aminmax(scale)
+        torch._assert_async((lo > 0) & (hi < 255), "unsupported Marlin UE8M0 scale")
+        packed, permuted = pack_marlin(weight, scale)
+        if owned:
+            weight.copy_(packed)
+            scale.copy_(permuted)
+        else:
+            weight, scale = packed, permuted
+        return weight, scale
 
     def _project(self, x, routes, layout, matrix, *, swiglu):
         from batchgen_kernels.triton.dsv41_mxfp8 import (
@@ -329,12 +404,7 @@ class DeepSeekV41FP4MoEBackend:
         _, n, half_k = weight.shape
         k = 2 * half_k
         dtype = torch.float8_e4m3fn if self._native_mx else torch.bfloat16
-        workspace = self.graph_workspace
-        if workspace is None:
-            a = x.new_zeros((capacity, k), dtype=dtype)
-        else:
-            a, descriptor = workspace.descriptors[capacity, k]
-            a.zero_()
+        a = x.new_zeros((capacity, k), dtype=dtype)
         sa = None
         if self._native_mx:
             sa = x.new_zeros((sf_capacity, k // 32), dtype=torch.uint8)
@@ -355,13 +425,17 @@ class DeepSeekV41FP4MoEBackend:
             return self._gemm(
                 a, weight, sa, scales, ptr, out_dtype=torch.bfloat16
             )
-        if workspace is not None:
-            output = a.new_empty((capacity, n))
-            workspace.gemm(
-                a, output, descriptor, ptr, matrix[2], matrix[3], n, half_k, k // 32
-            )
-            return output
-        return self._gemm(a, ptr, matrix[2], matrix[3], n, half_k, k // 32)
+        # The standalone v1 entry takes absolute C bases per expert.
+        # Its workspace argument is unused. All offsets stay on the GPU.
+        output = a.new_empty((capacity, n))
+        starts = ptr[:-1]
+        outputs = starts.long() * (n * output.element_size()) + output.data_ptr()
+        self._gemm(
+            a, matrix[2], outputs, matrix[3], starts, ptr.diff(),
+            self.experts, n, k, ptr.new_empty(0), self.experts, n // 256,
+            (capacity + 15) // 16,
+        )
+        return output
 
     @torch.inference_mode()
     def forward(self, x, topk_indices, topk_weights, *, return_lanes=False):
@@ -377,6 +451,31 @@ class DeepSeekV41FP4MoEBackend:
             if return_lanes:
                 return x.new_empty((0, self.top_k, 5120))
             return torch.empty_like(x)
+        if self._sm120:
+            with torch.cuda.device(x.device):
+                if return_lanes:
+                    lanes = [
+                        _run_sm120_once(
+                            self._gemm,
+                            x,
+                            topk_indices[:, lane : lane + 1],
+                            topk_weights[:, lane : lane + 1],
+                            self._gate_up,
+                            self._down,
+                            self.experts,
+                        )
+                        for lane in range(self.top_k)
+                    ]
+                    return torch.stack(lanes, dim=1)
+                return _run_sm120_once(
+                    self._gemm,
+                    x,
+                    topk_indices,
+                    topk_weights,
+                    self._gate_up,
+                    self._down,
+                    self.experts,
+                )
         from batchgen_kernels.triton.dsv41_mxfp8 import dsv41_moe_reduce_kernel
 
         with torch.cuda.device(x.device):

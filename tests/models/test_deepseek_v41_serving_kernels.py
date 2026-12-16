@@ -37,7 +37,8 @@ _E8 = torch.float8_e8m0fnu
 _FP4 = torch.float4_e2m1fn_x2
 _BF = torch.bfloat16
 _TRITON = "batchgen_kernels.triton.dsv41_mxfp8"
-_WGMMA = "batchgen.ops.moe.fused_wgmma_grouped"
+_MARLIN = "batchgen.ops.moe.marlin_grouped_moe"
+_SM120 = moe.__package__ + ".serving_sm120"
 _KERNELS = Path(__file__).resolve().parents[2] / "batchgen_kernels" / "triton"
 
 
@@ -330,7 +331,7 @@ def test_expert_rows_and_scale_alignment(experts, top_k, tokens):
             assert torch.equal(base, ((ptr[flat] + 127 * flat) // 128) * 128)
         else:
             assert torch.equal(ptr.diff(), counts)
-            assert sf_rows is None and capacity >= 64
+            assert sf_rows is None and capacity == ids.numel()
 
 
 @pytest.mark.parametrize("native", [False, True])
@@ -398,8 +399,13 @@ def test_moe_serving_dispatch_with_full_checkpoint_shapes(
             dsv41_moe_quantize_kernel=quant, dsv41_moe_reduce_kernel=reduce
         ),
     )
-    hopper = Mock(
-        side_effect=lambda a, ptr, w, s, n, *_: a.new_empty((len(a), n))
+    hopper = Mock()
+    fused = Mock(side_effect=lambda ops, x, *args, **kw: torch.empty_like(x))
+    monkeypatch.setattr(moe, "_sm120_ops", lambda: ("sm120_ops",))
+    monkeypatch.setattr(moe, "_run_sm120_once", fused)
+    monkeypatch.setitem(
+        sys.modules, "batchgen_kernels.triton.dsv41_marlin",
+        SimpleNamespace(pack_marlin=lambda w, s: (w, s)),
     )
     native = Mock(
         side_effect=lambda a, w, s, ws, ptr, out_dtype: a.new_empty(
@@ -408,10 +414,10 @@ def test_moe_serving_dispatch_with_full_checkpoint_shapes(
     )
     monkeypatch.setitem(
         sys.modules,
-        _WGMMA,
+        _MARLIN,
         SimpleNamespace(
-            is_grouped_wgmma_available=lambda: True,
-            fused_mxfp4_grouped_stage2=hopper,
+            _require_mxfp4_kernels=lambda version: None,
+            marlin_grouped_m16_mxfp4=hopper,
         ),
     )
     monkeypatch.setitem(
@@ -436,6 +442,12 @@ def test_moe_serving_dispatch_with_full_checkpoint_shapes(
             moe.DeepSeekV41FP4MoEBackend(
                 gate.bfloat16(), gs, down, ds, gate, gs
             )
+    if major == 12:
+        fused.assert_called_once()
+        assert not quant.calls and not reduce.calls
+        hopper.assert_not_called()
+        native.assert_not_called()
+        return
     assert [args[-2] for _, args, _ in quant.calls] == [False, True]
     assert [args[-1] for _, args, _ in quant.calls] == [major >= 10] * 2
     assert [grid for grid, _, _ in quant.calls] == [
@@ -445,16 +457,15 @@ def test_moe_serving_dispatch_with_full_checkpoint_shapes(
     assert len(reduce.calls) == 1 and reduce.calls[0][0] == (2, 20)
     if major == 9:
         native.assert_not_called()
-        assert [c.args[4:] for c in hopper.call_args_list] == [
-            (4608, 2560, 160),
-            (5120, 1152, 72),
+        assert [c.args[7:9] for c in hopper.call_args_list] == [
+            (4608, 5120), (5120, 2304),
         ]
         for call in hopper.call_args_list:
-            a, ptr, w, s = call.args[:4]
-            assert a.dtype == _BF and a.size(0) == 64
-            assert w.dtype == s.dtype == torch.int64 and ptr.shape == (
-                experts + 1,
-            )
+            a, w, out_ptr, scales, starts, counts = call.args[:6]
+            assert a.dtype == _BF and len(a) == 2 * top_k
+            assert w.dtype == scales.dtype == out_ptr.dtype == torch.int64
+            assert starts.shape == counts.shape == (experts,)
+            assert call.args[-1] == 1
     else:
         hopper.assert_not_called()
         assert native.call_count == 2
@@ -488,13 +499,13 @@ def test_experts_refuse_missing_or_incompatible_backends(monkeypatch):
     wrong = Mock(side_effect=AssertionError)
     monkeypatch.setitem(
         sys.modules,
-        _WGMMA,
+        _MARLIN,
         SimpleNamespace(
-            is_grouped_wgmma_available=lambda: False,
-            fused_mxfp4_grouped_stage2=wrong,
+            _require_mxfp4_kernels=Mock(side_effect=RuntimeError),
+            marlin_grouped_m16_mxfp4=wrong,
         ),
     )
-    with pytest.raises(RuntimeError, match="WGMMA"):
+    with pytest.raises(RuntimeError, match="Marlin"):
         moe._fp4_backend(9)
     # NVFP4 and weight-only dequantizing GEMMs cannot replace native MXFP4.
     monkeypatch.setitem(
@@ -503,7 +514,7 @@ def test_experts_refuse_missing_or_incompatible_backends(monkeypatch):
         SimpleNamespace(group_gemm_nvfp4_nt_groupwise=wrong, mm_bf16_fp4=wrong),
     )
     with pytest.raises(RuntimeError, match="native FlashInfer MXFP4"):
-        moe._fp4_backend(12)
+        moe._fp4_backend(10)
     wrong.assert_not_called()
     w = torch.zeros(2, 32, 16, dtype=torch.uint8)
     s = torch.zeros(2, 32, 1, dtype=torch.uint8)

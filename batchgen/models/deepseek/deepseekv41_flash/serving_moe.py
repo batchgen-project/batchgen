@@ -12,6 +12,8 @@ MODULE_CONTRACT = {
     "state_lifetime": "phase",
     "owned_mutable_state": ("ServingMoE.backend",),
     "allowed_collaborators": (
+        "batchgen_kernels.triton.dsv41_router",
+        "batchgen.models.deepseek.deepseekv41_flash.serving_ep8",
         "batchgen.models.deepseek.deepseekv41_flash.serving_fp4_moe",
         "batchgen.models.deepseek.deepseekv41_flash.serving_mxfp8",
     ),
@@ -19,7 +21,17 @@ MODULE_CONTRACT = {
 
 
 def route(x, weights, top_k, route_scale, image_mask):
-    scores = F.softplus(F.linear(x.float(), weights["gate.weight"].float())).sqrt()
+    logits = F.linear(x.float(), weights["gate.weight"].float())
+    if logits.is_cuda:
+        from batchgen_kernels.triton.dsv41_router import dsv41_router
+
+        return dsv41_router(
+            logits, weights["gate.bias"], top_k, route_scale,
+            image_mask, weights.get("gate.bias_vl"),
+        )
+
+    # CPU reference for model and packet tests.
+    scores = F.softplus(logits).sqrt()
     bias = weights["gate.bias"]
     if image_mask is not None:
         bias = torch.where(image_mask[:, None], weights["gate.bias_vl"], bias)
@@ -33,70 +45,17 @@ def route(x, weights, top_k, route_scale, image_mask):
     return ids, (scales * route_scale).gather(1, order)
 
 
-def _all_to_all(comm, send):
-    """Equal-split AllToAll on the worker communicator and current stream."""
-    if not comm.available or comm.world_size != 8 or send.size(0) != 8:
-        raise RuntimeError("V4.1 EP8 requires the worker's eight-rank NCCL group")
-    send = send.contiguous()
-    receive = torch.empty_like(send)
-    with comm.change_state(enable=True):
-        comm.group_start()
-        try:
-            for peer in range(8):
-                comm.send(send[peer], peer)
-                comm.recv(receive[peer], peer)
-        finally:
-            comm.group_end()
-    return receive
-
-
-def dispatch(x, ids, scales, local_experts):
-    """One fixed-size packet per peer and token, independent of routing skew.
-
-    The activation is sent once even if several routes hit the same peer.
-    Carry local IDs and FP32 routing weights in the tail of a byte packet.
-    The zero-weight lanes have no contribution. No GPU counts reach the CPU.
-    """
-    peers = torch.arange(8, device=x.device)[:, None, None]
-    live = ids[None] // local_experts == peers
-    local = torch.where(live, ids[None] % local_experts, 0)
-    metadata = torch.cat((local.float(), torch.where(live, scales[None], 0)), -1)
-    activations = torch.where(live.any(-1, keepdim=True), x[None], 0)
-    return torch.cat(
-        (activations.view(torch.uint8), metadata.view(torch.uint8)), -1
-    )
-
-
-def unpack(packet, hidden):
-    x = packet[..., : 2 * hidden].contiguous().view(torch.bfloat16)
-    metadata = packet[..., 2 * hidden :].contiguous().view(torch.float32)
-    ids, scales = metadata.flatten(0, 1).chunk(2, -1)
-    return x.flatten(0, 1), ids.long(), scales.contiguous()
-
-
-def combine(returned, ids, local_experts):
-    """Gather only the owning rank for each of the original top-k lanes."""
-    row = torch.arange(len(ids), device=ids.device)[:, None]
-    lane = torch.arange(ids.size(1), device=ids.device)
-    return returned[ids // local_experts, row, lane]
-
-
 def routed_rows(x, ids, scales, backend, comm):
     """Accumulate in FP32 until the shared expert is added."""
-    total = torch.zeros_like(x, dtype=torch.float32)
     if backend.experts in (384, 128):
+        total = torch.zeros_like(x, dtype=torch.float32)
         lanes = backend(x, ids, scales, return_lanes=True)
         for contribution in lanes.unbind(1):
             total.add_(contribution)
         return total
-    inbound = _all_to_all(comm, dispatch(x, ids, scales, backend.experts))
-    activations, local, weights = unpack(inbound, x.size(-1))
-    # Each peer owns a contiguous expert range and rounds its subtotal to BF16.
-    peer_sums = backend(activations, local, weights, return_lanes=False)
-    returned = _all_to_all(comm, peer_sums.unflatten(0, (8, len(x))))
-    for peer_out in returned.unbind(0):
-        total.add_(peer_out)
-    return total
+    from .serving_ep8 import routed_ep8
+
+    return routed_ep8(x, ids, scales, backend, comm)
 
 
 def shared_expert(x, weights, limit):

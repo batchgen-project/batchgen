@@ -111,6 +111,11 @@ def _ordered_sum(lanes):
 
 @pytest.mark.parametrize("local,k", [(48, 6), (16, 3)])
 def test_peer_reduction(monkeypatch, local, k):
+    from contextlib import nullcontext
+
+    from batchgen.models.deepseek.deepseekv41_flash import serving_ep8 as ep
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (12, 0))
     b, h = 3, 5120
     ids = torch.tensor([
         list(range(k)),
@@ -120,36 +125,48 @@ def test_peer_reduction(monkeypatch, local, k):
     scales = torch.ones(b, k)
     scales[-1].zero_()
     xs = [torch.full((b, h), i + 1, dtype=torch.bfloat16) for i in range(8)]
-    packets = torch.stack([moe.dispatch(x, ids, scales, local) for x in xs])
+    all_x = torch.cat(xs, dim=0)
+    all_ids = ids.repeat(8, 1)
+    all_scales = scales.repeat(8, 1)
+    packets = ep._pack(all_x, all_ids, all_scales)
 
     def lanes(x, indices, weights):
         return (x[:, None].float() * ((indices + 1) * weights)[..., None]).bfloat16()
 
-    old = []
-    for peer, packet in enumerate(packets.transpose(0, 1)):
-        x, indices, weights = moe.unpack(packet, h)
-        old.append(lanes(x, indices + peer * local, weights).unflatten(0, (8, b)))
-    old = torch.stack(old)
-    sums = torch.stack([_ordered_sum(part.flatten(0, 1)).bfloat16().view(8, b, h) for part in old])
+    per_peer = []
+    for peer in range(8):
+        owned = (all_ids // local) == peer
+        loc_ids = torch.where(owned, all_ids % local, 0)
+        loc_w = torch.where(owned, all_scales, 0)
+        per_peer.append(_ordered_sum(lanes(all_x, loc_ids + peer * local, loc_w)).bfloat16())
+    reduced = sum(p.float() for p in per_peer)
 
-    def exchange(rank, send):
-        if send.dtype == torch.uint8:
-            assert torch.equal(send, packets[rank])
-            return packets[:, rank].contiguous()
-        assert send.dtype == torch.bfloat16 and send.shape == (8, b, h)
-        assert send.numel() * k == old[rank].numel()
-        assert torch.equal(send, sums[rank])
-        return sums[:, rank].contiguous()
-
-    monkeypatch.setattr(moe, "_all_to_all", exchange)
     for rank, x in enumerate(xs):
+        def gather(out, local_pkt, r=rank):
+            assert torch.equal(
+                local_pkt.view(torch.int16),
+                packets[r * b : (r + 1) * b].view(torch.int16),
+            )
+            out.copy_(packets)
+
+        def scatter(out, partial, r=rank):
+            assert partial.dtype == out.dtype == torch.float32
+            assert torch.equal(partial, per_peer[r].float())
+            out.copy_(reduced[r * b : (r + 1) * b])
+
+        comm = SimpleNamespace(
+            rank=rank, world_size=8, available=True,
+            change_state=lambda enable: nullcontext(),
+            all_gather=gather, reduce_scatter=scatter,
+        )
+
         def backend(a, indices, weights, *, return_lanes, peer=rank):
             assert not return_lanes
             return _ordered_sum(lanes(a, indices + peer * local, weights)).bfloat16()
 
         backend.experts = local
-        actual = moe.routed_rows(x, ids, scales, backend, rank)
-        expected = _ordered_sum(moe.combine(old[:, rank], ids, local))
+        actual = moe.routed_rows(x, ids, scales, backend, comm)
+        expected = reduced[rank * b : (rank + 1) * b]
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
         torch.testing.assert_close(actual.bfloat16(), expected.bfloat16(), atol=0, rtol=0)
 
@@ -166,11 +183,13 @@ def test_peer_reduction(monkeypatch, local, k):
 
 @pytest.mark.parametrize("local,k", [(48, 6), (16, 3)])
 def test_peer_rounding_and_shared_expert(monkeypatch, local, k):
+    from contextlib import nullcontext
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (12, 0))
     config = SimpleNamespace(
         num_experts_per_tok=6, dspark_num_experts_per_tok=3,
         routed_scaling_factor=1, swiglu_limit=10,
     )
-    model = moe.ServingMoE(config, None, draft=k == 3)
     x = torch.ones(1, 5120, dtype=torch.bfloat16)
     ids = torch.tensor([[0, 1, *range(local, local + k - 2)]])
     scales = torch.zeros(1, k)
@@ -183,24 +202,27 @@ def test_peer_rounding_and_shared_expert(monkeypatch, local, k):
         return _ordered_sum((a[:, None] * weights[..., None]).bfloat16()).bfloat16()
 
     backend.experts = local
+
+    def gather(out, local_pkt):
+        out.copy_(local_pkt.repeat(8, 1))
+
+    def scatter(out, partial):
+        # Peer zero rounds 1 + 1/512 to 1; peer one contributes 1/256.
+        assert torch.equal(partial[0], x.float()[0])
+        out.copy_(x.float() + x.float() / 256)
+
+    comm = SimpleNamespace(
+        rank=0, world_size=8, available=True,
+        change_state=lambda enable: nullcontext(),
+        all_gather=gather, reduce_scatter=scatter,
+    )
+    model = moe.ServingMoE(config, comm, draft=k == 3)
     model.backend = backend
-
-    def exchange(comm, send):
-        if send.dtype == torch.uint8:
-            # All senders have identical routes. Compute peer zero here.
-            return send[:1].expand_as(send).contiguous()
-        assert torch.equal(send[0], x)
-        returned = torch.zeros_like(send)
-        returned[0] = send[0]
-        returned[1] = x / 256
-        return returned
-
-    monkeypatch.setattr(moe, "_all_to_all", exchange)
     result = model(x, weights={"gate.weight": torch.empty(local * 8, 1)})
     # Peer zero rounds 1 + 1/512 to 1. The peer-one term survives cancellation
     # only if the global sum remains FP32 until the shared expert is added.
     torch.testing.assert_close(result, x / 256, rtol=0, atol=0)
-    total = moe.routed_rows(x, ids, scales, backend, None)
+    total = moe.routed_rows(x, ids, scales, backend, comm)
     old = _ordered_sum((x[:, None] * scales[..., None]).bfloat16())
     torch.testing.assert_close(total, old, rtol=0, atol=1 / 512)
     torch.testing.assert_close(total.bfloat16(), old.bfloat16(), rtol=0, atol=1 / 128)

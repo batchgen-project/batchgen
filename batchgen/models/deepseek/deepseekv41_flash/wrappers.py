@@ -5,8 +5,6 @@ from torch import nn
 
 from batchgen.cuda_graph.vmm_arena import VmmArena
 
-from .serving_mxfp8 import interleave_mx_scales
-
 MODULE_CONTRACT = {
     "purpose": "Own phase-local weight buffers and order pinned copies against layer execution.",
     "state_lifetime": "phase",
@@ -19,11 +17,11 @@ MODULE_CONTRACT = {
         "_WeightWrapper.resident",
         "ResidentExperts.arena",
         "ResidentExperts.copies",
-        "ResidentExperts.scales",
+        "ResidentExperts.backends",
     ),
     "allowed_collaborators": (
         "batchgen.cuda_graph.vmm_arena",
-        "batchgen.models.deepseek.deepseekv41_flash.serving_mxfp8",
+        "batchgen.models.deepseek.deepseekv41_flash.serving_fp4_moe",
     ),
 }
 
@@ -71,7 +69,7 @@ class ResidentExperts:
         self.arena = VmmArena(device, size, chunk_bytes=512 << 20)
         self.arena.map()
         self.copies = []
-        self.scales = []
+        self.backends = []
 
     def bind(self, module, weights):
         packed, views = _expert_views(weights, self.arena.carve)
@@ -82,8 +80,7 @@ class ResidentExperts:
             dst.copy_(src, non_blocking=True)
             self.copies.append((dst, src))
         module.bind_resident(packed)
-        if module.backend.native_mx:
-            self.scales.extend(packed[1::2])
+        self.backends.append(module.backend)
         return {
             name: src.to(
                 device=self.device,
@@ -106,8 +103,8 @@ class ResidentExperts:
         self.arena.map()
         for dst, src in self.copies:
             dst.copy_(src, non_blocking=True)
-        for scale in self.scales:
-            scale.copy_(interleave_mx_scales(scale).view_as(scale))
+        for backend in self.backends:
+            backend.restore_layout()
 
 
 class _LayerCopies:

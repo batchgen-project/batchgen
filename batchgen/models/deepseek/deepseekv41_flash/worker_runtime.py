@@ -13,7 +13,7 @@ from batchgen.models.wrappers.attention import AttnWrapperBase
 
 from .decode_cuda_graph import decode_widths
 from .serving_csa2 import CSA2Batch
-from .serving_fp4_moe import HopperGraphWorkspace
+from .serving_ep8 import prewarm_ep8, release_ep8
 from .serving_kv import PagedKV
 
 MODULE_CONTRACT = {
@@ -30,14 +30,13 @@ MODULE_CONTRACT = {
         "WorkerRuntime._table_key",
         "WorkerRuntime._slots",
         "WorkerRuntime._pending",
-        "WorkerRuntime._hopper_workspace",
     ),
     "allowed_collaborators": (
         "batchgen.contracts.spec_algorithm",
         "batchgen.models.wrappers.attention",
         "batchgen.models.deepseek.deepseekv41_flash.decode_cuda_graph",
         "batchgen.models.deepseek.deepseekv41_flash.serving_csa2",
-        "batchgen.models.deepseek.deepseekv41_flash.serving_fp4_moe",
+        "batchgen.models.deepseek.deepseekv41_flash.serving_ep8",
         "batchgen.models.deepseek.deepseekv41_flash.serving_kv",
     ),
 }
@@ -108,7 +107,6 @@ class _Verification:
 class WorkerRuntime:
     def _init_runtime(self):
         self.host = self.primary = self.pool = None
-        self._hopper_workspace = None
         self._pending = self._step_lengths = self._global_rows = None
         self._table_key = self._slots = self._spec_verify_counts = None
         self._bound = set()
@@ -147,6 +145,8 @@ class WorkerRuntime:
         self.suspend()
         if self.graphs is not None:
             self.graphs.close()
+            if self.device.type == "cuda":
+                release_ep8(self.comm)
         if self.draft is not None and self.draft.head is not None:
             self.draft.head.parallel_width = None
         for block in self.layers:
@@ -226,26 +226,23 @@ class WorkerRuntime:
         old_width = self._global_rows
         try:
             self._global_rows = 1
+            if self.device.type == "cuda":
+                c = self.config
+                rows = max(widths[-1], self.max_num_seq * (c.dspark_block_size + 1))
+                prewarm_ep8(
+                    self.comm, self.device, rows, c.hidden_size,
+                    max(c.num_experts_per_tok, c.dspark_num_experts_per_tok),
+                )
             self.draft.prewarm(self.embed_tokens, self.lm_head)
-            if self.device.type == "cuda" and torch.cuda.get_device_capability(self.device)[0] == 9:
-                self._hopper_workspace = HopperGraphWorkspace(self.device, widths)
-                for layer in self.layers:
-                    layer.ffn.module.backend.graph_workspace = self._hopper_workspace
             self.graphs.capture(widths, self._graph_forward)
         except BaseException:
             if self.device.type == "cuda":
                 torch.cuda.synchronize(self.device)
+                release_ep8(self.comm)
             self.pool.suspend()
             self.primary = self.pool = None
             raise
         finally:
-            if self._hopper_workspace is not None:
-                # Graph launches retain addresses. Eager verify has a different
-                # token count and owns its operands independently of the graph.
-                for layer in self.layers:
-                    layer.ffn.module.backend.graph_workspace = None
-                if self.pool is None:
-                    self._hopper_workspace = None
             self._global_rows = old_width
         return widths
 
