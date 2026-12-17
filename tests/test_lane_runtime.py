@@ -1964,3 +1964,22 @@ def test_memfd_resident_lower_bound_enables_dual_numa_coexistence_without_overcr
         lane_runtime._check_memory(
             r2_cand, [r2_sibling], meminfo_path=r2_meminfo, proc_root=proc_root
         )
+
+
+def test_check_ports_free_refuses_active_listener_and_allows_reuseaddr():
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("localhost", 0))
+        listener.listen(1)
+        busy_port = listener.getsockname()[1]
+        # Connect + close a client so closing listener leaves a TIME_WAIT socket.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as client:
+            client.connect(("localhost", busy_port))
+            peer, _ = listener.accept()
+            peer.close()
+        with pytest.raises(lane_runtime.LaneError, match=f"TCP port {busy_port}"):
+            lane_runtime._check_ports_free([busy_port])
+    # Once the active listener closes, rolling restart must not fail on TIME_WAIT.
+    lane_runtime._check_ports_free([busy_port])
