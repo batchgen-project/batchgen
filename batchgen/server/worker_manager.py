@@ -241,6 +241,43 @@ class _Broadcast:
             channel.put(item)
 
 
+def _startup_transient_contract(raw):
+    """Extract structural startup-transient contract for cross-island equality.
+
+    Live CUDA counters (allocator_gib, external_gib, retained_gib) vary by a
+    few MiB across physical GPUs/islands (matching ``reduce_across_ranks`` in
+    ``batchgen.worker.startup_transient``). Islands must still agree on flavor,
+    seam, padding_bsz, and availability, with finite non-negative measured
+    counters when available.
+    """
+    if not isinstance(raw, (list, tuple)):
+        return raw
+    contract = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            contract.append(entry)
+            continue
+        unavailable = entry.get("unavailable")
+        if unavailable is None and ("allocator_gib" in entry or "external_gib" in entry):
+            for key in ("allocator_gib", "external_gib", "retained_gib"):
+                val = entry.get(key)
+                if val is not None and (
+                    isinstance(val, bool)
+                    or not isinstance(val, (int, float))
+                    or val < 0
+                    or val != val  # NaN
+                    or val == float("inf")
+                ):
+                    raise ValueError(f"invalid startup_transient {key}={val!r}")
+        contract.append((
+            entry.get("flavor"),
+            entry.get("seam"),
+            entry.get("padding_bsz"),
+            unavailable,
+        ))
+    return tuple(contract)
+
+
 class _Responses:
     """Replay startup publications in wire order to the scheduler pump."""
 
@@ -2526,10 +2563,16 @@ class WorkerManager:
                         if item["local_rank"] != 0:
                             raise ValueError("capacity publication requires island leader")
                     if kind == "deployment_capacity":
-                        fields = ("max_model_len", "code_identity", "startup_transient")
-                        signature = tuple(item[key] for key in fields)
+                        signature = (
+                            item["max_model_len"],
+                            item["code_identity"],
+                            _startup_transient_contract(item["startup_transient"]),
+                        )
                         if deployments and signature != next(iter(deployments.values())):
-                            raise ValueError(f"island {i} deployment capacity mismatch: {fields}")
+                            raise ValueError(
+                                f"island {i} deployment capacity mismatch: "
+                                "('max_model_len', 'code_identity', 'startup_transient')"
+                            )
                         deployments[i] = signature
                         config = ServerConfig.from_dict(item["server_config"])
                         logger.info("%s", config.log_line(epoch + 1, self.args.node_rank, island_id=i))

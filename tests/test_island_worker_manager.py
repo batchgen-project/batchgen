@@ -30,6 +30,7 @@ def manager(monkeypatch):
         "_port_slices",
         "WorkerExitState",
         "_island_worker",
+        "_startup_transient_contract",
     }
     nodes = [
         n
@@ -298,3 +299,28 @@ def test_socket_replication_checks_budget_and_binds_once_per_node(
             m._load_socket_weights()
         assert calls == [(0,)]
     assert m._allowed_numa_nodes == (0, 1)
+
+
+def test_startup_transient_contract_allows_live_counter_jitter_but_refuses_policy_mismatch(manager):
+    fn = manager._create_worker_channels.__globals__["_startup_transient_contract"]
+
+    island0 = [
+        {"flavor": "eager", "seam": "startup-deployment-prepare", "padding_bsz": 128, "unavailable": "no step"},
+        {"flavor": "capture", "seam": "startup-deployment-prepare", "padding_bsz": 128,
+         "allocator_gib": 0.601830, "external_gib": 0.470703, "retained_gib": None, "unavailable": None},
+    ]
+    island1 = [
+        {"flavor": "eager", "seam": "startup-deployment-prepare", "padding_bsz": 128, "unavailable": "no step"},
+        {"flavor": "capture", "seam": "startup-deployment-prepare", "padding_bsz": 128,
+         "allocator_gib": 0.606647, "external_gib": 0.470764, "retained_gib": None, "unavailable": None},
+    ]
+    assert fn(island0) == fn(island1)
+
+    mismatch_bsz = [island0[0], {**island1[1], "padding_bsz": 64}]
+    assert fn(island0) != fn(mismatch_bsz)
+
+    mismatch_unavail = [island0[0], {**island1[1], "allocator_gib": None, "external_gib": None, "unavailable": "failed"}]
+    assert fn(island0) != fn(mismatch_unavail)
+
+    with pytest.raises(ValueError, match="invalid startup_transient"):
+        fn([{**island1[1], "allocator_gib": -0.1}])
