@@ -13,7 +13,7 @@ GROUP_DENSE_MLP = "dense_mlp"
 GROUP_MOE = "moe"
 GROUP_HEAD = "lm_head"
 GROUP_DFLY = "dfly_drafter"      # loaded only with explicit load_dfly=True
-GROUP_VIT = "vision_tower"       # deferred (vision follow-up sub-project)
+GROUP_VIT = "vision_tower"
 
 _MLA_SUFFIXES = (
     "self_attn.q_a_proj.weight",
@@ -96,7 +96,7 @@ _VIT_PER_LAYER = tuple(
 def _group(name):
     """(group, deferred) for one checkpoint tensor; raises on unknown names."""
     if name.startswith("vit."):
-        return GROUP_VIT, True
+        return GROUP_VIT, False
     if name.startswith("model.dfly_layers."):
         return GROUP_DFLY, True
     if name in ("model.embed_tokens.weight",):
@@ -175,8 +175,10 @@ def expected_tensor_names(config, *, quantization="bf16"):
         if fp8:
             leaves += tuple(n + "_scale_inv" for n in DRAFT_QUANTIZED)
         names.update(f"model.dfly_layers.{i}.{n}" for n in leaves)
-    names.update(_VIT_FIXED)
-    names.update(f"vit.layers.{i}.{n}" for i in range(27) for n in _VIT_PER_LAYER)
+    if config.vision_config is not None:
+        names.update(_VIT_FIXED)
+        names.update(f"vit.layers.{i}.{n}" for i in range(config.vision_config.num_hidden_layers)
+                     for n in _VIT_PER_LAYER)
     return names
 
 
@@ -190,7 +192,7 @@ def classify(name):
         family, layer, suffix = match.groups()
         leaf = suffix.removesuffix("_scale_inv")
         if family == "vit.layers" and int(layer) < 27 and suffix in _VIT_PER_LAYER:
-            return GROUP_VIT, True
+            return GROUP_VIT, False
         if family == "model.dfly_layers" and int(layer) < 5:
             if suffix in _DFLY_PER_LAYER + ("self_attn.post_proj_norm.weight",) or (
                     suffix != leaf and leaf in DRAFT_QUANTIZED):
@@ -211,8 +213,8 @@ def classify(name):
 
 
 def refuse_deferred_module(key):
-    if (key in {GROUP_DFLY, GROUP_VIT, "vit", "dfly", "model.dfly_layers"}
-            or key.startswith(("vit.", "dfly.", "model.dfly_layers."))):
+    if (key in {GROUP_DFLY, "dfly", "model.dfly_layers"}
+            or key.startswith(("dfly.", "model.dfly_layers."))):
         raise NotImplementedError(f"HY4 deferred weight group requested by key {key!r}")
 
 
