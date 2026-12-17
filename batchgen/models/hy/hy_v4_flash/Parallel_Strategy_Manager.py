@@ -256,9 +256,10 @@ def _layouts(phase):
 class HyV4FlashParallelStrategyManager(HyV4WorkerDiagnostics):
     SUPPORTED_LAYOUTS = {phase: _layouts(phase) for phase in ("prefill", "decode")}
     decode_prewarm_compiles_kernels = True
+    rank_token_counts_on_cpu = True
 
     def __init__(self, loaded_model_config=None, engine_config=None, model_config=None, core_engine=None,
-                 skeleton_state_dict=None, local_rank=0, global_rank=0, world_size=1):
+                 skeleton_state_dict=None, local_rank=0, global_rank=0, world_size=1, load_dfly=False):
         if engine_config is None or engine_config.Basic_Config.server_layout is None:
             raise NotImplementedError("hy_v4_flash requires a planner-resolved single-node layout")
         self.layout = engine_config.Basic_Config.server_layout
@@ -266,6 +267,8 @@ class HyV4FlashParallelStrategyManager(HyV4WorkerDiagnostics):
             raise ValueError("hy_v4_flash worker ranks disagree with the single-node layout")
         check_planned_server_layout(type(self), self.layout, world_size)
         self.server_layout = self.layout
+        if load_dfly and not getattr(loaded_model_config.parameter_server, "dfly_state_dict", None):
+            raise ValueError("Flash DFly requires published draft weights")
         self.config = loaded_model_config
         self.engine_config = engine_config
         self.core_engine = core_engine
@@ -449,6 +452,7 @@ class HyV4FlashParallelStrategyManager(HyV4WorkerDiagnostics):
             existing[1].finish_phase()
             self._active, self.model = None, None
         if mode is ExitMode.RETIRE and key.phase == "decode":
+            existing[1].release_verify_graphs()
             self.graphs.release()
         existing[1].phase.release_stream_buffers()
         resident = existing[1].phase.resident
