@@ -35,7 +35,8 @@ import os
 import threading
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 
@@ -190,6 +191,63 @@ def prompt_ids_array(token_ids: Any) -> np.ndarray:
             f"[{array.min()}, {array.max()}]"
         )
     return np.ascontiguousarray(array, dtype=np.int32)
+
+
+@dataclass
+class _MultimodalPrompt:
+    """Expanded prompt and the host tensors needed to reproduce it."""
+
+    input_ids: np.ndarray
+    token_types: Any
+    multimodal_inputs: Dict[str, Any]
+
+    def __len__(self) -> int:
+        return len(self.input_ids)
+
+
+_Prompt = Union[np.ndarray, _MultimodalPrompt]
+
+
+def _prompt_fields(prompt: _Prompt) -> Dict[str, Any]:
+    if isinstance(prompt, _MultimodalPrompt):
+        return vars(prompt)
+    return {"input_ids": prompt}
+
+
+def _process_images(tokenizer, messages, model, image_count, template_kwargs):
+    """The tokenizer declares image support by exposing process_multimodal."""
+    process = getattr(tokenizer, "process_multimodal", None)
+    if not callable(process):
+        raise ValueError(f"Model {model!r} does not support image inputs")
+
+    import torch
+
+    with torch.no_grad():
+        inputs = dict(process(messages, add_generation_prompt=True, **template_kwargs))
+    for key in ("input_ids", "token_types", "pixel_values", "grid_thw"):
+        tensor = inputs.get(key)
+        dtypes = (torch.bfloat16, torch.float32) if key == "pixel_values" else (torch.int64,)
+        if (not isinstance(tensor, torch.Tensor) or tensor.device.type != "cpu"
+                or tensor.dtype not in dtypes):
+            raise ValueError(f"{model}: expected CPU {key} tensor with dtype in {dtypes}")
+    ids = inputs.pop("input_ids").numpy()
+    types = inputs.pop("token_types")
+    if ids.ndim != 1 or not ids.size or types.shape != ids.shape:
+        raise ValueError(f"{model}: expected aligned, nonempty flat input_ids and token_types")
+    if ids.min() < 0 or ids.max() > _INT32_MAX:
+        raise ValueError(f"{model}: input_ids outside [0, {_INT32_MAX}]")
+    if (types < -1).any() or (types >= 0).sum().item() < image_count:
+        raise ValueError(f"{model}: token_types must mark image tokens and use -1 for text")
+    if "mrope_delta" in inputs and torch.as_tensor(inputs["mrope_delta"]).device.type != "cpu":
+        raise ValueError(f"{model}: mrope_delta must be on the host")
+    grid = inputs["grid_thw"]
+    pixels = inputs["pixel_values"]
+    if grid.shape != (image_count, 3) or (grid <= 0).any():
+        raise ValueError(f"{model}: expected a positive grid_thw triple per image")
+    patches = sum(math.prod(row) for row in grid.tolist())
+    if pixels.ndim < 2 or not pixels.numel() or len(pixels) not in (image_count, patches):
+        raise ValueError(f"{model}: pixel_values must contain one row per image or patch")
+    return _MultimodalPrompt(np.ascontiguousarray(ids), types, inputs)
 
 
 def tokenizer_family_mismatch(
@@ -805,7 +863,7 @@ class BatchScheduler:
         self, batch_id: str, batch: Any, input_path: Any,
     ) -> Optional[
         Tuple[
-            List[BatchRequestItem], List[Optional[np.ndarray]],
+            List[BatchRequestItem], List[Optional[_Prompt]],
             List[Optional[int]], List[Dict[str, Any]], Dict[int, str],
         ]
     ]:
@@ -858,7 +916,7 @@ class BatchScheduler:
 
     def _build_prompt(
         self, request: BatchRequestItem, tokenizer: Any,
-    ) -> Tuple[Optional[np.ndarray], Optional[str]]:
+    ) -> Tuple[Optional[_Prompt], Optional[str]]:
         """One request's (prompt ids, None), or (None, reason) if it is rejected.
 
         The one prompt construction of both the batch path and the turn path.
@@ -884,7 +942,7 @@ class BatchScheduler:
 
     async def _build_prompts(
         self, requests: List[BatchRequestItem], tokenizer: Any,
-    ) -> List[Tuple[Optional[np.ndarray], Optional[str]]]:
+    ) -> List[Tuple[Optional[_Prompt], Optional[str]]]:
         """Every request's _build_prompt result, in request order.
 
         Runs on the bounded prompt-build pool in contiguous chunks, so the
@@ -910,10 +968,10 @@ class BatchScheduler:
     def _convert_requests_to_worker_inputs(
         self,
         requests: List[BatchRequestItem],
-        built: List[Tuple[Optional[np.ndarray], Optional[str]]],
+        built: List[Tuple[Optional[_Prompt], Optional[str]]],
         batch=None,
     ) -> Tuple[
-        List[Optional[np.ndarray]], List[Optional[int]], List[Dict[str, Any]],
+        List[Optional[_Prompt]], List[Optional[int]], List[Dict[str, Any]],
         Dict[int, str],
     ]:
         """Convert batch requests to worker inputs with per-request sampling params.
@@ -932,7 +990,7 @@ class BatchScheduler:
             A rejected request's prompt is None; it fails on its own and
             never reaches a worker.
         """
-        prompts: List[Optional[np.ndarray]] = []
+        prompts: List[Optional[_Prompt]] = []
         per_request_max_tokens: List[Optional[int]] = []
         sampling_params: List[Dict[str, Any]] = []
         rejections: Dict[int, str] = {}
@@ -1001,11 +1059,11 @@ class BatchScheduler:
 
     def _construct_prompt(
         self, request: BatchRequestItem, tokenizer: Any,
-    ) -> np.ndarray:
+    ) -> _Prompt:
         """The prompt token ids for one request; ValueError rejects the request.
 
-        Token ids are the only prompt representation sent to the worker. A
-        chat request takes the ids the chat template defines
+        Image requests carry processor tensors alongside expanded ids. A
+        text chat request takes the ids the chat template defines
         (``apply_chat_template(tokenize=True)``); rendering to text and
         re-encoding is not the identity for templates defined on token
         segments. A completion request's text is encoded exactly as the
@@ -1026,8 +1084,14 @@ class BatchScheduler:
                         "medium is unsupported."
                     )
             # Inject reasoning_effort into system message for GPT-OSS models
+            messages = []
+            image_count = 0
+            for message in body.messages:
+                messages.append(message.dict(exclude_none=True))
+                if isinstance(message.content, list):
+                    image_count += sum(part["type"] != "text" for part in message.content)
             messages = self._inject_reasoning_effort(
-                [m.dict(exclude_none=True) for m in body.messages],
+                messages,
                 body.model,
                 body.reasoning_effort,
             )
@@ -1054,6 +1118,8 @@ class BatchScheduler:
             if body.preserve_thinking is not None:
                 template_kwargs["preserve_thinking"] = body.preserve_thinking
             try:
+                if image_count:
+                    return _process_images(tokenizer, messages, body.model, image_count, template_kwargs)
                 token_ids = self._chat_prompt_ids(
                     messages, body.model, tokenizer, **template_kwargs
                 )
@@ -1104,7 +1170,11 @@ class BatchScheduler:
             if msg.get("role") == "system" and not system_found:
                 # Prepend reasoning effort to system content
                 original_content = msg.get("content", "")
-                new_content = f"Reasoning: {reasoning_effort}\n{original_content}"
+                prefix = f"Reasoning: {reasoning_effort}\n"
+                if isinstance(original_content, list):
+                    new_content = [{"type": "text", "text": prefix}, *original_content]
+                else:
+                    new_content = prefix + original_content
                 modified.append({**msg, "content": new_content})
                 system_found = True
             else:
@@ -1305,7 +1375,7 @@ class BatchScheduler:
             request_id=turn_id,
             batch_id=turn_id,
             raw_request={
-                "input_ids": prompts[0],
+                **_prompt_fields(prompts[0]),
                 "max_tokens": max_tokens[0],
                 "priority": 0,
                 "sampling_params": sampling_params[0],
@@ -1510,7 +1580,7 @@ class BatchScheduler:
         batch_id: str,
         batch: Any,
         requests: List[BatchRequestItem],
-        prompts: List[Optional[np.ndarray]],
+        prompts: List[Optional[_Prompt]],
         per_request_max_tokens: List[Optional[int]],
         sampling_params: List[Dict[str, Any]],
         rejections: Optional[Dict[int, str]] = None,
@@ -1563,7 +1633,7 @@ class BatchScheduler:
                 request_id=request_ids[idx],
                 batch_id=batch_id,
                 raw_request={
-                    "input_ids": prompts[idx],
+                    **_prompt_fields(prompts[idx]),
                     "max_tokens": per_request_max_tokens[idx],
                     "priority": 0,  # TODO: support per-batch priority from API
                     "sampling_params": sampling_params[idx] if sampling_params else {},
@@ -1803,6 +1873,9 @@ class BatchScheduler:
                     "session_id": entry.raw_request.get("session_id"),
                     "parent_session_id": entry.raw_request.get("parent_session_id"),
                 })
+                if "multimodal_inputs" in entry.raw_request:
+                    admit_entries[-1]["multimodal_inputs"] = entry.raw_request["multimodal_inputs"]
+                    admit_entries[-1]["token_types"] = entry.raw_request["token_types"]
 
             admission_msg = {
                 "type": "admit",
@@ -1815,6 +1888,7 @@ class BatchScheduler:
                     self._intake_pool.requeue(entry)
                 for entry in drained:
                     self._scheduling_pool.free_slot(entry.request_id)
+                del admission_msg, admit_entries, drained, entry
                 await asyncio.sleep(0)
                 continue
             self.worker.request_queue.put(admission_msg)
@@ -1830,6 +1904,9 @@ class BatchScheduler:
                 f"scheduling active: {self._scheduling_pool.num_active_slots()}, "
                 f"free={self._scheduling_pool.num_free_slots()})"
             )
+
+            # An idle drain coroutine must not retain the last wave's image tensors.
+            del admission_msg, admit_entries, drained, entry
 
         logger.info("[POOL] Intake drain task stopped")
 
