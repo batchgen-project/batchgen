@@ -442,7 +442,7 @@ def test_fixed_size_creation_preserves_config_initialize_bind_order(monkeypatch,
     config_module = ModuleType("batchgen.kv_cache.host_kv_mananger_config")
     config_module.build_gpu_kv_config_fixed_size = lambda **kw: SimpleNamespace(num_pages=512, **kw)
     config_module.is_dsa_model = lambda name: dual
-    config_module._resolve_profile = lambda name: profile
+    config_module._resolve_profile = lambda name, *, kv_dtype: profile
     config_module._resolve_indexer_profile = lambda name: profile
     config_module._torch_dtype_from_string = lambda value: value
     gpu_module = ModuleType("batchgen.kv_cache.gpu_paged_kv_manager")
@@ -497,7 +497,8 @@ def test_actual_size_uses_minimum_rank_or_cached_budget_and_mutates_state(monkey
     state.update_gpu_pool_state(cached_pool_gb=cached, sizing_provisional=True)
     pool = manager()
 
-    def allocate(*, gpu_kv_cache_size_gb, **kwargs):
+    def allocate(*, gpu_kv_cache_size_gb, kv_dtype, **kwargs):
+        assert kv_dtype == "fp8_ds_mla"
         events.append(("allocate", gpu_kv_cache_size_gb))
         return pool
 
@@ -505,7 +506,7 @@ def test_actual_size_uses_minimum_rank_or_cached_budget_and_mutates_state(monkey
     engine._remap_reused_kv_pool = lambda **kw: pytest.fail("unexpected remap")
     assert engine._init_gpu_kv_with_actual_size(
         rank=0, local_rank=0, torch_device="cpu", gpu_memory_frac=0.75, phase="decode",
-        huggingface_ckpt_name="model",
+        huggingface_ckpt_name="model", kv_dtype="fp8_ds_mla",
         _with_cuda_graph_page_table_capacity=lambda config: config,
         _bind_gpu_paged_kv_manager=lambda manager: None,
         _verify_deployment_max_model_len=lambda size: events.append(("verify", size)),
@@ -902,7 +903,7 @@ def test_decode_cap_without_launch_args_keeps_the_guard(monkeypatch):
 def deployment_profiles(monkeypatch, *, dsa):
     profile = SimpleNamespace(page_size=64, num_layers=2, bytes_per_page=lambda: 512)
     module = ModuleType("batchgen.kv_cache.host_kv_mananger_config")
-    module._resolve_profile = lambda name: profile
+    module._resolve_profile = lambda name, *, kv_dtype: profile
     module._resolve_indexer_profile = lambda name: profile
     module.is_dsa_model = lambda name: dsa
     monkeypatch.setitem(sys.modules, module.__name__, module)

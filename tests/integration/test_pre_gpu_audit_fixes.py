@@ -534,57 +534,52 @@ def test_p0_5_empty_full_target_runs_every_moe_layer(family):
         result.abort()
 
 
-@pytest.mark.parametrize('family', ['gpt', 'glm', 'hy4', 'kimi'])
+@pytest.mark.parametrize('family', ['gpt', 'glm', 'hy4', 'kimi', 'packed_mla'])
 @pytest.mark.parametrize('private_bytes', [0, 1152, 2048, 10240])
 def test_p0_9_live_pool_planner_charges_draft_and_auxiliary(monkeypatch, family, private_bytes):
     import sys
-    from types import ModuleType
-    from tests.worker.test_kv_capacity_context import runtime
+    from dataclasses import replace
+    from batchgen.contracts.kv_profile import (
+        HostKVCatalogEntry, HostKVModelProfile, build_kv_catalog, override_kv_catalog_for_test,
+    )
+    from batchgen.kv_cache import gpu_paged_kv_manager as gpu
     from batchgen.models import kv_profiles as profiles
-    from batchgen.kv_cache.gpu_paged_kv_manager import GPUPagedKVConfig
+    from batchgen.worker.kv_capacity_engine import KVCapacityEngine
+    from batchgen.worker.kv_capacity_state import KVCapacityState
+
+    mla = HostKVModelProfile(num_layers=42, num_k_heads=1, k_head_dim=576)
     primary, auxiliary = {
         'gpt': (profiles.GPT_OSS_GQA_PROFILE, None),
         'glm': (profiles.GLM5_MLA_PROFILE, profiles.GLM5_INDEXER_PROFILE),
         'hy4': (profiles.HY4_MLA_PROFILE, profiles.HY4_INDEXER_PROFILE),
         'kimi': (profiles.KIMI_K3_MLA_PROFILE, profiles.KIMI_K31_INDEXER_PROFILE),
+        'packed_mla': (mla, None),
     }[family]
-    config_module = ModuleType('batchgen.kv_cache.host_kv_mananger_config')
-    config_module.is_dsa_model = lambda name: auxiliary is not None
-    config_module._resolve_profile = lambda name: primary
-    config_module._resolve_indexer_profile = lambda name: auxiliary
-    config_module._torch_dtype_from_string = lambda dtype: torch.bfloat16
-    config_module.build_gpu_kv_config_fixed_size = lambda **kw: GPUPagedKVConfig(
-        num_pages=1, num_layers=primary.num_layers, page_size_tokens=64,
-        num_k_heads=primary.num_k_heads, k_head_dim=primary.k_head_dim,
-        num_v_heads=primary.num_v_heads, v_head_dim=primary.v_head_dim, kv_dtype=torch.bfloat16)
-    monkeypatch.setitem(sys.modules, config_module.__name__, config_module)
-    ns, engine, _ = runtime()
-    ns['torch'] = torch
-    class Pool:
-        def __init__(self, **kwargs):
-            self.__dict__.update(kwargs)
-        def initialize(self):
-            pass
-    ns['GPUPagedKVCacheManager'] = Pool
-    ns['DualKVCacheCoordinator'] = lambda primary, auxiliary: NS(primary=primary, auxiliary=auxiliary)
-    # Single-pool builder's original page count is used when no draft exists.
-    budget = 32 * 2**30
-    page_bytes = primary.bytes_per_page() * primary.num_layers
+    packed = replace(mla, k_head_dim=656, kv_dtype='uint8') if family == 'packed_mla' else None
+    entry = HostKVCatalogEntry(family, primary, (family,), aux=auxiliary,
+                               aux_name='indexer' if auxiliary else None, fp8_ds_mla=packed)
+    # Exercise the real capacity calculation and config builders without GPU allocation.
+    monkeypatch.setitem(sys.modules, 'batchgen.runtime.native_loader', NS(core_engine=NS()))
+    monkeypatch.setattr(gpu, 'GPUPagedKVCacheManager', lambda **kw: NS(**kw, initialize=lambda: None))
+    monkeypatch.setitem(sys.modules, 'batchgen.kv_cache.dual_kv_cache_coordinator',
+                        NS(DualKVCacheCoordinator=lambda p, a: NS(primary=p, auxiliary=a)))
+    engine = KVCapacityEngine(KVCapacityState())
+    with override_kv_catalog_for_test(build_kv_catalog((entry,))):
+        pool = engine._initialize_gpu_kv_manager_fixed_size(
+            rank=1, local_rank=0, huggingface_ckpt_name=family, gpu_kv_cache_size_gb=32,
+            kv_dtype='fp8_ds_mla' if packed else 'bfloat16', torch_device='cpu',
+            gpu_memory_frac=1.0, draft_bytes_per_token=private_bytes,
+            _with_cuda_graph_page_table_capacity=lambda config: config,
+            _bind_gpu_paged_kv_manager=Mock(),
+        )
+    page_bytes = 42 * 64 * 656 if packed else primary.bytes_per_page() * primary.num_layers
     if auxiliary is not None:
         page_bytes += auxiliary.bytes_per_page() * auxiliary.num_layers
-    if family == 'gpt' and private_bytes == 0:
-        config_module.build_gpu_kv_config_fixed_size = lambda **kw: GPUPagedKVConfig(
-            num_pages=budget // page_bytes, num_layers=36, page_size_tokens=64,
-            num_k_heads=8, k_head_dim=64, num_v_heads=8, v_head_dim=64, kv_dtype=torch.bfloat16)
-    ctx = ns['GPUKVFixedSizeContext'](1, 0, family, 32, draft_bytes_per_token=private_bytes)
-    pool, _ = engine._initialize_gpu_kv_manager_fixed_size(ctx,
-        _calculate_gpu_kv_cache_size=Mock(side_effect=AssertionError('pre-sized budget')),
-        _with_cuda_graph_page_table_capacity=lambda config: config,
-        _kv_fixed_address_pool_available=lambda: False, _bind_gpu_paged_kv_manager=Mock())
+        assert pool.primary.config.num_pages == pool.auxiliary.config.num_pages
     pages = (pool if auxiliary is None else pool.primary).config.num_pages
+    budget = 32 * 2**30
     assert pages == budget // (page_bytes + private_bytes * 64)
     assert pages * (page_bytes + private_bytes * 64) <= budget
-
 
 
 def test_p1_2_host_count_staging_pins_only_at_setup(monkeypatch):

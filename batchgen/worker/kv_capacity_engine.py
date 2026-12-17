@@ -540,6 +540,7 @@ class KVCapacityEngine:
         rank: int,
         local_rank: int,
         huggingface_ckpt_name: str,
+        kv_dtype: str = "bfloat16",
         gpu_kv_cache_size_gb: Optional[float] = None,
         torch_device: Any,
         gpu_memory_frac: float,
@@ -595,7 +596,7 @@ class KVCapacityEngine:
             from batchgen.kv_cache.host_kv_mananger_config import (
                 _resolve_profile,
             )
-            primary_profile = _resolve_profile(huggingface_ckpt_name)
+            primary_profile = _resolve_profile(huggingface_ckpt_name, kv_dtype=kv_dtype)
             aux_profile = _resolve_indexer_profile(huggingface_ckpt_name)
 
             primary_bytes_per_page = primary_profile.bytes_per_page() * primary_profile.num_layers
@@ -674,6 +675,7 @@ class KVCapacityEngine:
         else:
             config = build_gpu_kv_config_fixed_size(
                 model_name=huggingface_ckpt_name,
+                kv_dtype=kv_dtype,
                 gpu_kv_cache_size_gb=gpu_kv_cache_size_gb,
             )
             if draft_bytes_per_token:
@@ -806,6 +808,7 @@ class KVCapacityEngine:
         gpu_memory_frac: float,
         phase: Optional[str],
         huggingface_ckpt_name: str,
+        kv_dtype: str = "bfloat16",
         _with_cuda_graph_page_table_capacity: Callable,
         _bind_gpu_paged_kv_manager: Callable[[object], None],
         _verify_deployment_max_model_len: Callable[[float], None],
@@ -905,6 +908,7 @@ class KVCapacityEngine:
             gpu_kv_cache_size_gb = float(size_tensor.item())
 
         manager = self._initialize_gpu_kv_manager_fixed_size(
+            kv_dtype=kv_dtype,
             draft_bytes_per_token=draft_bytes_per_token,
             rank=rank, local_rank=local_rank, huggingface_ckpt_name=huggingface_ckpt_name,
             gpu_kv_cache_size_gb=gpu_kv_cache_size_gb, torch_device=torch_device,
@@ -3935,6 +3939,7 @@ class KVCapacityEngine:
         world_size: int,
         local_world_size: int,
         huggingface_ckpt_name: str,
+        kv_dtype: str = "bfloat16",
         model_context_length: Optional[int],
         args: Any,
         traj: Any,
@@ -3949,7 +3954,7 @@ class KVCapacityEngine:
         )
 
         state = self._require_kv_state()
-        profiles = [_resolve_profile(huggingface_ckpt_name)]
+        profiles = [_resolve_profile(huggingface_ckpt_name, kv_dtype=kv_dtype)]
         if is_dsa_model(huggingface_ckpt_name):
             profiles.append(_resolve_indexer_profile(huggingface_ckpt_name))
         page_bytes = [p.bytes_per_page() * p.num_layers for p in profiles]

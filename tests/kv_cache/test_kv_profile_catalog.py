@@ -7,6 +7,7 @@ import importlib.util
 import subprocess
 import sys
 import types
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -193,3 +194,40 @@ def test_exact_only_model_enforces_exact_match_on_both_primary_and_aux() -> None
     assert cat.is_dsa_model("/data/tencent/Hy4") is False
     with pytest.raises(ValueError, match="Unsupported model"):
         cat.resolve_primary("/data/tencent/Hy4")
+
+
+@pytest.mark.parametrize("dtype,width,itemsize", [
+    ("bf16", 576, 2), ("bfloat16", 576, 2), ("fp8_ds_mla", 656, 1),
+])
+def test_mla_dtype_controls_primary_host_and_gpu_capacity(monkeypatch, dtype, width, itemsize):
+    hk = _load_host_kv_config(monkeypatch)
+    bf16 = HostKVModelProfile(num_layers=42, num_k_heads=1, k_head_dim=576)
+    packed = replace(bf16, k_head_dim=656, kv_dtype="uint8")
+    entry = HostKVCatalogEntry("mla", bf16, ("org/mla",), fp8_ds_mla=packed)
+    catalog = build_kv_catalog((entry,))
+    page = 42 * 64 * width * itemsize
+    with override_kv_catalog_for_test(catalog):
+        with pytest.raises(ValueError, match="one page"):
+            hk.build_host_kv_config("org/mla", page - 1, kv_dtype=dtype)
+        host = hk.build_host_kv_config("org/mla", 2 * page - 1, kv_dtype=dtype)
+        gpu = hk.build_gpu_kv_config("org/mla", [63], kv_dtype=dtype)
+        fixed = hk.build_gpu_kv_config_fixed_size("org/mla", (2 * page - 1) / 2**30, kv_dtype=dtype)
+    assert host.num_pages == gpu.num_pages == fixed.num_pages == 1
+    assert host.k_head_dim == gpu.k_head_dim == fixed.k_head_dim == width
+    assert host.k_element_size_bytes == gpu.kv_dtype.itemsize == fixed.kv_dtype.itemsize == itemsize
+
+
+def test_packed_mla_rejects_invalid_geometry_and_missing_format():
+    base = HostKVModelProfile(num_layers=42, num_k_heads=1, k_head_dim=576)
+    packed = replace(base, k_head_dim=656, kv_dtype="uint8")
+    for incompatible in (replace(base, k_head_dim=512), replace(base, kv_dtype="float16")):
+        with pytest.raises(ValueError, match="Invalid fp8_ds_mla"):
+            HostKVCatalogEntry("mla", incompatible, ("org/mla",), fp8_ds_mla=packed)
+    catalog = build_kv_catalog((
+        HostKVCatalogEntry("mla", base, ("org/mla",), fp8_ds_mla=packed),
+        HostKVCatalogEntry("plain", base, ("org/plain",)),
+    ))
+    with pytest.raises(ValueError, match="uint8"):
+        catalog.resolve_primary("org/mla", kv_dtype="uint8")
+    with pytest.raises(ValueError, match="fp8_ds_mla"):
+        catalog.resolve_primary("org/plain", kv_dtype="fp8_ds_mla")
