@@ -92,6 +92,7 @@ class BasicConfig:
     server_layout: Optional[Any] = None
     enable_cuda_graphs: bool = False  # Default off (128K+ NCCL corruption when graph warmup runs MoE AllGather)
     cuda_graph_bucket_sizes: Optional[List[int]] = None
+    flash_host_pages_memfd_identity: Optional[tuple[int, int]] = None
 
     @staticmethod
     def _str_to_torch_dtype(dtype_str: str) -> Any:

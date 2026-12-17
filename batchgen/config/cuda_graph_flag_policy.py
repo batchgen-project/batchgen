@@ -63,7 +63,14 @@ def require_cuda_graph_flag_supported(
     """Raise if ``--enable-cuda-graph`` is set for a model it cannot affect."""
     if not enable_cuda_graph or cuda_graph_flag_family(model_name) is not None:
         return
+    from batchgen.config.model_registry import resolve_hy4_model_type
+
     lowered = (model_name or "").lower()
+    if resolve_hy4_model_type(model_name or "") == "hy_v4_flash":
+        raise UnsupportedCudaGraphFlagError(
+            f"--enable-cuda-graph does not apply to {model_name!r}: the planner "
+            "enables decode graphs by default. Use --disable-cuda-graphs to opt out."
+        )
     if "kimi-linear" in lowered or "kimi-k3" in lowered:
         raise UnsupportedCudaGraphFlagError(
             f"--enable-cuda-graph does not apply to {model_name!r}: Kimi-Linear/K3 "

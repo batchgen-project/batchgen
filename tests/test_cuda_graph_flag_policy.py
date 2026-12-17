@@ -111,3 +111,17 @@ def test_server_validation_rejects_flag_before_workers_start(tmp_path, monkeypat
     )
     with pytest.raises(UnsupportedCudaGraphFlagError, match="DeepSeek-R1"):
         module.validate_server_args(args)
+
+
+def test_flash_graphs_default_on_and_allow_opt_out(tmp_path, monkeypatch):
+    module, args = _server_args(tmp_path, monkeypatch, model="tencent/Hy4-Flash")
+    assert not args.disable_cuda_graphs
+    module.validate_shared_runtime_capability(args)
+    args.disable_cuda_graphs = True
+    module.validate_shared_runtime_capability(args)
+    args.enable_cuda_graph = True
+    with pytest.raises(ValueError, match="conflicts"):
+        module.validate_shared_runtime_capability(args)
+    args.disable_cuda_graphs = False
+    with pytest.raises(UnsupportedCudaGraphFlagError, match="--disable-cuda-graphs"):
+        module.validate_shared_runtime_capability(args)
