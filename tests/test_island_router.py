@@ -61,3 +61,15 @@ def test_lru_refresh_and_eviction():
         router.record(item, 1)
     assert router.route([a], [1, 1], [0, 1]) == [(1, a)]
     assert router.route([b], [1, 1], [0, 1]) == [(0, b)]
+
+
+def test_ungrouped_entries_balance_strictly_50_50_without_stickiness():
+    router = IslandRouter(imbalance_ratio=1.25, min_wave_tokens=4096)
+    entries = [
+        intake["IntakeEntry"](str(i), "b", {"input_ids": [i] * 100}, Priority.NORMAL)
+        for i in range(16)
+    ]
+    assert all(e.prefix_block_hash is None for e in entries)
+    plan = router.route(entries, [16, 16], [0, 0])
+    counts = [sum(1 for isl, _ in plan if isl == k) for k in (0, 1)]
+    assert counts == [8, 8]
