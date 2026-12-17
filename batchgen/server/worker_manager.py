@@ -2392,16 +2392,30 @@ class WorkerManager:
             ps = island.weights.parameter_server
             args.weights_memfd_fd = ps.weights_memfd_fd()
             args.tensor_meta_memfd_fd = ps.tensor_meta_memfd_fd()
-        return mp.spawn(
-            _island_worker,
-            args=(island.devices, self.request_queues[island.index],
-                  self.response_queue.wire, args, self._island_ready[island.index],
-                  self._fatal_ack_event, self._cohort_shutdown_flag,
-                  self._cohort_rendezvous_flag, self._startup_phases),
-            nprocs=local_world_size,
-            join=False,
-            daemon=True,
-        )
+        # Set CUDA_VISIBLE_DEVICES in the spawn environment before child Python
+        # starts: spawn imports worker_manager (and CUDA-probing extensions)
+        # before calling _island_worker, so setting the env var inside the
+        # child entrypoint is too late and causes every island to bind GPUs 0..k-1.
+        # _spawn_workers runs exclusively on the main thread, and mp.spawn
+        # executes posix_spawn/execve for all nprocs synchronously before returning.
+        previous_cuda_visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+        os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(island.devices)
+        try:
+            return mp.spawn(
+                _island_worker,
+                args=(island.devices, self.request_queues[island.index],
+                      self.response_queue.wire, args, self._island_ready[island.index],
+                      self._fatal_ack_event, self._cohort_shutdown_flag,
+                      self._cohort_rendezvous_flag, self._startup_phases),
+                nprocs=local_world_size,
+                join=False,
+                daemon=True,
+            )
+        finally:
+            if previous_cuda_visible is None:
+                os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            else:
+                os.environ["CUDA_VISIBLE_DEVICES"] = previous_cuda_visible
 
     # The durable KDA record map region is an anonymous memfd owned by this
     # process, published to the workers like the host-KV regions below. It is
