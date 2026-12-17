@@ -36,33 +36,100 @@ def _ihc_post_and_pre(sub_out, carrier, prev_gate, hc, norm, use_fused):
     return norm(x), gate
 
 
+def _prefill_positions(positions, bounds, payloads):
+    """Slice full prompt coordinates, extending generated history on all axes."""
+    if payloads is None:
+        return positions
+    if bounds is None or len(bounds) != len(payloads) + 1:
+        raise ValueError("Expected one image payload or None per packed sequence")
+    result = positions.expand(3, -1).clone()
+    for lo, hi, payload in zip(bounds, bounds[1:], payloads):
+        if payload is None:
+            continue
+        start = payload.get("token_start", 0)
+        end = payload.get("token_end", payload["position_ids"].size(1))
+        if start < 0 or end - start != hi - lo:
+            raise ValueError("Image payload span disagrees with packed rows")
+        prompt = payload["position_ids"][:, start:end]
+        split = lo + prompt.size(1)
+        result[:, lo:split].copy_(prompt)
+        result[:, split:hi] += payload["mrope_position_delta"]
+    return result
+
+
+def _scatter_visual(vision, embeds, ids, token_types, bounds, payloads):
+    from .processor import IMAGE_TOKEN
+
+    if vision is None or embeds.dtype != torch.bfloat16:
+        raise ValueError("Multimodal prefill requires the BF16 vision tower and embeddings")
+    if token_types is None or token_types.shape != ids.shape:
+        raise ValueError("Expected aligned image token types")
+    expected = torch.full_like(token_types, -1)
+    for lo, hi, payload in zip(bounds, bounds[1:], payloads):
+        if payload is None:
+            continue
+        start = payload.get("token_start", 0)
+        indices = payload["image_token_indices"]
+        grid = payload["grid_thw"]
+        pixels = payload["pixel_values"]
+        if pixels.dtype != torch.bfloat16:
+            raise ValueError("Expected BF16 image patches")
+        offset = patch = 0
+        for image, (_, h, w) in enumerate(grid.tolist()):
+            size = h // 2 * (w // 2 + 1)
+            local = indices[offset:offset + size] - start
+            keep = (local >= 0) & (local < hi - lo)
+            if keep.any():
+                values = vision(pixels[patch:patch + h*w].to(ids.device), grid[image:image + 1])
+                if values.dtype != embeds.dtype or values.shape != (size, embeds.size(1)):
+                    raise ValueError("Invalid projected image shape or precision")
+                dest = local[keep].to(ids.device) + lo
+                expected[dest] = image
+                embeds.index_copy_(0, dest, values.index_select(0, keep.nonzero().flatten().to(ids.device)))
+            offset += size
+            patch += h*w
+        if offset != len(indices) or patch != len(pixels):
+            raise ValueError("Image grid disagrees with patches or image tokens")
+    torch._assert_async(((expected == token_types) & ((expected >= 0) == (ids == IMAGE_TOKEN))).all(),
+                        "Image token IDs and indices disagree")
+
+
 def forward_packed(model, input_ids, positions, slots, block_table, kv_slots, *,
                    predecessors, external, kv_stores, index_rows, embeddings, moe_weights,
-                   decode, dense_cu_seqlens=None, max_fresh_length=None, dense_bounds=None,
+                   decode, vision=None, multimodal_inputs=None, token_types=None, rope_positions=None,
+                   dense_cu_seqlens=None, max_fresh_length=None, dense_bounds=None,
                    logit_rows=None, offload=None, layer_probe=None, dense_dsa_cached=None, kv_staging=None, stage_kv_slots=None):
     """moe_weights(layer) is a context manager leasing the expert shard for this phase."""
-    carrier = model.model.embed_tokens(input_ids)[:, None].expand(-1, 4, -1).contiguous()
-    live_mask = positions >= 0 if decode else None
-    use_fused_ihc = carrier.is_cuda and carrier.dtype in (torch.bfloat16, torch.float16) and len(carrier) > 0
-    # Hoist step-invariant rotary tables (two unique rope_thetas: DSA vs SWA)
-    # and SWA physical row maps across all 42 layers.
     if dense_cu_seqlens is not None:
         if decode or max_fresh_length is None:
             raise ValueError("Dense prefill requires fresh sequence lengths")
         if dense_bounds is None:
             dense_bounds = dense_cu_seqlens.tolist()
+    embeds = model.model.embed_tokens(input_ids)
+    if rope_positions is None:
+        rope_positions = _prefill_positions(positions, dense_bounds, multimodal_inputs)
+    if multimodal_inputs is not None:
+        _scatter_visual(vision, embeds, input_ids, token_types, dense_bounds, multimodal_inputs)
+    elif token_types is not None:
+        raise ValueError("Image token types require multimodal inputs")
+    carrier = embeds[:, None].expand(-1, 4, -1).contiguous()
+    del embeds
+    live_mask = positions >= 0 if decode else None
+    use_fused_ihc = carrier.is_cuda and carrier.dtype in (torch.bfloat16, torch.float16) and len(carrier) > 0
+    # Hoist step-invariant rotary tables (two unique rope_thetas: DSA vs SWA)
+    # and SWA physical row maps across all 42 layers.
     swa_dense_tiles = dsa_dense_tiles = None
     rotary_dsa = None
     rotary_swa = None
     for layer in model.model.layers:
         if layer.self_attn.compressed_indexer is not None:
             if rotary_dsa is None:
-                rotary_dsa = layer.self_attn.rotary_emb(positions)
+                rotary_dsa = layer.self_attn.rotary_emb(rope_positions)
                 dsa_dense_tiles = prepare_dense_tiles(
                     layer.self_attn, dense_cu_seqlens, max_fresh_length, dense_bounds, carrier,
                 )
         elif rotary_swa is None:
-            rotary_swa = layer.self_attn.rotary_emb(positions)
+            rotary_swa = layer.self_attn.rotary_emb(rope_positions)
             swa_dense_tiles = prepare_dense_tiles(
                 layer.self_attn, dense_cu_seqlens, max_fresh_length, dense_bounds, carrier,
             )
@@ -151,6 +218,7 @@ class PagedFlashBatch:
         self.kv_stores = kv_stores
         self.pools = {i: CompressedPool(group_pages, slots, device)
                       for i, kind in enumerate(config.layer_types) if kind == DSA}
+        self.mrope_position_delta = torch.zeros(slots, dtype=torch.int32, device=device)
         self.history = TokenHistory(slots, config.pad_token_id, device)
 
     def _prefix_pages(self, slot, length, pages):
@@ -206,12 +274,15 @@ class PagedFlashBatch:
                 pool.data[page, 8192:8192+4*n].copy_(dst[8192:8192+4*n])
 
     def prefill(self, phase, plan, input_ids, block_table, kv_slots, *, rows_per_rank,
-                logit_rows=None, dense_cu_seqlens=None, max_fresh_length=None, offload=None, layer_probe=None):
+                logit_rows=None, dense_cu_seqlens=None, max_fresh_length=None, offload=None, layer_probe=None,
+                multimodal_inputs=None, token_types=None):
         if phase.layout.phase != "prefill":
             raise ValueError("Packed prefill requires a prefill phase")
-        bounds = [0, *(end for _, end, _, _ in plan.sequences)] if dense_cu_seqlens is not None else None
-        rows = {i: plan.bind(pool) for i, pool in self.pools.items()}
+        bounds = [0, *(end for _, end, _, _ in plan.sequences)]
+        rope_positions = _prefill_positions(plan.positions, bounds, multimodal_inputs)
+        rows = {i: plan.bind(pool, rope_positions=rope_positions) for i, pool in self.pools.items()}
         return phase.forward(input_ids, positions=plan.positions, slots=plan.slots,
+                             rope_positions=rope_positions, multimodal_inputs=multimodal_inputs, token_types=token_types,
                              predecessors=plan.predecessors(input_ids, self.history), external=plan.external,
                              kv_stores=self.kv_stores, index_rows=rows, kv_slots=kv_slots,
                              block_table=block_table, rows_per_rank=rows_per_rank, logit_rows=logit_rows,
@@ -223,7 +294,9 @@ class PagedFlashBatch:
         if phase.layout.phase != "decode":
             raise ValueError("Paged decode requires a decode phase")
         state_slots = slots if state_slots is None else state_slots
-        predecessor = self.history.device[state_slots.clamp_min(0).long()].flip(1)
+        indices = state_slots.clamp_min(0).long()
+        predecessor = self.history.device[indices].flip(1)
+        rope_positions = torch.where(state_slots >= 0, positions + self.mrope_position_delta[indices], positions)
         from .serving_compressed_indexer import prepare_decode_index
         sample_cache = next(iter(self.pools.values())).data.view(-1, 64, 1, 132) if self.pools else None
         dense_rows, scorer = prepare_decode_index(regime, positions, slots, group_table, sample_cache=sample_cache)
@@ -234,11 +307,13 @@ class PagedFlashBatch:
             physical = torch.where(dense_rows >= 0, pages * page_size + dense_rows % page_size, -1).int()
             lengths = (physical >= 0).sum(-1, dtype=torch.int32)
             dense_dsa_cached = (physical, lengths)
-        rows = {i: pool.bind_decode(positions, slots, group_table, state_slots, dense_rows, scorer)
+        rows = {i: pool.bind_decode(positions, slots, group_table, state_slots, dense_rows, scorer,
+                                    rope_positions=rope_positions)
                 for i, pool in self.pools.items()}
         # All DP groups replay the same globally selected bucket.
         tp = phase.layout.attention.group_size
         logits = phase.forward(input_ids, positions=positions, slots=slots, predecessors=predecessor,
+                             rope_positions=rope_positions,
                              external=torch.ones_like(predecessor, dtype=torch.bool), kv_stores=self.kv_stores,
                              index_rows=rows, kv_slots=kv_slots, block_table=block_table,
                              rows_per_rank=(len(input_ids) + tp - 1) // tp,

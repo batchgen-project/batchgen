@@ -273,6 +273,11 @@ class FlashWorkerModel(nn.Module):
         host_tables = view.build_page_table([sid for _, sid in fresh])
         if self.seq_lengths is None or len(self.seq_lengths) < self.widths[-1]:
             self.seq_lengths = torch.zeros(self.widths[-1], dtype=torch.int32, device=self.device)
+        # Replace even a zero delta on slot reuse. Graphs retain this tensor's address.
+        deltas = [int(host.mrope_position_delta[pages[0]]) if positions[row] else 0
+                  for (row, _), pages in zip(fresh, host_tables, strict=True)]
+        self.state.mrope_position_delta[free_slots[:len(fresh)]] = torch.tensor(
+            deltas, dtype=torch.int32, device=self.device)
         if self.device.type == "cuda" and hasattr(host, "address"):
             fresh_host_tables = []
             fresh_group_tables = []
@@ -492,12 +497,14 @@ class FlashWorkerModel(nn.Module):
                            tp_size=tp, tp_rank=self.owner.rank % tp, expert_start=self.phase.expert_start,
                            rows_per_rank=rows_per_rank, experts=SimpleNamespace(**self.phase.experts[i]))
 
-    def run_prefill_model_pass(self, input_ids, tail_rows, *, layer_probe=None):
+    def run_prefill_model_pass(self, input_ids, tail_rows, *, layer_probe=None,
+                               multimodal_inputs=None, token_types=None):
         ps = AttnWrapperBase.current_phase_state()
         return self._prefill(input_ids, tail_rows, list(ps.prepack_seq_lengths), ps.prepack_cu_seqlens,
-                             ps.prefill_pool_batch, ps, layer_probe)
+                             ps.prefill_pool_batch, ps, layer_probe, multimodal_inputs, token_types)
 
-    def _prefill(self, input_ids, tail_rows, counts, cu, rows, ps, layer_probe=None):
+    def _prefill(self, input_ids, tail_rows, counts, cu, rows, ps, layer_probe=None,
+                 multimodal_inputs=None, token_types=None):
         sids = list(ps.cur_batch)
         if sum(counts) != input_ids.numel() or len(counts) != len(sids):
             raise ValueError("Packed Flash metadata disagrees with the token batch")
@@ -628,8 +635,12 @@ class FlashWorkerModel(nn.Module):
         logits = state.prefill(self.phase, plan, input_ids, table, physical, rows_per_rank=ntp,
                                logit_rows=tail_rows, offload=offload if leader else None,
                                dense_cu_seqlens=cu if rows is None else None,
-                               max_fresh_length=max(counts) if rows is None else None, layer_probe=layer_probe)
+                               max_fresh_length=max(counts) if rows is None else None, layer_probe=layer_probe,
+                               multimodal_inputs=multimodal_inputs, token_types=token_types)
         if self.owner.rank % tp == 0:
+            for i, pages in enumerate(host_tables):
+                payload = None if multimodal_inputs is None else multimodal_inputs[i]
+                host.mrope_position_delta[pages[0]] = 0 if payload is None else payload["mrope_position_delta"]
             if from_host is None:
                 from_host = list(input_ids.detach().cpu().split(counts))
             if self.device.type == "cuda" and hasattr(host, "address"):
@@ -646,7 +657,8 @@ class FlashWorkerModel(nn.Module):
             torch.distributed.barrier(group=self.phase.tp_group)
         return logits
 
-    def forward(self, input_ids, attention_mask=None, position_ids=None, use_cache=False):
+    def forward(self, input_ids, attention_mask=None, position_ids=None, use_cache=False,
+                multimodal_inputs=None, token_types=None):
         ps = AttnWrapperBase.current_phase_state()
         if self.phase.layout.phase != "decode":
             if attention_mask is None or attention_mask.shape != input_ids.shape:
@@ -657,7 +669,9 @@ class FlashWorkerModel(nn.Module):
             if any(n <= 0 for n in counts):
                 raise ValueError("Flash padded prefill received an empty prompt")
             cu = F.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0))
-            logits = self._prefill(input_ids[mask], cu[1:].long()-1, counts, cu, None, ps)
+            logits = self._prefill(input_ids[mask], cu[1:].long()-1, counts, cu, None, ps,
+                                   multimodal_inputs=multimodal_inputs,
+                                   token_types=None if token_types is None else token_types[mask])
             return SimpleNamespace(logits=logits.unsqueeze(1))
         logits = self._decode(input_ids.reshape(-1).long(), ps.position_ids, list(ps.cur_batch), ps.max_seqlen)
         return SimpleNamespace(logits=logits)

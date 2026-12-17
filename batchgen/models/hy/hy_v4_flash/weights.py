@@ -8,7 +8,12 @@ import torch
 from safetensors import safe_open
 
 from .engram import hash_parameters
-from .weight_map import audit, classify, expected_tensor_names, refuse_deferred_key
+from .weight_map import GROUP_VIT, audit, classify, expected_tensor_names, refuse_deferred_key
+
+
+def is_text_weight(name):
+    group, deferred = classify(name)
+    return not deferred and group != GROUP_VIT
 
 
 def _module_name(name):
@@ -37,7 +42,7 @@ def dequantize_block_fp8(weight, scale_inv):
 @torch.no_grad()
 def _load_text(model, names, read, quantization):
     expected = expected_tensor_names(model.config, quantization=quantization)
-    expected = {name for name in expected if not classify(name)[1]}
+    expected = {name for name in expected if is_text_weight(name)}
     if names != expected:
         raise ValueError(f"MISSING {sorted(expected - names)}, UNEXPECTED {sorted(names - expected)}")
     params = model.state_dict()
@@ -100,14 +105,14 @@ def _unique_pairs(pairs):
 
 
 def load_eager_checkpoint(model, directory, *, quantization=None):
-    """Audit the entire indexed release, load text tensors, return deferred names."""
+    """Audit the entire indexed release, load text tensors, return unloaded non-text names."""
     if quantization is None:
         quantization = model.config.quantization
     directory = Path(directory)
     manifest = json.loads((directory / "model.safetensors.index.json").read_text(),
                           object_pairs_hook=_unique_pairs)["weight_map"]
     audit(manifest, model.config, quantization=quantization)
-    deferred = sorted(n for n in manifest if classify(n)[1])
+    deferred = sorted(n for n in manifest if not is_text_weight(n))
     with ExitStack() as stack:
         shards = {}
         for shard in set(manifest.values()):

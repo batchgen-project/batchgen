@@ -279,6 +279,16 @@ class HyV4FlashTokenizer(FastTokenizer):
             self.vocab_size, self.eos_token_id, self.pad_token_id,
         )
 
+    def process_multimodal(self, messages, *, add_generation_prompt=True, **kwargs):
+        """Return flat host tensors for the scheduler, preserving template options."""
+        from .processor import HYV4FlashProcessor, message_images
+
+        images = list(message_images(messages))
+        ids = self.apply_chat_template(
+            messages, add_generation_prompt=add_generation_prompt, **kwargs,
+        )
+        return HYV4FlashProcessor().serving_inputs(ids, images)
+
     def apply_chat_template(
         self,
         messages: List[Dict[str, str]],

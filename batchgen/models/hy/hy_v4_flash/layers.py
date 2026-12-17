@@ -49,8 +49,7 @@ class HyV4RMSNorm(nn.Module):
 
 
 class HyV4RotaryEmbedding(nn.Module):
-    """Interleaved RoPE, theta 1e7 (text-degenerate MRoPE: one position
-    stream; mrope_section row selection is a no-op when all axes agree)."""
+    """Adjacent-pair rotary tables for text [N] or multimodal [3, N] positions."""
 
     def __init__(self, dim: int, max_position_embeddings: int,
                  base: float = 10000000.0):
@@ -62,7 +61,16 @@ class HyV4RotaryEmbedding(nn.Module):
 
     def forward(self, positions: torch.Tensor
                 ) -> Tuple[torch.Tensor, torch.Tensor]:
-        freqs = torch.outer(positions.to(torch.float32), self.inv_freq)
+        if positions.ndim == 1:
+            freqs = torch.outer(positions.float(), self.inv_freq)
+        elif positions.ndim == 2 and positions.size(0) == 3:
+            # [12,10,10] interleaves T,H,W ten times, then keeps two T pairs.
+            freqs = torch.outer(positions[0].float(), self.inv_freq)
+            for axis in (1, 2):
+                cols = slice(axis, 30, 3)
+                freqs[:, cols] = positions[axis, :, None].float() * self.inv_freq[cols]
+        else:
+            raise ValueError("Expected RoPE positions [N] or [3,N]")
         return freqs.cos(), freqs.sin()
 
 
