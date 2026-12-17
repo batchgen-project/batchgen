@@ -5,8 +5,8 @@ import torch
 
 from batchgen.contracts.kv_profile import FP8_DS_MLA_BYTES_PER_TOKEN
 
-from ..hy_v4.fused_ops import fused_ihc_post_and_pre_rmsnorm, fused_ihc_pre_rmsnorm
-from ..hy_v4.model import hy4_hc_post, project_lm_head
+from .fused_ops import fused_ihc_post_and_pre_rmsnorm, fused_ihc_pre_rmsnorm
+from .layers import hy4_hc_post, project_lm_head
 from .serving_attn import attention, prepare_dense_tiles
 from .serving_engram import packed_hash, update_carrier
 from .serving_moe import latent_moe

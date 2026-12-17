@@ -10,7 +10,7 @@ from batchgen.runtime import runtime_preflight
 from batchgen.contracts.parallel_declaration import UnsupportedLayoutError
 from batchgen.ops.attention.mla import sparse_dispatch
 from batchgen.config.config import detect_gpu_arch
-from batchgen.models.hy.hy_v4 import serving_attn as hy4_attn
+from batchgen.models.hy.hy_v4_flash import mla as hy4_attn
 from batchgen.models.hy.hy_v4_flash import serving_attn as flash_attn
 from batchgen.models.hy.hy_v4_flash import (
     serving_compressed_indexer as flash_idx,

@@ -5,7 +5,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from ..hy_v4.model import HyV4RMSNorm
+from .layers import HyV4RMSNorm
 
 EPS = 2.0 ** -23
 

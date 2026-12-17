@@ -7,14 +7,17 @@ from pathlib import Path
 import torch
 from safetensors import safe_open
 
-from ..hy_v4.weights import _target_name
 from .engram import hash_parameters
 from .weight_map import audit, classify, expected_tensor_names, refuse_deferred_key
 
 
 def _module_name(name):
-    if ".hc_pre." in name or name.startswith("model.hc_head."):
-        return _target_name(name)
+    if ".hc_pre." in name:
+        name = name.replace(".hc_pre.", ".")
+        if name.endswith(".hc_fn"):
+            return name + ".weight"
+    if name == "model.hc_head.hc_head_fn":
+        return name + ".weight"
     return name
 
 

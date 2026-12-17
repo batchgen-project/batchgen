@@ -2,8 +2,8 @@
 import torch
 import torch.distributed as dist
 
-from ..hy_v4.fused_ops import pack_router_tokens, unpack_router_tokens
-from ..hy_v4.moe_tp_reshard import all_gather_rows, scatter_rows
+from .fused_ops import pack_router_tokens, unpack_router_tokens
+from .moe_tp_reshard import all_gather_rows, scatter_rows
 from .serving_arch import is_sm120 as _is_sm120
 
 
