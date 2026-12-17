@@ -189,10 +189,19 @@ def test_death_and_restart_keep_owners_and_rotate_all_channels(manager):
         assert all(q.get_nowait() == control for q in m.request_queues)
 
 
-def test_spawn_uses_cohort_world_and_local_arenas(manager):
+def test_spawn_uses_cohort_world_and_local_arenas(manager, monkeypatch):
+    import os
+
     m = manager
     scope = m._create_worker_channels.__globals__
-    scope["mp"] = SimpleNamespace(spawn=lambda target, **kw: kw)
+    seen_visible = []
+
+    def fake_spawn(target, **kw):
+        seen_visible.append(os.environ.get("CUDA_VISIBLE_DEVICES"))
+        return kw
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-orig")
+    scope["mp"] = SimpleNamespace(spawn=fake_spawn)
     m.args.host_kv_cache_size = 100
     m.island_layout = plan_island_layout(
         SimpleNamespace(world_size=8, decode_moe_ep=4)
@@ -214,6 +223,8 @@ def test_spawn_uses_cohort_world_and_local_arenas(manager):
             args.input_ids_pool_size_gb == 25
             and args.global_host_kv_cache_size_gb == 50
         )
+        assert os.environ.get("CUDA_VISIBLE_DEVICES") == "GPU-orig"
+    assert seen_visible == ["0", "1"]
 
 
 def test_partial_restart_reaps_new_cohort(manager):
