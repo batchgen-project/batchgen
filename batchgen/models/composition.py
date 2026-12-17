@@ -202,7 +202,10 @@ _DSA_LAYER_KIND = "deepseek_sparse_attention"
 
 
 def get_model_aux_host_state(
-    model_name: Optional[str], *, cache_dir: Optional[Union[str, Path]]
+    model_name: Optional[str],
+    *,
+    cache_dir: Optional[Union[str, Path]],
+    kv_dtype: str = "bfloat16",
 ) -> Optional[HostAuxStateModel]:
     """The model's auxiliary host arena that scales with host KV, or None.
 
@@ -221,7 +224,16 @@ def get_model_aux_host_state(
         return None
     profile = ensure_kv_catalog_initialized().resolve_primary(model_name)
     page_tokens = int(profile.page_size)
-    host_kv_page_bytes = int(profile.num_layers) * int(profile.bytes_per_page())
+    # DSA and sliding attention share one primary MLA pool with a uniform stride.
+    # Sizing a packed page here does not enable FP8 in the BF16-only worker.
+    if kv_dtype in ("bf16", "bfloat16"):
+        layer_page_bytes = profile.bytes_per_page()
+    elif kv_dtype == "fp8_ds_mla":
+        # 512 FP8 latent values, four FP32 scales and 64 BF16 RoPE values.
+        layer_page_bytes = page_tokens * (512 + 4 * 4 + 64 * 2)
+    else:
+        raise ValueError(f"Unsupported hy_v4_flash kv_dtype: {kv_dtype!r}")
+    host_kv_page_bytes = profile.num_layers * layer_page_bytes
     try:
         if cache_dir is None:
             raise FileNotFoundError("no checkpoint directory was named")

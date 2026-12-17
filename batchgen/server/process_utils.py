@@ -86,9 +86,11 @@ def get_model_byte_size(model_name: str) -> int:
     return _get_model_byte_size(model_name)
 
 
-def get_model_aux_host_state(model_name: str, *, cache_dir=None):
+def get_model_aux_host_state(
+    model_name: str, *, cache_dir=None, kv_dtype: str = "bfloat16"
+):
     """Resolve the model-layer auxiliary host arena model for ``model_name``."""
-    return _get_model_aux_host_state(model_name, cache_dir=cache_dir)
+    return _get_model_aux_host_state(model_name, cache_dir=cache_dir, kv_dtype=kv_dtype)
 
 
 def get_hugepage_size() -> int:

@@ -468,7 +468,9 @@ def resolve_aux_host_state(server_args: object) -> Optional[HostAuxStateModel]:
     cache_dir = getattr(server_args, "cache_dir", None) or (
         Path(model) if model and Path(model).is_dir() else None
     )
-    return get_model_aux_host_state(model, cache_dir=cache_dir)
+    return get_model_aux_host_state(
+        model, cache_dir=cache_dir, kv_dtype=getattr(server_args, "kv_dtype", "bfloat16")
+    )
 
 
 def _log_gpu_plan(server_args: object) -> None:
