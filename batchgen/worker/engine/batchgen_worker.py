@@ -717,15 +717,13 @@ class BatchGenWorker:
             model_name=args.model_name, algorithm=args.speculative_algorithm,
             draft_path=args.speculative_draft_model, num_tokens=args.speculative_num_tokens,
             kda_checkpoint_budget_bytes=args.speculative_kda_checkpoint_budget_bytes,
+            kv_dtype=args.kv_dtype,
         )
         if self._spec_settings is not None:
             preload_spec_target(self._spec_settings.model_name)
-        from batchgen.worker.spec_tap_store import SpecHiddenTapStore
-        self.spec_tap_store = SpecHiddenTapStore(
-            () if self._spec_settings is None else self._spec_settings.capture_layer_indices,
-            capture_spec=None if self._spec_settings is None else self._spec_settings.capture_spec,
-            **({} if self._spec_settings is None else self._spec_settings.tap_retention),
-        )
+        self.spec_tap_store = None
+        if self._spec_settings is None or self._spec_settings.algorithm != "dfly":
+            self._initialize_tap_store()
         self._spec_runtime = None
         self.draft_allocation_bytes = 0
         self.resident_draft_allocation_bytes = 0
@@ -1289,6 +1287,19 @@ class BatchGenWorker:
             rebound[key] = view
         skeleton.update(rebound)
 
+    def _bind_dfly_target(self):
+        self._spec_settings = self._spec_settings.bind_target(self.loaded_model_config)
+        self._initialize_tap_store()
+        self._prefix.tap_store = self.spec_tap_store
+
+    def _initialize_tap_store(self):
+        from batchgen.worker.spec_tap_store import SpecHiddenTapStore
+        self.spec_tap_store = SpecHiddenTapStore(
+            () if self._spec_settings is None else self._spec_settings.capture_layer_indices,
+            capture_spec=None if self._spec_settings is None else self._spec_settings.capture_spec,
+            **({} if self._spec_settings is None else self._spec_settings.tap_retention),
+        )
+
     def _initialize_core_components(self, num_queries: int) -> None:
         logging.info(f"Rank {self.rank}: Performing one-time core initialization")
         config_torch_module_initializer()
@@ -1351,6 +1362,8 @@ class BatchGenWorker:
         self.core_engine, self.engine_config, self.model_config, self.loaded_model_config = (
             self.initializer.Init(self.weights_storage)
         )
+        if self._spec_settings is not None and self._spec_settings.algorithm == "dfly":
+            self._bind_dfly_target()
         require_layer_truncation_applied(
             self.huggingface_ckpt_name, self.loaded_model_config, getattr(self.args, "debug_num_layers", None)
         )
