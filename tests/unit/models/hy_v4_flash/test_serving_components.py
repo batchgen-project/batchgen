@@ -390,6 +390,7 @@ def test_phase_skeleton_and_stream_buffers(tiny, monkeypatch, decode_tp, decode_
                   n_routed_experts=8, num_local_experts=8, engram=dict(tiny.engram, layer_ids=[]))
     cfg.parameter_server = _phase_weights(cfg)
     engine = EngineConfig()
+    engine.Basic_Config.kv_dtype = "bfloat16"
     engine.Basic_Config.server_layout = plan_layout(SimpleNamespace(
         gpu_arch="sm120", world_size=8, decode_attention_tp=decode_tp,
     ))
@@ -457,6 +458,7 @@ def worker_manager(tiny, monkeypatch):
 
     engine = EngineConfig()
     engine.Basic_Config.enable_cuda_graphs = True
+    engine.Basic_Config.kv_dtype = "bfloat16"
     engine.Basic_Config.server_layout = plan_layout(SimpleNamespace(gpu_arch="hopper", world_size=1))
     tiny.parameter_server = object()
     pm = HyV4FlashParallelStrategyManager(tiny, engine)
@@ -1364,7 +1366,7 @@ def test_same_chunk_prefix_segments_plan_and_history_parity(tiny):
     owner = SimpleNamespace(
         rank=0, world_size=1, host_pages=host,
         core_engine=SimpleNamespace(host_paged_kv_worker_view=FakeView()),
-        engine_config=SimpleNamespace(Basic_Config=SimpleNamespace(enable_cuda_graphs=False)),
+        engine_config=SimpleNamespace(Basic_Config=SimpleNamespace(enable_cuda_graphs=False, kv_dtype="bfloat16")),
     )
     runtime = FlashWorkerModel(owner, FakePhase())
     runtime._host = lambda: (FakeView(), host)
