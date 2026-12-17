@@ -258,29 +258,43 @@ def test_render_and_refusal_name_the_arena():
     assert f"--host-kv-cache-size {plan.max_host_kv_gib} " in refusal
 
 
-def test_preflight_resolves_the_arena_through_the_model_layer(monkeypatch):
-    seen = {}
-
-    def declare(model, *, cache_dir):
-        seen["call"] = (model, cache_dir)
-        return FLASH_LIKE
-
-    from batchgen.worker.engine import composition_root
-
-    monkeypatch.setattr(composition_root, "get_model_aux_host_state", declare)
+@pytest.mark.parametrize(
+    "kv_dtype, page_bytes",
+    [
+        ("bfloat16", 42 * 64 * 576 * 2),
+        ("bf16", 42 * 64 * 576 * 2),
+        ("fp8_ds_mla", 42 * 64 * 656),
+    ],
+)
+def test_preflight_resolves_the_arena_through_the_model_layer(
+    tmp_path, monkeypatch, kv_dtype, page_bytes
+):
+    schedule = ["deepseek_sparse_attention"] * 12 + ["sliding_attention"] * 30
+    cache_dir = _flash_checkpoint(tmp_path, monkeypatch, schedule)
     monkeypatch.setattr(preflight, "read_mem_total_bytes", lambda: 1967 * GIB)
     monkeypatch.setattr(
         preflight, "resolve_weights_bytes", lambda args: (705 * GIB, "checkpoint-index")
     )
     monkeypatch.setattr(preflight, "_log_gpu_plan", lambda args: None)
     args = SimpleNamespace(
-        model="tencent/hy4-flash", cache_dir="/ckpt", distributed_weight_config=None,
+        model="tencent/hy4-flash", cache_dir=cache_dir, kv_dtype=kv_dtype,
+        distributed_weight_config=None,
         host_kv_cache_size=600, world_size=8, nnodes=1,
     )
     plan = preflight.run_host_memory_preflight(args)
-    assert seen["call"] == ("tencent/hy4-flash", "/ckpt")
-    assert plan.aux_host_state is FLASH_LIKE
-    assert plan.aux_host_state_bytes == FLASH_LIKE.bytes_for(600 * GIB)
+    aux = plan.aux_host_state
+    assert aux is not None and aux.exact
+    assert aux.host_kv_page_bytes == page_bytes
+    assert aux.record_bytes == 50_520
+    assert aux.bytes_for(2 * page_bytes - 1) == 50_520
+    assert aux.bytes_for(2 * page_bytes) == 101_040
+    assert plan.aux_host_state_bytes == (600 * GIB // page_bytes) * 50_520
+
+
+def test_flash_preflight_rejects_unknown_kv_dtype_without_checkpoint():
+    args = SimpleNamespace(model="tencent/hy4-flash", kv_dtype="unknown")
+    with pytest.raises(ValueError, match="unknown"):
+        preflight.resolve_aux_host_state(args)
 
 
 # --------------------------------------------------------------------------- #
