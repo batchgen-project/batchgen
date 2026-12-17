@@ -613,8 +613,8 @@ class BatchGenWorkerArgs:
 
     enable_cuda_graph: bool = False
     disable_cuda_graphs: bool = False
-    cuda_graph_max_bucket_size: int = 64
-    cuda_graph_num_buckets: int = 12
+    cuda_graph_max_bucket_size: int = 128
+    cuda_graph_num_buckets: int = 16
     persistent_phase_instances: bool = False
     detokenization_include_special_tokens: bool = False
 
@@ -664,6 +664,8 @@ class BatchGenWorkerArgs:
     def __post_init__(self):
         from batchgen.contracts.decode_step import reject_legacy_decode_options
         reject_legacy_decode_options(self)
+        if self.enable_cuda_graph and self.disable_cuda_graphs:
+            raise ValueError("--enable-cuda-graph conflicts with --disable-cuda-graphs")
 
 
 # Deprecated module export. Live workers use BatchGenWorkerArgs.enable_decode_preemption.
