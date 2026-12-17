@@ -2,7 +2,7 @@
 import torch
 from torch import nn
 
-from ..hy_v4.serving_attn import (
+from .mla import (
     absorb_q, finish_absorbed_with_sink, prefill_dense_varlen_mla, project_mla_2d,
 )
 from batchgen.ops.attention.gqa import flashinfer_gqa as fi
