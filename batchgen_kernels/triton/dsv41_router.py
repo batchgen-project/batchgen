@@ -191,7 +191,7 @@ def dsv41_router_linear(
     for b in (bias,) if image_mask is None else (bias, vision_bias):
         if b is None or b.shape != (experts,) or b.device != x.device or not b.is_contiguous():
             raise ValueError("router requires a contiguous bias vector per modality")
-    if (0 < rows <= 64 and bias.dtype == torch.float32
+    if (0 < rows <= 128 and bias.dtype == torch.float32
             and (vision_bias is None or vision_bias.dtype == torch.float32)
             and torch.cuda.get_device_capability(x.device)[0] == 9):
         native = _native_op("dsv41_sm90_router_linear")

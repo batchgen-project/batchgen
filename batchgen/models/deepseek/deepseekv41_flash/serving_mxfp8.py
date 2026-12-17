@@ -148,12 +148,12 @@ def _flashinfer_gemm(a, a_scale, weight, weight_scale):
     )
 
 
-_GEMV_MAX_M = 16
+_GEMV_MAX_M = 2
 
 
 def _use_sm90_gemv(major, m, n):
-    # Keep wide projections (e.g. Engram) on GEMM above two tokens.
-    return major == 9 and 0 < m <= _GEMV_MAX_M and (m <= 2 or n <= 8192)
+    # SM90 scalar small-M GEMV beats DeepGEMM at M<=2; DeepGEMM Tensor Cores win at M>=4.
+    return major == 9 and 0 < m <= _GEMV_MAX_M
 
 
 def _sm90_bf16_gemv(x, weight, weight_scale, *, out=None, limit=None):

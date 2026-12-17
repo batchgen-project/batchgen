@@ -2041,6 +2041,11 @@ class WorkerManager:
             self._startup_phases.reset(
                 range(1, self._startup_phases.slots)
             )
+        # Match torchrun/vLLM/SGLang: default each spawned GPU worker rank to 1
+        # OpenMP thread unless the caller explicitly configured OMP_NUM_THREADS,
+        # preventing N_ranks * N_cores OpenMP barrier/mutex thrashing on
+        # many-core hosts (e.g. BuildPageTable during decode page boundaries).
+        os.environ.setdefault("OMP_NUM_THREADS", "1")
         self.worker_process = mp.spawn(
             server_worker_main,
             args=(

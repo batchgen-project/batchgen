@@ -114,7 +114,7 @@ def test_hc_post_pre_rms_cpu():
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9,
     reason="requires SM90 or newer",
 )
-@pytest.mark.parametrize("m", [0, 1, 2, 4, 5, 8, 16, 32, 64, 128, 129])
+@pytest.mark.parametrize("m", [0, 1, 2, 3, 4, 5, 8, 16, 32, 64, 128, 129])
 @pytest.mark.parametrize("broadcast", [False, True])
 def test_hc_post_pre_rms_mixes(m, broadcast):
     pytest.importorskip("triton")
@@ -173,7 +173,7 @@ def test_hc_post_pre_rms_mixes(m, broadcast):
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
     reason="requires SM90",
 )
-@pytest.mark.parametrize("m", [3, 128, 129])
+@pytest.mark.parametrize("m", [1, 2, 3, 4, 5, 8, 16, 32, 64, 128, 129])
 def test_sm90_hc_dispatch(m):
     pytest.importorskip("triton")
     from batchgen_kernels.triton import dsv41_hc as kernels

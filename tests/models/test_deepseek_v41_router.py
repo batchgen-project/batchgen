@@ -57,8 +57,10 @@ def test_router_ties_and_empty_rows():
 
 
 @requires_cuda
-@pytest.mark.parametrize("rows", [0, 1, 2, 4, 8, 16, 32, 64, 128])
-@pytest.mark.parametrize("experts,k", [(384, 6), (384, 3), (128, 6), (128, 3), (48, 6), (16, 3)])
+@pytest.mark.parametrize("rows", [0, 1, 2, 4, 8, 16, 32, 64, 128, 129])
+@pytest.mark.parametrize("experts,k", [
+    (384, 6), (384, 3), (256, 8), (128, 6), (128, 3), (48, 6), (16, 3),
+])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("vision", [False, True])
 def test_router_linear_replay(rows, experts, k, dtype, vision):
@@ -66,7 +68,7 @@ def test_router_linear_replay(rows, experts, k, dtype, vision):
     from batchgen_kernels.triton import dsv41_router as kernels
 
     torch.manual_seed(4112)
-    # Direct split-K always accumulates into FP32, including for BF16 gates.
+    # Direct projection keeps FP32 logits, including for BF16 gates.
     gate = (torch.randn(experts, 5120) / 5120**0.5).to(dtype)
     bias = torch.randn(experts) * 0.1
     params = {"gate.weight": gate, "gate.bias": bias, "gate.bias_vl": -bias}
@@ -220,8 +222,12 @@ def test_router_short_hidden(hidden):
 
 
 @requires_cuda
-@pytest.mark.parametrize("rows,step", [(1, 1), (7, 2), (64, 3), (65, 2)])
-def test_sm90_router_strides(rows, step):
+@pytest.mark.parametrize("rows,step", [
+    (1, 1), (7, 2), (64, 3), (65, 2), (128, 1), (128, 3), (129, 1), (129, 2),
+])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("experts", [256, 512])
+def test_sm90_router_strides(rows, step, dtype, experts):
     if torch.cuda.get_device_capability()[0] != 9:
         pytest.skip("requires SM90")
     pytest.importorskip("triton")
@@ -233,14 +239,14 @@ def test_sm90_router_strides(rows, step):
     # Include an unaligned contiguous row and split widths of 128 elements.
     x = torch.zeros(rows, 384 * step + 1, dtype=torch.bfloat16, device="cuda")[:, 1::step]
     x[:, -1] = 1
-    gate = torch.zeros(512, 384, device="cuda")
-    gate[::64, -1] = 4
-    bias = torch.zeros(512, device="cuda")
+    gate = torch.zeros(experts, 384, device="cuda", dtype=dtype)
+    gate[::experts // 8, -1] = 4
+    bias = torch.zeros(experts, device="cuda")
     args = (x, gate, bias, 8, 1.5)
     with patch.object(kernels, "_native_op", return_value=None):
         expected = kernels.dsv41_router_linear(*args)
     with patch.object(kernels, "_native_op", return_value=native) as lookup:
         actual = kernels.dsv41_router_linear(*args)
-        assert lookup.call_count == int(rows <= 64)
+        assert lookup.call_count == int(rows <= 128)
     torch.testing.assert_close(actual[0], expected[0], atol=0, rtol=0)
     torch.testing.assert_close(actual[1], expected[1], atol=1e-5, rtol=0)

@@ -154,7 +154,7 @@ def test_block32_dispatch(monkeypatch, major, m):
     w = torch.empty(32, 288, dtype=a.dtype)
     sw = torch.empty(1, 9, dtype=sa.dtype)
     out = mx.fp8_block32_gemm(a, sa, w, sw)
-    expected = native if major == 12 else gemv if m <= 16 else triton
+    expected = native if major == 12 else gemv if m <= 2 else triton
     for backend in (gemv, triton, native):
         assert backend.call_count == int(backend is expected)
     aq, scales, weight, ws = expected.call_args.args
@@ -283,8 +283,7 @@ def test_linear_dispatch(monkeypatch, major, m):
     assert out is gemm.return_value and not (unused.called or fused.called)
 
 
-@pytest.mark.parametrize("m,n", [(1, 576), (2, 25600), (3, 8192), (4, 1792),
-                                 (8, 4096), (9, 5120), (16, 5120)])
+@pytest.mark.parametrize("m,n", [(1, 576), (1, 5120), (2, 1792), (2, 25600)])
 @pytest.mark.parametrize("limit", [None, 10.0])
 def test_smallm_skips_quantization(monkeypatch, m, n, limit):
     monkeypatch.setattr(mx, "_cuda_major", lambda _: 9)
@@ -310,7 +309,7 @@ def test_smallm_skips_quantization(monkeypatch, m, n, limit):
     assert dest.shape == (m, n) and dest.data_ptr() == out.data_ptr()
 
 
-@pytest.mark.parametrize("m,n", [(3, 8224), (8, 25600), (17, 576)])
+@pytest.mark.parametrize("m,n", [(3, 576), (4, 1792), (8, 5120), (16, 25600)])
 def test_sm90_large_projection_uses_deepgemm(monkeypatch, m, n):
     monkeypatch.setattr(mx, "_cuda_major", lambda _: 9)
     monkeypatch.setattr(torch.cuda, "device", MagicMock())

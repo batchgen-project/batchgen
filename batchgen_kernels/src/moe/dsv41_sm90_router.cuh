@@ -4,6 +4,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
@@ -120,6 +121,63 @@ __device__ __forceinline__ float score(float x) {
 }
 
 template<class Id>
+__global__ void select_routes_warp(const float* logits, const float* bias, const bool* image,
+                                   const float* vision, Id* ids, float* weights, int experts,
+                                   int k, float scale, int64_t start, int64_t size,
+                                   int64_t foreign, bool mask) {
+    int row = blockIdx.x, lane = threadIdx.x;
+    const float* offset = image && image[row] ? vision : bias;
+    const Candidate invalid{-CUDART_INF_F, 512};
+    float scores[8] = {};
+    Candidate cand[8];
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        int e = lane + i * 32;
+        cand[i] = invalid;
+        if (e < experts) {
+            scores[i] = score(logits[row * experts + e]);
+            cand[i] = {add(scores[i], offset[e]), e};
+        }
+    }
+
+    // Lane n retains winner n. Keep all array indices static for register allocation.
+    int id = 512;
+    float w = 0.f, sum = 0.f;
+    for (int n = 0; n < k; ++n) {
+        Candidate c = cand[0];
+        #pragma unroll
+        for (int i = 1; i < 8; ++i) c = best(c, cand[i]);
+        c = warp_best(c);
+        int winner = __shfl_sync(0xffffffff, c.id, 0);
+        float value = 0.f;
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            if (cand[i].id == winner) {
+                value = scores[i];
+                cand[i] = invalid;
+            }
+        }
+        value = __shfl_sync(0xffffffff, value, winner & 31);
+        sum = add(sum, value);
+        if (lane == n) {
+            id = winner;
+            w = value;
+        }
+    }
+    int dst = row * k;
+    for (int i = 0; i < k; ++i)
+        dst += __shfl_sync(0xffffffff, id, i) < id;
+    if (lane < k) {
+        if (k > 1)
+            asm("div.rn.f32 %0, %1, %2;" : "=f"(w) : "f"(w), "f"(add(sum, 1.e-20f)));
+        int64_t local = mask ? id - start : id;
+        bool owned = !mask || (local >= 0 && local < size);
+        ids[dst] = owned ? local : foreign;
+        weights[dst] = owned ? w * scale : 0.f;
+    }
+}
+
+template<class Id>
 __global__ void select_routes(const float* partials, const float* bias, const bool* image,
                               const float* vision, Id* ids, float* weights, int experts,
                               int splits, int k, float scale, int64_t start, int64_t size,
@@ -198,8 +256,8 @@ inline std::tuple<at::Tensor, at::Tensor> dsv41_sm90_router_linear(
     int64_t top_k, double route_scale, int64_t ep_start, int64_t ep_size,
     int64_t foreign_id, bool mask_ep, at::ScalarType ids_dtype) {
     TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.dim() == 2 &&
-                x.size(0) >= 1 && x.size(0) <= 64 && x.size(1) > 0 && x.size(1) % 128 == 0,
-                "expected CUDA BF16 x[1..64, positive multiple of 128]");
+                x.size(0) >= 1 && x.size(0) <= 128 && x.size(1) > 0 && x.size(1) % 128 == 0,
+                "expected CUDA BF16 x[1..128, positive multiple of 128]");
     TORCH_CHECK(gate_weight.device() == x.device() && gate_weight.is_contiguous() &&
                 (gate_weight.scalar_type() == at::kFloat || gate_weight.scalar_type() == at::kBFloat16) &&
                 gate_weight.dim() == 2 && gate_weight.size(1) == x.size(1) &&
@@ -221,34 +279,57 @@ inline std::tuple<at::Tensor, at::Tensor> dsv41_sm90_router_linear(
 
     c10::cuda::CUDAGuard guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-    int tile = rows <= 1 ? 1 : rows <= 2 ? 2 : rows <= 4 ? 4 : 8;
-    int blocks = ((rows + tile - 1) / tile) * ((experts + 3) / 4);
     int splits = 1;
-    while (blocks * splits < 132 && splits < 16 && x.size(1) % (256 * splits) == 0)
-        splits *= 2;
-    auto partials = at::empty({splits, rows, experts}, bias.options());
+    at::Tensor logits;
+    if (gate_weight.scalar_type() == at::kBFloat16 && x.stride(1) == 1 && x.stride(0) >= x.size(1)) {
+        logits = at::empty({rows, experts}, bias.options());
+        // Column-major view of the row-major result: logits.T = gate_weight @ x.T.
+        int hidden = x.size(1);
+        float alpha = 1.f, beta = 0.f;
+        cublasStatus_t status = cublasGemmEx(
+            at::cuda::getCurrentCUDABlasHandle(), CUBLAS_OP_T, CUBLAS_OP_N,
+            experts, rows, hidden, &alpha,
+            gate_weight.data_ptr(), CUDA_R_16BF, hidden,
+            x.data_ptr(), CUDA_R_16BF, x.stride(0), &beta,
+            logits.data_ptr<float>(), CUDA_R_32F, experts,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        TORCH_CHECK(status == CUBLAS_STATUS_SUCCESS, "cublasGemmEx failed in dsv41_sm90_router_linear");
+    } else {
+        int tile = rows <= 1 ? 1 : rows <= 2 ? 2 : rows <= 4 ? 4 : 8;
+        int blocks = ((rows + tile - 1) / tile) * ((experts + 3) / 4);
+        while (blocks * splits < 132 && splits < 16 && x.size(1) % (256 * splits) == 0)
+            splits *= 2;
+        logits = at::empty({splits, rows, experts}, bias.options());
+        auto project = [&](auto tag) {
+            using T = decltype(tag);
+            using dsv41_router::launch;
+            switch (tile) {
+                case 1: launch<T, 1>(x, gate_weight, logits, stream); break;
+                case 2: launch<T, 2>(x, gate_weight, logits, stream); break;
+                case 4: launch<T, 4>(x, gate_weight, logits, stream); break;
+                default: launch<T, 8>(x, gate_weight, logits, stream); break;
+            }
+        };
+        if (gate_weight.scalar_type() == at::kFloat) project(0.f);
+        else project(dsv41_router::BF{});
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
     auto ids = at::empty({rows, top_k}, x.options().dtype(ids_dtype));
     auto weights = at::empty({rows, top_k}, bias.options());
-    auto project = [&](auto tag) {
-        using T = decltype(tag);
-        using dsv41_router::launch;
-        switch (tile) {
-            case 1: launch<T, 1>(x, gate_weight, partials, stream); break;
-            case 2: launch<T, 2>(x, gate_weight, partials, stream); break;
-            case 4: launch<T, 4>(x, gate_weight, partials, stream); break;
-            default: launch<T, 8>(x, gate_weight, partials, stream); break;
-        }
-    };
-    if (gate_weight.scalar_type() == at::kFloat) project(0.f);
-    else project(dsv41_router::BF{});
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
     auto select = [&](auto* out) {
-        dsv41_router::select_routes<<<rows, 128, 0, stream>>>(
-            partials.data_ptr<float>(), bias.data_ptr<float>(),
-            image_mask ? image_mask->data_ptr<bool>() : nullptr,
-            vision_bias ? vision_bias->data_ptr<float>() : nullptr,
-            out, weights.data_ptr<float>(), experts, splits, top_k, route_scale,
-            ep_start, ep_size, foreign_id, mask_ep);
+        const bool* image = image_mask ? image_mask->data_ptr<bool>() : nullptr;
+        const float* vision = vision_bias ? vision_bias->data_ptr<float>() : nullptr;
+        if (experts <= 256 && splits == 1) {
+            dsv41_router::select_routes_warp<<<rows, 32, 0, stream>>>(
+                logits.data_ptr<float>(), bias.data_ptr<float>(), image, vision,
+                out, weights.data_ptr<float>(), experts, top_k, route_scale,
+                ep_start, ep_size, foreign_id, mask_ep);
+        } else {
+            dsv41_router::select_routes<<<rows, 128, 0, stream>>>(
+                logits.data_ptr<float>(), bias.data_ptr<float>(), image, vision,
+                out, weights.data_ptr<float>(), experts, splits, top_k, route_scale,
+                ep_start, ep_size, foreign_id, mask_ep);
+        }
     };
     if (ids_dtype == at::kInt) select(ids.data_ptr<int32_t>());
     else select(ids.data_ptr<int64_t>());

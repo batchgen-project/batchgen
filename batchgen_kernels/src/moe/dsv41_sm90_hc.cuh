@@ -26,7 +26,7 @@ __device__ __forceinline__ void store_sum(float* dst, float value) {
     #pragma unroll
     for (int offset = 16; offset; offset /= 2)
         value += __shfl_down_sync(0xffffffffu, value, offset);
-    if (threadIdx.x == 0) *dst = value;
+    if ((threadIdx.x & 31) == 0) *dst = value;
 }
 
 struct PostTile {
@@ -38,20 +38,19 @@ struct PostTile {
     bf16* y_tmp;
 };
 
-// One warp per 32 columns. Only the four rounded streams stay live across
-// projection rows, and all tile indices are compile-time constants.
+// Stage one token per warp, then reuse each projection weight across the tile.
 template<bool Fused, int Tile>
 __global__ void project(const bf16* residual, int64_t stride_token, int64_t stride_copy,
                         const float* fn, float* partials, int m, PostTile tile) {
     constexpr int fields = Fused ? 26 : 25;
     const int split = blockIdx.x;
-    const int col = 32 * split + threadIdx.x;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int col = 32 * split + lane;
     const int first = blockIdx.y * Tile;
-    float h[Tile][4] = {};
-    #pragma unroll
-    for (int b = 0; b < Tile; ++b) {
-        const int t = first + b;
-        if (t >= m) continue;
+    __shared__ float sh_h[Tile][4][32];
+    if (warp < Tile && first + warp < m) {
+        const int t = first + warp;
         float* dst = partials + (t * splits + split) * fields;
         float r[4];
         #pragma unroll
@@ -60,6 +59,7 @@ __global__ void project(const bf16* residual, int64_t stride_token, int64_t stri
         float sq = 0, y = 0;
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
+            float h;
             if constexpr (Fused) {
                 // _post_tile stores comb[input, output] and disables FP fusion.
                 float mixed = 0;
@@ -69,12 +69,13 @@ __global__ void project(const bf16* residual, int64_t stride_token, int64_t stri
                 float x = __bfloat162float(tile.x[t * D + col]);
                 bf16 out = __float2bfloat16_rn(__fadd_rn(mixed, __fmul_rn(tile.post[4*t+j], x)));
                 tile.h_out[(4*t + j) * D + col] = out;
-                h[b][j] = __bfloat162float(out);
-                y = __fadd_rn(y, __fmul_rn(tile.pre[4*t+j], h[b][j]));
+                h = __bfloat162float(out);
+                y = __fadd_rn(y, __fmul_rn(tile.pre[4*t+j], h));
             } else {
-                h[b][j] = r[j];
+                h = r[j];
             }
-            sq += h[b][j] * h[b][j];
+            sh_h[warp][j][lane] = h;
+            sq += h * h;
         }
         store_sum(dst, sq);
         if constexpr (Fused) {
@@ -84,15 +85,18 @@ __global__ void project(const bf16* residual, int64_t stride_token, int64_t stri
             store_sum(dst + 25, y * y);
         }
     }
-    #pragma unroll 1
-    for (int row = 0; row < 24; ++row) {
+    __syncthreads();
+    #pragma unroll
+    for (int r = 0; r < 3; ++r) {
+        const int row = 3 * warp + r;
         float acc[Tile] = {};
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
             float w = fn[(4 * row + j) * D + col];
             #pragma unroll
             for (int b = 0; b < Tile; ++b)
-                acc[b] = __fadd_rn(acc[b], __fmul_rn(h[b][j], w));
+                if (first + b < m)
+                    acc[b] = __fadd_rn(acc[b], __fmul_rn(sh_h[b][j][lane], w));
         }
         #pragma unroll
         for (int b = 0; b < Tile; ++b) {
@@ -117,18 +121,25 @@ __global__ void dsv41_sm90_hc_sinkhorn(
     const int t = blockIdx.x;
     const int lane = threadIdx.x % 32;
     const int warp = threadIdx.x / 32;
-    __shared__ float sums[4][32];
-    if (lane < fields) {
+    // Split fields between warp groups. Splitting each stride-4 chain
+    // into two stride-8 sums would change FP32 rounding.
+    constexpr int half = (fields + 1) / 2;
+    const int field = (warp / 4) * half + lane;
+    __shared__ float sums[8][32];
+    if (lane < half && field < fields) {
         float acc = 0;
         #pragma unroll 4
-        for (int s = warp; s < splits; s += 4)
-            acc += partials[(t * splits + s) * fields + lane];
-        sums[warp][lane] = acc;
+        for (int s = warp % 4; s < splits; s += 4)
+            acc += partials[(t * splits + s) * fields + field];
+        sums[warp][field] = acc;
     }
     __syncthreads();
     if (warp != 0) return;
-    if (lane < fields)
-        sums[0][lane] = (sums[0][lane] + sums[1][lane]) + (sums[2][lane] + sums[3][lane]);
+    if (lane < fields) {
+        const int w = lane < half ? 0 : 4;
+        sums[0][lane] = (sums[w][lane] + sums[w+1][lane]) +
+                        (sums[w+2][lane] + sums[w+3][lane]);
+    }
     __syncwarp();
     if constexpr (HasInvRms) {
         if (lane == 0) inv_rms[t] = rsqrtf(divide(sums[0][25], D) + eps);
@@ -220,15 +231,16 @@ inline auto mixes(const Tensor& residual, const Tensor& fn, const Tensor& scale,
     auto launch = [&](auto size) {
         constexpr int tile_m = decltype(size)::value;
         dim3 grid(splits, (m + tile_m - 1) / tile_m);
-        project<Fused, tile_m><<<grid, 32, 0, stream>>>(
+        project<Fused, tile_m><<<grid, 256, 0, stream>>>(
             data_bf16(residual), residual.stride(0), residual.stride(1),
             fn.data_ptr<float>(), partials.data_ptr<float>(), m, tile);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     };
     if (m == 1) launch(std::integral_constant<int, 1>{});
     else if (m == 2) launch(std::integral_constant<int, 2>{});
-    else launch(std::integral_constant<int, 4>{});
-    dsv41_sm90_hc_sinkhorn<Fused><<<m, 128, 0, stream>>>(
+    else if (m <= 4) launch(std::integral_constant<int, 4>{});
+    else launch(std::integral_constant<int, 8>{});
+    dsv41_sm90_hc_sinkhorn<Fused><<<m, 256, 0, stream>>>(
         partials.data_ptr<float>(), scale.data_ptr<float>(), base.data_ptr<float>(),
         pre.data_ptr<float>(), post.data_ptr<float>(), comb.data_ptr<float>(), inv, eps);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
