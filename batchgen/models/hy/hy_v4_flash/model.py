@@ -7,11 +7,11 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from ..hy_v4.model import (
+from .layers import (
     HyV4HCHead, HyV4HCPre, HyV4MLA, HyV4MLP, HyV4MoEGate, HyV4RMSNorm,
     HyV4RotaryEmbedding, clamped_swiglu, hy4_hc_post, project_lm_head,
 )
-from ..hy_v4.serving_attn import project_mla_2d
+from .mla import project_mla_2d
 from .compressed_indexer import CompressedIndexer, IndexState
 from .engram import Engram
 from .weight_map import DSA

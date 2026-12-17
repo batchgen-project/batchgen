@@ -5,8 +5,9 @@ from pathlib import Path
 
 import torch
 
-from ..hy_v4.hy_v4_parameter_server import _checkpoint_entries, _true_module_shapes
-from ..hy_v4.hy_v4_publication import Extent, PublicationManifest, Record, Shard, TensorRange
+from .manifest import _checkpoint_entries
+from batchgen.runtime.utils import preserve_module_shapes
+from .manifest import Extent, PublicationManifest, Record, Shard, TensorRange
 from .model import HyV4FlashForCausalLM
 from .weight_map import audit, classify, expected_tensor_names
 from .weights import _module_name, _scale_shape, _unique_pairs
@@ -15,7 +16,7 @@ from .weights import _module_name, _scale_shape, _unique_pairs
 def text_schema(config):
     """Derive the trained shapes without allocating parameter storage."""
     names = expected_tensor_names(config, quantization=config.quantization)
-    with _true_module_shapes(), torch.device("meta"):
+    with preserve_module_shapes(), torch.device("meta"):
         tensors = HyV4FlashForCausalLM(config).state_dict()
     schema = {}
     for name in names:

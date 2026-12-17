@@ -4,10 +4,24 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from batchgen.ckpt_converter.ckpt_converter import ckpt_converter
-from ..hy_v4.convert_checkpoint import _shard_arguments
+from batchgen.ckpt_converter.ckpt_converter import LogicalRecord, ckpt_converter
 from .config import load_serving_config
 from .hy_v4_flash_publication import build_publication_manifest
+
+
+def _shard_arguments(shard):
+    """The converter inputs for one manifest shard (served names + records)."""
+    served = [extent.source_name for extent in shard.extents]
+    records = [
+        LogicalRecord(
+            name,
+            record.extent.source_name,
+            record.tensor.offset - record.extent.tensor.offset,
+            tuple(record.tensor.shape),
+        )
+        for name, record in shard.records.items()
+    ]
+    return served, records
 
 
 def convert_checkpoint(checkpoint_dir, output_dir, *, workers=1):

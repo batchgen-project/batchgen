@@ -49,7 +49,7 @@ def test_bf16_host_budget_matches_publication(release, tmp_path):
     from batchgen.models.host_weight_budgets import (
         MODEL_BYTE_SIZES, UnknownModelByteSizeError, get_model_byte_size,
     )
-    from batchgen.models.hy.hy_v4.hy_v4_publication import Extent, PublicationManifest, Shard
+    from batchgen.models.hy.hy_v4_flash.manifest import Extent, PublicationManifest, Shard
 
     schema = text_schema(replace(release, quantization="bf16", quantization_config=None))
     elements = Counter()
@@ -331,11 +331,13 @@ def test_capture_replay_input_contract(monkeypatch):
     from batchgen.cuda_graph.graph_manager import TensorSpec
     from unittest.mock import Mock
     g = graphs.FlashDecodeGraphs()
-    g.manager = Mock()
+    manager_mock = Mock()
+    g.prepare({1: {"input_ids": torch.ones(1, dtype=torch.int64)}}, Mock())
+    g.publish(manager_mock, 0)
     g.device = torch.device("cpu")
     g._specs = {1: {"input_ids": TensorSpec((1,), torch.int64)}}
     with pytest.raises(RuntimeError, match="after readiness"):
-        g.capture({}, None)
+        g.prepare({}, None)
     with pytest.raises(ValueError, match="metadata"):
         g.replay(regime="dense", input_ids=torch.ones(1, dtype=torch.int32))
     g.manager.replay.assert_not_called()
@@ -462,10 +464,14 @@ def worker_manager(tiny, monkeypatch):
     engine.Basic_Config.server_layout = plan_layout(SimpleNamespace(gpu_arch="hopper", world_size=1))
     tiny.parameter_server = object()
     pm = HyV4FlashParallelStrategyManager(tiny, engine)
+    from batchgen.models.hy.hy_v4_flash.expert_storage import ResidentExperts
+
     def build(phase, weights, tp, ep):
         assert weights is tiny.parameter_server and tp is ep is None
         return SimpleNamespace(config=tiny, device=torch.device("cpu"), tp_group=tp, rank=0,
                                layout=getattr(pm.layout, phase), model=HyV4FlashForCausalLM(tiny),
+                               resident=(ResidentExperts({1: {"w": torch.ones(2)}}, torch.device("cpu"))
+                                         if phase == "decode" else None),
                                ensure_stream_buffers=lambda: None, release_stream_buffers=lambda: None)
     monkeypatch.setattr(pm, "build_phase", build)
     return pm
@@ -575,10 +581,13 @@ def test_startup_prewarm_and_rebind(worker_manager, monkeypatch, world_size):
     def capture(inputs, forward):
         assert sorted(inputs) == [1, 2]
         assert all((x["kv_slots"] == -1).all() and (x["host_pages"] == -1).all() for x in inputs.values())
-        pm.graphs.manager = object()
-    capturer = Mock(side_effect=capture)
-    monkeypatch.setattr(pm.graphs, "capture", capturer)
+        pm.graphs.publish(graph_manager, 0)
+    graph_manager = Mock()
+    capturer = Mock(side_effect=pm.graphs.prepare)
+    monkeypatch.setattr(pm.graphs, "prepare", capturer)
     pm.prewarm_decode_graphs(pg, decode_buckets=[1, 2])
+    capture(pm.graphs.examples, None)
+    pm._prefill_prewarmed = True
     pm.arm_late_compile_guard()
     pm.prewarm_decode_graphs(pg, decode_buckets=[1, 2])
     assert capturer.call_count == 1
@@ -764,6 +773,7 @@ def test_resident_ep_prefill_requires_matching_attention_tp():
         config=object(), layout=layout.decode, rank=0, tp_group=None, ep_group=object(),
         device=torch.device("cpu"), streamed=False, expert_start=0,
         embeddings={0: object()}, experts={1: {}}, model=object(),
+        resident=SimpleNamespace(arena=SimpleNamespace(is_mapped=True)),
     )
     peer = FlashPhase.alias(stub, layout.prefill)
     assert peer.layout is layout.prefill and peer.model is stub.model and peer.experts is stub.experts
@@ -1001,8 +1011,8 @@ def test_compressed_decode_transition_updates_before_selection(monkeypatch):
 @pytest.mark.parametrize("k, row_bytes", [(6, 3120), (16, 3200)])
 def test_single_gather_ep_matches_separate_fields(monkeypatch, n, rows_per_rank, tp_size, tp_rank, k, row_bytes):
     from batchgen.models.hy.hy_v4_flash import serving_moe as moe
-    from batchgen.models.hy.hy_v4.moe_tp_reshard import scatter_rows
-    from batchgen.models.hy.hy_v4.fused_ops import pack_router_tokens
+    from batchgen.models.hy.hy_v4_flash.moe_tp_reshard import scatter_rows
+    from batchgen.models.hy.hy_v4_flash.fused_ops import pack_router_tokens
 
     # Distinct peer payload and mixed local/nonlocal routes exercise byte
     # offsets, rank order, padding, and both signs of the local-ID filter.
@@ -1145,7 +1155,7 @@ def test_hopper_dense_to_sparse_index_state(tiny):
 
 
 def test_fused_ihc_wrappers_match_eager_with_real_rmsnorm(tiny):
-    from batchgen.models.hy.hy_v4.model import HyV4HCPre, HyV4RMSNorm
+    from batchgen.models.hy.hy_v4_flash.layers import HyV4HCPre, HyV4RMSNorm
     from batchgen.models.hy.hy_v4_flash.wrappers import _ihc_post_and_pre, _ihc_pre
 
     torch.manual_seed(42)

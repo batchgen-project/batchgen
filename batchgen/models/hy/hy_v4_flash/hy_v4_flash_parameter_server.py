@@ -3,7 +3,7 @@ from pathlib import Path
 from threading import Lock
 from uuid import uuid4
 
-from ..hy_v4.hy_v4_native import NativeParameterServer
+from .native import NativeParameterServer
 from .config import load_serving_config
 from .hy_v4_flash_publication import build_publication_manifest
 
