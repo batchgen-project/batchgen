@@ -9,6 +9,9 @@ MODULE_CONTRACT = {
         "BatchScheduler._task",
         "BatchScheduler._stopped",
         "BatchScheduler._intake_pool",
+        "BatchScheduler._island_router",
+        "BatchScheduler._deployments",
+        "BatchScheduler._capacities",
         "BatchScheduler._scheduling_pool",
         "BatchScheduler._turn_waiters",
         "BatchScheduler._detached_turns",
@@ -18,6 +21,7 @@ MODULE_CONTRACT = {
         'batchgen.config.tokenizer_registry',
         'batchgen.server.agent_sessions',
         'batchgen.server.intake_pool',
+        'batchgen.server.island_router',
         'batchgen.server.io_struct',
         'batchgen.server.scheduling_pool',
         'batchgen.server.server_args',
@@ -57,6 +61,7 @@ from batchgen.server.io_struct import (
     batchgen_debug_refusal,
 )
 from batchgen.server.intake_pool import IntakeEntry, IntakePool, Priority
+from batchgen.server.island_router import IslandRouter, startup_transient_contract
 from batchgen.server.scheduling_pool import SchedulingPool
 from batchgen.server.server_args import ServerArgs
 from batchgen.server.storage import StorageManager
@@ -357,6 +362,7 @@ class BatchScheduler:
     # more: the pump forwards one and exits. ``None`` (end-of-stream) is
     # terminal too. Every other item, including a per-request completion that
     # carries an ``error``, keeps the pump reading.
+    _num_islands = 1
     _PUMP_TERMINAL_TYPES = frozenset({"pool_shutdown", "channel_error"})
 
     def __init__(
@@ -378,14 +384,25 @@ class BatchScheduler:
         self._pool_mode = True
         self._max_intake_capacity = getattr(server_args, 'max_intake_capacity', 1_000_000)
         self._batch_timeout = 86400  # 24h default, matches completion_window
-        self._intake_pool = IntakePool(max_capacity=self._max_intake_capacity)
+        self._num_islands = getattr(worker, "num_islands", 1)
+        self._island_router = IslandRouter() if self._num_islands > 1 else None
+        self._deployments: Dict[int, dict] = {}
+        self._capacities: Dict[int, dict] = {}
+        self._intake_pool = IntakePool(
+            max_capacity=self._max_intake_capacity,
+            # 256 tokens (4 x 64-token KV pages) clears standard chat/system
+            # headers so unrelated prompts never collapse into one sticky group
+            # while genuine shared-prefix cohorts still group cleanly.
+            prefix_block_size=256 if self._island_router else 0,
+        )
         self._scheduling_pool = SchedulingPool(capacity=0)
         self._trajectory_pool_info: Optional[Dict[str, Any]] = None
         self.max_model_len: Optional[int] = None
         # Published with max_model_len by the same worker message; report-only.
         self.startup_transient: Optional[List[StartupTransientObject]] = None
         self._deployment_ready = asyncio.Event()
-        self._pool_initialized = False  # First batch triggers worker init
+        # Multi-island startup already broadcast init to obtain all capacities.
+        self._pool_initialized = self._num_islands > 1
         self._completion_listener_task: Optional[asyncio.Task] = None
         self._drain_task: Optional[asyncio.Task] = None
         # Completion delivery is generation-scoped: one daemon pump thread per
@@ -500,6 +517,9 @@ class BatchScheduler:
         self.max_model_len = None
         self.startup_transient = None
         self._deployment_ready.clear()
+        self._trajectory_pool_info = None
+        self._deployments.clear()
+        self._capacities.clear()
 
     def resume(self) -> None:
         self._quiesced.clear()
@@ -521,6 +541,9 @@ class BatchScheduler:
         # this generation can ever complete.  This runs on the restart's
         # thread, not the scheduler loop, so the task side is scheduled
         # through the loop.
+        # Clear any late snapshots from the retiring generation before
+        # accepting the new queue's first item.
+        self._call_on_loop(self._clear_deployment, "reset generation capacity")
         self._start_completion_pump()
         loop = self._loop
         if loop is None or not loop.is_running():
@@ -661,6 +684,11 @@ class BatchScheduler:
                         {"type": "channel_error", "error": str(exc)},
                     )
                     break
+                if (self._num_islands > 1 and isinstance(item, dict)
+                        and item.get("generation") != self.worker.response_generation):
+                    logger.warning("[POOL] Dropping stale island response from generation %s",
+                                   item.get("generation"))
+                    continue
                 terminal = item is None or (
                     isinstance(item, dict)
                     and item.get("type") in self._PUMP_TERMINAL_TYPES
@@ -1786,10 +1814,26 @@ class BatchScheduler:
                 await asyncio.sleep(0)
                 continue
 
-            # Build admission message from drained entries
-            admit_entries = []
-            for entry in drained:
-                slot = self._scheduling_pool.allocate_slot(entry.request_id)
+            # Reserve the complete routing plan before publishing any admit.
+            # An enqueue failure is fatal and clears the generation's ledger.
+            if self._island_router is None:
+                plan = [(0, entry) for entry in drained]
+                queues = [self.worker.request_queue]
+            else:
+                plan = self._island_router.route(
+                    drained, *self._scheduling_pool.island_loads()
+                )
+                queues = self.worker.request_queues
+            admissions: Dict[int, list] = {}
+            for island_id, entry in plan:
+                if self._island_router is None:
+                    self._scheduling_pool.allocate_slot(entry.request_id)
+                else:
+                    self._scheduling_pool.allocate_slot(
+                        entry.request_id, island_id=island_id,
+                        prompt_tokens=len(entry.raw_request["input_ids"]),
+                    )
+                admit_entries = admissions.setdefault(island_id, [])
                 admit_entries.append({
                     "request_id": entry.request_id,
                     "input_ids": entry.raw_request["input_ids"],
@@ -1804,20 +1848,17 @@ class BatchScheduler:
                     "parent_session_id": entry.raw_request.get("parent_session_id"),
                 })
 
-            admission_msg = {
-                "type": "admit",
-                "entries": admit_entries,
-            }
             if self._quiesced.is_set():
-                # The entries were selected before quiesce. Put them back so
-                # upstream work survives; no worker message is sent.
                 for entry in reversed(drained):
-                    self._intake_pool.requeue(entry)
-                for entry in drained:
                     self._scheduling_pool.free_slot(entry.request_id)
+                    self._intake_pool.requeue(entry)
                 await asyncio.sleep(0)
                 continue
-            self.worker.request_queue.put(admission_msg)
+            for island_id, entries in admissions.items():
+                queues[island_id].put({"type": "admit", "entries": entries})
+            if self._island_router is not None:
+                for island_id, entry in plan:
+                    self._island_router.record(entry, island_id)
             if self._turn_waiters:
                 sent_at = time.time()
                 for entry in drained:
@@ -1825,7 +1866,7 @@ class BatchScheduler:
                     if waiter is not None:
                         waiter.timing["admit_sent_at"] = sent_at
             logger.info(
-                f"[POOL] Drained {len(admit_entries)} entries to worker "
+                f"[POOL] Drained {len(drained)} entries to worker "
                 f"(intake remaining: {self._intake_pool.size()}, "
                 f"scheduling active: {self._scheduling_pool.num_active_slots()}, "
                 f"free={self._scheduling_pool.num_free_slots()})"
@@ -1956,9 +1997,21 @@ class BatchScheduler:
                         # result (e.g. context_length_exceeded); it is routed
                         # like any other and written as an error item.
                         try:
-                            self._scheduling_pool.free_slot(request_id)
+                            if self._num_islands > 1:
+                                self._scheduling_pool.free_slot(
+                                    request_id, island_id=result["island_id"]
+                                )
+                            else:
+                                self._scheduling_pool.free_slot(request_id)
+                        except ValueError:
+                            if self._num_islands == 1:
+                                raise
+                            self._fail_on_unknown_item(generation, result)
+                            continue
                         except KeyError:
-                            pass
+                            if self._num_islands > 1:
+                                logger.warning("[POOL] Dropping uncommitted completion %s", request_id)
+                                continue
                         # DIAG: Periodic slot status after completions
                         if not hasattr(self, '_completion_count'):
                             self._completion_count = 0
@@ -2010,6 +2063,8 @@ class BatchScheduler:
                             "[POOL] Completion listener fatal error: %s", error
                         )
                         self._fail_all_active_batches(f"Worker error: {error}")
+                        if self._num_islands > 1:
+                            self.worker.report_worker_fatal(f"Worker error: {error}", persisted=True)
                         continue
                     elif msg_type == "pool_shutdown":
                         error = result.get("error")
@@ -2024,35 +2079,11 @@ class BatchScheduler:
                             logger.info("[POOL] Worker shutdown signal received")
                         continue
                     elif msg_type == "deployment_capacity":
-                        transients = result["startup_transient"]
-                        if not isinstance(transients, list) or not transients:
-                            raise ValueError("worker published invalid startup_transient")
-                        transients = [
-                            StartupTransientObject.model_validate(item)
-                            for item in transients
-                        ]
-                        max_model_len = int(result["max_model_len"])
-                        if max_model_len < 2:
-                            raise ValueError("worker published invalid max_model_len")
-                        # What the generation runs is recorded (and logged)
-                        # before the deployment is ready, so it precedes every
-                        # request the generation serves.
-                        self.worker.record_code_identity(
-                            int(result["cohort"]), result["code_identity"]
-                        )
-                        # So is what it serves with: the [SERVER_CONFIG] line
-                        # of this generation and node.
-                        self.worker.record_server_config(
-                            int(result["cohort"]), result["server_config"]
-                        )
-                        self.max_model_len = max_model_len
-                        self.startup_transient = transients
-                        self._deployment_ready.set()
+                        if self._num_islands > 1:
+                            self._accept_island_snapshot(generation, result)
+                            continue
+                        self._publish_deployment(result)
                     elif msg_type == "trajectory_pool_capacity":
-                        # ``total_capacity`` is immutable token-pool capacity and
-                        # sizes SchedulingPool.  ``free_reservations`` changes on
-                        # bind/release and is status/admission telemetry only; it
-                        # must never resize the scheduler's slot list.
                         if (
                             result.get("capacity_semantics_version") != 1
                             or "total_capacity" not in result
@@ -2067,27 +2098,15 @@ class BatchScheduler:
                             self._fail_all_active_batches(reason)
                             self.worker.report_worker_fatal(reason)
                             continue
+                        if self._num_islands > 1:
+                            self._accept_island_snapshot(generation, result)
+                            continue
                         total_capacity = int(result["total_capacity"])
-                        if total_capacity != self._scheduling_pool.capacity:
-                            if self._scheduling_pool.num_active_slots():
-                                logger.error(
-                                    "[POOL] Ignoring total capacity change while requests are active: "
-                                    "old=%s new=%s active=%s",
-                                    self._scheduling_pool.capacity,
-                                    total_capacity,
-                                    self._scheduling_pool.num_active_slots(),
-                                )
-                            else:
-                                self._scheduling_pool.set_capacity(total_capacity)
+                        if (self._trajectory_pool_info is None
+                                and total_capacity != self._scheduling_pool.capacity):
+                            self._scheduling_pool.set_capacity(total_capacity)
                         self._trajectory_pool_info = dict(result)
-                        logger.info(
-                            "[POOL] Token pool capacity published: total_sequences=%s "
-                            "free_reservations=%s free_pages=%s page_tokens=%s",
-                            total_capacity,
-                            result.get("free_reservations"),
-                            result.get("free_pages"),
-                            result.get("page_tokens"),
-                        )
+                        self._trajectory_pool_info["total_capacity"] = self._scheduling_pool.capacity
                     else:
                         self._fail_on_unknown_item(generation, result)
                 else:
@@ -2101,6 +2120,77 @@ class BatchScheduler:
                 )
 
         logger.info("[POOL] Completion listener stopped")
+
+    def _accept_island_snapshot(self, generation: int, result: dict) -> None:
+        try:
+            self._record_island_snapshot(result)
+        except (KeyError, TypeError, ValueError) as error:
+            logger.error("[POOL] Invalid island publication: %s", error)
+            self._fail_on_unknown_item(generation, result)
+
+    def _record_island_snapshot(self, result: dict) -> None:
+        """Collect both leader reports in either order. Only the first sizes slots."""
+        island_id = result["island_id"]
+        if not 0 <= island_id < self._num_islands or result["local_rank"] != 0:
+            raise ValueError("capacity publication from unknown island or non-leader")
+        if result["type"] == "deployment_capacity":
+            self._deployments[island_id] = result
+        else:
+            if type(result["total_capacity"]) is not int or result["total_capacity"] <= 0:
+                raise ValueError("invalid island trajectory pool capacity")
+            previous = self._capacities.get(island_id)
+            if previous and previous["total_capacity"] != result["total_capacity"]:
+                logger.warning("[POOL] Ignoring changed total capacity for island %s", island_id)
+                return
+            self._capacities[island_id] = result
+        if len(self._capacities) != self._num_islands:
+            return
+        snapshots = [self._capacities[i] for i in range(self._num_islands)]
+        capacities = tuple(int(item["total_capacity"]) for item in snapshots)
+        self._trajectory_pool_info = {
+            "capacity_semantics_version": 1,
+            "total_capacity": sum(capacities),
+            "islands": snapshots,
+        }
+        if self._deployment_ready.is_set() or len(self._deployments) != self._num_islands:
+            return
+        leader = self._deployments[0]
+        leader_transient = startup_transient_contract(leader["startup_transient"])
+        for report in self._deployments.values():
+            for key in ("max_model_len", "code_identity", "cohort"):
+                if report[key] != leader[key]:
+                    raise ValueError(f"inconsistent island deployment field {key}")
+            if startup_transient_contract(report["startup_transient"]) != leader_transient:
+                raise ValueError("inconsistent island deployment field startup_transient")
+        self._scheduling_pool.set_island_capacities(capacities)
+        self._publish_deployment(leader)
+
+    def _publish_deployment(self, result: dict) -> None:
+        transients = result["startup_transient"]
+        if not isinstance(transients, list) or not transients:
+            raise ValueError("worker published invalid startup_transient")
+        transients = [
+            StartupTransientObject.model_validate(item)
+            for item in transients
+        ]
+        max_model_len = int(result["max_model_len"])
+        if max_model_len < 2:
+            raise ValueError("worker published invalid max_model_len")
+        # What the generation runs is recorded (and logged)
+        # before the deployment is ready, so it precedes every
+        # request the generation serves.
+        self.worker.record_code_identity(
+            int(result["cohort"]), result["code_identity"]
+        )
+        # In multi-island mode the readiness consumer has already logged
+        # each island leader with its own island_id.
+        if self._num_islands == 1:
+            self.worker.record_server_config(
+                int(result["cohort"]), result["server_config"]
+            )
+        self.max_model_len = max_model_len
+        self.startup_transient = transients
+        self._deployment_ready.set()
 
     def _fail_on_unknown_item(self, generation: int, item: Any) -> None:
         """Fail the live generation on a response item outside the protocol.

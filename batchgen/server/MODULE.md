@@ -235,6 +235,7 @@ Every server-layer (`batchgen/server/`, L1) module is forbidden from importing
 | HTTP API, including `/v1/models`, `/v1/workers/*`, and `/v1/admin/debug-state` | `batchgen/server/http_server.py` | `process` |
 | Capacity-limited priority-partitioned pool of raw incoming batch requests | `batchgen/server/intake_pool.py` | `process` |
 | Pydantic HTTP request/response schemas and batch object builders for the server API | `batchgen/server/io_struct.py` | `stateless` |
+| Level-1 prefix-affinity and imbalance-capped LPT routing across fixed-capacity worker islands | `batchgen/server/island_router.py` | `process` |
 | Client connection and requests to the standalone parameter server | `batchgen/server/parameter_server_client.py` | `process` |
 | Process cleanup, worker signal exports, hugepage sizing, and host-weight byte budgets from `batchgen/models/host_weight_budgets.py` via the composition root | `batchgen/server/process_utils.py` | `stateless` |
 | Multi-node coordinated worker-pool restart protocol over the control store | `batchgen/server/restart_coordinator.py` | `process` |
