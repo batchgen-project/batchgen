@@ -7,7 +7,15 @@ from pathlib import Path
 from safetensors import safe_open
 
 from .weight_map import refuse_deferred_key
-from .weights import _unique_pairs
+
+
+def _unique_pairs(pairs):
+    result = {}
+    for name, value in pairs:
+        if name in result:
+            raise ValueError(f"Duplicate manifest key {name}")
+        result[name] = value
+    return result
 
 
 def _checkpoint_entries(by_shard):
@@ -132,7 +140,7 @@ class PublicationManifest:
             ):
                 raise ValueError(f"HY4 converted publication shard {path} has invalid payload metadata")
             for name in actual["state_dict"]:
-                refuse_deferred_key(name)
+                refuse_deferred_key(name, load_dfly=self.load_dfly)
                 if name not in shard.records:
                     raise ValueError(f"HY4 converted publication shard {path} has unknown record {name!r}")
             for name, record in shard.records.items():

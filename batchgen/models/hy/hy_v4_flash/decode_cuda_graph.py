@@ -10,7 +10,8 @@ from batchgen.cuda_graph.adapter import (
     CapturePlan, CaptureReuseDecision, GraphDecision, GraphMode, ModelCudaGraphAdapter, SegmentBundle,
 )
 from batchgen.cuda_graph.buckets import decode_graph_bucket_sizes
-from batchgen.cuda_graph.graph_manager import TensorSpec
+from batchgen.cuda_graph.graph_manager import BatchSizeBucketing, CUDAGraphManager, TensorSpec
+from .serving_dfly import HyV4FlashDflySpec, IndexVerifyView
 
 
 logger = logging.getLogger(__name__)
@@ -126,6 +127,27 @@ class HyV4FlashCudaGraphAdapter(ModelCudaGraphAdapter):
     def __init__(self):
         self.release_context()
 
+    @staticmethod
+    def capture_verify_ladder(model, buckets, examples, forward, *, capture, warm_commit):
+        """Called by the spec target prewarm hook before worker readiness."""
+        if model.owner._sealed or model.has_captured_verify_graphs:
+            raise RuntimeError("Flash verify capture requires an unsealed, uncaptured model")
+        specs = {}
+        for bucket in buckets:
+            inputs = examples(bucket)
+            if inputs["input_ids"].shape != (bucket, 6):
+                raise ValueError("Flash verify graph requires six tokens per sequence")
+            warm_commit(inputs, forward(**inputs)[-1])
+            specs[bucket] = {key: TensorSpec(tuple(t.shape), t.dtype) for key, t in inputs.items()}
+        if not capture:
+            return {}
+        manager = CUDAGraphManager(BatchSizeBucketing(list(buckets)), device=model.device)
+        manager.register_segment("verify", FlashVerifySegment(specs, examples, forward))
+        manager.warmup_and_capture_all()
+        if not all(manager.has_graph("verify", b) for b in buckets):
+            raise RuntimeError("Flash verify graph ladder is incomplete")
+        return dict.fromkeys(buckets, manager)
+
     def is_supported(self, engine_config):
         return bool(engine_config.Basic_Config.enable_cuda_graphs)
 
@@ -205,3 +227,30 @@ class HyV4FlashCudaGraphAdapter(ModelCudaGraphAdapter):
             self.model.owner.graphs.release()
         self.model = self.pending = None
         self.captured_buckets = ()
+
+
+class FlashVerifySegment:
+    """Expose the six-token target and rollback snapshot as named graph outputs."""
+
+    def __init__(self, specs, examples, forward):
+        self.specs, self.examples, self.run = specs, examples, forward
+
+    def get_static_input_specs(self, bucket_size):
+        return self.specs[bucket_size]
+
+    def initialize_static_inputs(self, inputs, bucket_size):
+        for name, value in self.examples(bucket_size).items():
+            inputs[name].copy_(value)
+
+    def forward(self, **inputs):
+        logits, taps, selections, view = self.run(**inputs)
+        return {"logits": logits, "anchor": taps[41], **vars(view),
+                **{f"selection_{i}": ids for i, ids in selections.items()}}
+
+    @staticmethod
+    def replay(manager, bucket, inputs):
+        values = manager.replay("verify", bucket, **inputs)
+        logits = values.pop("logits")
+        taps = {41: values.pop("anchor")}
+        selections = {i: values.pop(f"selection_{i}") for i in HyV4FlashDflySpec.target_index_layers}
+        return logits, taps, selections, IndexVerifyView(**values)
