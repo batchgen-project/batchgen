@@ -1,6 +1,8 @@
 """Image preprocessing and prompt positions for HY4 Flash, independent of serving."""
 
+import base64
 import hashlib
+import io
 import math
 import struct
 
@@ -21,6 +23,39 @@ THETA = {
     "deepseek_sparse_attention": 1e7,
     "compressed_indexer": 1e7,
 }
+
+
+def message_images(messages):
+    """Read inline images in template order without opening paths or network URLs."""
+    for message in messages:
+        parts = message.get("content")
+        if not isinstance(parts, list):
+            continue
+        for part in parts:
+            kind = part["type"]
+            if kind == "text":
+                continue
+            if kind not in ("image", "image_url") or message["role"] == "system":
+                raise ValueError("Unsupported multimodal content")
+            data = part["image_url"]["url"] if kind == "image_url" else part["image"]
+            if isinstance(data, Image.Image):
+                yield data
+                continue
+            if isinstance(data, str):
+                if data.startswith("data:image/"):
+                    header, _, data = data.partition(",")
+                    if not header.endswith(";base64"):
+                        raise ValueError("Expected a base64 image data URL")
+                elif kind == "image_url":
+                    raise ValueError("Only inline image data URLs are supported")
+                data = base64.b64decode(data, validate=True)
+            if not isinstance(data, bytes):
+                raise ValueError("Expected PIL, encoded bytes or base64 image data")
+            try:
+                with Image.open(io.BytesIO(data)) as image:
+                    yield image.convert("RGB")
+            except (OSError, Image.DecompressionBombError) as exc:
+                raise ValueError("Invalid inline image") from exc
 
 
 def _ids(input_ids):
@@ -202,6 +237,17 @@ class HYV4FlashProcessor:
             .reshape(gh * gw, -1)
         )
         return patches.bfloat16(), (1, gh, gw), digest
+
+    def serving_inputs(self, input_ids, images):
+        """Adapt the processor's binary image mask to per-request image indices."""
+        inputs = self(input_ids, images)
+        ids = inputs["input_ids"]
+        mask = inputs["token_types"].bool()
+        inputs["image_token_indices"] = mask.nonzero().flatten()
+        inputs["token_types"] = (ids == IMAGE_START).cumsum(0).sub_(1).masked_fill_(~mask, -1)
+        # The scheduler includes mrope_delta in its prefix identity.
+        inputs["mrope_delta"] = inputs["mrope_position_delta"]
+        return inputs
 
     def __call__(self, input_ids, images=()):
         ids = _ids(input_ids)

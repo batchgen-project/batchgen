@@ -13,7 +13,7 @@ from batchgen.models.hy.hy_v4_flash.decode_cuda_graph import FlashDecodeGraphs
 from batchgen.models.hy.hy_v4_flash.engram import hash_tokens, hash_parameters
 from batchgen.models.hy.hy_v4_flash.hy_v4_flash_initializer import cache_bytes, plan_layout, HyV4FlashInitializer
 from batchgen.models.hy.hy_v4_flash.hy_v4_flash_parameter_server import HyV4FlashParameterServer
-from batchgen.models.hy.hy_v4_flash.hy_v4_flash_publication import text_schema
+from batchgen.models.hy.hy_v4_flash.hy_v4_flash_publication import text_schema, vision_schema
 from batchgen.models.hy.hy_v4_flash.serving_attn import BlockFP8Linear
 from batchgen.models.hy.hy_v4_flash.serving_compressed_indexer import (
     chunk_addresses, IndexTailState, select_rows, update_pool,
@@ -41,9 +41,10 @@ def test_release_bytes(release, quant, total, tmp_path, monkeypatch):
     assert cache.pooled_index == 2 * 64 * 12 * 132
     assert cache.index_ring == 12 * 5 * 4 * 131 * 4
     assert cache.raw_history == 5 * 2 * 8
+    assert cache.mrope_delta == 5 * 4
 
 
-def test_bf16_host_budget_matches_publication(release, tmp_path):
+def test_bf16_host_budget_matches_text_only(release, tmp_path):
     from collections import Counter
     from math import prod
     from batchgen.models.host_weight_budgets import (
@@ -101,9 +102,11 @@ def test_converter_and_owner(release, tiny, quant, full, text, tmp_path, monkeyp
                   indexer_types=release.indexer_types, vocab_size=120832,
                   engram=dict(tiny.engram, layer_ids=release.engram["layer_ids"], lookup_table_size=120818,
                               pad_id=120002, layer_head_vocab_sizes=primes))
-    schema = text_schema(cfg)
+    cfg = replace(cfg, vision_config=SimpleNamespace(**(vars(release.vision_config) | dict(
+        hidden_size=16, intermediate_size=24, num_attention_heads=2, max_image_size=32, out_hidden_size=16))))
+    schema = text_schema(cfg) | vision_schema(cfg)
     inventory = expected_tensor_names(cfg, quantization=quant)
-    assert len(schema) == text and len(inventory) == full
+    assert len(schema) == text + 441 and len(inventory) == full
     tensors = {k: torch.zeros(v.shape, dtype=getattr(torch, v.dtype)) for k, v in schema.items()}
     for k in tensors:
         if k.endswith(".lookup_table"):
@@ -119,7 +122,7 @@ def test_converter_and_owner(release, tiny, quant, full, text, tmp_path, monkeyp
     dest = tmp_path / "converted"
     manifest = convert_checkpoint(tmp_path, dest)
     assert manifest.logical_record_count == len(schema)
-    assert sum(manifest.deferred_counts.values()) == full-text
+    assert sum(manifest.deferred_counts.values()) == full - len(schema)
     with (dest / "release.bin").open("rb") as payload:
         for name, record in manifest.shards[0].records.items():
             payload.seek(record.tensor.offset)

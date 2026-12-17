@@ -273,10 +273,10 @@ class HyV4FlashPerceiveProjector(nn.Module):
 
 class HyV4FlashVisionEncoder(nn.Module):
     """One attention sequence per image. Transformers PR 50903 omits visual
-    rotation despite rope_2d_percent=1. Set use_2d_rope=False for that reference.
+    rotation despite rope_2d_percent=1. Enable use_2d_rope only for comparison.
     """
 
-    def __init__(self, config, *, use_2d_rope=True):
+    def __init__(self, config, *, use_2d_rope=False):
         super().__init__()
         self.config = config
         self.use_2d_rope = use_2d_rope

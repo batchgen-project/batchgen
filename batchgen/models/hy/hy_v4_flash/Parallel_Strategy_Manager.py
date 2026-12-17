@@ -23,6 +23,7 @@ from .hy_v4_flash_publication import text_schema
 from .model import HyV4FlashForCausalLM
 from .serving_attn import BlockFP8Linear
 from .serving_engram import MappedEmbedding, stack_carrier_weights
+from .vision import HyV4FlashVisionEncoder
 from .weights import _module_name
 from .wrappers import forward_packed
 
@@ -43,6 +44,7 @@ class FlashPhase:
             tp_group = None
         self.tp_group, self.ep_group = tp_group, ep_group
         self.device = torch.device(device)
+        self.vision = None
         self.streamed = layout.moe.residency == "streamed"
         self.expert_start = rank % ep * (config.n_routed_experts // ep)
         self._copy_stream = None
@@ -137,6 +139,22 @@ class FlashPhase:
                 self.embeddings[i] = (self.embeddings[i], gamma, torch.cat([p.weight for p in projections]),
                                       bias, stack_carrier_weights(eng), first, tp_group)
 
+    def load_vision(self, weights):
+        """Replicate the tower once per prefill entry, outside the shared skeleton."""
+        with preserve_module_shapes(), torch.device("meta"):
+            tower = HyV4FlashVisionEncoder(self.config.vision_config)
+        modules, state = {}, {}
+        for key, expected in tower.state_dict().items():
+            parent, _, leaf = ("vit." + key).rpartition(".")
+            if parent not in modules:
+                modules[parent] = weights.get_weights(parent)
+            value = modules[parent][leaf]
+            if value.device.type != "cpu" or value.dtype != torch.bfloat16 or value.shape != expected.shape:
+                raise ValueError(f"Invalid published vision tensor vit.{key}")
+            state[key] = value.to(self.device, non_blocking=True)
+        tower.load_state_dict(state, assign=True)
+        self.vision = tower.requires_grad_(False).eval()
+
     def ensure_stream_buffers(self):
         if not self.streamed or self._buffers is not None:
             return
@@ -191,6 +209,7 @@ class FlashPhase:
         phase.embeddings = source.embeddings
         phase.experts = source.experts
         phase.model = source.model
+        phase.vision = None
         return phase
 
     def _prefetch(self, i):
@@ -237,7 +256,7 @@ class FlashPhase:
                     self._used[b] = True
 
         result = forward_packed(self.model, input_ids, embeddings=self.embeddings, moe_weights=weights,
-                              decode=self.layout.phase == "decode", **state)
+                              decode=self.layout.phase == "decode", vision=self.vision, **state)
         if wave is not None:
             wave.finish()
             self._timings.append(wave)
@@ -411,6 +430,8 @@ class HyV4FlashParallelStrategyManager(HyV4WorkerDiagnostics):
             phase.resident.resume()
             if key.phase == "decode":
                 self._expert_arena = phase.resident.arena
+        if key.phase == "prefill" and self.config.vision_config is not None:
+            phase.load_vision(self.config.parameter_server)
         phase.ensure_stream_buffers()
         if key.phase == "prefill" and not self._prefill_prewarmed and phase.device.type == "cuda":
             self.prewarm_prefill(existing[1])
@@ -450,6 +471,7 @@ class HyV4FlashParallelStrategyManager(HyV4WorkerDiagnostics):
             self._active, self.model = None, None
         if mode is ExitMode.RETIRE and key.phase == "decode":
             self.graphs.release()
+        existing[1].phase.vision = None
         existing[1].phase.release_stream_buffers()
         resident = existing[1].phase.resident
         # A suspended alias may be retired while its peer is still executing.
