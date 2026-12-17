@@ -7,6 +7,7 @@ import argparse
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -30,6 +31,9 @@ _CACHE_DIRS = {
     "triton": "triton-cache",
     "torchinductor": "torchinductor-cache",
     "cuda": "cuda-cache",
+    "flashinfer": "flashinfer-workspace",
+    "dg_jit": "dg-jit-cache",
+    "xdg": "xdg-cache",
 }
 _MOUNTINFO_PATH = Path("/proc/self/mountinfo")
 # Filesystem types, as the kernel reports them in mountinfo, whose files are
@@ -68,12 +72,6 @@ _NETWORK_FS_TYPES = frozenset(
 _LOCAL_FUSE_FS_TYPES = frozenset({"fuse.fuse-overlayfs"})
 _MOUNTINFO_ESCAPE_RE = re.compile(r"\\([0-7]{3})")
 _GIB = 1024**3
-# The shared weight and host-KV regions are memfds charged to host memory
-# (Shmem), not files under /dev/shm, so the reservation sizes shared host
-# memory and is covered by the host-memory budget rather than a filesystem.
-_GPTOSS_WEIGHT_SHM_GIB = 70
-_SHM_TRANSIENT_RESERVE_GIB = 16
-_HOST_PRIVATE_RESERVE_GIB = 64
 _MIN_SAFETY_RESERVE_GIB = 64
 _INSTANCE_ID_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}\Z")
 # Every process of a run holds this file LOCK_SH for its whole life, so taking
@@ -301,6 +299,14 @@ def _active_manifests(state_root: Path) -> list[dict[str, Any]]:
     return active
 
 
+def _valid_ids(values: Any) -> bool:
+    return (
+        isinstance(values, list) and bool(values)
+        and all(type(v) is int and v >= 0 for v in values)
+        and values == sorted(set(values))
+    )
+
+
 def _validate_active_manifest(manifest: dict[str, Any], path: Path) -> None:
     gpus = manifest.get("gpu_uuids")
     ports = (
@@ -317,7 +323,12 @@ def _validate_active_manifest(manifest: dict[str, Any], path: Path) -> None:
         manifest.get("safety_reserve_bytes"),
     )
     if (
-        manifest.get("version") != 1
+        type(manifest.get("version")) is not int
+        or manifest["version"] != 2
+        or type(manifest.get("allow_cross_numa")) is not bool
+        or not _valid_ids(manifest.get("numa_nodes"))
+        or not _valid_ids(manifest.get("allowed_cpus"))
+        or (len(manifest["numa_nodes"]) > 1 and not manifest["allow_cross_numa"])
         or manifest.get("state") not in {"starting", "admitted", "stopping", "failed"}
         or not isinstance(gpus, list)
         or len(gpus) not in {1, 2, 4, 8}
@@ -332,7 +343,7 @@ def _validate_active_manifest(manifest: dict[str, Any], path: Path) -> None:
         or not isinstance(lane_root, str)
         or not Path(lane_root).is_absolute()
         or not isinstance(paths, dict)
-        or set(paths) != {"storage", "converted_checkpoint", *_CACHE_DIRS}
+        or set(paths) != {"storage", "logs", "converted_checkpoint", *_CACHE_DIRS}
         or any(
             not isinstance(value, str) or not Path(value).is_absolute()
             for value in paths.values()
@@ -341,7 +352,15 @@ def _validate_active_manifest(manifest: dict[str, Any], path: Path) -> None:
         raise LaneError(f"invalid active lane manifest resources: {path}")
     if (
         ports[0] > 65535
-        or ports[1] > 65535
+        or type(manifest.get("num_islands")) is not int
+        or not 1 <= manifest["num_islands"] <= len(gpus)
+        or len(gpus) % manifest["num_islands"]
+        or ports[1] + manifest["num_islands"] > 65536
+        or manifest.get("dist_init_ports") != list(range(ports[1], ports[1] + manifest["num_islands"]))
+        or any(type(p) is not int for p in manifest["dist_init_ports"])
+        or ports[0] in manifest["dist_init_ports"]
+        or any(p in range(ports[2], ports[2] + ports[3])
+               for p in [ports[0], *manifest["dist_init_ports"]])
         or ports[2] + ports[3] > 65536
         or not Path(paths["converted_checkpoint"]).is_relative_to(lane_root)
         or paths != _canonical_paths(
@@ -377,7 +396,7 @@ def _check_lane_root_available(lane_root: Path, active: Iterable[dict[str, Any]]
 
 def _check_no_overlap(candidate: dict[str, Any], active: Iterable[dict[str, Any]]) -> None:
     candidate_gpus = set(candidate["gpu_uuids"])
-    candidate_ports = {candidate["listen_port"], candidate["dist_init_port"]}
+    candidate_ports = {candidate["listen_port"], *candidate["dist_init_ports"]}
     candidate_range = (
         candidate["pynccl_port_base"],
         candidate["pynccl_port_base"] + candidate["pynccl_port_span"],
@@ -394,7 +413,7 @@ def _check_no_overlap(candidate: dict[str, Any], active: Iterable[dict[str, Any]
             raise LaneError("GPU UUID allocation overlaps an active lane")
         other_ports = {
             manifest.get("listen_port"),
-            manifest.get("dist_init_port"),
+            *manifest["dist_init_ports"],
         }
         if candidate_ports & other_ports:
             raise LaneError("TCP port allocation overlaps an active lane")
@@ -418,39 +437,152 @@ def _check_no_overlap(candidate: dict[str, Any], active: Iterable[dict[str, Any]
             raise LaneError("writable path allocation overlaps an active lane")
 
 
+def _check_budget(
+    scope: str, limit: int, live: int, requested: int,
+    reservations: Iterable[tuple[int, int]],
+) -> None:
+    reserved = outstanding = 0
+    for amount, resident_lower_bound in reservations:
+        reserved += amount
+        outstanding += max(0, amount - resident_lower_bound)
+    if reserved + requested > limit:
+        raise LaneError(f"{scope} reservations exceed the admission limit")
+    if live + outstanding + requested > limit:
+        raise LaneError(f"{scope} live use plus outstanding reservations exceeds the admission limit")
+
+
+def _memfd_resident_lower_bound(
+    manifest: dict[str, Any],
+    nodes: set[int] | None,
+    seen_inodes: set[tuple[str, int]],
+    *,
+    proc_root: Path = Path("/proc"),
+) -> int:
+    """Provable lower bound on bytes already resident in server-owned /memfd:
+    mappings for an admitted sibling lane, deduplicated by (dev, inode).
+
+    Only VMAs identified as ``/memfd:`` in both ``/proc/<pid>/maps`` and
+    ``/proc/<pid>/numa_maps`` are counted. Linux accounts memfd pages in
+    ``Shmem`` (never reclaimable file page cache), so every counted page is
+    already reflected in ``live_nonreclaimable``. Any unreadable proc file,
+    non-admitted state, or PID-identity mismatch falls back to 0.
+    """
+    if manifest.get("state") != "admitted":
+        return 0
+    pid = manifest.get("pid")
+    if not isinstance(pid, int) or pid <= 0 or not _pid_process_identity_matches(manifest):
+        return 0
+    maps_path = proc_root / str(pid) / "maps"
+    numa_maps_path = proc_root / str(pid) / "numa_maps"
+    try:
+        maps_text = maps_path.read_text()
+        numa_text = numa_maps_path.read_text()
+    except OSError:
+        return 0
+    if not _pid_process_identity_matches(manifest):
+        return 0
+    addr_to_inode: dict[str, tuple[str, int]] = {}
+    for line in maps_text.splitlines():
+        parts = line.split(None, 5)
+        if len(parts) < 6:
+            continue
+        addr_range, _perms, _offset, dev, inode_str, pathname = parts
+        if not pathname.startswith("/memfd:"):
+            continue
+        try:
+            inode = int(inode_str)
+        except ValueError:
+            continue
+        if inode <= 0:
+            continue
+        start_hex = addr_range.split("-", 1)[0].lstrip("0") or "0"
+        addr_to_inode[start_hex] = (dev, inode)
+    if not addr_to_inode:
+        return 0
+    total_bytes = 0
+    for line in numa_text.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        start_hex = parts[0].lstrip("0") or "0"
+        key = addr_to_inode.get(start_hex)
+        if key is None or key in seen_inodes:
+            continue
+        if not any(tok.startswith("file=/memfd:") for tok in parts[2:]):
+            continue
+        page_kb = 4
+        node_pages = 0
+        for tok in parts[2:]:
+            if tok.startswith("kernelpagesize_kB="):
+                try:
+                    page_kb = int(tok.split("=", 1)[1])
+                except ValueError:
+                    page_kb = 4
+            elif tok.startswith("N") and "=" in tok:
+                nid_str, cnt_str = tok[1:].split("=", 1)
+                if nid_str.isdigit() and cnt_str.isdigit():
+                    nid = int(nid_str)
+                    if nodes is None or nid in nodes:
+                        node_pages += int(cnt_str)
+        if node_pages > 0:
+            seen_inodes.add(key)
+            total_bytes += node_pages * page_kb * 1024
+    return total_bytes
+
+
 def _check_memory(
     candidate: dict[str, Any],
     active: Iterable[dict[str, Any]],
     *,
     meminfo_path: Path = Path("/proc/meminfo"),
+    proc_root: Path = Path("/proc"),
 ) -> None:
-    """Admit a lane against host memory alone.
+    from batchgen.hardware.numa import numa_node_meminfo
 
-    The shared regions are memfds charged to Shmem, so the lane's shared
-    reservation is already part of its host-memory reservation and of the
-    non-reclaimable host use measured here; no filesystem bounds it.
-    """
+    def check(scope, total, live, siblings, node_filter: set[int] | None):
+        safety = max(item["safety_reserve_bytes"] for item in [candidate, *siblings])
+        seen_inodes: set[tuple[str, int]] = set()
+        reservations = [
+            (
+                item["host_memory_reservation_bytes"],
+                _memfd_resident_lower_bound(
+                    item, node_filter, seen_inodes, proc_root=proc_root,
+                ),
+            )
+            for item in siblings
+        ]
+        _check_budget(
+            scope, total - safety, live, candidate["host_memory_reservation_bytes"],
+            reservations,
+        )
+
     active = list(active)
-    meminfo = _parse_meminfo(meminfo_path)
-    safety_reserve = candidate["safety_reserve_bytes"]
-    for item in active:
-        safety_reserve = max(safety_reserve, item["safety_reserve_bytes"])
-    memory_limit = meminfo["MemTotal"] - safety_reserve
-    reserved = sum(item.get("host_memory_reservation_bytes", 0) for item in active)
-    requested = candidate["host_memory_reservation_bytes"]
-    if reserved + requested > memory_limit:
-        raise LaneError("host-memory reservations exceed the admission limit")
-    if _nonreclaimable_bytes(meminfo) + requested > memory_limit:
-        raise LaneError("current host use plus the lane reservation is unsafe")
+    host = _parse_meminfo(meminfo_path)
+    check("host-memory", host["MemTotal"], _nonreclaimable_bytes(host), active, None)
+    nodes = candidate["numa_nodes"]
+    stats = [numa_node_meminfo(node) for node in nodes]
+    check(
+        f"NUMA {nodes}", sum(n.mem_total_bytes for n in stats),
+        sum(n.nonreclaimable_bytes for n in stats),
+        [item for item in active if set(nodes).intersection(item["numa_nodes"])],
+        set(nodes),
+    )
 
 
 def _check_ports_free(ports: Iterable[int]) -> None:
     for port in ports:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            try:
-                sock.bind(("", port))
-            except OSError as exc:
-                raise LaneError(f"TCP port {port} is not available") from exc
+        # Check both wildcard and loopback with SO_REUSEADDR so residual
+        # TIME_WAIT sockets from a just-stopped lane do not block rolling
+        # restarts while active wildcard and loopback listeners are
+        # still refused on both Linux and BSD/macOS.
+        for host in ("", "localhost"):
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    sock.bind((host, port))
+                    sock.listen(1)
+                except OSError as exc:
+                    raise LaneError(f"TCP port {port} is not available") from exc
 
 
 def _gpu_processes() -> list[tuple[str, int]]:
@@ -573,6 +705,7 @@ def _check_cache_dirs_local(lane_root: Path, mountinfo_path: Path) -> None:
 
 def _canonical_paths(lane_root: Path, converted: Path) -> dict[str, str]:
     paths = {
+        "logs": str((lane_root / "logs").resolve()),
         "storage": str((lane_root / "storage").resolve()),
         "converted_checkpoint": str(converted.resolve()),
     }
@@ -602,8 +735,10 @@ def _prepare_paths(
             raise LaneError(f"worktree is missing {package}: {worktree}")
     paths = _canonical_paths(lane_root, converted)
     for value in paths.values():
+        if not Path(value).is_relative_to(lane_root):
+            raise LaneError(f"writable path escapes lane root: {value}")
         _ensure_private_dir(Path(value))
-    log_dir = _ensure_private_dir(lane_root / "logs")
+    log_dir = Path(paths["logs"])
     pyroot = _ensure_private_dir(lane_root / "pyroot")
     for package in ("batchgen", "batchgen_kernels"):
         link = pyroot / package
@@ -635,9 +770,45 @@ def _seed_o200k_base(temp_dir: Path, source: Path) -> Path:
     return cache_dir
 
 
+def _placement(args: argparse.Namespace) -> tuple[list[int], list[int]]:
+    from batchgen.hardware import numa
+
+    mapping = numa.gpu_numa_nodes(args.gpu_uuid)
+    if set(mapping) != set(args.gpu_uuid):
+        raise LaneError(f"incomplete GPU NUMA mapping for {args.gpu_uuid}")
+    nodes = sorted(set(mapping.values()))
+    if len(nodes) > 1 and not args.allow_cross_numa:
+        raise LaneError(f"GPU slice spans NUMA nodes {nodes}, pass --allow-cross-numa")
+    if not nodes or not set(nodes).issubset(numa.resolve_effective_numa_nodes()):
+        raise LaneError(f"GPU NUMA nodes {nodes} outside effective placement")
+    affinity = os.sched_getaffinity(0)
+    cpus = sorted({cpu for n in nodes for cpu in numa.node_cpulist(n)} & affinity)
+    if not cpus:
+        raise LaneError(f"no allowed CPUs for NUMA nodes {nodes}")
+    return nodes, cpus
+
+
+def _island_count(args: argparse.Namespace) -> int:
+    world = len(args.gpu_uuid)
+    count = getattr(args, "num_islands", None)
+    decode_ep = getattr(args, "decode_moe_ep", None)
+    if count is None:
+        count = world // decode_ep if decode_ep and decode_ep > 0 else 1
+    if count < 1 or world % count or (decode_ep is not None and decode_ep != world // count):
+        raise LaneError("invalid --num-islands or --decode-moe-ep for lane GPU count")
+    return count
+
+
 def _candidate(args: argparse.Namespace, paths: dict[str, str]) -> dict[str, Any]:
+    nodes, cpus = _placement(args)
+    count = _island_count(args)
     return {
-        "version": 1,
+        "version": 2,
+        "numa_nodes": nodes,
+        "allowed_cpus": cpus,
+        "allow_cross_numa": args.allow_cross_numa,
+        "num_islands": count,
+        "dist_init_ports": list(range(args.dist_port, args.dist_port + count)),
         "instance_id": args.instance_id,
         "model": args.model,
         "gpu_uuids": args.gpu_uuid,
@@ -657,10 +828,27 @@ def _validate_instance_id(instance_id: str) -> None:
         raise LaneError("instance_id must match [a-z0-9][a-z0-9_-]{0,47}")
 
 
-def _validate_start_args(args: argparse.Namespace) -> None:
+def _validate_start_args(args: argparse.Namespace):
+    from batchgen.worker.engine import composition_root
+    from batchgen.runtime.host_memory_preflight import (
+        build_plan, resolve_aux_host_state, resolve_weights_bytes,
+    )
+
     _validate_instance_id(args.instance_id)
-    if args.model != "openai/gpt-oss-120b":
-        raise LaneError("shared lanes are qualified only for openai/gpt-oss-120b")
+    caps = composition_root.get_model_launch_capabilities(args.model)
+    if not caps.supports_shared_runtime:
+        raise LaneError(caps.shared_runtime_refusal_message)
+    offloading = getattr(args, "enable_ep_with_offloading", False) or getattr(
+        args, "ep_offloading_ratio", None
+    )
+    if offloading and not caps.supports_ep_offloading_in_shared:
+        raise LaneError(f"{args.model}: --enable-ep-with-offloading and --ep-offloading-ratio are unqualified")
+    try:
+        composition_root.require_cuda_graph_flag_supported(
+            args.model, enable_cuda_graph=getattr(args, "enable_cuda_graph", False)
+        )
+    except ValueError as error:
+        raise LaneError(str(error)) from error
     if len(args.gpu_uuid) not in {1, 2, 4, 8}:
         raise LaneError("lane GPU count must be one of 1, 2, 4, or 8")
     if len(set(args.gpu_uuid)) != len(args.gpu_uuid) or any(
@@ -668,7 +856,7 @@ def _validate_start_args(args: argparse.Namespace) -> None:
     ):
         raise LaneError("lane GPU UUIDs must be unique physical UUIDs")
     if any(
-        value <= 0
+        not math.isfinite(value) or value <= 0
         for value in (
             args.host_kv_cache_gb,
             args.host_memory_gb,
@@ -680,16 +868,8 @@ def _validate_start_args(args: argparse.Namespace) -> None:
         raise LaneError("memory budgets and PyNccl span must be positive")
     if args.safety_gb < _MIN_SAFETY_RESERVE_GIB:
         raise LaneError("host safety reserve must be at least 64 GiB")
-    min_shm_gb = (
-        args.host_kv_cache_gb
-        + _GPTOSS_WEIGHT_SHM_GIB
-        + _SHM_TRANSIENT_RESERVE_GIB
-    )
-    if args.shm_gb < min_shm_gb:
-        raise LaneError("SHM reservation understates GPT-OSS and Host-KV needs")
-    if args.host_memory_gb < args.shm_gb + _HOST_PRIVATE_RESERVE_GIB:
-        raise LaneError("host-memory reservation omits private runtime headroom")
-    ports = (args.listen_port, args.dist_port, args.pynccl_port_base)
+    dist_ports = range(args.dist_port, args.dist_port + _island_count(args))
+    ports = (args.listen_port, *dist_ports, args.pynccl_port_base)
     if any(port <= 0 or port > 65535 for port in ports):
         raise LaneError("lane ports must be in [1, 65535]")
     if args.pynccl_port_base + args.pynccl_port_span > 65536:
@@ -698,23 +878,62 @@ def _validate_start_args(args: argparse.Namespace) -> None:
         args.pynccl_port_base,
         args.pynccl_port_base + args.pynccl_port_span,
     )
-    if args.listen_port == args.dist_port or (
-        len(args.gpu_uuid) > 1
-        and (args.listen_port in pynccl or args.dist_port in pynccl)
-    ):
+    if args.listen_port in dist_ports or any(p in pynccl for p in (args.listen_port, *dist_ports)):
         raise LaneError("lane communication port allocations overlap")
     if not args.checkpoint.is_dir():
         raise LaneError(f"checkpoint directory does not exist: {args.checkpoint}")
 
+    if not caps.requires_o200k_tiktoken:
+        _check_offline_checkpoint(args.checkpoint)
+
+    launch = argparse.Namespace(
+        model=args.model, cache_dir=args.checkpoint, runtime_mode="shared",
+        kv_dtype=getattr(args, "kv_dtype", None),
+    )
+    weights, source = resolve_weights_bytes(launch, model_api=composition_root)
+    plan = build_plan(
+        mem_total_bytes=int(args.host_memory_gb * _GIB),
+        weights_bytes=weights, weights_source=source,
+        host_kv_bytes=args.host_kv_cache_gb * _GIB,
+        local_world_size=len(args.gpu_uuid),
+        aux_host_state=resolve_aux_host_state(launch, model_api=composition_root),
+    )
+    if weights <= 0:
+        raise LaneError(f"{args.model}: invalid weight size from {source}")
+    if plan.aux_host_state is not None and not plan.aux_host_state.exact:
+        raise LaneError(f"{args.model}: cannot resolve {plan.aux_host_state.source}")
+    shared = plan.weights_bytes + plan.host_kv_bytes + plan.aux_host_state_bytes
+    if int(args.shm_gb * _GIB) < shared:
+        raise LaneError(f"SHM reservation understates {args.model} shared regions ({shared} bytes)")
+    if not plan.fits or plan.mem_total_bytes < int(args.shm_gb * _GIB):
+        raise LaneError(f"host-memory reservation too small: {plan.render()}")
+    return caps
+
+
+def _check_offline_checkpoint(path: Path) -> None:
+    def require_file(file: Path) -> None:
+        if not file.is_file() or not file.stat().st_size or not os.access(file, os.R_OK):
+            raise LaneError(f"missing or unreadable offline checkpoint file: {file}")
+
+    for name in ("config.json", "tokenizer_config.json", "tokenizer.json"):
+        require_file(path / name)
+    index = path / "model.safetensors.index.json"
+    if not index.exists():
+        require_file(path / "model.safetensors")
+        return
+    weights = _read_json(index).get("weight_map")
+    if not isinstance(weights, dict) or not weights:
+        raise LaneError(f"invalid offline checkpoint weight_map: {index}")
+    if any(not isinstance(name, str) or Path(name).name != name for name in weights.values()):
+        raise LaneError(f"invalid offline checkpoint shard name: {index}")
+    for name in set(weights.values()):
+        require_file(path / name)
+
 
 def _resource_names(candidate: dict[str, Any]) -> set[str]:
     resources = {f"gpu:{uuid}" for uuid in candidate["gpu_uuids"]}
-    resources.update(
-        {
-            f"port:{candidate['listen_port']}",
-            f"port:{candidate['dist_init_port']}",
-        }
-    )
+    resources.add(f"port:{candidate['listen_port']}")
+    resources.update(f"port:{port}" for port in candidate["dist_init_ports"])
     if len(candidate["gpu_uuids"]) > 1:
         resources.add(
             "pynccl:"
@@ -750,6 +969,8 @@ def _server_command(
         candidate["paths"]["converted_checkpoint"],
         "--storage-path",
         candidate["paths"]["storage"],
+        "--log-dir",
+        candidate["paths"]["logs"],
         "--listen-port",
         str(args.listen_port),
         "--dist-init-addr",
@@ -767,6 +988,19 @@ def _server_command(
         "--world-size",
         str(len(args.gpu_uuid)),
     ]
+    for flag in (
+        "disable-cuda-graphs",
+        "enable-cuda-graph",
+        "enable-ep-with-offloading",
+        "enable-prefix-cache",
+        "enable-prepack",
+    ):
+        if getattr(args, flag.replace("-", "_"), False):
+            command.append("--" + flag)
+    for flag in _VALUE_FLAGS:
+        value = getattr(args, flag.replace("-", "_"), None)
+        if value is not None:
+            command.extend(("--" + flag, str(value)))
     return command
 
 
@@ -827,7 +1061,7 @@ def _wait_for_instance_lock(instance_id: str, process: subprocess.Popen, timeout
 
 
 def start_lane(args: argparse.Namespace) -> dict[str, Any]:
-    _validate_start_args(args)
+    caps = _validate_start_args(args)
     state_root = _ensure_private_dir(STATE_ROOT)
     host_root = _ensure_private_dir(HOST_LOCK_ROOT)
     lock_root = _ensure_private_dir(LANE_LOCK_ROOT)
@@ -850,7 +1084,7 @@ def start_lane(args: argparse.Namespace) -> dict[str, Any]:
         candidate = _candidate(args, paths)
         _check_no_overlap(candidate, active)
         _check_memory(candidate, active)
-        ports = [args.listen_port, args.dist_port]
+        ports = [args.listen_port, *candidate["dist_init_ports"]]
         if len(args.gpu_uuid) > 1:
             ports.extend(
                 range(
@@ -871,31 +1105,28 @@ def start_lane(args: argparse.Namespace) -> dict[str, Any]:
             resources[resource] = fd
             resource_fds.append(fd)
 
-        tiktoken_cache_dir = _seed_o200k_base(
-            Path(paths["temp"]), args.o200k_base_file
-        )
+        environment = os.environ.copy()
+        if caps.requires_o200k_tiktoken:
+            if not args.o200k_base_file:
+                raise LaneError(f"{args.model} requires --o200k-base-file")
+            environment["TIKTOKEN_CACHE_DIR"] = str(
+                _seed_o200k_base(Path(paths["temp"]), args.o200k_base_file)
+            )
+        else:
+            environment.update(HF_HUB_OFFLINE="1", TRANSFORMERS_OFFLINE="1")
 
         lease_path = state_root / f"{args.instance_id}.lease.json"
-        lease = {
-            "version": 1,
-            "instance_id": args.instance_id,
-            "gpu_uuids": args.gpu_uuid,
-            "listen_port": args.listen_port,
-            "dist_init_port": args.dist_port,
-            "pynccl_port_base": args.pynccl_port_base,
-            "pynccl_port_span": args.pynccl_port_span,
-            "paths": paths,
-            "resources": resources,
-        }
+        lease = {**candidate, "resources": resources}
         _atomic_json(lease_path, lease)
         manifest_fd = os.open(lease_path, os.O_RDONLY)
 
-        environment = os.environ.copy()
         environment.update(
             {
                 "CUDA_VISIBLE_DEVICES": ",".join(args.gpu_uuid),
                 "TMPDIR": paths["temp"],
-                "TIKTOKEN_CACHE_DIR": str(tiktoken_cache_dir),
+                "FLASHINFER_WORKSPACE_DIR": paths["flashinfer"],
+                "DG_JIT_CACHE_DIR": paths["dg_jit"],
+                "XDG_CACHE_HOME": paths["xdg"],
                 "TORCH_EXTENSIONS_DIR": paths["torch_extensions"],
                 "TRITON_CACHE_DIR": paths["triton"],
                 "TORCHINDUCTOR_CACHE_DIR": paths["torchinductor"],
@@ -905,6 +1136,8 @@ def start_lane(args: argparse.Namespace) -> dict[str, Any]:
             }
         )
         command = _server_command(args, candidate, manifest_fd)
+        if log_path.is_symlink():
+            raise LaneError(f"server log is a symlink: {log_path}")
         log_file = open(log_path, "ab", buffering=0)
         pass_fds = tuple([host_fd, manifest_fd, *resource_fds])
         _require_pidfd_signaling()
@@ -1198,6 +1431,19 @@ def exclusive_run(args: argparse.Namespace) -> int:
         _close_fd(fd)
 
 
+_VALUE_FLAGS = {
+    "ep-offloading-ratio": float,
+    "prefill-moe-mode": str,
+    "prefill-attention-tp": int,
+    "decode-attention-tp": int,
+    "prefill-moe-ep": int,
+    "decode-moe-ep": int,
+    "kv-dtype": str,
+    "max-model-len": int,
+    "gpu-memory-frac": float,
+}
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command_name", required=True)
@@ -1215,7 +1461,17 @@ def _parser() -> argparse.ArgumentParser:
     start.add_argument("--shm-gb", type=float, required=True)
     start.add_argument("--safety-gb", type=float, default=64)
     start.add_argument("--checkpoint", type=Path, required=True)
-    start.add_argument("--o200k-base-file", type=Path, required=True)
+    start.add_argument("--o200k-base-file", type=Path)
+    start.add_argument("--allow-cross-numa", action="store_true")
+    start.add_argument("--num-islands", type=int, help="Number of rendezvous ports to lease")
+    graphs = start.add_mutually_exclusive_group()
+    graphs.add_argument("--enable-cuda-graph", action="store_true")
+    graphs.add_argument("--disable-cuda-graphs", action="store_true")
+    start.add_argument("--enable-ep-with-offloading", action="store_true")
+    start.add_argument("--enable-prefix-cache", action="store_true")
+    start.add_argument("--enable-prepack", action="store_true")
+    for flag, kind in _VALUE_FLAGS.items():
+        start.add_argument("--" + flag, type=kind)
     start.add_argument("--converted-ckpt-dir", type=Path, required=True)
     start.add_argument("--worktree", type=Path, required=True)
     start.add_argument("--lane-root", type=Path, required=True)
@@ -1238,6 +1494,7 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
         if args.command_name == "start":
+            sys.path.insert(0, str(args.worktree.resolve(strict=True)))
             result = start_lane(args)
         elif args.command_name == "status":
             result = lane_status(args)

@@ -862,31 +862,13 @@ class DeepSeek_Initializer:
         )
         logging.info(f"Model size: {byte_size:.2f} GB")
 
-    def Init(self):
+    def Init(self, weights_storage):
         try:
-            # self._save_safetensors_to_pt()
             self._parse_state_dict()
-            logging.info("State dict parsed")
             self.core_engine = core_engine(
-                self.engine_config, self.model_config
+                self.engine_config, self.model_config, weights_storage
             )
-            logging.info("Core engine created")
-            if (
-                self.loaded_model_config._name_or_path
-                == "deepseek-ai/DeepSeek-V2-Lite-Chat" or 
-                self.loaded_model_config._name_or_path
-                == "deepseek-ai/DeepSeek-V2-Lite"
-            ):
-                param_byte_size = 32 * 1024 * 1024 * 1024
-            else:
-                param_byte_size = 236 * 1024 * 1024 * 1024 * 2
-
-            self.core_engine.Init(
-                self.shm_name,
-                self.tensor_meta_shm_name,
-                param_byte_size,
-                self.weight_copy_task,
-            )
+            self.core_engine.Init()
             logging.info("Core engine initialized")
             self._load_model_skeleton(self.skeleton_state_dict)
             self._config_attn_module()
