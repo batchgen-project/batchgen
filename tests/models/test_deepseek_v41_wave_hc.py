@@ -116,48 +116,52 @@ def test_hc_post_pre_rms_cpu():
 )
 @pytest.mark.parametrize("m", [0, 1, 4, 5, 8, 16, 32, 64, 128])
 @pytest.mark.parametrize("broadcast", [False, True])
-def test_hc_post_pre_rms_mixes(m, broadcast, monkeypatch):
+def test_hc_post_pre_rms_mixes(m, broadcast):
     pytest.importorskip("triton")
     from batchgen.models.deepseek.deepseekv41_flash import serving_hc as hc
     from batchgen_kernels.triton import dsv41_hc as kernels
 
-    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", False)
-    gen = torch.Generator(device="cuda").manual_seed(4114)
+    prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        gen = torch.Generator(device="cuda").manual_seed(4114)
 
-    def rand(*shape):
-        return torch.randn(*shape, device="cuda", generator=gen)
+        def rand(*shape):
+            return torch.randn(*shape, device="cuda", generator=gen)
 
-    x = rand(m, 1, 5120).bfloat16()
-    residual = rand(m, 1, 1 if broadcast else 4, 5120).bfloat16().expand(-1, -1, 4, -1)
-    post, comb, pre = rand(m, 1, 4), rand(m, 1, 4, 4), rand(m, 1, 4)
-    weight = rand(5120)
-    projection = (rand(24, 20480) / 20480**0.5, rand(3), rand(24))
-    args = (x, residual, post, comb, pre, weight, 1e-6, *projection)
+        x = rand(m, 1, 5120).bfloat16()
+        residual = rand(m, 1, 1 if broadcast else 4, 5120).bfloat16().expand(-1, -1, 4, -1)
+        post, comb, pre = rand(m, 1, 4), rand(m, 1, 4, 4), rand(m, 1, 4)
+        weight = rand(5120)
+        projection = (rand(24, 20480) / 20480**0.5, rand(3), rand(24))
+        args = (x, residual, post, comb, pre, weight, 1e-6, *projection)
 
-    def check(outputs):
-        h, normalized, *mixes = outputs
-        expected = kernels.dsv41_hc_post(x, residual, post, comb)
-        torch.testing.assert_close(h, expected, atol=0, rtol=0)
-        ref = hc.reference_hc_post(x, residual, post, comb)
-        assert torch.equal(torch.nextafter(ref, h), h)
-        y = hc.reference_hc_pre(ref, pre).float()
-        rms = (y * torch.rsqrt(y.square().mean(-1, keepdim=True) + 1e-6) * weight).bfloat16()
-        for target in (rms, kernels.dsv41_hc_pre_rms(expected, pre, weight, 1e-6)):
-            assert torch.equal(torch.nextafter(target, normalized), normalized)
-        for target in (kernels.dsv41_hc_mixes(expected, *projection),
-                       hc.reference_hc_mixes(ref, *projection)):
-            torch.testing.assert_close(tuple(mixes), target, atol=1e-4, rtol=0)
+        def check(outputs):
+            h, normalized, *mixes = outputs
+            expected = kernels.dsv41_hc_post(x, residual, post, comb)
+            torch.testing.assert_close(h, expected, atol=0, rtol=0)
+            ref = hc.reference_hc_post(x, residual, post, comb)
+            assert torch.equal(torch.nextafter(ref, h), h)
+            y = hc.reference_hc_pre(ref, pre).float()
+            rms = (y * torch.rsqrt(y.square().mean(-1, keepdim=True) + 1e-6) * weight).bfloat16()
+            for target in (rms, kernels.dsv41_hc_pre_rms(expected, pre, weight, 1e-6)):
+                assert torch.equal(torch.nextafter(target, normalized), normalized)
+            for target in (kernels.dsv41_hc_mixes(expected, *projection),
+                           hc.reference_hc_mixes(ref, *projection)):
+                torch.testing.assert_close(tuple(mixes), target, atol=1e-4, rtol=0)
 
-    stream = torch.cuda.Stream()
-    stream.wait_stream(torch.cuda.current_stream())
-    with torch.cuda.stream(stream):
-        check(kernels.dsv41_hc_post_pre_rms_mixes(*args))
-        if m:
-            graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=stream):
-                outputs = kernels.dsv41_hc_post_pre_rms_mixes(*args)
-            for _ in range(2):
-                x.normal_(generator=gen)
-                graph.replay()
-                check(outputs)
-    torch.cuda.current_stream().wait_stream(stream)
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            check(kernels.dsv41_hc_post_pre_rms_mixes(*args))
+            if m:
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=stream):
+                    outputs = kernels.dsv41_hc_post_pre_rms_mixes(*args)
+                for _ in range(2):
+                    x.normal_(generator=gen)
+                    graph.replay()
+                    check(outputs)
+        torch.cuda.current_stream().wait_stream(stream)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_tf32

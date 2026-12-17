@@ -83,7 +83,7 @@ def test_router_linear_replay(rows, experts, k, dtype, vision):
         )
 
         def check(pair, *, serving=False):
-            if serving and rows != 1 and dtype == torch.bfloat16:
+            if serving and rows > 64 and dtype == torch.bfloat16:
                 # Match cuBLAS rounding at the BF16 output boundary.
                 logits = torch.nn.functional.linear(buf, gpu["gate.weight"]).float().cpu()
             else:
@@ -103,7 +103,9 @@ def test_router_linear_replay(rows, experts, k, dtype, vision):
             patch.object(kernels, "dsv41_router", wraps=kernels.dsv41_router) as router,
         ):
             check(route(buf, gpu, k, 1.5, image), serving=True)
-            assert (gemv.call_count, router.call_count) == ((1, 0) if rows == 1 else (0, 1))
+            assert (gemv.call_count, router.call_count) == (
+                (1, 0) if 1 <= rows <= 64 else (0, 1)
+            )
         if not rows:
             return
         graph = torch.cuda.CUDAGraph()

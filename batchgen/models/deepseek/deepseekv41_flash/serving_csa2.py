@@ -267,7 +267,13 @@ class CSA2Batch:
 
     def _publish_side(self, target, table, counts, scratch):
         sp = getattr(target, "side_ptrs", None)
-        if not self.prefill and sp is not None and counts.is_cuda:
+        if (
+            not self.prefill
+            and sp is not None
+            and counts.is_cuda
+            and (not self.compressed or all(i in self.compressed for i in sp["comp_layers"]))
+            and (not self.tails or all(i in self.tails for i in sp["tail_layers"]))
+        ):
             from batchgen_kernels.triton.dsv41_microops import (
                 dsv41_side_kv_commit_all,
                 dsv41_side_meta_commit_all,
