@@ -117,3 +117,20 @@ def test_island_ledger_rejects_cross_island_release_and_resets_on_failure():
     assert pool.island_loads() == ([0, 2], [100, 0])
     assert pool.clear_active_slots() == 1
     assert pool.island_loads() == ([1, 2], [0, 0])
+
+
+def test_scheduler_accepts_island_startup_transient_counter_jitter():
+    scheduler = _scheduler()
+    d0 = _deployment(0)
+    d1 = _deployment(1)
+    d0["startup_transient"] = [
+        {"flavor": "capture", "seam": "startup-deployment-prepare", "padding_bsz": 128,
+         "allocator_gib": 0.601830, "external_gib": 0.470703, "retained_gib": None, "unavailable": None},
+    ]
+    d1["startup_transient"] = [
+        {"flavor": "capture", "seam": "startup-deployment-prepare", "padding_bsz": 128,
+         "allocator_gib": 0.606647, "external_gib": 0.470764, "retained_gib": None, "unavailable": None},
+    ]
+    for msg in (d0, _capacity(0, 10, 10), _capacity(1, 10, 10), d1):
+        scheduler._record_island_snapshot(msg)
+    assert scheduler._deployment_ready.is_set()
