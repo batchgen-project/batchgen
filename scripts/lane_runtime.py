@@ -886,7 +886,10 @@ def _validate_start_args(args: argparse.Namespace):
     if not caps.requires_o200k_tiktoken:
         _check_offline_checkpoint(args.checkpoint)
 
-    launch = argparse.Namespace(model=args.model, cache_dir=args.checkpoint, runtime_mode="shared")
+    launch = argparse.Namespace(
+        model=args.model, cache_dir=args.checkpoint, runtime_mode="shared",
+        kv_dtype=getattr(args, "kv_dtype", None),
+    )
     weights, source = resolve_weights_bytes(launch, model_api=composition_root)
     plan = build_plan(
         mem_total_bytes=int(args.host_memory_gb * _GIB),
