@@ -520,7 +520,10 @@ def test_cuda_kv_rms_rotary_publish(ring, stage, compressed):
 
 @_CUDA
 @pytest.mark.parametrize("tails,history", [(0, False), (0, True), (2, False), (2, True)])
-def test_cuda_side_commit_all(tails, history):
+@pytest.mark.parametrize(
+    "comp_bytes,idx_bytes,head_dim", [(288, 68, 512), (288, 132, 512), (144, 36, 192)]
+)
+def test_cuda_side_commit_all(tails, history, comp_bytes, idx_bytes, head_dim):
     pytest.importorskip("triton")
     from batchgen_kernels.triton import dsv41_microops as ops
 
@@ -538,11 +541,11 @@ def test_cuda_side_commit_all(tails, history):
         src = torch.randint(256, (2, 3, q, width), device="cuda", dtype=torch.uint8)
         return pools, ptrs(pools), src
 
-    comp, comp_ptrs, comp_src = side(288)
-    idx, idx_ptrs, idx_src = side(132)
-    tail = [table.new_full((pages, 2, 512), -1., dtype=torch.float32) for _ in range(tails)]
+    comp, comp_ptrs, comp_src = side(comp_bytes)
+    idx, idx_ptrs, idx_src = side(idx_bytes)
+    tail = [table.new_full((pages, 2, head_dim), -1., dtype=torch.float32) for _ in range(tails)]
     tail_ptrs = ptrs(tail) if tails else table.new_empty(0)
-    tail_src = torch.randn(tails, 3, q, 2, 512, device="cuda") if tails else None
+    tail_src = torch.randn(tails, 3, q, 2, head_dim, device="cuda") if tails else None
     hist = table.new_full((pages, h), -1, dtype=torch.int32 if tails else torch.int64)
     # The last history index is count + h - 1, so full acceptance needs q + h columns.
     accepted = q if tails else q - 1

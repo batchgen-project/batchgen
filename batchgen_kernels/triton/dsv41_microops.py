@@ -700,6 +700,8 @@ _V4_INT = (torch.int32, torch.int64)
 def dsv41_side_kv_commit_all_kernel(
     CompPtrs, Comp, IdxPtrs, Idx, Ratios, Table, Starts, Counts, sb, sc, ss, sn,
     Q: tl.constexpr, PAGE: tl.constexpr, COLS: tl.constexpr,
+    COMP_BYTES: tl.constexpr, COMP_PAD: tl.constexpr,
+    IDX_BYTES: tl.constexpr, IDX_PAD: tl.constexpr,
 ):
     tid = tl.program_id(0).to(tl.int64)
     layer = tl.program_id(1)
@@ -721,16 +723,19 @@ def dsv41_side_kv_commit_all_kernel(
     src = layer * tl.num_programs(0).to(tl.int64) + tid
     comp = tl.load(CompPtrs + layer).to(tl.pointer_type(tl.uint8))
     idx = tl.load(IdxPtrs + layer).to(tl.pointer_type(tl.uint8))
-    i = tl.arange(0, 512)
-    tl.store(comp + row * 288 + i, tl.load(Comp + src * 288 + i, i < 288, 0), i < 288)
-    j = tl.arange(0, 256)
-    tl.store(idx + row * 132 + j, tl.load(Idx + src * 132 + j, j < 132, 0), j < 132)
+    i = tl.arange(0, COMP_PAD)
+    comp_data = tl.load(Comp + src * COMP_BYTES + i, i < COMP_BYTES, 0)
+    tl.store(comp + row * COMP_BYTES + i, comp_data, i < COMP_BYTES)
+    j = tl.arange(0, IDX_PAD)
+    idx_data = tl.load(Idx + src * IDX_BYTES + j, j < IDX_BYTES, 0)
+    tl.store(idx + row * IDX_BYTES + j, idx_data, j < IDX_BYTES)
 
 
 @triton.jit
 def dsv41_side_meta_commit_all_kernel(
     TailPtrs, Tail, History, Src, Lengths, Table, Starts, Counts,
     sb, ss, sn, hs, hw, Q: tl.constexpr, H: tl.constexpr, BLOCK: tl.constexpr,
+    TAIL_FLOATS: tl.constexpr, TAIL_PAD: tl.constexpr,
 ):
     b = tl.program_id(0).to(tl.int64)
     layer = tl.program_id(1)
@@ -759,8 +764,9 @@ def dsv41_side_meta_commit_all_kernel(
         if Tail is not None:
             dst = tl.load(TailPtrs + (layer - 1)).to(tl.pointer_type(tl.float32))
             row = ((layer - 1) * tl.num_programs(0).to(tl.int64) + b) * Q + n - 1
-            i = tl.arange(0, 1024)
-            tl.store(dst + head * 1024 + i, tl.load(Tail + row * 1024 + i))
+            i = tl.arange(0, TAIL_PAD)
+            tail = tl.load(Tail + row * TAIL_FLOATS + i, i < TAIL_FLOATS, 0)
+            tl.store(dst + head * TAIL_FLOATS + i, tail, i < TAIL_FLOATS)
 
 
 def _side_args(device, b, table, starts, counts, *buffers):
@@ -778,10 +784,14 @@ def dsv41_side_kv_commit_all(
     """Commit unique live rows to byte pools. Ratios must be 1 or 2."""
     _v4_tensor(comp_src, "comp_src", 4, (torch.uint8,))
     device = comp_src.device
-    layers, b, q, width = comp_src.shape
-    if width != 288 or type(page_size) is not int or page_size <= 0 or page_size % 2:
-        raise ValueError("expected 288-byte rows and positive even page_size")
-    _check(idx_src, "idx_src", device, (layers, b, q, 132), (torch.uint8,))
+    layers, b, q, comp_bytes = comp_src.shape
+    _v4_tensor(idx_src, "idx_src", 4, (torch.uint8,), device)
+    idx_bytes = idx_src.shape[3]
+    _check(idx_src, "idx_src", device, (layers, b, q, idx_bytes), (torch.uint8,))
+    if not 1 <= comp_bytes <= 512 or not 1 <= idx_bytes <= 256:
+        raise ValueError("expected 1-512 compressed bytes and 1-256 index bytes per row")
+    if type(page_size) is not int or page_size <= 0 or page_size % 2:
+        raise ValueError("expected positive even page_size")
     _check(comp_dst_ptrs, "comp_dst_ptrs", device, (layers,), (torch.int64,))
     _check(idx_dst_ptrs, "idx_dst_ptrs", device, (layers,), (torch.int64,))
     _check(ratios, "ratios", device, (layers,), (torch.int32,))
@@ -792,6 +802,8 @@ def dsv41_side_kv_commit_all(
             dsv41_side_kv_commit_all_kernel[(b * q, layers)](
                 comp_dst_ptrs, comp_src, idx_dst_ptrs, idx_src, ratios, table, starts, counts,
                 sb, sc, starts.stride(0), counts.stride(0), q, page_size, cols,
+                comp_bytes, triton.next_power_of_2(comp_bytes),
+                idx_bytes, triton.next_power_of_2(idx_bytes),
             )
 
 
@@ -805,10 +817,15 @@ def dsv41_side_meta_commit_all(
     _v4_tensor(tail_dst_ptrs, "tail_dst_ptrs", 1, (torch.int64,), device)
     layers = len(tail_dst_ptrs)
     q = 0
+    tail_floats = 1
     if layers or tail_src is not None:
         _v4_tensor(tail_src, "tail_src", 5, (torch.float32,), device)
         q = tail_src.size(2)
-        _check(tail_src, "tail_src", device, (layers, b, q, 2, 512), (torch.float32,))
+        head_dim = tail_src.size(4)
+        if not 1 <= head_dim <= 1024:
+            raise ValueError("expected tail head_dim in [1, 1024]")
+        _check(tail_src, "tail_src", device, (layers, b, q, 2, head_dim), (torch.float32,))
+        tail_floats = 2 * head_dim
     h = hw = 0
     if history_src is not None:
         _v4_tensor(history_dst, "history_dst", 2, _V4_INT, device)
@@ -824,6 +841,7 @@ def dsv41_side_meta_commit_all(
                 tail_dst_ptrs, tail_src, history_dst, history_src, lengths_dst, table,
                 starts, counts, sb, starts.stride(0), counts.stride(0), len(lengths_dst), hw,
                 q, h, triton.next_power_of_2(max(1, h)),
+                tail_floats, triton.next_power_of_2(tail_floats),
             )
 
 
