@@ -83,7 +83,8 @@ class GptOss_Parameter_Server:
     """
 
     def __init__(self, huggingface_ckpt_name, cache_dir, converted_ckpt_dir, enable_hugetlbfs, enable_thp=False,
-                 debug_num_layers=None):
+                 debug_num_layers=None,
+                 allowed_numa_nodes=()):
         self.cache_dir = cache_dir
         self.huggingface_ckpt_name = huggingface_ckpt_name
         self.converted_ckpt_dir = converted_ckpt_dir
@@ -91,6 +92,7 @@ class GptOss_Parameter_Server:
         self.state_dict_name_map = {}
         self.enable_hugetlbfs = enable_hugetlbfs
         self.enable_thp = enable_thp
+        self.allowed_numa_nodes = allowed_numa_nodes
         self.shm_name = None
         self.tensor_meta_shm_name = None
 
@@ -141,7 +143,8 @@ class GptOss_Parameter_Server:
         logging.info(f"GPU 0 free mem before cpp pm instantiate: {gpu0_memory:.2f} GB / {total_memory:.2f} GB")
 
         self.parameter_server = Parameter_Server(
-            native_log_level(), self.enable_hugetlbfs, self.enable_thp
+            native_log_level(), self.enable_hugetlbfs, self.enable_thp,
+            self.allowed_numa_nodes,
         )
 
         # GPT-OSS-120B: ~65GB total (61GB MXFP4 experts + 4GB BF16 attn/embed)

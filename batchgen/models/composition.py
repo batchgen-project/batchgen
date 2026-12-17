@@ -43,11 +43,13 @@ from batchgen.contracts.prefix_reuse import (
 )
 from batchgen.contracts.server_launch import (
     DistributedWeightStorePreflightRequest,
+    HostAuxStateModel,
     ModelLaunchCapabilities,
 )
 from batchgen.contracts.worker_model import WrapperPhaseBridge
 from batchgen.models.host_weight_budgets import (
     MODEL_BYTE_SIZES,
+    flash_host_pages_record_bytes,
 )
 from batchgen.models.host_weight_budgets import (
     UnknownModelByteSizeError as UnknownModelByteSizeError,
@@ -176,6 +178,79 @@ def get_model_launch_capabilities(model_name: Optional[str]) -> ModelLaunchCapab
         shared_runtime_refusal_message=(
             "shared mode is qualified only for openai/gpt-oss-120b"
         ),
+        requires_o200k_tiktoken=_uses_o200k_tiktoken(model_name),
+        # No model is qualified yet: GPT-OSS builds its EP layout before it
+        # applies the offloading ratio, and hy_v4_flash refuses offloading.
+        supports_ep_offloading_in_shared=False,
+    )
+
+
+def _uses_o200k_tiktoken(model_name: Optional[str]) -> bool:
+    from batchgen.config.model_registry import (
+        detect_model_type_from_identifier,
+    )
+
+    return detect_model_type_from_identifier(model_name or "") == "gpt_oss"
+
+
+_DSA_LAYER_KIND = "deepseek_sparse_attention"
+
+
+def get_model_aux_host_state(
+    model_name: Optional[str],
+    *,
+    cache_dir: Optional[Union[str, Path]],
+    kv_dtype: str = "bfloat16",
+) -> Optional[HostAuxStateModel]:
+    """The model's auxiliary host arena that scales with host KV, or None.
+
+    hy_v4_flash keeps one ``FlashHostPages`` record per primary host KV page
+    in a server-owned memfd outside the host KV budget. Its record size is
+    ``flash_host_pages_record_bytes(n_dsa_layers, page_tokens)`` and the page
+    count is the one the host KV config derives from the budget, so the term
+    is exact whenever the checkpoint's layer schedule is readable. Without
+    it every layer is counted as a DSA layer: an upper bound, reported as a
+    reserve rather than an allocator identity.
+    """
+
+    from batchgen.models.hy import FLASH_MODEL_NAMES
+
+    if (model_name or "").strip().lower() not in FLASH_MODEL_NAMES:
+        return None
+    profile = ensure_kv_catalog_initialized().resolve_primary(model_name)
+    page_tokens = int(profile.page_size)
+    # DSA and sliding attention share one primary MLA pool with a uniform stride.
+    # Sizing a packed page here does not enable FP8 in the BF16-only worker.
+    if kv_dtype in ("bf16", "bfloat16"):
+        layer_page_bytes = profile.bytes_per_page()
+    elif kv_dtype == "fp8_ds_mla":
+        # 512 FP8 latent values, four FP32 scales and 64 BF16 RoPE values.
+        layer_page_bytes = page_tokens * (512 + 4 * 4 + 64 * 2)
+    else:
+        raise ValueError(f"Unsupported hy_v4_flash kv_dtype: {kv_dtype!r}")
+    host_kv_page_bytes = profile.num_layers * layer_page_bytes
+    try:
+        if cache_dir is None:
+            raise FileNotFoundError("no checkpoint directory was named")
+        from batchgen.models.hy.hy_v4_flash.config import load_serving_config
+
+        layer_types = load_serving_config(cache_dir).layer_types
+        n_dsa_layers = sum(kind == _DSA_LAYER_KIND for kind in layer_types)
+        exact = True
+        source = f"flash_host_pages_bytes({n_dsa_layers} DSA layers)"
+    except Exception as error:  # noqa: BLE001 - fall back to the upper bound
+        n_dsa_layers = int(profile.num_layers)
+        exact = False
+        source = (
+            f"flash_host_pages_bytes(upper bound: all {n_dsa_layers} layers; "
+            f"checkpoint layer schedule unavailable: {error})"
+        )
+    return HostAuxStateModel(
+        name="flash_host_pages",
+        record_bytes=flash_host_pages_record_bytes(n_dsa_layers, page_tokens),
+        host_kv_page_bytes=host_kv_page_bytes,
+        exact=exact,
+        source=source,
     )
 
 
@@ -304,6 +379,7 @@ def create_local_parameter_server(
             request.converted_ckpt_dir,
             request.enable_hugetlbfs,
             enable_thp=request.enable_thp,
+            allowed_numa_nodes=request.allowed_numa_nodes,
         )
 
     if "deepseek" in model_lower:
@@ -317,6 +393,7 @@ def create_local_parameter_server(
             request.converted_ckpt_dir,
             request.enable_hugetlbfs,
             enable_thp=request.enable_thp,
+            allowed_numa_nodes=request.allowed_numa_nodes,
         )
 
     if "mixtral" in model_lower:
@@ -329,6 +406,7 @@ def create_local_parameter_server(
             request.cache_dir,
             request.converted_ckpt_dir,
             enable_thp=request.enable_thp,
+            allowed_numa_nodes=request.allowed_numa_nodes,
         )
 
     if "gpt-oss-120b" in model_lower:
@@ -342,6 +420,7 @@ def create_local_parameter_server(
             request.converted_ckpt_dir,
             request.enable_hugetlbfs,
             enable_thp=request.enable_thp,
+            allowed_numa_nodes=request.allowed_numa_nodes,
             debug_num_layers=request.debug_num_layers,
         )
 
@@ -356,6 +435,7 @@ def create_local_parameter_server(
             request.converted_ckpt_dir,
             request.enable_hugetlbfs,
             enable_thp=request.enable_thp,
+            allowed_numa_nodes=request.allowed_numa_nodes,
             debug_num_layers=request.debug_num_layers,
         )
 
@@ -370,6 +450,7 @@ def create_local_parameter_server(
             request.converted_ckpt_dir,
             request.enable_hugetlbfs,
             enable_thp=request.enable_thp,
+            allowed_numa_nodes=request.allowed_numa_nodes,
         )
 
     if "minimax" in model_lower:
@@ -383,6 +464,7 @@ def create_local_parameter_server(
             request.converted_ckpt_dir,
             request.enable_hugetlbfs,
             enable_thp=request.enable_thp,
+            allowed_numa_nodes=request.allowed_numa_nodes,
         )
 
     if "glm-5" in model_lower or "glm5" in model_lower:
@@ -397,6 +479,7 @@ def create_local_parameter_server(
             request.converted_ckpt_dir,
             request.enable_hugetlbfs,
             enable_thp=request.enable_thp,
+            allowed_numa_nodes=request.allowed_numa_nodes,
             debug_num_layers=request.debug_num_layers,
             load_mtp_layer=request.speculative_algorithm == "mtp",
         )
@@ -410,7 +493,9 @@ def create_local_parameter_server(
 
         return HyV4FlashParameterServer(
             model_name, request.cache_dir, request.converted_ckpt_dir,
-            request.enable_hugetlbfs, request.enable_thp, request.debug_num_layers,
+            request.enable_hugetlbfs, enable_thp=request.enable_thp,
+            debug_num_layers=request.debug_num_layers,
+            allowed_numa_nodes=request.allowed_numa_nodes,
         )
 
     if model_lower in _HY_V4_EXACT_ALIASES:
@@ -424,6 +509,7 @@ def create_local_parameter_server(
             request.converted_ckpt_dir,
             request.enable_hugetlbfs,
             enable_thp=request.enable_thp,
+            allowed_numa_nodes=request.allowed_numa_nodes,
             debug_num_layers=request.debug_num_layers,
             load_dfly=request.speculative_algorithm == "dfly",
         )
