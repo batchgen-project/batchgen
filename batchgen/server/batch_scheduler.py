@@ -390,7 +390,10 @@ class BatchScheduler:
         self._capacities: Dict[int, dict] = {}
         self._intake_pool = IntakePool(
             max_capacity=self._max_intake_capacity,
-            prefix_block_size=16 if self._island_router else 0,
+            # 256 tokens (4 x 64-token KV pages) clears standard chat/system
+            # headers so unrelated prompts never collapse into one sticky group
+            # while genuine shared-prefix cohorts still group cleanly.
+            prefix_block_size=256 if self._island_router else 0,
         )
         self._scheduling_pool = SchedulingPool(capacity=0)
         self._trajectory_pool_info: Optional[Dict[str, Any]] = None

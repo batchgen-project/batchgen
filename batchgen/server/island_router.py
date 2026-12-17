@@ -89,7 +89,19 @@ class IslandRouter:
         plan = []
         for group in groups:
             key = group[0].prefix_block_hash
-            preferred = self._affinity.get(key) if key is not None else None
+            if key is None:
+                # Ungrouped entries carry no shared-prefix affinity: strictly
+                # assign each entry to the least-loaded island without stickiness.
+                for entry in group:
+                    target = min(
+                        (i for i, free in enumerate(slots) if free),
+                        key=loads.__getitem__,
+                    )
+                    plan.append((target, entry))
+                    slots[target] -= 1
+                    loads[target] += len(entry.raw_request["input_ids"])
+                continue
+            preferred = self._affinity.get(key)
             for entry in group:
                 cap = self.imbalance_ratio * min(loads) + self.min_wave_tokens
                 if (

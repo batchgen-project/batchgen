@@ -55,3 +55,14 @@ def test_legacy_fifo_unchanged():
     assert pool.submit_batch("a", entries)
     assert pool.drain(3) == entries
     assert all(e.prefix_block_hash is None for e in entries)
+
+
+def test_short_prompts_below_prefix_block_size_stay_ungrouped():
+    pool = IntakePool(prefix_block_size=8)
+    short = IntakeEntry("s", "b", {"input_ids": [1, 2, 3]}, Priority.NORMAL)
+    long_a = IntakeEntry("a", "b", {"input_ids": [1] * 8 + [9]}, Priority.NORMAL)
+    long_b = IntakeEntry("b", "b", {"input_ids": [1] * 8 + [10]}, Priority.NORMAL)
+    assert pool.submit_batch("b", [short, long_a, long_b])
+    assert short.prefix_block_hash is None
+    assert long_a.prefix_block_hash == long_b.prefix_block_hash is not None
+    assert pool.drain(3) == [short, long_a, long_b]

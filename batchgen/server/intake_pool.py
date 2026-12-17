@@ -56,7 +56,7 @@ class _PrefixQueue:
     """One priority tier. Keep first-seen prefix order and FIFO within each group."""
 
     def __init__(self) -> None:
-        self.groups: OrderedDict[int, Deque[IntakeEntry]] = OrderedDict()
+        self.groups: OrderedDict[int | None, Deque[IntakeEntry]] = OrderedDict()
         self.count = 0
 
     def __len__(self) -> int:
@@ -68,7 +68,6 @@ class _PrefixQueue:
 
     def append(self, entry: IntakeEntry, *, front: bool = False) -> None:
         key = entry.prefix_block_hash
-        assert key is not None
         if key not in self.groups:
             self.groups[key] = deque()
         if front:
@@ -307,10 +306,15 @@ class IntakePool:
                 return False
 
             if self._prefix_block_size:
-                # Only an affinity hint. The worker verifies actual cache matches.
+                # Only an affinity hint. Prompts shorter than one full grouping
+                # block stay ungrouped (prefix_block_hash=None) for strict LPT.
                 for entry in entries:
-                    block = entry.raw_request["input_ids"][:self._prefix_block_size]
-                    entry.prefix_block_hash = hash(tuple(map(int, block)))
+                    ids = entry.raw_request["input_ids"]
+                    if len(ids) >= self._prefix_block_size:
+                        block = ids[:self._prefix_block_size]
+                        entry.prefix_block_hash = hash(tuple(map(int, block)))
+                    else:
+                        entry.prefix_block_hash = None
 
             self._batch_info[batch_id] = IntakeBatchInfo(
                 batch_id=batch_id,
