@@ -403,15 +403,20 @@ def test_shared_refuses_missing_lease(monkeypatch):
         run_host_memory_preflight(args)
 
 
-def test_supervisor_can_supply_the_model_api_without_loading_the_server(monkeypatch):
+@pytest.mark.parametrize("dtype", [None, "bfloat16", "fp8_ds_mla"])
+def test_supervisor_can_supply_the_model_api_without_loading_the_server(monkeypatch, dtype):
     monkeypatch.setitem(sys.modules, "batchgen.server.process_utils", None)
     api = SimpleNamespace(
         get_model_byte_size=lambda model: 20 * GIB,
-        get_model_aux_host_state=lambda model, cache_dir: None,
+        get_model_aux_host_state=lambda model, *, cache_dir, kv_dtype: (model, cache_dir, kv_dtype),
     )
     args = _preflight_args(700)
     assert resolve_weights_bytes(args, model_api=api) == (20 * GIB, "host-weight-envelope")
-    assert preflight.resolve_aux_host_state(args, model_api=api) is None
+    if dtype is not None:
+        args.kv_dtype = dtype
+    assert preflight.resolve_aux_host_state(args, model_api=api) == (
+        args.model, args.cache_dir, dtype or "bfloat16"
+    )
 
 
 def test_shared_flash_planner_graphs_charge_host_pages(monkeypatch, tmp_path):

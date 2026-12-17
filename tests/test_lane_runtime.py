@@ -1761,7 +1761,8 @@ def test_split_numa_requires_opt_in(monkeypatch):
     assert lane_runtime._placement(args) == ([0, 1], [0, 3])
 
 
-def test_flash_lane_launch_contract(tmp_path, monkeypatch):
+@pytest.mark.parametrize("kv_dtype", ["bfloat16", "fp8_ds_mla"])
+def test_flash_lane_launch_contract(tmp_path, monkeypatch, kv_dtype):
     from batchgen.hardware import numa
     from batchgen.runtime import host_memory_preflight as memory
     from batchgen.worker.engine import composition_root
@@ -1778,7 +1779,7 @@ def test_flash_lane_launch_contract(tmp_path, monkeypatch):
     flags = [
         "--prefill-moe-mode", "streamed", "--prefill-attention-tp", "1",
         "--decode-attention-tp", "1", "--prefill-moe-ep", "1",
-        "--decode-moe-ep", "2", "--kv-dtype", "bfloat16",
+        "--decode-moe-ep", "2", "--kv-dtype", kv_dtype,
     ]
     args = lane_runtime._parser().parse_args([
         "start", "--model", "tencent/Hy4-flash", "--instance-id", "lane",
@@ -1820,10 +1821,20 @@ def test_flash_lane_launch_contract(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "batchgen.server.runtime_lease", core)
     monkeypatch.setattr(memory, "_log_gpu_plan", lambda args: None)
 
+    resolve_aux = composition_root.get_model_aux_host_state
+    supervisor_dtypes = []
+
+    def record_aux(model, *, cache_dir, kv_dtype):
+        supervisor_dtypes.append(kv_dtype)
+        return resolve_aux(model, cache_dir=cache_dir, kv_dtype=kv_dtype)
+
+    monkeypatch.setattr(composition_root, "get_model_aux_host_state", record_aux)
+
     class LaunchChecked(Exception):
         pass
 
     def inspect_launch(command, *, env, **kwargs):
+        assert supervisor_dtypes == [kv_dtype]
         assert 12001 in checked
         assert "--enable-cuda-graph" not in command and "--disable-cuda-graphs" not in command
         assert "--disable-cuda-graphs" in lane_runtime._server_command(
@@ -1846,7 +1857,7 @@ def test_flash_lane_launch_contract(tmp_path, monkeypatch):
             lane_runtime._check_no_overlap(other, [manifest])
         server = SimpleNamespace(
             runtime_mode="shared", lane_lease_manifest_fd=fd, model=args.model,
-            cache_dir=checkpoint, world_size=4, host_kv_cache_size=16,
+            cache_dir=checkpoint, world_size=4, host_kv_cache_size=16, kv_dtype=kv_dtype,
             instance_id="lane", listen_port=11000, dist_init_addr="localhost:12000",
             pynccl_port_base=21000, pynccl_port_span=8, decode_moe_ep=2,
             storage_path=lane / "storage", log_dir=lane / "logs",

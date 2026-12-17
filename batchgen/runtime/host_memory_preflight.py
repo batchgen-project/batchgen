@@ -506,8 +506,9 @@ def resolve_aux_host_state(server_args: object, *, model_api=None) -> Optional[H
     cache_dir = getattr(server_args, "cache_dir", None) or (
         Path(model) if model and Path(model).is_dir() else None
     )
+    kv_dtype = getattr(server_args, "kv_dtype", None)
     return get_model_aux_host_state(
-        model, cache_dir=cache_dir, kv_dtype=getattr(server_args, "kv_dtype", "bfloat16")
+        model, cache_dir=cache_dir, kv_dtype="bfloat16" if kv_dtype is None else kv_dtype
     )
 
 
