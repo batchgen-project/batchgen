@@ -120,6 +120,8 @@ class ResidentExperts:
             dst.copy_(src, non_blocking=True)
         for backend in self.backends:
             backend.restore_layout()
+        # Finish phase-entry DMA and repacking before the first decode step.
+        torch.cuda.synchronize(self.device)
 
 
 class _LayerCopies:

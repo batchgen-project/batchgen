@@ -112,7 +112,10 @@ class _Block(nn.Module):
     def self_attn(self):
         return self.attn
 
-    def forward(self, h, pre, batches, hashes, image_mask, *, x=None, next_norm=None):
+    def forward(
+        self, h, pre, batches, hashes, image_mask, *,
+        x=None, mixes=None, next_norm=None, next_mixes=None,
+    ):
         if self.engram is not None:
             h = self.engram(h, hashes[:, self.engram_index], image_mask)
         # The worker's prefill capture hook reads output[0]. DSpark requires
@@ -120,17 +123,23 @@ class _Block(nn.Module):
         tap = h.mean(-2) if self.capture else None
         if x is None:
             x = serving_hc.hc_pre_rms(h, pre, self.norms["attn"], self.eps)
-        pre, post, comb = serving_hc.hc_mixes(h, *self.mixes["attn"])
+        if mixes is None:
+            mixes = serving_hc.hc_mixes(h, *self.mixes["attn"])
+        pre_a, post_a, comb_a = mixes
         y = self.attn(x, batches)
-        h, x_ffn = serving_hc.hc_post_pre_rms(
-            y, h, post, comb, pre, self.norms["ffn"], self.eps
+        h, x_ffn, pre_f, post_f, comb_f = serving_hc.hc_post_pre_rms_mixes(
+            y, h, post_a, comb_a, pre_a, self.norms["ffn"], self.eps, *self.mixes["ffn"]
         )
-        pre, post, comb = serving_hc.hc_mixes(h, *self.mixes["ffn"])
         y = self.ffn(x_ffn, image_mask)
         if next_norm is None:
-            return tap, serving_hc.hc_post(y, h, post, comb), pre
-        h, next_x = serving_hc.hc_post_pre_rms(y, h, post, comb, pre, next_norm, self.eps)
-        return tap, h, pre, next_x
+            return tap, serving_hc.hc_post(y, h, post_f, comb_f), pre_f
+        if next_mixes is not None:
+            h, next_x, n_pre, n_post, n_comb = serving_hc.hc_post_pre_rms_mixes(
+                y, h, post_f, comb_f, pre_f, next_norm, self.eps, *next_mixes
+            )
+            return tap, h, pre_f, next_x, (n_pre, n_post, n_comb)
+        h, next_x = serving_hc.hc_post_pre_rms(y, h, post_f, comb_f, pre_f, next_norm, self.eps)
+        return tap, h, pre_f, next_x, None
 
 
 class _Head(nn.Module):
@@ -455,16 +464,17 @@ class DeepSeekV41FlashServingModel(WorkerRuntime, nn.Module):
         pre = h.new_zeros(h.shape[:-1], dtype=torch.float32)
         pre[:, 0] = 1
         taps = CapturedHiddenStates(capture_spec=self.capture_spec)
-        x = None
+        x = mixes = None
         for i, layer in enumerate(self.layers):
             following = self.layers[i + 1] if i + 1 < len(self.layers) else None
             if following is not None and following.engram is None and not following.capture:
-                tap, h, pre, x = layer(
-                    h, pre, batches, hashes, image_mask, x=x, next_norm=following.norms["attn"]
+                tap, h, pre, x, mixes = layer(
+                    h, pre, batches, hashes, image_mask, x=x, mixes=mixes,
+                    next_norm=following.norms["attn"], next_mixes=following.mixes["attn"],
                 )
             else:
-                tap, h, pre = layer(h, pre, batches, hashes, image_mask, x=x)
-                x = None
+                tap, h, pre = layer(h, pre, batches, hashes, image_mask, x=x, mixes=mixes)
+                x = mixes = None
             if tap is not None:
                 taps[i] = tap
             if layer_probe is not None:

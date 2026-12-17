@@ -215,7 +215,7 @@ def _pack_sm120_projection(weight, scale, *, swap_halves, owned):
     return weight, scale_view, scale
 
 
-def _run_sm120_once(ops, x, ids, weights, gate_up, down, experts):
+def _run_sm120_once(ops, x, ids, weights, gate_up, down, experts, *, out=None):
     make_ws, route_q0, out_sf_shape, fc1, fc2, swiglu = ops
     sm120_ids = torch.where(weights != 0, ids, -1).to(torch.int32).contiguous()
     route_w = weights.contiguous()
@@ -231,7 +231,7 @@ def _run_sm120_once(ops, x, ids, weights, gate_up, down, experts):
     sf1 = torch.zeros(
         out_sf_shape(total_pairs, inter, experts), dtype=torch.int32, device=x.device
     )
-    output = torch.zeros_like(x)
+    output = torch.zeros_like(x) if out is None else out.zero_()
     fc1(
         a_q, a_scale, gate_up[0], gate_up[1], offsets,
         tune=False, enable_pdl=False,
@@ -319,9 +319,11 @@ def _sm90_launch_policy(tokens, experts):
     # The sparse EP8 workload has far fewer live experts than full DP.
     if experts in (384, 128):
         return (2 if tokens <= 4 else 0), 1, 1
-    if tokens <= 4:
+    # DSpark selects three experts per token, half the backbone fan-out.
+    routes = tokens * (3 if experts == 16 else 6)
+    if routes <= 24:
         return 4, 4, 2
-    if tokens <= 32:
+    if routes <= 192:
         return 4, 2, 2
     return 0, 1, 1
 
@@ -341,6 +343,8 @@ class DeepSeekV41FP4MoEBackend:
     """
 
     supports_premasked = True
+    supports_out = True
+    supports_shared_out = True
     _humming = None
     _humming_tune_max = 128
 
@@ -446,8 +450,7 @@ class DeepSeekV41FP4MoEBackend:
                     self._down[0], self._down[2], swap_halves=False, owned=True
                 )
                 return
-            if self._humming is not None:
-                self._prepare_sm90_humming(*self._gate_up[:2], *self._down[:2])
+            # Humming owns separate allocations that survive arena unmapping.
             for matrix in (self._gate_up, self._down):
                 self._pack_projection(*matrix[:2], owned=True)
 
@@ -487,24 +490,27 @@ class DeepSeekV41FP4MoEBackend:
             w2, s2.view(torch.int32), (r2 * 64.0).contiguous(),
             torch.full((self.experts,), 10.0, dtype=torch.float32, device=self.device),
         )
-        if self._humming is None:
-            self._humming = prepared
-        else:
-            for dst, src in zip(self._humming, prepared, strict=True):
-                dst.copy_(src)
+        self._humming = prepared
 
-    def _run_humming(self, x, ids, weights):
+    def _run_humming(
+        self, x, ids, weights, *, out=None, premasked=False, premasked_humming=False, shared=None
+    ):
         fused_moe, _, activation = self._humming_ops
         w13, s13, r13, act_scale, w2, s2, r2, limit = self._humming
         ep_size = 8 if self.experts in (48, 16) else 1
-        if ep_size == 8:
-            # Rank zero skips the first expert of rank one.
-            valid = (ids >= 0) & (ids < self.experts) & (weights != 0)
-            ids = torch.where(valid, ids, self.experts)
-        out = torch.empty_like(x)
+        if not (premasked_humming and ids.dtype == torch.int32 and ids.is_contiguous()):
+            if ep_size == 8:
+                # Rank zero skips the first expert of rank one.
+                valid = weights != 0
+                if not premasked:
+                    valid = valid & (ids >= 0) & (ids < self.experts)
+                ids = torch.where(valid, ids, self.experts)
+            ids = ids.to(torch.int32).contiguous()
+        if out is None:
+            out = torch.empty_like(x)
         fused_moe(
             input=x,
-            token_selected_experts=ids.to(torch.int32).contiguous(),
+            token_selected_experts=ids,
             token_final_scales=weights.contiguous(),
             fc1_expert_weights=w13,
             fc2_expert_weights=w2,
@@ -520,6 +526,8 @@ class DeepSeekV41FP4MoEBackend:
             use_fused_finalize=True,
             use_wfp4afp8_humming=True,
         )
+        if shared is not None:
+            out.add_(shared)
         return out
 
     @torch.no_grad()
@@ -627,7 +635,10 @@ class DeepSeekV41FP4MoEBackend:
         return marlin_v2_splitk_reduce_swiglu_clamp(partials, ptr[-1], rows, routes, round_fp8=True)
 
     @torch.no_grad()
-    def forward(self, x, topk_indices, topk_weights, *, return_lanes=False, premasked=False):
+    def forward(
+        self, x, topk_indices, topk_weights, *, return_lanes=False, premasked=False, out=None,
+        shared=None, premasked_humming=False,
+    ):
         """Return BF16 routed rows, optionally before the FP32 reduction."""
         if x.device != self.device:
             raise ValueError(
@@ -636,13 +647,22 @@ class DeepSeekV41FP4MoEBackend:
         _check_routing(x, topk_indices, topk_weights, self.experts, 5120)
         if topk_indices.size(1) != self.top_k:
             raise ValueError(f"expected top_k={self.top_k}")
+        if out is not None and (
+            return_lanes or out.shape != x.shape or out.dtype != x.dtype
+            or out.device != x.device or not out.is_contiguous()
+            or (len(x) and abs(out.data_ptr() - x.data_ptr()) < x.nbytes)
+        ):
+            raise ValueError("expected separate contiguous BF16 output matching reduced rows")
         if not len(x):
             if return_lanes:
                 return x.new_empty((0, self.top_k, 5120))
-            return torch.empty_like(x)
-        if self._humming is not None and not return_lanes and len(x) > 16:
+            return torch.empty_like(x) if out is None else out
+        if self._humming is not None and not return_lanes and len(x) >= 16:
             with torch.cuda.device(x.device):
-                return self._run_humming(x, topk_indices, topk_weights)
+                return self._run_humming(
+                    x, topk_indices, topk_weights, out=out, premasked=premasked,
+                    shared=shared, premasked_humming=premasked_humming,
+                )
         if not premasked and self.experts in (48, 16):
             foreign = (topk_indices < 0) | (topk_indices >= self.experts)
             topk_weights = topk_weights.masked_fill(foreign, 0)
@@ -662,7 +682,7 @@ class DeepSeekV41FP4MoEBackend:
                         for lane in range(self.top_k)
                     ]
                     return torch.stack(lanes, dim=1)
-                return _run_sm120_once(
+                result = _run_sm120_once(
                     self._gemm,
                     x,
                     topk_indices,
@@ -670,8 +690,9 @@ class DeepSeekV41FP4MoEBackend:
                     self._gate_up,
                     self._down,
                     self.experts,
+                    out=out,
                 )
-        from batchgen_kernels.triton.dsv41_mxfp8 import dsv41_moe_reduce_kernel
+                return result if shared is None else result.add_(shared)
 
         with torch.cuda.device(x.device):
             routes = topk_weights.contiguous()
@@ -707,11 +728,20 @@ class DeepSeekV41FP4MoEBackend:
                 return down.index_select(0, layout[1]).view(
                     len(x), self.top_k, 5120
                 )
-            out = torch.empty_like(x)
+            if out is None:
+                out = torch.empty_like(x)
             # Grouped row numbers grow with expert ID. Reproduce the model's
             # global expert order even when top-k returns a different order.
             if rows is None:
                 rows = layout[1].view_as(topk_indices).sort(dim=1).values
+            if shared is not None:
+                from batchgen_kernels.triton.dsv41_mxfp8 import dsv41_moe_reduce
+
+                return dsv41_moe_reduce(down, rows, total_live, shared=shared, out=out)
+            from batchgen_kernels.triton.dsv41_mxfp8 import (
+                dsv41_moe_reduce_kernel,
+            )
+
             dsv41_moe_reduce_kernel[(len(x), 5120 // 256)](
                 down, rows, out, total_live, 5120, self.top_k, 256
             )

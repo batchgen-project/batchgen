@@ -18,6 +18,7 @@ MODULE_CONTRACT = {
         "batchgen.models.deepseek.deepseekv41_flash.csa2",
         "batchgen.models.deepseek.deepseekv41_flash.serving_csa2",
         "batchgen_kernels.triton.dsv41_microops",
+        "batchgen_kernels.triton.dsv41_mxfp8",
         "batchgen_kernels.ue8m0",
     ),
 }
@@ -27,7 +28,7 @@ _CUDA = pytest.mark.skipif(torch is None or not torch.cuda.is_available(), reaso
 _EXPORTS = {
     "dsv41_rms_norm": ("x weight eps out", ""),
     "dsv41_rotary": ("x positions", "compressed base original_seq_len rope_factor "
-                      "beta_fast beta_slow inverse rotary_dim pad_heads out"),
+                      "beta_fast beta_slow inverse rotary_dim pad_heads out zero_pad"),
     "dsv41_round_fp8_groups": ("x out", ""),
     "dsv41_quantize_window_pack": ("x out", ""),
     "dsv41_quantize_fp4_pack": ("x", "compressed out"),
@@ -69,13 +70,17 @@ def test_jit_signatures_and_bodies():
         assert [a.arg for a in args.args] == pos.split()
         assert [a.arg for a in args.kwonlyargs] == kw.split()
         assert not (args.vararg or args.kwarg or args.posonlyargs)
-        assert isinstance((args.kw_defaults or args.defaults)[-1], ast.Constant)
-        assert (args.kw_defaults or args.defaults)[-1].value is None
+        defaults = args.kw_defaults or args.defaults
+        if name == "dsv41_rotary":
+            assert ast.literal_eval(defaults[-1]) is True
+            defaults = defaults[:-1]
+        assert ast.literal_eval(defaults[-1]) is None
     constants = {
         "dsv41_ep8_pack_kernel": "D K COLS BLOCK",
         "dsv41_ep8_local_kernel": "D K COLS E BLOCK",
         "dsv41_rms_norm_kernel": "D BLOCK",
-        "dsv41_rotary_kernel": "Q H D R INVERSE OUT_H",
+        "dsv41_rotary_kernel": "Q H D R INVERSE OUT_H ZERO_PAD",
+        "_rotate_row": "D R INVERSE",
         "dsv41_rotary_round_kernel": "Q H D R INVERSE",
         "_fp8": "",
         "dsv41_fp8_kernel": "D PACK",
@@ -83,7 +88,9 @@ def test_jit_signatures_and_bodies():
         "_fp4_scale": "",
         "_round_fp4": "",
         "dsv41_round_fp4_uncompressed_kernel": "",
-        "dsv41_decode_window_gather_kernel": "LAYERS WIDTH",
+        "dsv41_decode_window_gather_kernel": "LAYERS WIDTH LAYER_FIRST",
+        "dsv41_side_kv_commit_all_kernel": "Q PAGE COLS",
+        "dsv41_side_meta_commit_all_kernel": "Q H BLOCK",
         "dsv41_window_commit_all_kernel": "WIDTH",
         "dsv41_quantize_fp4_pack_kernel": "D GROUP",
         "_decode_ue8m0_u8": "",
@@ -91,6 +98,8 @@ def test_jit_signatures_and_bodies():
         "_v4_store": "",
         "_v4_row": "NCOLS RATIO",
         "dsv41_v4_publish_kernel": "Q KIND RATIO NCOLS",
+        "_publish_values": "NCOLS RATIO",
+        "dsv41_kv_rms_rotary_v4_publish_kernel": "Q NCOLS",
         "dsv41_v4_restore_kernel": "KIND COLS",
         "dsv41_v4_indices_kernel": "NCOLS Q K RATIO WINDOW BLOCK",
     }
@@ -99,11 +108,22 @@ def test_jit_signatures_and_bodies():
         fn = funcs[name]
         assert [ast.unparse(d) for d in fn.decorator_list] == ["triton.jit"]
         args = fn.args
-        assert not (args.vararg or args.kwarg or args.kwonlyargs or args.defaults or args.posonlyargs)
-        cut = len(args.args) - len(suffix.split())
-        assert all(a.annotation is None for a in args.args[:cut])
-        assert [a.arg for a in args.args[cut:]] == suffix.split()
-        assert all(ast.unparse(a.annotation) == "tl.constexpr" for a in args.args[cut:])
+        assert not (args.vararg or args.kwarg or args.kwonlyargs or args.posonlyargs)
+        defaults = {
+            "dsv41_rotary_kernel": [True],
+            "dsv41_decode_window_gather_kernel": [False],
+            "dsv41_rotary_round_kernel": [None, None, None],
+        }
+        assert [ast.literal_eval(d) for d in args.defaults] == defaults.get(name, [])
+        params = args.args
+        if name == "dsv41_rotary_round_kernel":
+            assert [a.arg for a in params[-3:]] == ["xb", "xq", "xh"]
+            assert all(a.annotation is None for a in params[-3:])
+            params = params[:-3]
+        cut = len(params) - len(suffix.split())
+        assert all(a.annotation is None for a in params[:cut])
+        assert [a.arg for a in params[cut:]] == suffix.split()
+        assert all(ast.unparse(a.annotation) == "tl.constexpr" for a in params[cut:])
         for node in ast.walk(fn):
             assert not isinstance(node, (ast.Try, ast.With, ast.Lambda, ast.comprehension,
                                          ast.Import, ast.ImportFrom, ast.Yield, ast.YieldFrom, ast.Await))
@@ -393,6 +413,12 @@ def test_window_commit_and_gather(kernels):
     assert torch.equal(snapshot[0], expected[:, 3])
     assert torch.equal(snapshot[2], expected[:, 0])
     assert not snapshot[1].any()
+    for layer_first in (True, False):
+        gathered = kernels.dsv41_decode_window_gather(
+            ptrs, indices, indices >= 0, layer_first=layer_first
+        )
+        assert gathered.is_contiguous()
+        assert torch.equal(gathered, snapshot.transpose(0, 1) if layer_first else snapshot)
 
     active = indices >= 0
     graph = torch.cuda.CUDAGraph()
@@ -405,3 +431,87 @@ def test_window_commit_and_gather(kernels):
     graph.replay()
     assert torch.equal(replayed[0], expected[:, 2])
     assert torch.equal(replayed[2], staged[:, 0, 0])
+
+
+@_CUDA
+@pytest.mark.parametrize("q", [1, 3])
+def test_padded_rotary_and_strided_inverse(kernels, q):
+    x = _rand(3, q, 8, 512)
+    pos = torch.arange(3 * q, device="cuda").view(3, q) + 123
+    ref = kernels.dsv41_rotary(x, pos, compressed=True)
+    buf = x.new_full((3, q, 64, 512), 13)
+    assert kernels.dsv41_rotary(
+        x, pos, compressed=True, pad_heads=64, out=buf, zero_pad=False
+    ) is buf
+    assert torch.equal(buf[:, :, :8], ref)
+    assert (buf[:, :, 8:] == 13).all()
+    kernels.dsv41_rotary(x, pos, compressed=True, pad_heads=64, out=buf)
+    assert torch.equal(buf[:, :, :8], ref)
+    assert not buf[:, :, 8:].any()
+
+    buf.normal_()
+    for view in (buf[:, :, :8], buf[:, :, 1:17:2]):
+        assert not view.is_contiguous()
+        inverse = kernels.dsv41_rotary_inv_round_fp8
+        expected = inverse(view.contiguous(), pos, compressed=True)
+        actual = inverse(view, pos, compressed=True)
+        assert actual.is_contiguous()
+        assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@_CUDA
+@pytest.mark.parametrize("layout", ["linear", "swizzle", "mn_fp32"])
+@pytest.mark.parametrize("return_norm", [False, True])
+@pytest.mark.parametrize("shape", [(3, 1, 1280), (129, 96)])
+def test_rms_norm_quant_fp8(kernels, layout, return_norm, shape):
+    from batchgen_kernels.triton import dsv41_mxfp8 as mx
+
+    x = _rand(*shape)
+    x[0].zero_()
+    w = _rand(shape[-1]) if return_norm else torch.randn(shape[-1], device="cuda")
+    y = kernels.dsv41_rms_norm(x, w, 1e-20)
+    quantize = {
+        "linear": mx.dsv41_act_quant_fp8_ue8m0,
+        "swizzle": mx.dsv41_act_quant_fp8_ue8m0_swizzled,
+        "mn_fp32": mx.dsv41_act_quant_fp8_mn_fp32,
+    }[layout]
+    ref_q, ref_scale = quantize(y)
+    result = mx.dsv41_rms_norm_quant_fp8(
+        x, w, 1e-20, mn_fp32=layout == "mn_fp32", swizzle=layout == "swizzle",
+        return_norm=return_norm,
+    )
+    if return_norm:
+        norm, q, scale = result
+        assert torch.equal(norm.view(torch.int16), y.view(torch.int16))
+    else:
+        q, scale = result
+    assert q.dtype == ref_q.dtype and scale.dtype == ref_scale.dtype
+    assert torch.equal(q.view(torch.uint8), ref_q.view(torch.uint8))
+    assert scale.stride() == ref_scale.stride()
+    assert torch.equal(scale.contiguous().view(torch.uint8), ref_scale.contiguous().view(torch.uint8))
+
+
+@_CUDA
+@pytest.mark.parametrize("add_shared", [True, False])
+@pytest.mark.parametrize("reuse", [True, False])
+def test_moe_reduce(add_shared, reuse):
+    pytest.importorskip("triton")
+    from batchgen_kernels.triton.dsv41_mxfp8 import dsv41_moe_reduce
+
+    down = _rand(18, 5120)
+    rows = torch.tensor([[4, 2, 8, 3, 5, 0], [6, 1, 7, 9, 10, 11], [12] * 6],
+                        device="cuda", dtype=torch.int32)
+    live = rows.new_tensor([9])
+    down[9:].fill_(float("nan"))
+    shared = _rand(3, 5120) if add_shared else None
+    out = down.new_empty((6, 5120))[:3] if reuse else None
+    total = torch.zeros(3, 5120, device="cuda")
+    for lane in rows.unbind(1):
+        total += torch.where((lane < live)[:, None], down[lane], 0).float()
+    expected = total.bfloat16()
+    if add_shared:
+        expected.add_(shared)
+    actual = dsv41_moe_reduce(down, rows, live, shared=shared, out=out)
+    if reuse:
+        assert actual is out
+    assert torch.equal(actual, expected)

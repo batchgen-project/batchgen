@@ -21,6 +21,7 @@ MODULE_CONTRACT = {
         "SidePages.compressed",
         "SidePages.indexer",
         "SidePages.tails",
+        "SidePages.side_ptrs",
         "SidePages.history",
         "SidePages.lengths",
         "HostPages.data",
@@ -53,8 +54,8 @@ def _sm90_flash_mla_ops(device):
         return None
     try:
         import flash_mla
-        from flash_mla.flash_mla_interface import FlashMLASchedMeta
         from flash_mla import flash_mla_with_kvcache
+        from flash_mla.flash_mla_interface import FlashMLASchedMeta
     except (ImportError, OSError) as exc:
         logging.warning("SM90 FlashMLA unavailable, using Triton CSA2: %s", exc)
         return None
@@ -186,6 +187,27 @@ class SidePages:
         }
         self.compressed = {i: fields["compressed", i] for i in c.kv_source_layer_ids}
         self.indexer = {i: fields["index", i] for i in c.kv_source_layer_ids}
+        self.side_ptrs = None
+        if data.is_cuda:
+            from batchgen_kernels.triton.dsv41_microops import (
+                dsv41_window_pool_ptrs,
+            )
+
+            comp_layers = tuple(c.kv_source_layer_ids)
+            tail_layers = tuple(self.tails)
+            self.side_ptrs = {
+                "comp_layers": comp_layers,
+                "tail_layers": tail_layers,
+                "compressed": dsv41_window_pool_ptrs([self.compressed[i] for i in comp_layers]),
+                "indexer": dsv41_window_pool_ptrs([self.indexer[i] for i in comp_layers]),
+                "tails": (
+                    dsv41_window_pool_ptrs([self.tails[i] for i in tail_layers])
+                    if tail_layers else torch.empty(0, dtype=torch.int64, device=data.device)
+                ),
+                "ratios": torch.tensor(
+                    [c.compress_ratios[i] for i in comp_layers], dtype=torch.int32, device=data.device
+                ),
+            }
         self.v4_ops = self.v4_window = self.v4_compressed = self.v4_meta_cache = None
         self.v4_q_buf = None
 

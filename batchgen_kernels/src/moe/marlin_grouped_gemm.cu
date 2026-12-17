@@ -2255,7 +2255,8 @@ static void check_matrix(const Tensor& a) {
                 "expected CUDA [M,K] with positive K divisible by 32");
 }
 
-static Tensor dsv41_sm90_mxfp8_gemv(Tensor a_q, Tensor a_s, Tensor w, Tensor w_s) {
+static Tensor dsv41_sm90_mxfp8_gemv(Tensor a_q, Tensor a_s, Tensor w, Tensor w_s,
+                                    std::optional<Tensor> output) {
     check_matrix(a_q);
     check_matrix(w);
     TORCH_CHECK(w.size(0) > 0 && w.size(0) % 32 == 0, "N must be a positive multiple of 32");
@@ -2265,13 +2266,27 @@ static Tensor dsv41_sm90_mxfp8_gemv(Tensor a_q, Tensor a_s, Tensor w, Tensor w_s
     auto b = payload(w, a_q, {n, k});
     auto sb = scales(w_s, a_q, {n / 32, k / 32});
     const c10::cuda::CUDAGuard guard(a_q.device());
-    auto out = at::empty({m, n}, a_q.options().dtype(at::kBFloat16));
+    auto out = output ? *output : at::empty({m, n}, a_q.options().dtype(at::kBFloat16));
+    if (output) check_tensor(out, a_q, at::kBFloat16, {m, n}, "output");
     if (!m) return out;
-    auto launch = [&](auto tile) {
+    if (output) {
+        const auto dst = reinterpret_cast<uintptr_t>(out.data_ptr());
+        for (const auto* input : {&a_q, &a_s, &w, &w_s}) {
+            const auto src = reinterpret_cast<uintptr_t>(input->data_ptr());
+            TORCH_CHECK(dst + out.nbytes() <= src || src + input->nbytes() <= dst,
+                        "GEMV output overlaps an input");
+        }
+    }
+    auto run = [&](auto tile, auto width) {
         constexpr int rows = decltype(tile)::value;
-        dim3 grid(n / 4, std::min(65535, 1 + (m - 1) / rows));
-        dsv41_mxfp8_gemv_kernel<rows><<<grid, 128, 0, at::cuda::getCurrentCUDAStream()>>>(
+        constexpr int lanes = decltype(width)::value;
+        dim3 grid(n / (128 / lanes), std::min(65535, 1 + (m - 1) / rows));
+        dsv41_mxfp8_gemv_kernel<rows, lanes><<<grid, 128, 0, at::cuda::getCurrentCUDAStream()>>>(
             a, sa, b, sb, static_cast<nv_bfloat16*>(out.data_ptr()), m, n, k);
+    };
+    auto launch = [&](auto tile) {
+        if (k / 32 <= 16) run(tile, std::integral_constant<int, 16>{});
+        else run(tile, std::integral_constant<int, 32>{});
     };
     if (m == 1) launch(std::integral_constant<int, 1>{});
     else if (m <= 8) launch(std::integral_constant<int, 4>{});
@@ -2284,7 +2299,8 @@ static Tensor dsv41_sm90_mxfp8_gemv(Tensor a_q, Tensor a_s, Tensor w, Tensor w_s
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("dsv41_sm90_mxfp8_gemv", &dsv41::dsv41_sm90_mxfp8_gemv,
-          pybind11::arg("a_q"), pybind11::arg("a_s"), pybind11::arg("w"), pybind11::arg("w_s"));
+          pybind11::arg("a_q"), pybind11::arg("a_s"), pybind11::arg("w"), pybind11::arg("w_s"),
+          pybind11::arg("out") = pybind11::none());
     m.def("grouped_marlin_gemm", &grouped_marlin_gemm, "Marlin M8 grouped GEMM");
     m.def("grouped_marlin_gemm_m16", &grouped_marlin_gemm_m16, "Marlin M16 grouped GEMM with CTA M-tiling");
     m.def("grouped_marlin_gemm_m16_s1", &grouped_marlin_gemm_m16_s1, "Marlin M16 fused S1 (gate+up+SiLU)");

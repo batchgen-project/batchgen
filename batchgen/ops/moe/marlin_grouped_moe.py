@@ -692,10 +692,10 @@ def _check_sm90_gemv(a_q, a_s, w, w_s):
         raise TypeError("expected UE8M0 scales")
 
 
-def dsv41_sm90_mxfp8_gemv(a_q, a_s, w, w_s):
+def dsv41_sm90_mxfp8_gemv(a_q, a_s, w, w_s, out=None):
     """Compute BF16 [M,N] with a shared scale per 32x32 weight block."""
     _check_sm90_gemv(a_q, a_s, w, w_s)
-    return _sm90_module(a_q, a_s, w, w_s).dsv41_sm90_mxfp8_gemv(a_q, a_s, w, w_s)
+    return _sm90_module(a_q, a_s, w, w_s).dsv41_sm90_mxfp8_gemv(a_q, a_s, w, w_s, out)
 
 
 def marlin_v2_compact_active_experts(expert_counts: torch.Tensor):

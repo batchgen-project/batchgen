@@ -15,58 +15,65 @@ MODULE_CONTRACT = {
 def _hc_mixes_split_k(m: int) -> int:
     if not m:
         return 1
-    return 128 if m <= 4 else 32
+    return 128 if m <= 32 else 32
 
 
 @triton.jit
 def dsv41_hc_mixes_splitk_partial_kernel(
-    X, FN, PARTIALS, stride_token, stride_copy,
-    D: tl.constexpr, SPLIT_K: tl.constexpr, BLOCK_K: tl.constexpr,
+    X, FN, PARTIALS, m, stride_token, stride_copy,
+    D: tl.constexpr, SPLIT_K: tl.constexpr, BLOCK_K: tl.constexpr, BLOCK_M: tl.constexpr,
 ):
-    token = tl.program_id(0).to(tl.int64)
+    token = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+    valid = token < m
     split = tl.program_id(1)
     width: tl.constexpr = 4 * D // SPLIT_K
     row = tl.arange(0, 4)
     pair = tl.arange(0, 16)
-    sq = tl.zeros((BLOCK_K,), tl.float32)
-    a = tl.zeros((4, BLOCK_K), tl.float32)
-    b = tl.zeros((4, BLOCK_K), tl.float32)
-    c = tl.zeros((16, BLOCK_K), tl.float32)
-    # Both configurations cover a split in exactly five tiles.
+    sq = tl.zeros((BLOCK_M, BLOCK_K), tl.float32)
+    a = tl.zeros((BLOCK_M, 4, BLOCK_K), tl.float32)
+    b = tl.zeros((BLOCK_M, 4, BLOCK_K), tl.float32)
+    c = tl.zeros((BLOCK_M, 16, BLOCK_K), tl.float32)
     for start in range(0, width, BLOCK_K):
         k = split * width + start + tl.arange(0, BLOCK_K)
-        x = tl.load(X + token * stride_token + k // D * stride_copy + k % D)
-        x = x.to(tl.float32)
+        offsets = token[:, None] * stride_token + (k // D * stride_copy + k % D)[None, :]
+        x = tl.load(X + offsets, valid[:, None], 0.).to(tl.float32)
         sq += x * x
         p = FN + row[:, None] * (4 * D) + k[None, :]
         q = FN + (pair[:, None] + 8) * (4 * D) + k[None, :]
-        a += tl.load(p) * x[None, :]
-        b += tl.load(p + 4 * (4 * D)) * x[None, :]
-        c += tl.load(q) * x[None, :]
+        a += tl.load(p)[None, :, :] * x[:, None, :]
+        b += tl.load(p + 4 * (4 * D))[None, :, :] * x[:, None, :]
+        c += tl.load(q)[None, :, :] * x[:, None, :]
     dst = PARTIALS + (token * SPLIT_K + split) * 25
-    tl.store(dst, tl.sum(sq, axis=0))
-    tl.store(dst + 1 + row, tl.sum(a, axis=1))
-    tl.store(dst + 5 + row, tl.sum(b, axis=1))
-    tl.store(dst + 9 + pair, tl.sum(c, axis=1))
+    tl.store(dst, tl.sum(sq, axis=1), valid)
+    tl.store(dst[:, None] + 1 + row[None, :], tl.sum(a, axis=2), valid[:, None])
+    tl.store(dst[:, None] + 5 + row[None, :], tl.sum(b, axis=2), valid[:, None])
+    tl.store(dst[:, None] + 9 + pair[None, :], tl.sum(c, axis=2), valid[:, None])
 
 
 @triton.jit
 def dsv41_hc_mixes_splitk_sinkhorn_kernel(
-    PARTIALS, SCALE, BASE, PRE, POST, COMB,
-    D: tl.constexpr, SPLIT_K: tl.constexpr,
+    PARTIALS, SCALE, BASE, PRE, POST, COMB, INV_RMS, eps,
+    SPLIT_PAD: tl.constexpr, D: tl.constexpr, SPLIT_K: tl.constexpr,
     NORM_EPS: tl.constexpr, HC_EPS: tl.constexpr, ITERS: tl.constexpr,
 ):
     token = tl.program_id(0).to(tl.int64)
     row = tl.arange(0, 4)
     pair = tl.arange(0, 16)
-    src = PARTIALS + token * SPLIT_K * 25
-    offsets = tl.arange(0, SPLIT_K) * 25
-    sq = tl.sum(tl.load(src + offsets), axis=0)
+    fields: tl.constexpr = 25 if INV_RMS is None else 26
+    src = PARTIALS + token * SPLIT_K * fields
+    idx = tl.arange(0, SPLIT_PAD)
+    valid = idx < SPLIT_K
+    offsets = idx * fields
+    if INV_RMS is not None:
+        y_sq = tl.sum(tl.load(src + offsets + 25, valid, 0.), axis=0)
+        tl.store(INV_RMS + token, tl.rsqrt(y_sq / D + eps))
+    sq = tl.sum(tl.load(src + offsets, valid, 0.), axis=0)
     inv = tl.rsqrt(sq / (4 * D) + NORM_EPS)
     p = src + offsets[:, None] + row[None, :]
-    a = tl.sum(tl.load(p + 1), axis=0)
-    b = tl.sum(tl.load(p + 5), axis=0)
-    c = tl.sum(tl.load(src + offsets[:, None] + 9 + pair[None, :]), axis=0)
+    a = tl.sum(tl.load(p + 1, valid[:, None], 0.), axis=0)
+    b = tl.sum(tl.load(p + 5, valid[:, None], 0.), axis=0)
+    q = src + offsets[:, None] + 9 + pair[None, :]
+    c = tl.sum(tl.load(q, valid[:, None], 0.), axis=0)
     pre = a * inv * tl.load(SCALE) + tl.load(BASE + row)
     post = b * inv * tl.load(SCALE + 1) + tl.load(BASE + 4 + row)
     raw = c * inv * tl.load(SCALE + 2) + tl.load(BASE + 8 + pair)
@@ -160,23 +167,23 @@ def dsv41_hc_post_kernel(
 
 @triton.jit
 def _post_tile(X, RESIDUAL, POST, COMB, OUT, token, col, stride_token, stride_copy,
-               D: tl.constexpr):
+               D: tl.constexpr, valid=True):
     src = RESIDUAL + token * stride_token + col
-    r0 = tl.load(src).to(tl.float32)
-    r1 = tl.load(src + stride_copy).to(tl.float32)
-    r2 = tl.load(src + 2 * stride_copy).to(tl.float32)
-    r3 = tl.load(src + 3 * stride_copy).to(tl.float32)
-    x = tl.load(X + token * D + col).to(tl.float32)
+    r0 = tl.load(src, valid, 0.).to(tl.float32)
+    r1 = tl.load(src + stride_copy, valid, 0.).to(tl.float32)
+    r2 = tl.load(src + 2 * stride_copy, valid, 0.).to(tl.float32)
+    r3 = tl.load(src + 3 * stride_copy, valid, 0.).to(tl.float32)
+    x = tl.load(X + token * D + col, valid, 0.).to(tl.float32)
     streams = ()
     for j in tl.static_range(4):
         weights = COMB + token * 16 + j
-        mixed = tl.load(weights) * r0 + tl.load(weights + 4) * r1
-        mixed += tl.load(weights + 8) * r2
-        mixed += tl.load(weights + 12) * r3
-        y = mixed + tl.load(POST + token * 4 + j) * x
+        mixed = tl.load(weights, valid, 0.) * r0 + tl.load(weights + 4, valid, 0.) * r1
+        mixed += tl.load(weights + 8, valid, 0.) * r2
+        mixed += tl.load(weights + 12, valid, 0.) * r3
+        y = mixed + tl.load(POST + token * 4 + j, valid, 0.) * x
         h = y.to(tl.bfloat16)
         streams += (h,)
-        tl.store(OUT + (token * 4 + j) * D + col, h)
+        tl.store(OUT + (token * 4 + j) * D + col, h, valid)
     return streams
 
 
@@ -250,13 +257,14 @@ def dsv41_hc_mixes(x, hc_fn, hc_scale, hc_base):
     if m:
         with torch.cuda.device(x.device):
             partials = pre.new_empty((m, split, 25))
-            dsv41_hc_mixes_splitk_partial_kernel[(m, split)](
-                stream, hc_fn, partials, stream.stride(0), stream.stride(1),
-                D=_D, SPLIT_K=split, BLOCK_K=32 if split == 128 else 128,
+            block_m = min(triton.next_power_of_2(m), 8)
+            dsv41_hc_mixes_splitk_partial_kernel[(triton.cdiv(m, block_m), split)](
+                stream, hc_fn, partials, m, stream.stride(0), stream.stride(1),
+                D=_D, SPLIT_K=split, BLOCK_K=32, BLOCK_M=block_m,
                 num_warps=4,
             )
             dsv41_hc_mixes_splitk_sinkhorn_kernel[(m,)](
-                partials, hc_scale, hc_base, pre, post, comb,
+                partials, hc_scale, hc_base, pre, post, comb, None, 0., SPLIT_PAD=split,
                 D=_D, SPLIT_K=split, NORM_EPS=1e-20, HC_EPS=1e-6,
                 ITERS=20, num_warps=2 if split == 128 else 1,
             )
@@ -340,3 +348,94 @@ def dsv41_hc_post_pre_rms(x, residual, post, comb, next_pre, next_weight, eps):
                 D=_D, BLOCK=1024, num_warps=8, enable_fp_fusion=False,
             )
     return h_out, x_out
+
+
+@triton.jit
+def dsv41_hc_post_pre_rms_mixes_stage1_kernel(
+    X, RESIDUAL, POST, COMB, PRE, FN, H_OUT, Y_TMP, PARTIALS, m, stride_token, stride_copy,
+    D: tl.constexpr, SPLIT_K: tl.constexpr, BLOCK_M: tl.constexpr,
+):
+    width: tl.constexpr = D // SPLIT_K
+    split = tl.program_id(1)
+    token = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
+    valid = token < m
+    col = split * width + tl.arange(0, width)
+    streams = _post_tile(
+        X, RESIDUAL, POST, COMB, H_OUT, token[:, None], col[None, :],
+        stride_token, stride_copy, D, valid[:, None],
+    )
+    dst = PARTIALS + (token * SPLIT_K + split) * 26
+    y = tl.zeros((BLOCK_M, width), tl.float32)
+    sq = tl.zeros((BLOCK_M, width), tl.float32)
+    for j in tl.static_range(4):
+        h = streams[j].to(tl.float32)
+        y += tl.load(PRE + token * 4 + j, valid, 0.)[:, None] * h
+        sq += h * h
+    y_bf = y.to(tl.bfloat16)
+    tl.store(Y_TMP + token[:, None] * D + col[None, :], y_bf, valid[:, None])
+    rounded = y_bf.to(tl.float32)
+    tl.store(dst + 25, tl.sum(rounded * rounded, axis=1), valid)
+    tl.store(dst, tl.sum(sq, axis=1), valid)
+
+    # Group the 24 projection rows in fours to bound live registers.
+    for group in tl.static_range(6):
+        row = group * 4 + tl.arange(0, 4)
+        acc = tl.zeros((BLOCK_M, 4, width), tl.float32)
+        for j in tl.static_range(4):
+            w = tl.load(FN + row[:, None] * (4 * D) + j * D + col[None, :])
+            acc += streams[j].to(tl.float32)[:, None, :] * w[None, :, :]
+        tl.store(dst[:, None] + 1 + row[None, :], tl.sum(acc, axis=2), valid[:, None])
+
+
+@triton.jit
+def dsv41_hc_rms_apply_kernel(Y_TMP, INV_RMS, W, OUT, D: tl.constexpr, BLOCK: tl.constexpr):
+    token = tl.program_id(0).to(tl.int64)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    offset = token * D + col
+    y = tl.load(Y_TMP + offset).to(tl.float32)
+    tl.store(OUT + offset, (y * tl.load(INV_RMS + token) * tl.load(W + col)).to(tl.bfloat16))
+
+
+def dsv41_hc_post_pre_rms_mixes(
+    x, residual, post, comb, next_pre, next_weight, eps, next_fn, next_scale, next_base
+):
+    """Project the rounded residual while it is still live in the post tile."""
+    stream = _stream(residual)
+    device = residual.device
+    _check(x, device, (*residual.shape[:-2], _D), torch.bfloat16)
+    _check(post, device, residual.shape[:-1])
+    _check(comb, device, (*residual.shape[:-1], 4))
+    _check(next_pre, device, residual.shape[:-1])
+    _check(next_weight, device, (_D,))
+    _check(next_fn, device, (24, 4 * _D))
+    _check(next_scale, device, (3,))
+    _check(next_base, device, (24,))
+    m = len(stream)
+    with torch.cuda.device(device):
+        h_out = residual.new_empty(residual.shape)
+        x_out = x.new_empty(x.shape)
+        pre = residual.new_empty(residual.shape[:-1], dtype=torch.float32)
+        post2 = torch.empty_like(pre)
+        comb2 = pre.new_empty((*pre.shape, 4))
+        if m:
+            block_m = min(triton.next_power_of_2(m), 8)
+            split = 160
+            partials = pre.new_empty((m, split, 26))
+            y_tmp = x.new_empty((m, _D))
+            inv = pre.new_empty((m,))
+            dsv41_hc_post_pre_rms_mixes_stage1_kernel[(triton.cdiv(m, block_m), split)](
+                x, stream, post, comb, next_pre, next_fn, h_out, y_tmp, partials,
+                m, stream.stride(0), stream.stride(1), D=_D, SPLIT_K=split,
+                BLOCK_M=block_m, num_warps=4, enable_fp_fusion=False,
+            )
+            dsv41_hc_mixes_splitk_sinkhorn_kernel[(m,)](
+                partials, next_scale, next_base, pre, post2, comb2, inv, eps,
+                SPLIT_PAD=triton.next_power_of_2(split), D=_D, SPLIT_K=split,
+                NORM_EPS=1e-20, HC_EPS=1e-6, ITERS=20, num_warps=2,
+                enable_fp_fusion=False,
+            )
+            block = min(32 * triton.next_power_of_2(m), _BLOCK)
+            dsv41_hc_rms_apply_kernel[(m, _D // block)](
+                y_tmp, inv, next_weight, x_out, D=_D, BLOCK=block, num_warps=block // 32,
+            )
+    return h_out, x_out, pre, post2, comb2

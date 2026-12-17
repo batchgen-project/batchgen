@@ -5,7 +5,7 @@ import logging
 import torch
 
 MODULE_CONTRACT = {
-    "purpose": "Exchange DP token rows or all-reduce TP attention and expert partials.",
+    "purpose": "Exchange DP rows, reduce TP partials and gather TP vocabulary shards.",
     "state_lifetime": "phase",
     "owned_mutable_state": ("comm._v41_ep8", "comm._v41_tp8", "comm._v41_warned"),
     "allowed_collaborators": ("batchgen_kernels.triton.dsv41_microops",),
@@ -80,8 +80,9 @@ def _prepare_pcie(comm, group, rows, hidden, graph_widths):
     comm._v41_tp8 = ("pcie_ipc", ws)
 
 
-def prewarm_ep8(comm, device, rows, hidden, top_k, *, tp_size=1, graph_widths=None):
-    """Reserve one symmetric arena shared by graph, verify and draft forwards."""
+def prewarm_ep8(comm, device, rows, hidden, top_k, *, tp_size=1, graph_widths=None,
+                vocab_size=129280):
+    """Reserve symmetric buffers shared by graph, verify and draft forwards."""
     if comm is None or not comm.available or comm.world_size != 8:
         raise RuntimeError("V4.1 EP8 requires the worker's eight-rank communicator")
     capability = torch.cuda.get_device_capability(device)
@@ -104,7 +105,11 @@ def prewarm_ep8(comm, device, rows, hidden, top_k, *, tp_size=1, graph_widths=No
 
     if tp_size == 8:
         ar = symm_mem.empty((rows, hidden), device=device, dtype=torch.bfloat16)
-        comm._v41_tp8 = ("symm_mem", ar, group.group_name, symm_mem.rendezvous(ar, group))
+        vocab = symm_mem.empty((rows, vocab_size), device=device, dtype=torch.bfloat16)
+        comm._v41_tp8 = (
+            "symm_mem", ar, group.group_name, symm_mem.rendezvous(ar, group),
+            vocab, symm_mem.rendezvous(vocab, group),
+        )
         return
     cols = _columns(hidden, top_k)
     ag = symm_mem.empty((8 * rows, cols), device=device, dtype=torch.bfloat16)
@@ -136,11 +141,23 @@ def release_ep8(comm):
 def all_gather_tp_vocab(local, comm):
     """Gather contiguous BF16 shards in rank order on the current stream."""
     rows = local.view(-1, local.size(-1))
-    gathered = rows.new_empty((comm.world_size, *rows.shape))
-    with comm.change_state(enable=True):
-        comm.all_gather(gathered, rows)
     vocab = comm.world_size * rows.size(1)
-    return gathered.transpose(0, 1).reshape(*local.shape[:-1], vocab).float()
+    workspace = getattr(comm, "_v41_tp8", None)
+    if workspace is not None and workspace[0] == "symm_mem" and len(rows) <= len(workspace[4]):
+        arena = workspace[4]
+        if rows.dtype != arena.dtype or vocab != arena.size(1):
+            raise ValueError("TP8 logits do not fit the prewarmed BF16 vocabulary arena")
+        gathered = arena[:len(rows)].view(comm.world_size * len(rows), rows.size(1))
+        torch.ops.symm_mem.multimem_all_gather_out(rows, workspace[2], gathered)
+        gathered = gathered.view(comm.world_size, *rows.shape)
+    else:
+        gathered = rows.new_empty((comm.world_size, *rows.shape))
+        with comm.change_state(enable=True):
+            comm.all_gather(gathered, rows)
+    # Convert and transpose in one copy into the caller-owned FP32 result.
+    result = rows.new_empty((len(rows), comm.world_size, rows.size(1)), dtype=torch.float32)
+    result.copy_(gathered.transpose(0, 1))
+    return result.view(*local.shape[:-1], vocab)
 
 
 def all_reduce_tp(x, comm, *, borrow=False):
@@ -151,9 +168,12 @@ def all_reduce_tp(x, comm, *, borrow=False):
     workspace = getattr(comm, "_v41_tp8", None)
     if workspace is not None:
         if workspace[0] == "symm_mem":
-            _, arena, group_name, _ = workspace
+            _, arena, group_name = workspace[:3]
             buf = arena[:len(rows)]
-            buf.copy_(rows)
+            if rows.shape != buf.shape:
+                raise ValueError("TP8 partials do not fit the prewarmed reduction arena")
+            if rows.data_ptr() != buf.data_ptr():
+                buf.copy_(rows)
             torch.ops.symm_mem.multimem_all_reduce_(buf, "sum", group_name)
             return (buf if borrow else buf.clone()).view_as(x)
         ws = workspace[1]
@@ -166,15 +186,35 @@ def all_reduce_tp(x, comm, *, borrow=False):
     return out.view_as(x)
 
 
-def routed_tp_ep8(x, ids, scales, backend, comm, *, shared_partial=None):
-    local = ids.long() - comm.rank * backend.experts
-    foreign = (local < 0) | (local >= backend.experts)
-    local = local.masked_fill(foreign, 0)
-    scales = scales.masked_fill(foreign, 0)
+def tp_ar_buffer(comm, rows, dtype=torch.bfloat16):
+    """Borrow the reduction input until the next collective on this stream."""
+    workspace = getattr(comm, "_v41_tp8", None)
+    if workspace is not None and workspace[0] == "symm_mem":
+        arena = workspace[1]
+        if rows <= len(arena) and dtype == arena.dtype:
+            return arena[:rows]
+    return None
+
+
+def routed_tp_ep8(x, ids, scales, backend, comm, *, shared_partial=None, already_masked=False):
+    if not already_masked:
+        ids = ids.long() - comm.rank * backend.experts
+        foreign = (ids < 0) | (ids >= backend.experts)
+        ids = ids.masked_fill(foreign, 0)
+        scales = scales.masked_fill(foreign, 0)
+    kwargs = {}
     if getattr(backend, "supports_premasked", False):
-        subtotal = backend(x, local, scales, return_lanes=False, premasked=True)
-    else:
-        subtotal = backend(x, local, scales, return_lanes=False)
+        kwargs["premasked"] = True
+    ar_buf = tp_ar_buffer(comm, len(x), x.dtype)
+    if already_masked and ids.dtype == torch.int32:
+        kwargs.update(out=ar_buf, premasked_humming=True)
+    elif ar_buf is not None:
+        if shared_partial is not None and getattr(backend, "supports_shared_out", False):
+            kwargs.update(out=ar_buf, shared=shared_partial)
+            shared_partial = None
+        elif getattr(backend, "supports_out", False):
+            kwargs["out"] = ar_buf
+    subtotal = backend(x, ids, scales, return_lanes=False, **kwargs)
     if shared_partial is not None:
         subtotal.add_(shared_partial)
     return all_reduce_tp(subtotal, comm, borrow=True)

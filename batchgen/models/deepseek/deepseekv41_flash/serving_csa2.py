@@ -12,14 +12,19 @@ from batchgen_kernels.ue8m0 import round_fp8_groups
 
 from .csa2 import QuantizedKV, fp32_linear, sparse_attention
 from .csa2 import rotary as reference_rotary
-from .serving_ep8 import all_reduce_tp
+from .serving_ep8 import all_reduce_tp, tp_ar_buffer
 from .serving_kv import (
     convert_compressed_288_pages_to_v4,
     convert_window_528_pages_to_v4,
     quantize_bf16_to_v4_parts,
     scatter_v4_rows,
 )
-from .serving_mxfp8 import act_quant_fp8_ue8m0, fp8_block32_gemm, mxfp8_linear
+from .serving_mxfp8 import (
+    _use_mn_fp32,
+    act_quant_fp8_ue8m0,
+    fp8_block32_gemm,
+    mxfp8_linear,
+)
 
 MODULE_CONTRACT = {
     "purpose": "Run paged window and compressed attention and publish only accepted CSA2 rows.",
@@ -30,6 +35,7 @@ MODULE_CONTRACT = {
         "CSA2Batch.compressed",
         "CSA2Batch.keys",
         "CSA2Batch.tails",
+        "CSA2Batch._side_sources",
         "CSA2Batch.history",
         "CSA2Batch.source",
         "CSA2Batch.indices",
@@ -48,6 +54,7 @@ MODULE_CONTRACT = {
         "batchgen.models.deepseek.deepseekv41_flash.serving_mxfp8",
         "batchgen_kernels.triton.dsv41_csa2",
         "batchgen_kernels.triton.dsv41_microops",
+        "batchgen_kernels.triton.dsv41_mxfp8",
         "batchgen_kernels.ue8m0",
     ),
 }
@@ -73,7 +80,7 @@ def _rope_params(c, compressed):
     }
 
 
-def rotary(x, positions, c, *, compressed, inverse=False, pad_heads=None, out=None):
+def rotary(x, positions, c, *, compressed, inverse=False, pad_heads=None, out=None, zero_pad=True):
     """CUDA can zero-pad heads in the same launch. CPU never pads."""
     if not x.is_cuda:
         return reference_rotary(x, positions, c, compressed=compressed, inverse=inverse)
@@ -81,14 +88,13 @@ def rotary(x, positions, c, *, compressed, inverse=False, pad_heads=None, out=No
 
     return dsv41_rotary(
         x.contiguous(), positions, compressed=compressed, inverse=inverse,
-        pad_heads=pad_heads, out=out, **_rope_params(c, compressed),
+        pad_heads=pad_heads, out=out, zero_pad=zero_pad, **_rope_params(c, compressed),
     )
 
 
-def linear(x, weights, name):
-    return mxfp8_linear(
-        x.contiguous(), weights[name + ".weight"], weights[name + ".scale"]
-    )
+def linear(x, weights, name, *, out=None):
+    args = x.contiguous(), weights[name + ".weight"], weights[name + ".scale"]
+    return mxfp8_linear(*args) if out is None else mxfp8_linear(*args, out=out)
 
 
 def _project_q_kv(x, weights):
@@ -192,6 +198,7 @@ class CSA2Batch:
         scratch = self.host.scratch if self.prefill else self.pages.count - 1
         self.heads = self.table[:, 0].long().masked_fill(self.widths == 0, scratch)
         self.window, self.compressed, self.keys, self.tails = {}, {}, {}, {}
+        self._side_sources = None
         self.staged_window = None
         if self.window_ptrs is not None:
             self.staged_window = self.primary[0].new_empty(
@@ -259,6 +266,33 @@ class CSA2Batch:
         return torch.where((relative >= 0)[..., None], new, pool[old.clamp_min(0)])
 
     def _publish_side(self, target, table, counts, scratch):
+        sp = getattr(target, "side_ptrs", None)
+        if not self.prefill and sp is not None and counts.is_cuda:
+            from batchgen_kernels.triton.dsv41_microops import (
+                dsv41_side_kv_commit_all,
+                dsv41_side_meta_commit_all,
+            )
+
+            # The GPU and mapped host pages share the same layer order.
+            if self._side_sources is None:
+                layers = sp["comp_layers"]
+                self._side_sources = (
+                    torch.stack([self.compressed[i] for i in layers]) if self.compressed else None,
+                    torch.stack([self.keys[i] for i in layers]) if self.compressed else None,
+                    torch.stack([self.tails[i] for i in sp["tail_layers"]]) if self.tails else None,
+                )
+            comp_src, idx_src, tail_src = self._side_sources
+            if comp_src is not None:
+                dsv41_side_kv_commit_all(
+                    sp["compressed"], comp_src, sp["indexer"], idx_src, sp["ratios"],
+                    table, self.starts, counts, target.page_size,
+                )
+            dsv41_side_meta_commit_all(
+                sp["tails"], tail_src, target.history, self.history, target.lengths,
+                table, self.starts, counts,
+            )
+            return
+
         p = target.page_size
         active = self.lanes < counts[:, None]
         for i in self.compressed:
@@ -614,7 +648,9 @@ def _v4_window_meta(batch):
     if batch._v4_win_idx is None:
         win = batch.config.sliding_window
         if batch.positions.is_cuda:
-            from batchgen_kernels.triton.dsv41_microops import dsv41_v4_window_indices
+            from batchgen_kernels.triton.dsv41_microops import (
+                dsv41_v4_window_indices,
+            )
 
             batch._v4_win_idx = dsv41_v4_window_indices(
                 batch.positions, batch.widths, win,
@@ -637,7 +673,9 @@ def _v4_extra_meta(batch, ratio):
     if cached is not None and cached[0] == key and cached[1] is ids:
         return cached[2]
     if ids.is_cuda and ids.size(-1) <= 512:
-        from batchgen_kernels.triton.dsv41_microops import dsv41_v4_extra_indices
+        from batchgen_kernels.triton.dsv41_microops import (
+            dsv41_v4_extra_indices,
+        )
 
         meta = dsv41_v4_extra_indices(ids, batch.widths, batch.table, ratio)
     else:
@@ -771,9 +809,26 @@ class ServingCSA2Attention(nn.Module):
     def _row_group(self, x, batch, weights, *, borrow=False):
         c, i, ratio = self.config, self.layer, self.ratio
         qa, kv = _project_q_kv(x, weights)
-        qr = rms(qa, weights["q_norm.weight"], c.rms_norm_eps)
-        q = linear(qr, weights, "wq_b").unflatten(-1, (self.local_heads, c.head_dim))
-        kv = rms(kv, weights["kv_norm.weight"], c.rms_norm_eps)
+        major = torch.cuda.get_device_capability(qa.device)[0] if qa.is_cuda else 0
+        if major >= 9:
+            from batchgen_kernels.triton.dsv41_mxfp8 import (
+                dsv41_rms_norm_quant_fp8,
+            )
+
+            need_qr = i in c.index_source_layer_ids
+            quantized = dsv41_rms_norm_quant_fp8(
+                qa.contiguous(), weights["q_norm.weight"], c.rms_norm_eps,
+                mn_fp32=_use_mn_fp32(qa, major), swizzle=major == 12, return_norm=need_qr,
+            )
+            if need_qr:
+                qr, aq, a_scale = quantized
+            else:
+                aq, a_scale = quantized
+            q = fp8_block32_gemm(aq, a_scale, weights["wq_b.weight"], weights["wq_b.scale"])
+        else:
+            qr = rms(qa, weights["q_norm.weight"], c.rms_norm_eps)
+            q = linear(qr, weights, "wq_b")
+        q = q.unflatten(-1, (self.local_heads, c.head_dim))
         v4_decode = batch.width == 1 and batch.v4_window is not None
         pad = 64 if v4_decode and self.local_heads < 64 else None
         q_out = (
@@ -781,14 +836,25 @@ class ServingCSA2Attention(nn.Module):
             if pad == 64 and batch.v4_q_buf is not None and len(q) <= len(batch.v4_q_buf)
             else None
         )
-        q = rotary(q, batch.positions, c, compressed=bool(ratio), pad_heads=pad, out=q_out)
-        kv = rotary(kv, batch.positions, c, compressed=bool(ratio))
+        q = rotary(
+            q, batch.positions, c, compressed=bool(ratio), pad_heads=pad,
+            out=q_out, zero_pad=q_out is None,
+        )
         if v4_decode and kv.is_cuda:
+            from batchgen_kernels.triton.dsv41_microops import (
+                dsv41_kv_rms_rotary_v4_publish,
+            )
+
             dst = None if batch.staged_window is None else batch.staged_window[i]
-            current = batch.store_v4(
-                batch.v4_window[i], kv, batch.widths, "bf16", window_out=dst
+            current = dsv41_kv_rms_rotary_v4_publish(
+                kv.contiguous(), weights["kv_norm.weight"], c.rms_norm_eps, batch.positions,
+                batch.v4_window[i], batch.starts, batch.widths, compressed=bool(ratio),
+                table=None if batch.slots is not None else batch.table, slots=batch.slots,
+                window_out=dst, **_rope_params(c, bool(ratio)),
             )
         else:
+            kv = rms(kv, weights["kv_norm.weight"], c.rms_norm_eps)
+            kv = rotary(kv, batch.positions, c, compressed=bool(ratio))
             if v4_decode:
                 batch.store_v4(batch.v4_window[i], kv, batch.widths, "bf16")
             if kv.is_cuda:
@@ -815,7 +881,7 @@ class ServingCSA2Attention(nn.Module):
             )
 
             rounded = dsv41_rotary_inv_round_fp8(
-                out.contiguous(), batch.positions, compressed=bool(ratio), **_rope_params(c, bool(ratio))
+                out, batch.positions, compressed=bool(ratio), **_rope_params(c, bool(ratio))
             )
         else:
             out = rotary(out, batch.positions, c, compressed=bool(ratio), inverse=True)
@@ -834,7 +900,16 @@ class ServingCSA2Attention(nn.Module):
         else:
             grouped = rounded.view(*x.shape[:2], self.local_o_groups, -1)
             out = torch.einsum("bsgd,grd->bsgr", grouped, wo)
-        out = linear(out.flatten(2), weights, "wo_b")
+        out_flat = out.flatten(2)
+        dst = None
+        if self.tp_size > 1 and borrow:
+            ar_buf = tp_ar_buffer(self.comm, out_flat.size(0) * out_flat.size(1), out_flat.dtype)
+            if ar_buf is not None:
+                dst = ar_buf.view(*out_flat.shape[:-1], -1)
+        if dst is None:
+            out = linear(out_flat, weights, "wo_b")
+        else:
+            out = linear(out_flat, weights, "wo_b", out=dst)
         return all_reduce_tp(out, self.comm, borrow=borrow) if self.tp_size > 1 else out
 
     def forward(self, x, batches, *, weights):

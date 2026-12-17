@@ -148,7 +148,7 @@ def _flashinfer_gemm(a, a_scale, weight, weight_scale):
     )
 
 
-_GEMV_MAX_M = 4
+_GEMV_MAX_M = 2
 
 
 def _deepgemm_nt():
@@ -159,16 +159,17 @@ def _deepgemm_nt():
     return fp8_gemm_nt
 
 
-def _sm90_gemm(a, a_scale, weight, weight_scale):
+def _sm90_gemm(a, a_scale, weight, weight_scale, out=None):
     if not len(a):
-        return a.new_empty((0, len(weight)), dtype=torch.bfloat16)
+        return out if out is not None else a.new_empty((0, len(weight)), dtype=torch.bfloat16)
     fp8_gemm_nt = _deepgemm_nt()
     if fp8_gemm_nt is None:
         if a_scale.dtype == torch.float32:
             raise RuntimeError("MN-major FP32 activation scales require DeepGEMM")
         from batchgen_kernels.triton.dsv41_mxfp8 import dsv41_fp8_block32_gemm
 
-        return dsv41_fp8_block32_gemm(a, a_scale, weight, weight_scale)
+        result = dsv41_fp8_block32_gemm(a, a_scale, weight, weight_scale)
+        return result if out is None else out.copy_(result)
 
     # Keep the decoded blocks with their owner, never keyed by a recycled
     # allocator address. Bound inference weights are immutable and have no
@@ -184,7 +185,8 @@ def _sm90_gemm(a, a_scale, weight, weight_scale):
         aligned_m = (len(a) + 3) // 4 * 4
         a_scale = sa.new_empty((sa.size(1), aligned_m)).t()[:len(a)]
         a_scale.copy_(sa)
-    out = a.new_empty((len(a), len(weight)), dtype=torch.bfloat16)
+    if out is None:
+        out = a.new_empty((len(a), len(weight)), dtype=torch.bfloat16)
     fp8_gemm_nt((a, a_scale), (weight, cached[1]), out, recipe=(1, 32, 32))
     return out
 
@@ -214,7 +216,7 @@ def act_quant_fp8_ue8m0(x):
     return dsv41_act_quant_fp8_ue8m0(x)
 
 
-def fp8_block32_gemm(a, a_scale, weight, weight_scale):
+def fp8_block32_gemm(a, a_scale, weight, weight_scale, *, out=None):
     """Multiply quantized A by W.T, preserving all token dimensions."""
     major = _cuda_major(a)
     m = prod(a.shape[:-1])
@@ -231,14 +233,20 @@ def fp8_block32_gemm(a, a_scale, weight, weight_scale):
     )
     if a_scale.ndim > 2:
         a_scale = a_scale.flatten(0, -2)
+    shape = (*a.shape[:-1], weight.size(0))
+    if out is not None and (
+        out.shape != shape or out.device != a.device
+        or out.dtype != torch.bfloat16 or not out.is_contiguous()
+    ):
+        raise ValueError(f"expected contiguous BF16 out of shape {shape} on {a.device}")
     with torch.cuda.device(a.device):
-        out = backend(
-            a.flatten(0, -2),
-            a_scale,
-            weight,
-            weight_scale,
-        )
-    return out.view(*a.shape[:-1], weight.size(0))
+        args = (a.flatten(0, -2), a_scale, weight, weight_scale)
+        if out is None:
+            return backend(*args).view(shape)
+        if backend is _flashinfer_gemm:
+            return out.copy_(backend(*args).view(shape))
+        backend(*args, out=out.view(m, weight.size(0)))
+        return out
 
 
 def _use_mn_fp32(x, major):
@@ -249,7 +257,9 @@ def act_quant_for_linear(x):
     """Write scales in the format consumed by the selected projection."""
     major = _cuda_major(x)
     if _use_mn_fp32(x, major):
-        from batchgen_kernels.triton.dsv41_mxfp8 import dsv41_act_quant_fp8_mn_fp32
+        from batchgen_kernels.triton.dsv41_mxfp8 import (
+            dsv41_act_quant_fp8_mn_fp32,
+        )
 
         return dsv41_act_quant_fp8_mn_fp32(x)
     if major == 12:
@@ -261,12 +271,12 @@ def act_quant_for_linear(x):
     return act_quant_fp8_ue8m0(x)
 
 
-def mxfp8_linear(x, weight, weight_scale):
+def mxfp8_linear(x, weight, weight_scale, *, out=None):
     """BF16 to BF16 projection using V4.1's dynamic block-32 activations."""
-    return fp8_block32_gemm(*act_quant_for_linear(x), weight, weight_scale)
+    return fp8_block32_gemm(*act_quant_for_linear(x), weight, weight_scale, out=out)
 
 
-def swiglu_clamp_mxfp8_linear(gate_up, limit, weight, weight_scale):
+def swiglu_clamp_mxfp8_linear(gate_up, limit, weight, weight_scale, *, out=None):
     """Quantize the BF16-rounded shared activation in the SwiGLU kernel."""
     major = _cuda_major(gate_up)
     if _use_mn_fp32(gate_up, major):
@@ -281,5 +291,10 @@ def swiglu_clamp_mxfp8_linear(gate_up, limit, weight, weight_scale):
         )
 
         a, sa = dsv41_swiglu_clamp_quant_fp8_ue8m0(gate_up, limit, swizzle=major == 12)
-    out = fp8_block32_gemm(a, sa, weight, weight_scale)
-    return out.view(*gate_up.shape[:-1], weight.size(0))
+    shape = (*gate_up.shape[:-1], weight.size(0))
+    if out is None:
+        return fp8_block32_gemm(a, sa, weight, weight_scale).view(shape)
+    if out.shape != shape:
+        raise ValueError(f"expected out of shape {shape}")
+    fp8_block32_gemm(a, sa, weight, weight_scale, out=out.view(*a.shape[:-1], weight.size(0)))
+    return out

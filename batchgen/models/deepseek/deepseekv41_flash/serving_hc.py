@@ -66,6 +66,22 @@ def hc_post_pre_rms(x, residual, post, comb, next_pre, next_weight, eps):
     )
 
 
+def hc_post_pre_rms_mixes(
+    x, residual, post, comb, next_pre, next_weight, eps, next_fn, next_scale, next_base
+):
+    """Compute the next mixes from the rounded post streams."""
+    if residual.device.type == "cpu":
+        h = reference_hc_post(x, residual, post, comb)
+        return (
+            h,
+            hc_pre_rms(h, next_pre, next_weight, eps),
+            *reference_hc_mixes(h, next_fn, next_scale, next_base),
+        )
+    return _kernels(residual).dsv41_hc_post_pre_rms_mixes(
+        x, residual, post, comb, next_pre, next_weight, eps, next_fn, next_scale, next_base
+    )
+
+
 def reference_hc_split_sinkhorn(mixes, hc_scale, hc_base):
     """Eager reference. The first of the 20 row steps is a softmax."""
     from .model import hc_split_sinkhorn

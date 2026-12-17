@@ -132,7 +132,7 @@ _SHAPES = [
 
 
 @pytest.mark.parametrize("major", [9, 12])
-@pytest.mark.parametrize("m", [1, 2, 4, 5, 8, 32, 64, 128])
+@pytest.mark.parametrize("m", [1, 2, 3, 4, 5, 8, 32, 64, 128])
 def test_block32_dispatch(monkeypatch, major, m):
     monkeypatch.setitem(sys.modules, "deep_gemm", None)
     monkeypatch.setattr(mx, "_cuda_major", lambda _: major)
@@ -154,7 +154,7 @@ def test_block32_dispatch(monkeypatch, major, m):
     w = torch.empty(32, 288, dtype=a.dtype)
     sw = torch.empty(1, 9, dtype=sa.dtype)
     out = mx.fp8_block32_gemm(a, sa, w, sw)
-    expected = native if major == 12 else gemv if m <= 4 else triton
+    expected = native if major == 12 else gemv if m <= 2 else triton
     for backend in (gemv, triton, native):
         assert backend.call_count == int(backend is expected)
     aq, scales, weight, ws = expected.call_args.args
@@ -168,7 +168,13 @@ def test_block32_dispatch(monkeypatch, major, m):
         monkeypatch.setattr(mx, "act_quant_fp8_ue8m0", quant)
         mx.mxfp8_linear(x, w, sw)
         quant.assert_called_once_with(x)
-        assert (gemv.call_count, triton.call_count) == ((2, 0) if m <= 4 else (0, 2))
+        assert (gemv.call_count, triton.call_count) == ((2, 0) if m <= 2 else (0, 2))
+    dest = torch.empty_like(out)
+    assert mx.fp8_block32_gemm(a, sa, w, sw, out=dest) is dest
+    if expected is gemv:
+        assert gemv.call_args.kwargs["out"].data_ptr() == dest.data_ptr()
+    with pytest.raises(ValueError, match="BF16"):
+        mx.fp8_block32_gemm(a, sa, w, sw, out=dest.float())
 
 
 def test_sm90_deepgemm_layout_and_scale_lifetime(monkeypatch):
@@ -212,7 +218,9 @@ def test_sm90_mn_fp32_zero_copy(monkeypatch):
     w = torch.empty(32, 64, dtype=a.dtype)
     sw = torch.full((1, 2), 127, dtype=torch.uint8)
     for _ in range(2):
-        out = mx.fp8_block32_gemm(a, sa, w, sw)
+        dest = torch.empty(2, 3, 32, dtype=torch.bfloat16)
+        out = mx.fp8_block32_gemm(a, sa, w, sw, out=dest)
+        assert out is dest and gemm.call_args.args[2].data_ptr() == dest.data_ptr()
         assert out.shape == (2, 3, 32) and out.dtype == torch.bfloat16
         assert gemm.call_args.args[0][1] is sa
         assert gemm.call_args.kwargs == {"recipe": (1, 32, 32)}
@@ -223,7 +231,7 @@ def test_sm90_mn_fp32_zero_copy(monkeypatch):
 
 
 @pytest.mark.parametrize("major,m,available,mn", [
-    (9, 4, True, False), (9, 5, True, True), (9, 8, False, False), (12, 8, True, False),
+    (9, 2, True, False), (9, 3, True, True), (9, 8, False, False), (12, 8, True, False),
 ])
 def test_projection_quant_layout(monkeypatch, major, m, available, mn):
     monkeypatch.setattr(mx, "_cuda_major", lambda _: major)
@@ -278,7 +286,7 @@ def test_linear_dispatch(monkeypatch, major, m):
     out = mx.mxfp8_linear(x, weight, scale)
     used, unused = (swizzled, quant) if major == 12 else (quant, swizzled)
     used.assert_called_once_with(x)
-    gemm.assert_called_once_with(*used.return_value, weight, scale)
+    gemm.assert_called_once_with(*used.return_value, weight, scale, out=None)
     assert out is gemm.return_value and not (unused.called or fused.called)
 
 
@@ -346,8 +354,10 @@ def test_sm90_dense_dispatch(kernel, sm90_gemv, m, n, k):
     expected = mx.reference_fp8_block32_gemm(a, sa, w, sw)
     actual = mx.fp8_block32_gemm(a, sa, w, sw)
     torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
-    if m <= 4:
-        assert torch.equal(actual, sm90_gemv(a, sa, w, sw))
+    if m <= 2:
+        dest = torch.empty_like(actual)
+        assert sm90_gemv(a, sa, w, sw, out=dest).data_ptr() == dest.data_ptr()
+        assert torch.equal(actual, dest)
     assert torch.equal(mx.mxfp8_linear(x[:, None], w, sw)[:, 0], actual)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
@@ -357,6 +367,20 @@ def test_sm90_dense_dispatch(kernel, sm90_gemv, m, n, k):
     x.zero_()
     graph.replay()
     assert not replay.any()
+
+
+@pytest.mark.parametrize("groups", [16, 17])
+def test_sm90_gemv_width_boundary(sm90_gemv, groups):
+    a = torch.ones(2, groups * 32, device="cuda").to(torch.float8_e4m3fn)
+    w = torch.arange(1, 33, device="cuda")[:, None].expand(32, a.size(1))
+    w = w.contiguous().to(a.dtype)
+    scales = torch.full((2, groups), 127, device="cuda", dtype=torch.uint8)
+    dest = torch.empty(2, 32, device="cuda", dtype=torch.bfloat16)
+    result = sm90_gemv(a, scales, w, scales[:1], out=dest)
+    assert result.data_ptr() == dest.data_ptr()
+    assert torch.equal(dest, (w.float().sum(1).bfloat16()).expand_as(dest))
+    with pytest.raises(RuntimeError, match="output"):
+        sm90_gemv(a, scales, w, scales[:1], out=dest.float())
 
 
 def test_sm90_dense_bytes_and_empty(sm90_gemv):

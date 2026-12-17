@@ -253,7 +253,11 @@ class WorkerRuntime:
                     self.comm, self.device, shapes[-1], c.hidden_size,
                     max(c.num_experts_per_tok, c.dspark_num_experts_per_tok),
                     tp_size=self.layout.attention.group_size, graph_widths=shapes,
+                    vocab_size=c.vocab_size,
                 )
+                if self.pool.v4_ptrs is not None:
+                    zero = torch.zeros(1, dtype=torch.long, device=self.device)
+                    self.pool._restore_v4_fused(zero, zero, columns=1, compressed=True)
                 if torch.cuda.get_device_capability(self.device)[0] == 9:
                     # Tune SM90 Humming W4A8 MoE once before graph capture and readiness.
                     # DraftWeights.experts holds weights. The bound FFNs live on head.mtp.

@@ -7,7 +7,7 @@ import triton.language as tl
 from .ue8m0 import ue8m0_scale
 
 MODULE_CONTRACT = {
-    "purpose": "Quantize V4.1 activations and accumulate scaled FP8 products.",
+    "purpose": "Normalize and quantize V4.1 activations, accumulate scaled FP8 products and reduce MoE outputs.",
     "state_lifetime": "stateless",
     "owned_mutable_state": (),
     "allowed_collaborators": ("batchgen_kernels.triton.ue8m0",),
@@ -190,6 +190,105 @@ def _quantize(x, limit, swizzle, *, mn_fp32=False):
                 x, y, scales, m, groups, limit, swizzle, BLOCK=32
             )
     return y, scales if swizzle else scales.view(torch.float8_e8m0fnu)
+
+
+@triton.jit
+def _store_norm_groups(norm, Y, Q, S, row, start, D: tl.constexpr,
+                       BLOCK: tl.constexpr, MN: tl.constexpr, SWIZZLE: tl.constexpr, aligned_m):
+    groups: tl.constexpr = D // 32
+    col = start + tl.arange(0, BLOCK)
+    if Y is not None:
+        tl.store(Y + row * D + col, norm, col < D)
+    q, scale = _quantize_groups(tl.reshape(norm.to(tl.float32), (BLOCK // 32, 32)))
+    tl.store(Q + row * D + col, tl.reshape(q, (BLOCK,)), col < D)
+    g = start // 32 + tl.arange(0, BLOCK // 32)
+    if MN:
+        tl.store(S + g * aligned_m + row, scale, g < groups)
+    else:
+        exp = scale.to(tl.uint32, bitcast=True) >> 23
+        if SWIZZLE:
+            tiles: tl.constexpr = (groups + 3) // 4
+            tile = (row // 128) * tiles + g // 4
+            dst = tile * 512 + (row % 32) * 16 + ((row // 32) % 4) * 4 + g % 4
+            tl.store(S + dst, exp, g < groups)
+        else:
+            tl.store(S + row * groups + g, exp, g < groups)
+
+
+@triton.jit
+def dsv41_rms_norm_quant_fp8_kernel(
+    X, W, Y, Q, S, eps, M, aligned_m, D: tl.constexpr, BLOCK: tl.constexpr,
+    MN: tl.constexpr, SWIZZLE: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    if SWIZZLE:
+        # Extra programs clear padding only, including unused groups in a tile.
+        if row >= M:
+            tiles: tl.constexpr = (D // 32 + 3) // 4
+            dst = (row - M) * 512 + tl.arange(0, 512)
+            r = (dst // 512 // tiles) * 128 + (dst % 512 // 16) + (dst % 16 // 4) * 32
+            g = (dst // 512 % tiles) * 4 + dst % 4
+            tl.store(S + dst, 0, (r >= M) | (g >= D // 32))
+            return
+    # Match dsv41_rms_norm's reduction tree even for multi-block rows.
+    lane = tl.arange(0, BLOCK)
+    if D <= BLOCK:
+        x = tl.load(X + row * D + lane, lane < D, 0.).to(tl.float32)
+        inv = tl.rsqrt(tl.sum(x * x, 0) / D + eps)
+        w = tl.load(W + lane, lane < D, 0.).to(tl.float32)
+        norm = (x * inv * w).to(tl.bfloat16)
+        _store_norm_groups(norm, Y, Q, S, row, 0, D, BLOCK, MN, SWIZZLE, aligned_m)
+    else:
+        sq = tl.zeros((BLOCK,), tl.float32)
+        for start in range(0, D, BLOCK):
+            i = start + lane
+            x = tl.load(X + row * D + i, i < D, 0.).to(tl.float32)
+            sq += x * x
+        inv = tl.rsqrt(tl.sum(sq, 0) / D + eps)
+        for start in range(0, D, BLOCK):
+            i = start + lane
+            x = tl.load(X + row * D + i, i < D, 0.).to(tl.float32)
+            w = tl.load(W + i, i < D, 0.).to(tl.float32)
+            norm = (x * inv * w).to(tl.bfloat16)
+            _store_norm_groups(norm, Y, Q, S, row, start, D, BLOCK, MN, SWIZZLE, aligned_m)
+
+
+def dsv41_rms_norm_quant_fp8(x, weight, eps, *, mn_fp32=False, swizzle=False, return_norm=False):
+    """Quantize BF16-rounded RMSNorm, optionally retaining its indexer input."""
+    if (not x.is_cuda or x.dtype != torch.bfloat16 or not x.is_contiguous()
+            or x.ndim < 1 or not x.size(-1) or x.size(-1) % 32):
+        raise ValueError("expected contiguous CUDA BF16 [..., D] with D divisible by 32")
+    d = x.size(-1)
+    if (weight.device != x.device or weight.shape != (d,) or not weight.is_contiguous()
+            or weight.dtype not in (torch.float32, torch.bfloat16)):
+        raise ValueError("expected contiguous FP32 or BF16 weight [D] on x.device")
+    if mn_fp32 and swizzle:
+        raise ValueError("MN-major and swizzled scale layouts are mutually exclusive")
+    m, groups = x.numel() // d, d // 32
+    aligned_m = (m + 3) // 4 * 4
+    norm = torch.empty_like(x) if return_norm else None
+    q = x.new_empty(x.shape, dtype=torch.float8_e4m3fn)
+    padding_tiles = 0
+    if mn_fp32:
+        buf = x.new_empty((groups, aligned_m), dtype=torch.float32)
+        scales = buf.as_strided((m, groups), (1, aligned_m))
+    elif swizzle:
+        tiles = triton.cdiv(m, 128) * triton.cdiv(groups, 4)
+        scales = x.new_empty((tiles * 512,), dtype=torch.uint8)
+        if m % 128 or groups % 4:
+            padding_tiles = tiles
+    else:
+        scales = x.new_empty((*x.shape[:-1], groups), dtype=torch.uint8)
+    if m:
+        block = triton.next_power_of_2(d) if d <= 8192 else 1024
+        with torch.cuda.device(x.device):
+            dsv41_rms_norm_quant_fp8_kernel[(m + padding_tiles,)](
+                x, weight, norm, q, scales, eps, m, aligned_m, d, block, mn_fp32,
+                swizzle, num_warps=8 if block >= 4096 else 4,
+            )
+    if not mn_fp32 and not swizzle:
+        scales = scales.view(torch.float8_e8m0fnu)
+    return (norm, q, scales) if return_norm else (q, scales)
 
 
 def _select_fp8_gemm_config(m: int, n: int, k: int):
@@ -428,3 +527,47 @@ def dsv41_moe_reduce_kernel(
         row = tl.load(ROWS + token * TOP_K + lane).to(tl.int64)
         total += tl.load(X + row * H + col, row < total_live, 0.0).to(tl.float32)
     tl.store(OUT + token * H + col, total.to(tl.bfloat16))
+
+
+@triton.jit
+def dsv41_moe_reduce_add_kernel(
+    X, ROWS, OUT, TOTAL_LIVE, SHARED, H: tl.constexpr, TOP_K: tl.constexpr, BLOCK: tl.constexpr,
+):
+    token = tl.program_id(0).to(tl.int64)
+    col = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    total = tl.zeros((BLOCK,), tl.float32)
+    total_live = tl.load(TOTAL_LIVE)
+    for lane in tl.static_range(TOP_K):
+        row = tl.load(ROWS + token * TOP_K + lane).to(tl.int64)
+        live = (row >= 0) & (row < total_live) & (col < H)
+        total += tl.load(X + row * H + col, live, 0.0).to(tl.float32)
+    subtotal = total.to(tl.bfloat16)
+    if SHARED is not None:
+        shared = tl.load(SHARED + token * H + col, col < H, 0.).to(tl.float32)
+        subtotal = (subtotal.to(tl.float32) + shared).to(tl.bfloat16)
+    tl.store(OUT + token * H + col, subtotal, col < H)
+
+
+def dsv41_moe_reduce(down, rows, total_live, *, shared=None, out=None):
+    """Sum [tokens, top_k] routes in lane order, then add the shared expert."""
+    if (not down.is_cuda or down.ndim != 2 or not down.is_contiguous()
+            or down.dtype != torch.bfloat16 or not down.size(1)):
+        raise ValueError("expected contiguous CUDA BF16 down [rows, hidden]")
+    if (rows.ndim != 2 or not rows.size(1) or total_live.numel() != 1
+            or any(t.device != down.device or t.dtype not in (torch.int32, torch.int64)
+                   or not t.is_contiguous() for t in (rows, total_live))):
+        raise ValueError("expected contiguous integer rows [tokens, top_k] and scalar total_live")
+    tokens, top_k = rows.shape
+    hidden = down.size(1)
+    for t in (shared, out):
+        if t is not None and (t.shape != (tokens, hidden) or t.device != down.device
+                              or t.dtype != torch.bfloat16 or not t.is_contiguous()):
+            raise ValueError("expected contiguous BF16 [tokens, hidden] on down.device")
+    if out is None:
+        out = down.new_empty((tokens, hidden))
+    if tokens:
+        with torch.cuda.device(down.device):
+            dsv41_moe_reduce_add_kernel[(tokens, triton.cdiv(hidden, 256))](
+                down, rows, out, total_live, shared, hidden, top_k, 256,
+            )
+    return out

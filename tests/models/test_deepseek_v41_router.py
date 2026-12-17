@@ -57,8 +57,8 @@ def test_router_ties_and_empty_rows():
 
 
 @requires_cuda
-@pytest.mark.parametrize("rows", [0, 1, 2, 8, 16, 32, 64, 128])
-@pytest.mark.parametrize("experts,k", [(384, 6), (128, 3), (48, 6), (16, 3)])
+@pytest.mark.parametrize("rows", [0, 1, 2, 4, 8, 16, 32, 64, 128])
+@pytest.mark.parametrize("experts,k", [(384, 6), (384, 3), (128, 6), (128, 3), (48, 6), (16, 3)])
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("vision", [False, True])
 def test_router_linear_replay(rows, experts, k, dtype, vision):
@@ -95,7 +95,7 @@ def test_router_linear_replay(rows, experts, k, dtype, vision):
             ids, order = selected.sort(1)
             weights = (raw / (raw.sum(1, keepdim=True) + 1e-20) * 1.5).gather(1, order)
             torch.testing.assert_close(pair[0].cpu(), ids, atol=0, rtol=0)
-            torch.testing.assert_close(pair[1].cpu(), weights, atol=1e-4, rtol=1e-4)
+            torch.testing.assert_close(pair[1].cpu(), weights, atol=1e-5, rtol=0)
 
         check(actual)
         with (
@@ -108,11 +108,15 @@ def test_router_linear_replay(rows, experts, k, dtype, vision):
             return
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=stream):
+            direct = kernels.dsv41_router_linear(
+                buf, gpu["gate.weight"], gpu["gate.bias"], k, 1.5, image, gpu["gate.bias_vl"]
+            )
             captured = route(buf, gpu, k, 1.5, image)
         for _ in range(2):
             x.normal_()
             buf.copy_(x)
             graph.replay()
+            check(direct)
             check(captured, serving=True)
     torch.cuda.current_stream().wait_stream(stream)
 
@@ -128,3 +132,86 @@ def test_router_cpu_modality():
     torch.testing.assert_close(weights, torch.full((2, 3), 0.5))
     empty = route(x[:0], params, 3, 1.5, None)
     assert all(t.shape == (0, 3) for t in empty)
+
+
+@requires_cuda
+@pytest.mark.parametrize("experts,k", [(384, 6), (128, 3)])
+@pytest.mark.parametrize("rank", [0, 3, 7])
+@pytest.mark.parametrize("sentinel", [False, True])
+@pytest.mark.parametrize("dtype", [torch.long, torch.int32])
+def test_router_ep_replay(experts, k, rank, sentinel, dtype):
+    from batchgen_kernels.triton.dsv41_router import (
+        dsv41_router,
+        dsv41_router_linear,
+    )
+
+    size = experts // 8
+    foreign = size if sentinel else 0
+    options = dict(ep_rank=rank, ep_experts=size, foreign_id=foreign, ids_dtype=dtype)
+    # Identity projection makes both entry points see the same logits.
+    x = torch.zeros(5, 5120, device="cuda", dtype=torch.bfloat16)
+    gate = torch.eye(experts, 5120, device="cuda")
+    bias = torch.zeros(experts, device="cuda")
+    logits = torch.zeros(5, experts, device="cuda")
+
+    def run():
+        return (dsv41_router(logits, bias, k, 1.5, **options),
+                dsv41_router_linear(x, gate, bias, k, 1.5, **options))
+
+    def check(pairs):
+        ids, weights = dsv41_router(logits, bias, k, 1.5)
+        local = ids - rank * size
+        owned = (local >= 0) & (local < size)
+        for out_ids, out_weights in pairs:
+            torch.testing.assert_close(out_ids, torch.where(owned, local, foreign).to(dtype))
+            torch.testing.assert_close(out_weights, torch.where(owned, weights, 0.), atol=0, rtol=0)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        check(run())
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            pairs = run()
+        for endpoint in (0, size - 1):
+            x.zero_()
+            x[:, rank * size + endpoint] = 4
+            x[:, ((rank + 1) % 8) * size] = 8
+            logits.copy_(x[:, :experts])
+            graph.replay()
+            check(pairs)
+    torch.cuda.current_stream().wait_stream(stream)
+
+
+@requires_cuda
+@pytest.mark.parametrize("options", [
+    dict(ep_rank=0), dict(ep_experts=48), dict(ep_rank=-1, ep_experts=48),
+    dict(ep_rank=0, ep_experts=0), dict(ep_rank=0, ep_experts=-1), dict(ids_dtype=torch.int16),
+])
+def test_router_invalid_options(options):
+    from batchgen_kernels.triton.dsv41_router import (
+        dsv41_router,
+        dsv41_router_linear,
+    )
+
+    bias = torch.zeros(384, device="cuda")
+    with pytest.raises(ValueError, match="ep_|ids_dtype"):
+        dsv41_router(bias[None], bias, 6, 1.5, **options)
+    with pytest.raises(ValueError, match="ep_|ids_dtype"):
+        x = torch.zeros(1, 5120, device="cuda", dtype=torch.bfloat16)
+        dsv41_router_linear(x, torch.zeros(384, 5120, device="cuda"), bias, 6, 1.5, **options)
+
+
+@requires_cuda
+@pytest.mark.parametrize("hidden", [128, 384, 1024])
+def test_router_short_hidden(hidden):
+    from batchgen_kernels.triton.dsv41_router import dsv41_router_linear
+
+    x = torch.ones(3, hidden, device="cuda", dtype=torch.bfloat16)
+    gate = torch.zeros(17, hidden, device="cuda")
+    gate[:, -1] = torch.arange(17, device="cuda")
+    ids, weights = dsv41_router_linear(x, gate, gate[:, 0].contiguous(), 8, 1.)
+    expected = torch.arange(9, 17, device="cuda").expand(3, -1)
+    torch.testing.assert_close(ids, expected)
+    scores = torch.nn.functional.softplus(expected.float()).sqrt()
+    torch.testing.assert_close(weights, scores / scores.sum(1, keepdim=True), atol=1e-5, rtol=0)

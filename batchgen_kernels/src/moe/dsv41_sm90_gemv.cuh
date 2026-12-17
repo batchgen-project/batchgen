@@ -28,10 +28,11 @@ __device__ __forceinline__ float scaled_add(float acc, float dot, float sa, floa
     return result;
 }
 
+template<int WIDTH>
 __device__ __forceinline__ float warp_sum(float x) {
     #pragma unroll
-    for (int d = 16; d; d >>= 1) {
-        float y = __shfl_down_sync(0xffffffffu, x, d);
+    for (int d = WIDTH / 2; d; d >>= 1) {
+        float y = __shfl_down_sync(0xffffffffu, x, d, WIDTH);
         asm("add.rn.f32 %0, %1, %2;" : "=f"(x) : "f"(x), "f"(y));
     }
     return x;
@@ -54,17 +55,17 @@ struct FP8Group {
     }
 };
 
-template<int TILE_M>
+template<int TILE_M, int WIDTH>
 __global__ void dsv41_mxfp8_gemv_kernel(
     const uint8_t* __restrict__ a_q, const uint8_t* __restrict__ a_s,
     const uint8_t* __restrict__ w, const uint8_t* __restrict__ w_s,
     nv_bfloat16* __restrict__ out, int M, int N, int K) {
-    const int n = blockIdx.x * 4 + threadIdx.x / 32;
+    const int n = blockIdx.x * (128 / WIDTH) + threadIdx.x / WIDTH;
     if (n >= N) return;
-    const int lane = threadIdx.x % 32, groups = K / 32;
+    const int lane = threadIdx.x % WIDTH, groups = K / 32;
     for (int64_t m0 = blockIdx.y * TILE_M; m0 < M; m0 += gridDim.y * TILE_M) {
         float acc[TILE_M] = {};
-        for (int g = lane; g < groups; g += 32) {
+        for (int g = lane; g < groups; g += WIDTH) {
             FP8Group b(w + int64_t(n) * K + g * 32);
             float2 decoded[16];
             #pragma unroll
@@ -88,7 +89,7 @@ __global__ void dsv41_mxfp8_gemv_kernel(
         }
         #pragma unroll
         for (int i = 0; i < TILE_M; ++i) {
-            float sum = warp_sum(acc[i]);
+            float sum = warp_sum<WIDTH>(acc[i]);
             if (!lane && m0 + i < M) out[(m0 + i) * N + n] = __float2bfloat16(sum);
         }
     }

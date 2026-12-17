@@ -185,3 +185,53 @@ def test_sm90_reuses_symmetric_buffers_for_smaller_draft(monkeypatch):
     ep.release_ep8(comm)
     with pytest.raises(RuntimeError, match="prewarmed"):
         ep.routed_ep8(x, ids, ids.float(), backend, comm)
+
+
+def test_tp8_symmetric_vocab_and_routed_output(monkeypatch):
+    import sys
+    from unittest.mock import Mock
+
+    group = SimpleNamespace(group_name="tp", size=lambda: 8, rank=lambda: 0)
+    comm = SimpleNamespace(world_size=8, rank=0, available=True)
+    symm = SimpleNamespace(empty=torch.empty, rendezvous=Mock())
+    monkeypatch.setitem(sys.modules, "torch.distributed._symmetric_memory", symm)
+    monkeypatch.setattr(torch.distributed, "_symmetric_memory", symm, raising=False)
+    monkeypatch.setattr(torch.distributed, "group", SimpleNamespace(WORLD=group))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (9, 0))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    ep.prewarm_ep8(comm, "cpu", 4, 8, 3, tp_size=8, vocab_size=64)
+    assert symm.rendezvous.call_count == 2
+    arena, vocab = comm._v41_tp8[1], comm._v41_tp8[4]
+
+    def gather(rows, name, out):
+        assert name == "tp" and out.data_ptr() == vocab.data_ptr()
+        out.copy_(torch.cat([rows + rank for rank in range(8)]))
+
+    def reduce(buf, op, name):
+        assert op == "sum" and name == "tp"
+        assert buf.data_ptr() == arena.data_ptr()
+        # Even a redundant self-copy would increment the version counter.
+        assert buf._version == version + 1
+        buf.mul_(8)
+
+    monkeypatch.setattr(torch.ops, "symm_mem", SimpleNamespace(
+        multimem_all_gather_out=gather, multimem_all_reduce_=reduce,
+    ))
+    x = torch.arange(16).view(2, 8).bfloat16()
+    logits = ep.all_gather_tp_vocab(x[None], comm)
+    vocab.zero_()
+    torch.testing.assert_close(logits, torch.cat([x + r for r in range(8)], 1)[None].float())
+
+    def backend(x, ids, scales, *, return_lanes, premasked, out):
+        assert premasked and not return_lanes
+        assert out.data_ptr() == arena.data_ptr()
+        return out.copy_(x)
+
+    backend.experts, backend.supports_out, backend.supports_premasked = 16, True, True
+    ids = torch.arange(6).view(2, 3)
+    version = arena._version
+    result = ep.routed_tp_ep8(x, ids, ids.float(), backend, comm)
+    torch.testing.assert_close(result, x * 8)
+    assert result.data_ptr() == arena.data_ptr()
+    ep.release_ep8(comm)
+    assert not hasattr(comm, "_v41_tp8")

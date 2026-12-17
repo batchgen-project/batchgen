@@ -483,3 +483,104 @@ def test_cuda_sparse_indices(ring):
         actual = ops.dsv41_v4_extra_indices(ids, widths, table, ratio)
         for a, e in zip(actual, expected):
             assert a.dtype == e.dtype and torch.equal(a, e)
+
+
+@_CUDA
+@pytest.mark.parametrize("ring", [True, False])
+@pytest.mark.parametrize("stage", [True, False])
+@pytest.mark.parametrize("compressed", [True, False])
+def test_cuda_kv_rms_rotary_publish(ring, stage, compressed):
+    pytest.importorskip("triton")
+    from batchgen_kernels.triton import dsv41_microops as ops
+
+    x, starts, table, slots = _cuda_rows()
+    positions = starts[:, None] + torch.arange(4, device="cuda")
+    counts = starts.new_tensor([1, 4, 3, 0, 2])
+    weight = torch.randn(512, device="cuda", dtype=torch.float32 if ring else torch.bfloat16)
+    mapping = dict(slots=slots) if ring else dict(table=table)
+    rope = dict(compressed=compressed, base=160000. if compressed else 10000.,
+                original_seq_len=65536, rope_factor=16., beta_fast=32., beta_slow=1., rotary_dim=64)
+    actual = pool(18 if ring else 30).cuda()
+    expected = actual.clone()
+    window = x.new_empty((5, 4, 528), dtype=torch.uint8) if stage else None
+    reference = torch.empty_like(window) if stage else None
+    norm = ops.dsv41_rms_norm(x, weight, 1e-20)
+    rotated = ops.dsv41_rotary(norm, positions, **rope)
+    ops.dsv41_v4_publish(rotated, expected, starts, counts, kind="bf16",
+                         window_out=reference, **mapping)
+    result = ops.dsv41_kv_rms_rotary_v4_publish(
+        x.unsqueeze(2) if ring else x, weight, 1e-20, positions, actual, starts, counts,
+        window_out=window, **mapping, **rope,
+    )
+    assert result is window
+    assert torch.equal(actual, expected)
+    if stage:
+        assert torch.equal(window, reference)
+
+
+@_CUDA
+@pytest.mark.parametrize("tails,history", [(0, False), (0, True), (2, False), (2, True)])
+def test_cuda_side_commit_all(tails, history):
+    pytest.importorskip("triton")
+    from batchgen_kernels.triton import dsv41_microops as ops
+
+    page_size, pages, q, h = 64, 6, 4, 3
+    ratios = (1, 2)
+    table = torch.tensor([[4, 2], [-1, -1], [1, 5]], device="cuda")
+    starts = table.new_tensor([63, 128, 2])
+    counts = torch.zeros_like(starts)
+    ratio_tensor = table.new_tensor(ratios, dtype=torch.int32)
+    ptrs = ops.dsv41_window_pool_ptrs
+
+    def side(width):
+        pools = [table.new_full((pages, page_size // r, width), 213, dtype=torch.uint8)
+                 for r in ratios]
+        src = torch.randint(256, (2, 3, q, width), device="cuda", dtype=torch.uint8)
+        return pools, ptrs(pools), src
+
+    comp, comp_ptrs, comp_src = side(288)
+    idx, idx_ptrs, idx_src = side(132)
+    tail = [table.new_full((pages, 2, 512), -1., dtype=torch.float32) for _ in range(tails)]
+    tail_ptrs = ptrs(tail) if tails else table.new_empty(0)
+    tail_src = torch.randn(tails, 3, q, 2, 512, device="cuda") if tails else None
+    hist = table.new_full((pages, h), -1, dtype=torch.int32 if tails else torch.int64)
+    # The last history index is count + h - 1, so full acceptance needs q + h columns.
+    accepted = q if tails else q - 1
+    hist_src = torch.arange(3 * (accepted + h), device="cuda").view(3, -1) if history else None
+    lengths = table.new_full((pages,), -1)
+
+    def commit():
+        ops.dsv41_side_kv_commit_all(
+            comp_ptrs, comp_src, idx_ptrs, idx_src, ratio_tensor, table, starts, counts, page_size
+        )
+        ops.dsv41_side_meta_commit_all(
+            tail_ptrs, tail_src, hist, hist_src, lengths, table, starts, counts
+        )
+
+    commit()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        commit()
+    assert all((p == 213).all() for p in comp + idx)
+    assert all((p == -1).all() for p in [*tail, hist, lengths])
+    counts.copy_(table.new_tensor([accepted, 0, 1]))
+    graph.replay()
+    for layer, ratio in enumerate(ratios):
+        for dst, src in ((comp[layer], comp_src[layer]), (idx[layer], idx_src[layer])):
+            expected = torch.full_like(dst, 213)
+            locations = [(0, 0, 4, 63), (0, 1, 2, 0), (0, 2, 2, 1), (0, 3, 2, 2), (2, 0, 1, 2)]
+            for b, lane, page, offset in locations:
+                if lane < accepted and offset % ratio == ratio - 1:
+                    expected[page, offset // ratio] = src[b, lane]
+            assert torch.equal(dst, expected)
+    for layer, dst in enumerate(tail):
+        expected = torch.full_like(dst, -1)
+        expected[4] = tail_src[layer, 0, accepted - 1]
+        expected[1] = tail_src[layer, 2, 0]
+        assert torch.equal(dst, expected)
+    expected_hist = torch.full_like(hist, -1)
+    if history:
+        expected_hist[4] = hist_src[0, accepted:accepted + h]
+        expected_hist[1] = hist_src[2, 1:1 + h]
+    assert torch.equal(hist, expected_hist)
+    assert torch.equal(lengths, lengths.new_tensor([-1, 3, -1, -1, 63 + accepted, -1]))

@@ -830,11 +830,13 @@ _SIGNATURES = {
         "engram_gate_residual": (11, "HC DIM BLOCK HAS_MASK"),
     },
     "hc": {
-        "hc_mixes_splitk_partial": (5, "D SPLIT_K BLOCK_K"),
-        "hc_mixes_splitk_sinkhorn": (6, "D SPLIT_K NORM_EPS HC_EPS ITERS"),
+        "hc_mixes_splitk_partial": (6, "D SPLIT_K BLOCK_K BLOCK_M"),
+        "hc_mixes_splitk_sinkhorn": (8, "SPLIT_PAD D SPLIT_K NORM_EPS HC_EPS ITERS"),
         "hc_pre_rms": (7, "D BLOCK"),
         "hc_pre": (5, "D BLOCK"),
         "hc_post": (7, "D BLOCK"),
+        "hc_post_pre_rms_mixes_stage1": (12, "D SPLIT_K BLOCK_M"),
+        "hc_rms_apply": (4, "D BLOCK"),
     },
 }
 

@@ -332,8 +332,11 @@ def test_resident_dense_scale_cache(monkeypatch):
     assert weights["shared_experts.w1.scale"] is packed
 
 
-def test_resident_resume_repacks_fresh_bytes_once():
+def test_resident_resume_repacks_fresh_bytes_once(monkeypatch):
+    synchronize = Mock()
+    monkeypatch.setattr(torch.cuda, "synchronize", synchronize)
     store = wrappers.ResidentExperts.__new__(wrappers.ResidentExperts)
+    store.device = torch.device("cuda:0")
     store.arena = SimpleNamespace(is_mapped=False)
     store.arena.map = lambda: setattr(store.arena, "is_mapped", True)
     source = torch.arange(8, dtype=torch.uint8)
@@ -344,6 +347,7 @@ def test_resident_resume_repacks_fresh_bytes_once():
     store.resume()
     store.resume()
     restore.assert_called_once_with()
+    synchronize.assert_called_once_with(store.device)
     assert torch.equal(dest, source + 1)
 
 
@@ -731,8 +735,11 @@ def test_decode_sm90_prewarm_before_capture(monkeypatch, major, wrapped):
         m.draft.experts = [{}]
         m.draft.head = SimpleNamespace(mtp=[layer(40)])
     m.graphs = SimpleNamespace(capture=lambda *a: events.append("capture"))
-    monkeypatch.setattr(worker_runtime, "PagedKV", Mock())
-    monkeypatch.setattr(worker_runtime, "prewarm_ep8", lambda *a, **kw: events.append("ep"))
+    pool = Mock(v4_ptrs={} if major == 9 else None)
+    pool._restore_v4_fused.side_effect = lambda *a, **kw: events.append("restore")
+    monkeypatch.setattr(worker_runtime, "PagedKV", Mock(return_value=pool))
+    prewarm = Mock(side_effect=lambda *a, **kw: events.append("ep"))
+    monkeypatch.setattr(worker_runtime, "prewarm_ep8", prewarm)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (major, 0))
     zeros = torch.zeros
     monkeypatch.setattr(torch, "zeros", lambda n, *, dtype, device: zeros(n, dtype=dtype))
@@ -744,7 +751,11 @@ def test_decode_sm90_prewarm_before_capture(monkeypatch, major, wrapped):
     m._graph_forward = forward
     m.prewarm_decode_graphs(object(), (1, 2))
     humming = [(i, 2) for i in range(41)] if wrapped else []
-    warmup = [*humming, 1, 2] if major == 9 else []
+    assert prewarm.call_args.kwargs["vocab_size"] == m.config.vocab_size
+    if major == 9:
+        pool._restore_v4_fused.assert_called_once()
+        assert pool._restore_v4_fused.call_args.kwargs == {"columns": 1, "compressed": True}
+    warmup = ["restore", *humming, 1, 2] if major == 9 else []
     assert events == ["ep", *warmup, "draft", "capture"]
 
 

@@ -40,10 +40,11 @@ def test_invalid_variant(variant):
         marlin._check_v2_variant(4, 96)
 
 
-@pytest.mark.parametrize("tokens", [1, 4, 5, 8, 16, 32, 33, 64, 128])
+@pytest.mark.parametrize("tokens", [1, 4, 5, 8, 9, 16, 32, 33, 64, 65, 128])
 def test_policy_and_workspace(tokens):
-    expected = (4, 4, 2) if tokens <= 4 else (4, 2, 2) if tokens <= 32 else (0, 1, 1)
     for experts, lanes in ((48, 6), (16, 3)):
+        small, medium = (4, 32) if experts == 48 else (8, 64)
+        expected = (4, 4, 2) if tokens <= small else (4, 2, 2) if tokens <= medium else (0, 1, 1)
         assert moe._sm90_launch_policy(tokens, experts) == expected
         for splits, n, k in ((expected[1], 4608, 5120), (expected[2], 5120, 2304)):
             a = torch.empty(tokens * lanes, k, dtype=torch.bfloat16)
@@ -184,11 +185,11 @@ def test_humming_restore(humming_layer):
         assert torch.equal(limit, torch.full((16,), 10.0))
 
     check()
-    for tensor in raw:
-        tensor.add_(20)
+    layer._humming_ops[1].reset_mock()
     layer._pack_projection = Mock(side_effect=lambda w, s, owned: (w.zero_(), s.zero_()))
     raw = [t.clone() for t in raw]
     layer.restore_layout()
+    layer._humming_ops[1].assert_not_called()
     assert layer._pack_projection.call_count == 2
     assert layer._humming is original
     assert [t.data_ptr() for t in layer._humming] == pointers
@@ -207,7 +208,7 @@ def test_humming_dispatch(humming_layer, experts, k, ep):
     if ep == 8:
         ids[0, 1:3] = torch.tensor([-1, experts + 2])
         expected[0, :3] = experts
-    out = layer(x, ids, weights, premasked=True)
+    out = layer(x, ids, weights)
     # Callers running under torch.no_grad() (e.g. routed_tp_ep8) update out in-place.
     out.zero_()
     args = layer._humming_ops[0].call_args.kwargs
@@ -224,7 +225,41 @@ def test_humming_dispatch(humming_layer, experts, k, ep):
     assert args["swiglu_limit"] is layer._humming[7]
 
 
-@pytest.mark.parametrize("batch,lanes", [(1, False), (16, False), (17, True), (128, True)])
+def test_humming_premasked_output(humming_layer):
+    x = torch.zeros(16, 5120, dtype=torch.bfloat16)
+    ids = torch.tensor([[0, 1, 0]], dtype=torch.int32).repeat(16, 1)
+    weights = torch.tensor([[1., 1., 0.]]).repeat(16, 1)
+    out = torch.empty_like(x)
+    assert humming_layer(x, ids, weights, out=out, premasked=True) is out
+    args = humming_layer._humming_ops[0].call_args.kwargs
+    assert args["output"] is out
+    assert torch.equal(args["token_selected_experts"], ids.masked_fill(weights == 0, 16))
+    for invalid in (x, out.float(), out[:-1], out.to("meta")):
+        with pytest.raises(ValueError, match="output"):
+            humming_layer(x, ids, weights, out=invalid)
+    with pytest.raises(ValueError, match="output"):
+        humming_layer(x, ids, weights, out=out, return_lanes=True)
+
+
+def test_resume_synchronizes_after_restore(monkeypatch):
+    from batchgen.models.deepseek.deepseekv41_flash.wrappers import (
+        ResidentExperts,
+    )
+
+    events = []
+    store = ResidentExperts.__new__(ResidentExperts)
+    store.device = torch.device("cuda:0")
+    store.arena = SimpleNamespace(is_mapped=False, map=lambda: events.append("map"))
+    store.copies = []
+    store.backends = [SimpleNamespace(restore_layout=lambda: events.append("restore"))] * 2
+    monkeypatch.setattr(torch.cuda, "synchronize", events.append)
+    store.resume()
+    store.arena.is_mapped = True
+    store.resume()
+    assert events == ["map", "restore", "restore", store.device]
+
+
+@pytest.mark.parametrize("batch,lanes", [(1, False), (15, False), (16, True), (128, True)])
 def test_humming_keeps_marlin(monkeypatch, humming_layer, batch, lanes):
     layer = humming_layer
     layer.experts = 128

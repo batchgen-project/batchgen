@@ -26,15 +26,17 @@ MODULE_CONTRACT = {
 }
 
 
-def route(x, weights, top_k, route_scale, image_mask):
+def route(x, weights, top_k, route_scale, image_mask, *, ep_rank=None,
+          ep_experts=None, foreign_id=0, ids_dtype=torch.long):
     gate = weights["gate.weight"]
     if (x.is_cuda and x.dtype == torch.bfloat16 and x.size(1) == 5120
-            and x.size(0) == 1 and gate.dtype in (torch.float32, torch.bfloat16)):
+            and 1 <= x.size(0) <= 64 and gate.dtype in (torch.float32, torch.bfloat16)):
         from batchgen_kernels.triton.dsv41_router import dsv41_router_linear
 
         return dsv41_router_linear(
             x, gate, weights["gate.bias"], top_k, route_scale,
             image_mask, weights.get("gate.bias_vl"),
+            ep_rank=ep_rank, ep_experts=ep_experts, foreign_id=foreign_id, ids_dtype=ids_dtype,
         )
     if x.is_cuda and gate.dtype == torch.bfloat16:
         logits = F.linear(x, gate).float()
@@ -46,6 +48,7 @@ def route(x, weights, top_k, route_scale, image_mask):
         return dsv41_router(
             logits, weights["gate.bias"], top_k, route_scale,
             image_mask, weights.get("gate.bias_vl"),
+            ep_rank=ep_rank, ep_experts=ep_experts, foreign_id=foreign_id, ids_dtype=ids_dtype,
         )
 
     # CPU reference for model and packet tests.
@@ -120,7 +123,6 @@ class ServingMoE(nn.Module):
     def forward(self, x, image_mask=None, *, weights):
         original = x.shape
         x = x.reshape(-1, original[-1]).contiguous()
-        ids, scales = route(x, weights, self.top_k, self.route_scale, image_mask)
         backend = self.backend
         if backend is None:
             # A streamed slot is transient (one prefill forward), so skip
@@ -132,11 +134,24 @@ class ServingMoE(nn.Module):
             8 if backend.experts in (48, 16) else 1
         ):
             raise ValueError("router and expert layout disagree")
-        if self.tp_size == 8 and backend.experts in (48, 16):
+        tp_ep8 = self.tp_size == 8 and backend.experts in (48, 16)
+        if tp_ep8 and x.is_cuda:
+            use_humming = getattr(backend, "_humming", None) is not None and len(x) >= 16
+            ids, scales = route(
+                x, weights, self.top_k, self.route_scale, image_mask,
+                ep_rank=self.comm.rank, ep_experts=backend.experts,
+                foreign_id=backend.experts if use_humming else 0,
+                ids_dtype=torch.int32 if use_humming else torch.long,
+            )
+        else:
+            ids, scales = route(x, weights, self.top_k, self.route_scale, image_mask)
+        if tp_ep8:
             from .serving_ep8 import routed_tp_ep8
 
             partial = None if self.draft else shared_expert(x, weights, self.limit)
-            total = routed_tp_ep8(x, ids, scales, backend, self.comm, shared_partial=partial)
+            total = routed_tp_ep8(
+                x, ids, scales, backend, self.comm, shared_partial=partial, already_masked=x.is_cuda
+            )
             if self.draft:
                 total.add_(shared_expert(x, weights, self.limit))
             return total.bfloat16().view(original)
