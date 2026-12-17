@@ -34,6 +34,7 @@ MODULE_CONTRACT = {
         "batchgen.prefix_reuse.wave_plan",
         "batchgen.worker.state.query_slots",
         "batchgen.sequence",
+        "batchgen.sequence.multimodal",
         "batchgen.worker.token_logprobs",
     ),
     "reads": (
@@ -65,6 +66,7 @@ MODULE_CONTRACT = {
         "seq.prompt_length",
         "seqs[].decode_dp_group",
         "seqs[].evicted_from_dp_group",
+        "seqs[].image_digest",
         "seqs[].prompt_length",
         "seqs[].status",
         "seqs[].uuid",
@@ -91,19 +93,21 @@ import numpy as np
 import torch
 
 from batchgen.sequence import SequenceEntry, SequenceStatus
+from batchgen.sequence.multimodal import planning_tokens
 
 
 def admitted_prompt_ids(entry: dict) -> torch.Tensor:
-    """Return one admission entry's prompt token ids as a shared CPU int32 tensor."""
+    """Return one admission entry's prompt token ids as a shared CPU tensor."""
     token_ids = entry.get("input_ids")
+    dtype = np.int64 if entry.get("multimodal_inputs") is not None else np.int32
     if not (
         isinstance(token_ids, np.ndarray)
         and token_ids.ndim == 1
-        and token_ids.dtype == np.int32
+        and token_ids.dtype == dtype
     ):
         raise TypeError(
             f"admission entry {entry.get('request_id')!r}: input_ids must be a "
-            f"1-D int32 numpy array, got {type(token_ids).__name__}"
+            f"1-D {dtype.__name__} numpy array, got {type(token_ids).__name__}"
             + (
                 f" of shape {token_ids.shape} and dtype {token_ids.dtype}"
                 if isinstance(token_ids, np.ndarray) else ""
@@ -259,12 +263,19 @@ class IntakePolicy:
             global_idx = start_idx + i
             max_dec = int(entry["max_tokens"])
             prompt_ids.append(admitted_prompt_ids(entry))
+            # The idle worker loop can retain its last admission message.
+            # Transfer image ownership so terminal release also frees that batch.
             new_seq = SequenceEntry(
                 uuid=entry["request_id"],
                 global_idx=global_idx,
                 prompt_length=0,
                 max_decode_length=max_dec,
+                multimodal_inputs=entry.pop("multimodal_inputs", None),
+                token_types=entry.pop("token_types", None),
             )
+            if new_seq.multimodal_inputs is not None:
+                new_seq.multimodal_input_ids = prompt_ids[-1]
+                del entry["input_ids"]
             new_seq.batch_id = entry.get("batch_id")
             new_seq.priority = entry.get("priority", 0)
             new_seq.sampling_params = entry.get("sampling_params")
@@ -546,7 +557,7 @@ class IntakePolicy:
             fixed.append((int(seq.decode_dp_group), pinned_load(seq)))
 
         prompts = [
-            resolved_tokens(seq, length=seq.prompt_length).tolist()
+            planning_tokens(seq, resolved_tokens(seq, length=seq.prompt_length).tolist())
             for seq in queued
         ]
         packed = iter(pack_groups_for_sharing(
@@ -602,6 +613,8 @@ class IntakePolicy:
             hasher.update(
                 resolved_tokens(seq, length=seq.prompt_length).numpy().tobytes()
             )
+            if getattr(seq, "image_digest", None):
+                hasher.update(seq.image_digest)
             hasher.update(int(seq.prompt_length).to_bytes(8, "little"))
         for fixed_rank, load in fixed:
             hasher.update(f"{fixed_rank}:{load:.9e};".encode())
@@ -751,7 +764,7 @@ class IntakePolicy:
                     queued.append(seq)
             seqs = queued
             prompts = [
-                resolved_tokens(seq, length=seq.prompt_length).tolist()
+                planning_tokens(seq, resolved_tokens(seq, length=seq.prompt_length).tolist())
                 for seq in seqs
             ]
             packing = pack_wave_ranks(
@@ -783,7 +796,7 @@ class IntakePolicy:
                         continue
                     loads[seq.assigned_rank] += int(getattr(seq, "prompt_length", 0) or 0)
             ranks = assign_ranks_for_sharing(
-                [resolved_tokens(seq, length=seq.prompt_length).tolist() for seq in seqs],
+                [planning_tokens(seq, resolved_tokens(seq, length=seq.prompt_length).tolist()) for seq in seqs],
                 world_size=resolved_world_size,
                 block_tokens=resolved_page_tokens,
                 initial_loads=loads,
