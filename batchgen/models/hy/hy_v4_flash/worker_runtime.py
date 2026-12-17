@@ -5,10 +5,10 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from batchgen.contracts.kv_profile import FP8_DS_MLA_BYTES_PER_TOKEN
 from batchgen.models.wrappers.attention import AttnWrapperBase
 from .decode_cuda_graph import DECODE_REGIMES
 from .host_prefix import FlashHostPages
+from .serving_attn import kv_storage_layout
 from .serving_compressed_indexer import PackedIndexPlan
 from .wrappers import PagedFlashBatch
 
@@ -33,14 +33,9 @@ class FlashWorkerModel(nn.Module):
         self.network = phase.model
         self.config = phase.config
         self.device = phase.device
-        basic_cfg = getattr(getattr(manager, "engine_config", None), "Basic_Config", None)
-        packed = getattr(basic_cfg, "kv_dtype", "bfloat16") == "fp8_ds_mla"
-        self.kv_width = (
-            FP8_DS_MLA_BYTES_PER_TOKEN
-            if packed
-            else getattr(self.config, "compressed_kv_dim", 576)
+        self.kv_width, self.kv_dtype = kv_storage_layout(
+            self.config, manager.engine_config.Basic_Config.kv_dtype,
         )
-        self.kv_dtype = torch.uint8 if packed else torch.bfloat16
         self.bound = {}
         self.shared_group_pages = {}
         self.widths = ()
@@ -100,14 +95,18 @@ class FlashWorkerModel(nn.Module):
         if self.owner.host_pages is None:
             layers = [i for i, kind in enumerate(self.config.layer_types)
                       if kind == "deepseek_sparse_attention"]
-            # Every physical page has the same contiguous MLA geometry.
-            page_bytes = view.k_page_ptr(0, 1) - view.k_page_ptr(0, 0)
-            token_bytes = self.kv_width * self.kv_dtype.itemsize
-            if page_bytes <= 0 or page_bytes % token_bytes:
-                raise ValueError("Invalid host MLA page stride")
+            pages = view.get_stats().num_total_pages
+            page_tokens = self.owner.engine_config.Host_Paged_KV_Config.page_size
+            if pages <= 0 or page_tokens <= 0:
+                raise ValueError("Flash requires positive host KV capacity and page size")
+            # MLA has no V region. Each layer owns all its contiguous K pages.
+            # Page 0 exists even when the host budget fits only one page.
+            stride = view.k_page_ptr(1, 0) - view.k_page_ptr(0, 0)
+            expected = pages * page_tokens * self.kv_width * self.kv_dtype.itemsize
+            if stride != expected:
+                raise ValueError(f"Invalid host MLA layer stride {stride}, expected {expected} bytes")
             self.owner.host_pages = FlashHostPages.create(
-                view.get_stats().num_total_pages, page_bytes // token_bytes, layers,
-                self.owner.world_size, self.owner.rank)
+                pages, page_tokens, layers, self.owner.world_size, self.owner.rank)
         if self.device.type == "cuda" and not hasattr(self.owner.host_pages, "address"):
             self.owner.host_pages.map_device(self.device)
         return view, self.owner.host_pages
@@ -304,6 +303,7 @@ class FlashWorkerModel(nn.Module):
 
     def finish_phase(self):
         if self.phase.layout.phase == "prefill":
+            self.phase.release_stream_buffers()
             if self.device.type == "cuda":
                 torch.cuda.empty_cache()
             return
