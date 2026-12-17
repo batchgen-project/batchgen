@@ -664,7 +664,7 @@ def dsv41_v4_restore_kernel(
     KIND: tl.constexpr,
 ):
     tid = tl.program_id(0).to(tl.int64)
-    cols64 = cols.to(tl.int64)
+    cols64 = tl.full((), cols, tl.int64)
     layer = tl.program_id(1)
     off = tid % 64
     if KIND == "window":

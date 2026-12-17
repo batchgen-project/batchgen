@@ -258,7 +258,12 @@ class WorkerRuntime:
                 )
                 if self.pool.v4_ptrs is not None:
                     zero = torch.zeros(1, dtype=torch.long, device=self.device)
-                    self.pool._restore_v4_fused(zero, zero, columns=1, compressed=True)
+                    max_cols = self.pool.table.size(1)
+                    # Warm Triton's ==1, generic i32, and div16 specialization buckets.
+                    for warm_cols in sorted({1, min(2, max_cols), min(16, max_cols)}):
+                        self.pool._restore_v4_fused(
+                            zero, zero, columns=warm_cols, compressed=True
+                        )
                 if torch.cuda.get_device_capability(self.device)[0] == 9:
                     # Tune SM90 Humming W4A8 MoE once before graph capture and readiness.
                     # DraftWeights.experts holds weights. The bound FFNs live on head.mtp.

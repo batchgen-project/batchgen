@@ -413,13 +413,14 @@ def test_restore_columns_are_runtime():
 
 
 @_CUDA
-def test_cuda_restore():
+@pytest.mark.parametrize("cols", [1, 3, 6])
+def test_cuda_restore(cols):
     pytest.importorskip("triton")
     from batchgen_kernels.triton import dsv41_microops as ops
 
     torch.manual_seed(1)
-    num_pages, cols, ratios = 20, 6, (1, 2)
-    positions = [259, 1, 64, 0, 200, 383]
+    num_pages, ratios = 20, (1, 2)
+    positions = [min(pos, cols * 64) for pos in (259, 1, 64, 0, 200, 383)]
     table = torch.full((8, cols), -1, dtype=torch.long)
     lease = iter(torch.randperm(num_pages).tolist())
     for slot, pos in enumerate(positions, 1):
