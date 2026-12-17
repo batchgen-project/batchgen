@@ -571,11 +571,18 @@ def _check_memory(
 
 def _check_ports_free(ports: Iterable[int]) -> None:
     for port in ports:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-            try:
-                sock.bind(("", port))
-            except OSError as exc:
-                raise LaneError(f"TCP port {port} is not available") from exc
+        # Check both wildcard and loopback with SO_REUSEADDR so residual
+        # TIME_WAIT sockets from a just-stopped lane do not block rolling
+        # restarts while active wildcard and loopback listeners are
+        # still refused on both Linux and BSD/macOS.
+        for host in ("", "localhost"):
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                    sock.bind((host, port))
+                    sock.listen(1)
+                except OSError as exc:
+                    raise LaneError(f"TCP port {port} is not available") from exc
 
 
 def _gpu_processes() -> list[tuple[str, int]]:
