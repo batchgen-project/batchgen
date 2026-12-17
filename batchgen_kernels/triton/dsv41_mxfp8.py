@@ -217,7 +217,7 @@ def _store_norm_groups(norm, Y, Q, S, row, start, D: tl.constexpr,
 
 @triton.jit
 def dsv41_rms_norm_quant_fp8_kernel(
-    X, W, Y, Q, S, eps, M, aligned_m, D: tl.constexpr, BLOCK: tl.constexpr,
+    X, W, Y, Q, S, eps, M, aligned_m, stride_m, D: tl.constexpr, BLOCK: tl.constexpr,
     MN: tl.constexpr, SWIZZLE: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -231,9 +231,10 @@ def dsv41_rms_norm_quant_fp8_kernel(
             tl.store(S + dst, 0, (r >= M) | (g >= D // 32))
             return
     # Match dsv41_rms_norm's reduction tree even for multi-block rows.
+    X_row = X + row * stride_m
     lane = tl.arange(0, BLOCK)
     if D <= BLOCK:
-        x = tl.load(X + row * D + lane, lane < D, 0.).to(tl.float32)
+        x = tl.load(X_row + lane, lane < D, 0.).to(tl.float32)
         inv = tl.rsqrt(tl.sum(x * x, 0) / D + eps)
         w = tl.load(W + lane, lane < D, 0.).to(tl.float32)
         norm = (x * inv * w).to(tl.bfloat16)
@@ -242,12 +243,12 @@ def dsv41_rms_norm_quant_fp8_kernel(
         sq = tl.zeros((BLOCK,), tl.float32)
         for start in range(0, D, BLOCK):
             i = start + lane
-            x = tl.load(X + row * D + i, i < D, 0.).to(tl.float32)
+            x = tl.load(X_row + i, i < D, 0.).to(tl.float32)
             sq += x * x
         inv = tl.rsqrt(tl.sum(sq, 0) / D + eps)
         for start in range(0, D, BLOCK):
             i = start + lane
-            x = tl.load(X + row * D + i, i < D, 0.).to(tl.float32)
+            x = tl.load(X_row + i, i < D, 0.).to(tl.float32)
             w = tl.load(W + i, i < D, 0.).to(tl.float32)
             norm = (x * inv * w).to(tl.bfloat16)
             _store_norm_groups(norm, Y, Q, S, row, start, D, BLOCK, MN, SWIZZLE, aligned_m)
@@ -255,10 +256,19 @@ def dsv41_rms_norm_quant_fp8_kernel(
 
 def dsv41_rms_norm_quant_fp8(x, weight, eps, *, mn_fp32=False, swizzle=False, return_norm=False):
     """Quantize BF16-rounded RMSNorm, optionally retaining its indexer input."""
-    if (not x.is_cuda or x.dtype != torch.bfloat16 or not x.is_contiguous()
-            or x.ndim < 1 or not x.size(-1) or x.size(-1) % 32):
-        raise ValueError("expected contiguous CUDA BF16 [..., D] with D divisible by 32")
+    if (not x.is_cuda or x.dtype != torch.bfloat16 or x.ndim < 1
+            or not x.size(-1) or x.size(-1) % 32
+            or (x.ndim not in (2, 3) and not x.is_contiguous())):
+        raise ValueError("expected CUDA BF16 [..., D] with D divisible by 32 and 2D/3D or contiguous layout")
     d = x.size(-1)
+    if x.stride(-1) != 1 or (x.ndim == 3 and x.size(1) > 1
+                             and x.stride(0) != x.size(1) * x.stride(1)):
+        x = x.contiguous()
+    stride_m = d
+    if x.ndim == 2 or (x.ndim == 3 and x.size(1) == 1):
+        stride_m = x.stride(0)
+    elif x.ndim == 3:
+        stride_m = x.stride(1)
     if (weight.device != x.device or weight.shape != (d,) or not weight.is_contiguous()
             or weight.dtype not in (torch.float32, torch.bfloat16)):
         raise ValueError("expected contiguous FP32 or BF16 weight [D] on x.device")
@@ -266,7 +276,7 @@ def dsv41_rms_norm_quant_fp8(x, weight, eps, *, mn_fp32=False, swizzle=False, re
         raise ValueError("MN-major and swizzled scale layouts are mutually exclusive")
     m, groups = x.numel() // d, d // 32
     aligned_m = (m + 3) // 4 * 4
-    norm = torch.empty_like(x) if return_norm else None
+    norm = x.new_empty(x.shape) if return_norm else None
     q = x.new_empty(x.shape, dtype=torch.float8_e4m3fn)
     padding_tiles = 0
     if mn_fp32:
@@ -283,7 +293,7 @@ def dsv41_rms_norm_quant_fp8(x, weight, eps, *, mn_fp32=False, swizzle=False, re
         block = triton.next_power_of_2(d) if d <= 8192 else 1024
         with torch.cuda.device(x.device):
             dsv41_rms_norm_quant_fp8_kernel[(m + padding_tiles,)](
-                x, weight, norm, q, scales, eps, m, aligned_m, d, block, mn_fp32,
+                x, weight, norm, q, scales, eps, m, aligned_m, stride_m, d, block, mn_fp32,
                 swizzle, num_warps=8 if block >= 4096 else 4,
             )
     if not mn_fp32 and not swizzle:

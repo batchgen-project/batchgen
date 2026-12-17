@@ -823,7 +823,7 @@ class ServingCSA2Attention(nn.Module):
 
             need_qr = i in c.index_source_layer_ids
             quantized = dsv41_rms_norm_quant_fp8(
-                qa.contiguous(), weights["q_norm.weight"], c.rms_norm_eps,
+                qa, weights["q_norm.weight"], c.rms_norm_eps,
                 mn_fp32=_use_mn_fp32(qa, major), swizzle=major == 12, return_norm=need_qr,
             )
             if need_qr:
@@ -853,7 +853,7 @@ class ServingCSA2Attention(nn.Module):
 
             dst = None if batch.staged_window is None else batch.staged_window[i]
             current = dsv41_kv_rms_rotary_v4_publish(
-                kv.contiguous(), weights["kv_norm.weight"], c.rms_norm_eps, batch.positions,
+                kv, weights["kv_norm.weight"], c.rms_norm_eps, batch.positions,
                 batch.v4_window[i], batch.starts, batch.widths, compressed=bool(ratio),
                 table=None if batch.slots is not None else batch.table, slots=batch.slots,
                 window_out=dst, **_rope_params(c, bool(ratio)),

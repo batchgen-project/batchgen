@@ -132,7 +132,7 @@ _SHAPES = [
 
 
 @pytest.mark.parametrize("major", [9, 12])
-@pytest.mark.parametrize("m", [1, 2, 3, 4, 5, 8, 32, 64, 128])
+@pytest.mark.parametrize("m", [1, 2, 3, 4, 5, 8, 16, 17, 32, 64, 128])
 def test_block32_dispatch(monkeypatch, major, m):
     monkeypatch.setitem(sys.modules, "deep_gemm", None)
     monkeypatch.setattr(mx, "_cuda_major", lambda _: major)
@@ -154,7 +154,7 @@ def test_block32_dispatch(monkeypatch, major, m):
     w = torch.empty(32, 288, dtype=a.dtype)
     sw = torch.empty(1, 9, dtype=sa.dtype)
     out = mx.fp8_block32_gemm(a, sa, w, sw)
-    expected = native if major == 12 else gemv if m <= 2 else triton
+    expected = native if major == 12 else gemv if m <= 16 else triton
     for backend in (gemv, triton, native):
         assert backend.call_count == int(backend is expected)
     aq, scales, weight, ws = expected.call_args.args
@@ -162,13 +162,6 @@ def test_block32_dispatch(monkeypatch, major, m):
     assert aq.data_ptr() == a.data_ptr() and scales.data_ptr() == sa.data_ptr()
     assert weight is w and ws is sw
     assert out.shape == (1, m, 32) and out.data_ptr() == expected.return_value.data_ptr()
-    if major == 9:
-        x = torch.empty_like(a, dtype=torch.bfloat16)
-        quant = Mock(return_value=(a, sa))
-        monkeypatch.setattr(mx, "act_quant_fp8_ue8m0", quant)
-        mx.mxfp8_linear(x, w, sw)
-        quant.assert_called_once_with(x)
-        assert (gemv.call_count, triton.call_count) == ((2, 0) if m <= 2 else (0, 2))
     dest = torch.empty_like(out)
     assert mx.fp8_block32_gemm(a, sa, w, sw, out=dest) is dest
     if expected is gemv:
@@ -182,22 +175,22 @@ def test_sm90_deepgemm_layout_and_scale_lifetime(monkeypatch):
     monkeypatch.setattr(torch.cuda, "device", MagicMock())
     gemm = Mock()
     monkeypatch.setitem(sys.modules, "deep_gemm", SimpleNamespace(fp8_gemm_nt=gemm))
-    a = torch.empty(2, 4, 64, dtype=torch.float8_e4m3fn)
+    a = torch.empty(2, 10, 64, dtype=torch.float8_e4m3fn)
     w = torch.empty(32, 64, dtype=a.dtype)
-    sa = torch.arange(16, dtype=torch.uint8).reshape(2, 4, 2) + 120
+    sa = torch.arange(40, dtype=torch.uint8).reshape(2, 10, 2) + 120
     sw = torch.full((1, 2), 127, dtype=torch.uint8)
     out = mx.fp8_block32_gemm(a, sa, w, sw)
     (_, scales), (_, blocks), dst = gemm.call_args.args
     assert gemm.call_args.kwargs == {"recipe": (1, 32, 32)}
-    assert out.shape == (2, 4, 32) and dst.data_ptr() == out.data_ptr()
-    assert out.dtype == torch.bfloat16 and scales.stride() == (1, 8)
-    torch.testing.assert_close(scales, mx.decode_ue8m0(sa).reshape(8, 2))
+    assert out.shape == (2, 10, 32) and dst.data_ptr() == out.data_ptr()
+    assert out.dtype == torch.bfloat16 and scales.stride() == (1, 20)
+    torch.testing.assert_close(scales, mx.decode_ue8m0(sa).reshape(20, 2))
     torch.testing.assert_close(blocks, torch.ones(1, 2))
     mx.fp8_block32_gemm(a, sa, w, sw)
     assert gemm.call_args.args[1][1] is blocks
-    mx.fp8_block32_gemm(a.flatten(0, 1)[:5], sa.flatten(0, 1)[:5], w, sw)
+    mx.fp8_block32_gemm(a.flatten(0, 1)[:17], sa.flatten(0, 1)[:17], w, sw)
     narrow = gemm.call_args.args[0][1]
-    assert narrow.shape == (5, 2) and narrow.stride() == (1, 8)
+    assert narrow.shape == (17, 2) and narrow.stride() == (1, 20)
     sw.fill_(128)
     mx.fp8_block32_gemm(a, sa, w, sw)
     torch.testing.assert_close(gemm.call_args.args[1][1], torch.full((1, 2), 2.0))
@@ -231,7 +224,7 @@ def test_sm90_mn_fp32_zero_copy(monkeypatch):
 
 
 @pytest.mark.parametrize("major,m,available,mn", [
-    (9, 2, True, False), (9, 3, True, True), (9, 8, False, False), (12, 8, True, False),
+    (9, 17, True, True), (9, 17, False, False), (12, 8, True, False),
 ])
 def test_projection_quant_layout(monkeypatch, major, m, available, mn):
     monkeypatch.setattr(mx, "_cuda_major", lambda _: major)
@@ -267,11 +260,11 @@ def test_gemv_grid():
     assert config(1, 25600, 6144)[3] == 1
 
 
-@pytest.mark.parametrize("major,m", [(9, 1), (9, 16), (9, 17), (9, 32), (9, 33), (12, 1), (12, 16)])
+@pytest.mark.parametrize("major,m", [(9, 17), (9, 32), (9, 33), (12, 1), (12, 16)])
 def test_linear_dispatch(monkeypatch, major, m):
     monkeypatch.setitem(sys.modules, "deep_gemm", None)
     x = torch.empty(1, m, 32, dtype=torch.bfloat16)
-    weight, scale = object(), object()
+    weight, scale = torch.empty(32, 32), object()
     fused = Mock(return_value=object())
     swizzled = Mock(return_value=(object(), object()))
     quant = Mock(return_value=(object(), object()))
@@ -288,6 +281,58 @@ def test_linear_dispatch(monkeypatch, major, m):
     used.assert_called_once_with(x)
     gemm.assert_called_once_with(*used.return_value, weight, scale, out=None)
     assert out is gemm.return_value and not (unused.called or fused.called)
+
+
+@pytest.mark.parametrize("m,n", [(1, 576), (2, 25600), (3, 8192), (4, 1792),
+                                 (8, 4096), (9, 5120), (16, 5120)])
+@pytest.mark.parametrize("limit", [None, 10.0])
+def test_smallm_skips_quantization(monkeypatch, m, n, limit):
+    monkeypatch.setattr(mx, "_cuda_major", lambda _: 9)
+    monkeypatch.setattr(torch.cuda, "device", MagicMock())
+    monkeypatch.setitem(sys.modules, "deep_gemm", SimpleNamespace(fp8_gemm_nt=Mock()))
+    monkeypatch.setitem(sys.modules, "batchgen_kernels.triton.dsv41_mxfp8", None)
+    monkeypatch.setitem(sys.modules, "batchgen.ops.moe.marlin_grouped_moe",
+                        SimpleNamespace(_sm90_module=Mock()))
+    op = Mock(side_effect=lambda x, w, sw, dest, limit: dest)
+    monkeypatch.setattr(torch.ops.batchgen, "dsv41_sm90_mxfp8_smallm", op, raising=False)
+    x = torch.empty(1, m, 32 if limit is None else 64, dtype=torch.bfloat16)
+    w = torch.empty(n, 32, dtype=torch.float8_e4m3fn)
+    sw = torch.empty(n // 32, 1, dtype=torch.uint8)
+    out = torch.empty(1, m, n, dtype=torch.bfloat16)
+    if limit is None:
+        assert mx.mxfp8_linear(x, w, sw, out=out) is out
+    else:
+        assert mx.swiglu_clamp_mxfp8_linear(x, limit, w, sw, out=out) is out
+    op.assert_called_once()
+    a, weight, scales, dest, clamp = op.call_args.args
+    assert a.shape == (m, x.size(-1)) and a.data_ptr() == x.data_ptr()
+    assert weight is w and scales is sw and clamp == limit
+    assert dest.shape == (m, n) and dest.data_ptr() == out.data_ptr()
+
+
+@pytest.mark.parametrize("m,n", [(3, 8224), (8, 25600), (17, 576)])
+def test_sm90_large_projection_uses_deepgemm(monkeypatch, m, n):
+    monkeypatch.setattr(mx, "_cuda_major", lambda _: 9)
+    monkeypatch.setattr(torch.cuda, "device", MagicMock())
+    gemm = Mock()
+    monkeypatch.setitem(sys.modules, "deep_gemm", SimpleNamespace(fp8_gemm_nt=gemm))
+    x = torch.empty(m, 64, dtype=torch.bfloat16)
+    w = torch.empty(n, 64, dtype=torch.float8_e4m3fn)
+    sw = torch.full((n // 32, 2), 127, dtype=torch.uint8)
+    sa = torch.empty(2, (m + 3) // 4 * 4).t()[:m]
+    quant = Mock(return_value=(torch.empty_like(x, dtype=torch.float8_e4m3fn), sa))
+    monkeypatch.setitem(sys.modules, "batchgen_kernels.triton.dsv41_mxfp8",
+                        SimpleNamespace(dsv41_act_quant_fp8_mn_fp32=quant))
+    if n == 8224:
+        # The shared activation can be prepared before the projection width is known.
+        a, scales = mx.act_quant_for_linear(x)
+        assert a is x and scales is None
+        out = mx.fp8_block32_gemm(a, scales, w, sw)
+    else:
+        out = mx.mxfp8_linear(x, w, sw)
+    quant.assert_called_once_with(x)
+    gemm.assert_called_once()
+    assert gemm.call_args.args[2].data_ptr() == out.data_ptr()
 
 
 @pytest.mark.parametrize("n,k", _SHAPES)
@@ -354,19 +399,51 @@ def test_sm90_dense_dispatch(kernel, sm90_gemv, m, n, k):
     expected = mx.reference_fp8_block32_gemm(a, sa, w, sw)
     actual = mx.fp8_block32_gemm(a, sa, w, sw)
     torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
-    if m <= 2:
+    if m <= 2 or (m <= 16 and n <= 8192):
         dest = torch.empty_like(actual)
         assert sm90_gemv(a, sa, w, sw, out=dest).data_ptr() == dest.data_ptr()
         assert torch.equal(actual, dest)
     assert torch.equal(mx.mxfp8_linear(x[:, None], w, sw)[:, 0], actual)
+    dest = torch.empty_like(actual)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        replay = mx.mxfp8_linear(x, w, sw)
+        replay = mx.mxfp8_linear(x, w, sw, out=dest)
+    assert replay is dest
     graph.replay()
     assert torch.equal(replay, actual)
     x.zero_()
     graph.replay()
     assert not replay.any()
+
+
+@pytest.mark.parametrize("m", [1, 2, 4, 8, 16])
+@pytest.mark.parametrize("n,k", [(576, 5120), (1792, 5120), (4096, 1280),
+                                 (5120, 1024), (5120, 288)])
+def test_smallm_triton_parity(kernel, sm90_gemv, m, n, k):
+    # Keep all partial sums exactly representable across different reduction trees.
+    gen = torch.Generator(device="cuda").manual_seed(713)
+    x = torch.randint(-8, 9, (m, k), device="cuda", generator=gen).bfloat16()
+    x[:, :32] = 0
+    x[:, 32:64] = 448
+    w = torch.randint(-4, 5, (n, k), device="cuda", generator=gen).to(torch.float8_e4m3fn)
+    sw = torch.randint(124, 128, (n // 32, k // 32), device="cuda", dtype=torch.uint8, generator=gen)
+    a, sa = kernel.dsv41_act_quant_fp8_ue8m0(x)
+    expected = kernel.dsv41_fp8_block32_gemm(a, sa, w, sw)
+    assert torch.equal(sm90_gemv(a, sa, w, sw), expected)
+    assert torch.equal(mx.mxfp8_linear(x, w, sw), expected)
+
+
+@pytest.mark.parametrize("m", [1, 3, 7, 9, 15, 16])
+def test_smallm_shared_w2(kernel, sm90_gemv, m):
+    gen = torch.Generator(device="cuda").manual_seed(714)
+    x = torch.randint(-48, 49, (m, 576), device="cuda", generator=gen).bfloat16() / 4
+    w = torch.randn(5120, 288, device="cuda", generator=gen).to(torch.float8_e4m3fn)
+    sw = torch.randint(119, 128, (160, 9), device="cuda", dtype=torch.uint8, generator=gen)
+    a, sa = kernel.dsv41_swiglu_clamp_quant_fp8_ue8m0(x, 10)
+    expected = sm90_gemv(a, sa, w, sw)
+    dest = torch.empty_like(expected)
+    assert mx.swiglu_clamp_mxfp8_linear(x, 10, w, sw, out=dest) is dest
+    assert torch.equal(dest, expected)
 
 
 @pytest.mark.parametrize("groups", [16, 17])

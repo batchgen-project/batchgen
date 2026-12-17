@@ -696,18 +696,20 @@ class DeepSeekV41FP4MoEBackend:
 
         with torch.cuda.device(x.device):
             routes = topk_weights.contiguous()
-            live = routes != 0 if self.experts in (48, 16) else None
+            filter_routes = self.experts in (48, 16)
             rows = counts = None
             if not self._native_mx and self.experts <= 64 and topk_indices.numel() <= 1024:
                 from batchgen_kernels.triton.dsv41_marlin import (
                     dsv41_marlin_route_layout,
                 )
 
-                ptr, counts, slots, rows = dsv41_marlin_route_layout(topk_indices, live, self.experts)
+                ptr, counts, slots, rows = dsv41_marlin_route_layout(
+                    topk_indices, routes if filter_routes else None, self.experts
+                )
                 layout = ptr, slots, None, slots.numel(), 0
             else:
                 layout = _route_layout(
-                    topk_indices, self.experts, self._native_mx, live=live
+                    topk_indices, self.experts, self._native_mx, live=routes != 0 if filter_routes else None
                 )
                 if not self._native_mx:
                     counts = layout[0].diff()
@@ -722,7 +724,7 @@ class DeepSeekV41FP4MoEBackend:
             down = self._project(pair, routes, layout, self._down, swiglu=True, counts=counts, active=active)
             total_live = layout[0][-1]
             if return_lanes:
-                if live is not None:
+                if filter_routes:
                     unused = torch.arange(len(down), device=x.device) >= total_live
                     down.masked_fill_(unused[:, None], 0)
                 return down.index_select(0, layout[1]).view(

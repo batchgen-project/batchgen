@@ -22,7 +22,7 @@ def dsv41_marlin_route_layout_kernel(
     valid = slot < tokens * K
     expert = tl.load(Ids + slot, valid, E + 1).to(tl.int32)
     if Live is not None:
-        expert = tl.where(tl.load(Live + slot, valid, 1), expert, E)
+        expert = tl.where(tl.load(Live + slot, valid, 1) != 0, expert, E)
     if pid >= tokens:
         e = pid - tokens
         start = tl.sum((expert < e).to(tl.int32), 0)
@@ -36,7 +36,7 @@ def dsv41_marlin_route_layout_kernel(
         index = pid * K + lane
         key = tl.load(Ids + index, lane < K, E + 1).to(tl.int32)
         if Live is not None:
-            key = tl.where(tl.load(Live + index, lane < K, 1), key, E)
+            key = tl.where(tl.load(Live + index, lane < K, 1) != 0, key, E)
         # Break equal expert IDs by original slot, including the sentinel.
         before = (expert[None, :] < key[:, None]) | (
             (expert[None, :] == key[:, None]) & (slot[None, :] < index[:, None])
@@ -48,6 +48,10 @@ def dsv41_marlin_route_layout_kernel(
 
 
 def dsv41_marlin_route_layout(ids, live, experts):
+    """Group all slots or select them with a bool mask or nonzero FP32 routes."""
+    if live is not None and (live.dtype not in (torch.bool, torch.float32)
+                             or live.shape != ids.shape or live.device != ids.device):
+        raise ValueError("expected bool or FP32 routes matching ids shape and device")
     tokens, k = ids.shape
     if not 0 < experts <= 64 or not 0 < ids.numel() <= 1024 or not 0 < k <= 8:
         raise ValueError("expected up to 1024 Marlin slots with at most eight routes per token")

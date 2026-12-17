@@ -67,12 +67,30 @@ def test_marlin_decode_layout_dispatch(monkeypatch):
     backend._native_mx = backend._sm120 = False
     backend._gate_up = backend._down = None
     backend._project = Mock(return_value=x)
-    backend(x, ids, live.float())
+    routes = live.float() * -0.25
+    backend(x, ids, routes, premasked=True)
     fused.assert_called_once()
-    assert torch.equal(fused.call_args.args[1], live)
+    assert fused.call_args.args[1] is routes
     assert backend._project.call_count == 2
     assert all(call.kwargs["counts"] is counts for call in backend._project.call_args_list)
     assert reduce.call_args.args[1] is ordered
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("experts,k", [(16, 3), (48, 6)])
+def test_marlin_fp32_routes(experts, k):
+    from batchgen_kernels.triton.dsv41_marlin import dsv41_marlin_route_layout
+
+    for tokens in range(1, 16):
+        ids = torch.randint(experts, (tokens, k), device="cuda")
+        routes = torch.randn(tokens, k, device="cuda")
+        routes[:, 0] = -0.
+        routes[0, 1] = -0.125
+        routes[0, 2] = float("nan")
+        expected = dsv41_marlin_route_layout(ids, routes != 0, experts)
+        actual = dsv41_marlin_route_layout(ids, routes, experts)
+        for a, b in zip(actual, expected, strict=True):
+            assert a.dtype == b.dtype and torch.equal(a, b)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

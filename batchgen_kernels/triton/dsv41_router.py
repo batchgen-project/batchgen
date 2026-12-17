@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from functools import cache
+from importlib import import_module
+
 import torch
 import triton
 import triton.language as tl
@@ -11,8 +14,17 @@ MODULE_CONTRACT = {
     "purpose": "Project gates, select experts with modality bias and emit unbiased weights in expert order.",
     "state_lifetime": "process",
     "owned_mutable_state": (),
-    "allowed_collaborators": (),
+    "allowed_collaborators": ("batchgen_kernels.moe._C_marlin_grouped_gemm",),
 }
+
+
+@cache
+def _native_op(name):
+    try:
+        module = import_module("batchgen_kernels.moe._C_marlin_grouped_gemm")
+    except ImportError:
+        return None
+    return getattr(module, name, None)
 
 
 @triton.jit
@@ -179,6 +191,15 @@ def dsv41_router_linear(
     for b in (bias,) if image_mask is None else (bias, vision_bias):
         if b is None or b.shape != (experts,) or b.device != x.device or not b.is_contiguous():
             raise ValueError("router requires a contiguous bias vector per modality")
+    if (0 < rows <= 64 and bias.dtype == torch.float32
+            and (vision_bias is None or vision_bias.dtype == torch.float32)
+            and torch.cuda.get_device_capability(x.device)[0] == 9):
+        native = _native_op("dsv41_sm90_router_linear")
+        if native is not None:
+            return native(
+                x, gate_weight, bias, image_mask, vision_bias, top_k, float(route_scale),
+                start, size, foreign_id, ep_rank is not None, ids_dtype,
+            )
     ids = torch.empty((rows, top_k), dtype=ids_dtype, device=x.device)
     weights = torch.empty_like(ids, dtype=torch.float32)
     if rows:

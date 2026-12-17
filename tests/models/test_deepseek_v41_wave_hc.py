@@ -114,7 +114,7 @@ def test_hc_post_pre_rms_cpu():
     not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 9,
     reason="requires SM90 or newer",
 )
-@pytest.mark.parametrize("m", [0, 1, 4, 5, 8, 16, 32, 64, 128])
+@pytest.mark.parametrize("m", [0, 1, 2, 4, 5, 8, 16, 32, 64, 128, 129])
 @pytest.mark.parametrize("broadcast", [False, True])
 def test_hc_post_pre_rms_mixes(m, broadcast):
     pytest.importorskip("triton")
@@ -158,10 +158,48 @@ def test_hc_post_pre_rms_mixes(m, broadcast):
                 graph = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(graph, stream=stream):
                     outputs = kernels.dsv41_hc_post_pre_rms_mixes(*args)
+                    projected = kernels.dsv41_hc_mixes(outputs[0], *projection)
                 for _ in range(2):
                     x.normal_(generator=gen)
                     graph.replay()
                     check(outputs)
+                    torch.testing.assert_close(projected, outputs[2:], atol=1e-4, rtol=0)
         torch.cuda.current_stream().wait_stream(stream)
     finally:
         torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
+    reason="requires SM90",
+)
+@pytest.mark.parametrize("m", [3, 128, 129])
+def test_sm90_hc_dispatch(m):
+    pytest.importorskip("triton")
+    from batchgen_kernels.triton import dsv41_hc as kernels
+
+    fused = kernels._native_op("dsv41_sm90_hc_post_pre_rms_mixes")
+    mixes = kernels._native_op("dsv41_sm90_hc_mixes")
+    if fused is None or mixes is None:
+        pytest.skip("requires native HC")
+
+    def rand(*shape):
+        return torch.randn(*shape, device="cuda")
+
+    residual = rand(m, 1, 8, 5120).bfloat16()[:, :, ::2]
+    projection = (rand(24, 20480) / 20480**0.5, rand(3), rand(24))
+    args = (rand(m, 1, 5120).bfloat16(), residual, rand(m, 1, 4), rand(m, 1, 4, 4),
+            rand(m, 1, 4), rand(5121)[1:], 1e-6, *projection)
+
+    def run():
+        return (kernels.dsv41_hc_post_pre_rms_mixes(*args),
+                kernels.dsv41_hc_mixes(residual, *projection))
+
+    with patch.object(kernels, "_native_op", return_value=None):
+        (h, y, *expected), lean = run()
+    with patch.object(kernels, "_native_op", side_effect=[fused, mixes]) as lookup:
+        (out, norm, *actual), projected = run()
+        assert lookup.call_count == (2 if m <= 128 else 0)
+    torch.testing.assert_close(out, h, atol=0, rtol=0)
+    assert torch.equal(torch.nextafter(y, norm), norm)
+    torch.testing.assert_close((actual, projected), (expected, lean), atol=1e-4, rtol=0)

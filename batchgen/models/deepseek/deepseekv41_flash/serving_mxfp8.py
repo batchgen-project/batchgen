@@ -148,7 +148,33 @@ def _flashinfer_gemm(a, a_scale, weight, weight_scale):
     )
 
 
-_GEMV_MAX_M = 2
+_GEMV_MAX_M = 16
+
+
+def _use_sm90_gemv(major, m, n):
+    # Keep wide projections (e.g. Engram) on GEMM above two tokens.
+    return major == 9 and 0 < m <= _GEMV_MAX_M and (m <= 2 or n <= 8192)
+
+
+def _sm90_bf16_gemv(x, weight, weight_scale, *, out=None, limit=None):
+    from batchgen.ops.moe.marlin_grouped_moe import _sm90_module
+
+    if x.ndim < 2 or weight.ndim != 2:
+        raise ValueError("expected activations [..., K] and weight [N, K]")
+    shape = (*x.shape[:-1], weight.size(0))
+    if out is None:
+        out = x.new_empty(shape, dtype=torch.bfloat16)
+    elif (
+        out.shape != shape or out.device != x.device
+        or out.dtype != torch.bfloat16 or not out.is_contiguous()
+    ):
+        raise ValueError(f"expected contiguous BF16 out of shape {shape} on {x.device}")
+    # Loading the Marlin extension registers the fused BF16 operator.
+    _sm90_module(x, weight, weight_scale, out)
+    torch.ops.batchgen.dsv41_sm90_mxfp8_smallm(
+        x.flatten(0, -2), weight, weight_scale, out.flatten(0, -2), limit
+    )
+    return out
 
 
 def _deepgemm_nt():
@@ -220,7 +246,11 @@ def fp8_block32_gemm(a, a_scale, weight, weight_scale, *, out=None):
     """Multiply quantized A by W.T, preserving all token dimensions."""
     major = _cuda_major(a)
     m = prod(a.shape[:-1])
-    if major == 9 and 0 < m <= _GEMV_MAX_M:
+    if a_scale is None and a.dtype == torch.bfloat16:
+        if _use_sm90_gemv(major, m, weight.size(0)):
+            return _sm90_bf16_gemv(a, weight, weight_scale, out=out)
+        a, a_scale = act_quant_for_linear(a, n=weight.size(0))
+    if _use_sm90_gemv(major, m, weight.size(0)) and a_scale.dtype != torch.float32:
         from batchgen.ops.moe.marlin_grouped_moe import dsv41_sm90_mxfp8_gemv
 
         backend = dsv41_sm90_mxfp8_gemv
@@ -249,14 +279,20 @@ def fp8_block32_gemm(a, a_scale, weight, weight_scale, *, out=None):
         return out
 
 
-def _use_mn_fp32(x, major):
-    return major == 9 and prod(x.shape[:-1]) > _GEMV_MAX_M and _deepgemm_nt() is not None
+def _use_mn_fp32(x, major, n=0):
+    m = prod(x.shape[:-1])
+    return (
+        major == 9 and m > 0 and not _use_sm90_gemv(major, m, n)
+        and _deepgemm_nt() is not None
+    )
 
 
-def act_quant_for_linear(x):
-    """Write scales in the format consumed by the selected projection."""
+def act_quant_for_linear(x, *, n=0):
+    """Defer BF16 quantization for GEMV until the projection sees the weight."""
     major = _cuda_major(x)
-    if _use_mn_fp32(x, major):
+    if x.dtype == torch.bfloat16 and _use_sm90_gemv(major, prod(x.shape[:-1]), n):
+        return x, None
+    if _use_mn_fp32(x, major, n):
         from batchgen_kernels.triton.dsv41_mxfp8 import (
             dsv41_act_quant_fp8_mn_fp32,
         )
@@ -273,13 +309,17 @@ def act_quant_for_linear(x):
 
 def mxfp8_linear(x, weight, weight_scale, *, out=None):
     """BF16 to BF16 projection using V4.1's dynamic block-32 activations."""
-    return fp8_block32_gemm(*act_quant_for_linear(x), weight, weight_scale, out=out)
+    return fp8_block32_gemm(
+        *act_quant_for_linear(x, n=weight.size(0)), weight, weight_scale, out=out
+    )
 
 
 def swiglu_clamp_mxfp8_linear(gate_up, limit, weight, weight_scale, *, out=None):
     """Quantize the BF16-rounded shared activation in the SwiGLU kernel."""
     major = _cuda_major(gate_up)
-    if _use_mn_fp32(gate_up, major):
+    if _use_sm90_gemv(major, prod(gate_up.shape[:-1]), weight.size(0)):
+        return _sm90_bf16_gemv(gate_up, weight, weight_scale, out=out, limit=limit)
+    if _use_mn_fp32(gate_up, major, weight.size(0)):
         from batchgen_kernels.triton.dsv41_mxfp8 import (
             dsv41_swiglu_clamp_quant_fp8_mn_fp32,
         )

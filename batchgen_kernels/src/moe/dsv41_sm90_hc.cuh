@@ -1,0 +1,275 @@
+#pragma once
+
+// DeepSeek V4.1 four-stream HC. The Marlin extension owns the bindings.
+#include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <torch/extension.h>
+#include <cuda_bf16.h>
+#include <cstdint>
+#include <cstring>
+#include <tuple>
+#include <type_traits>
+
+namespace dsv41_hc {
+using bf16 = __nv_bfloat16;
+constexpr int D = 5120;
+constexpr int splits = D / 32;
+
+__device__ __forceinline__ float divide(float a, float b) {
+    float result;
+    asm("div.rn.f32 %0, %1, %2;" : "=f"(result) : "f"(a), "f"(b));
+    return result;
+}
+
+__device__ __forceinline__ void store_sum(float* dst, float value) {
+    #pragma unroll
+    for (int offset = 16; offset; offset /= 2)
+        value += __shfl_down_sync(0xffffffffu, value, offset);
+    if (threadIdx.x == 0) *dst = value;
+}
+
+struct PostTile {
+    const bf16* x;
+    const float* post;
+    const float* comb;
+    const float* pre;
+    bf16* h_out;
+    bf16* y_tmp;
+};
+
+// One warp per 32 columns. Only the four rounded streams stay live across
+// projection rows, and all tile indices are compile-time constants.
+template<bool Fused, int Tile>
+__global__ void project(const bf16* residual, int64_t stride_token, int64_t stride_copy,
+                        const float* fn, float* partials, int m, PostTile tile) {
+    constexpr int fields = Fused ? 26 : 25;
+    const int split = blockIdx.x;
+    const int col = 32 * split + threadIdx.x;
+    const int first = blockIdx.y * Tile;
+    float h[Tile][4] = {};
+    #pragma unroll
+    for (int b = 0; b < Tile; ++b) {
+        const int t = first + b;
+        if (t >= m) continue;
+        float* dst = partials + (t * splits + split) * fields;
+        float r[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j)
+            r[j] = __bfloat162float(residual[t * stride_token + j * stride_copy + col]);
+        float sq = 0, y = 0;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if constexpr (Fused) {
+                // _post_tile stores comb[input, output] and disables FP fusion.
+                float mixed = 0;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    mixed = __fadd_rn(mixed, __fmul_rn(tile.comb[16*t + 4*i + j], r[i]));
+                float x = __bfloat162float(tile.x[t * D + col]);
+                bf16 out = __float2bfloat16_rn(__fadd_rn(mixed, __fmul_rn(tile.post[4*t+j], x)));
+                tile.h_out[(4*t + j) * D + col] = out;
+                h[b][j] = __bfloat162float(out);
+                y = __fadd_rn(y, __fmul_rn(tile.pre[4*t+j], h[b][j]));
+            } else {
+                h[b][j] = r[j];
+            }
+            sq += h[b][j] * h[b][j];
+        }
+        store_sum(dst, sq);
+        if constexpr (Fused) {
+            bf16 rounded = __float2bfloat16_rn(y);
+            tile.y_tmp[t * D + col] = rounded;
+            y = __bfloat162float(rounded);
+            store_sum(dst + 25, y * y);
+        }
+    }
+    #pragma unroll 1
+    for (int row = 0; row < 24; ++row) {
+        float acc[Tile] = {};
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float w = fn[(4 * row + j) * D + col];
+            #pragma unroll
+            for (int b = 0; b < Tile; ++b)
+                acc[b] = __fadd_rn(acc[b], __fmul_rn(h[b][j], w));
+        }
+        #pragma unroll
+        for (int b = 0; b < Tile; ++b) {
+            if (first + b < m)
+                store_sum(partials + ((first + b) * splits + split) * fields + 1 + row, acc[b]);
+        }
+    }
+}
+
+template<int Step>
+__device__ __forceinline__ float sum4(float x) {
+    x += __shfl_xor_sync(0xffffu, x, Step);
+    return x + __shfl_xor_sync(0xffffu, x, 2 * Step);
+}
+
+template<bool HasInvRms>
+__global__ void dsv41_sm90_hc_sinkhorn(
+    const float* partials, const float* scale, const float* base,
+    float* pre, float* post, float* comb, float* inv_rms, float eps) {
+    constexpr int fields = HasInvRms ? 26 : 25;
+    constexpr float hc_eps = 1.e-6f;
+    const int t = blockIdx.x;
+    const int lane = threadIdx.x % 32;
+    const int warp = threadIdx.x / 32;
+    __shared__ float sums[4][32];
+    if (lane < fields) {
+        float acc = 0;
+        #pragma unroll 4
+        for (int s = warp; s < splits; s += 4)
+            acc += partials[(t * splits + s) * fields + lane];
+        sums[warp][lane] = acc;
+    }
+    __syncthreads();
+    if (warp != 0) return;
+    if (lane < fields)
+        sums[0][lane] = (sums[0][lane] + sums[1][lane]) + (sums[2][lane] + sums[3][lane]);
+    __syncwarp();
+    if constexpr (HasInvRms) {
+        if (lane == 0) inv_rms[t] = rsqrtf(divide(sums[0][25], D) + eps);
+    }
+    float inv = rsqrtf(divide(sums[0][0], 4 * D) + 1.e-20f);
+    if (lane < 4) {
+        float a = __fmul_rn(sums[0][1 + lane] * inv, scale[0]) + base[lane];
+        float b = __fmul_rn(sums[0][5 + lane] * inv, scale[1]) + base[4 + lane];
+        pre[4*t + lane] = divide(1.f, 1.f + expf(-a)) + hc_eps;
+        post[4*t + lane] = divide(2.f, 1.f + expf(-b));
+    }
+    if (lane < 16) {
+        float raw = __fmul_rn(sums[0][9 + lane] * inv, scale[2]) + base[8 + lane];
+        float mx = fmaxf(raw, __shfl_xor_sync(0xffffu, raw, 1));
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffu, mx, 2));
+        float v = expf(raw - mx);
+        // Only the first row normalization adds epsilon after division.
+        v = divide(v, sum4<1>(v)) + hc_eps;
+        v = divide(v, sum4<4>(v) + hc_eps);
+        #pragma unroll 1
+        for (int i = 1; i < 20; ++i) {
+            v = divide(v, sum4<1>(v) + hc_eps);
+            v = divide(v, sum4<4>(v) + hc_eps);
+        }
+        comb[16*t + lane] = v;
+    }
+}
+
+__global__ void dsv41_sm90_hc_rms_apply(
+    const bf16* y, const float* inv, const float* weight, bf16* out) {
+    const int t = blockIdx.y;
+    const int pack = blockIdx.x * blockDim.x + threadIdx.x;
+    const int offset = t * (D / 8) + pack;
+    uint4 bits = reinterpret_cast<const uint4*>(y)[offset];
+    bf16 values[8];
+    memcpy(values, &bits, sizeof(bits));
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const float* src = weight + 8 * pack + 4 * i;
+        // A contiguous weight view can have a nonzero storage offset.
+        float4 w = (reinterpret_cast<uintptr_t>(src) & 15)
+            ? make_float4(src[0], src[1], src[2], src[3])
+            : *reinterpret_cast<const float4*>(src);
+        float scales[4] = {w.x, w.y, w.z, w.w};
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float v = __bfloat162float(values[4*i+j]);
+            values[4*i+j] = __float2bfloat16_rn(v * inv[t] * scales[j]);
+        }
+    }
+    memcpy(&bits, values, sizeof(bits));
+    reinterpret_cast<uint4*>(out)[offset] = bits;
+}
+
+using at::Tensor;
+
+inline void check(const Tensor& tensor, at::Device device, at::IntArrayRef shape,
+                  const char* name, at::ScalarType dtype = at::kFloat) {
+    TORCH_CHECK(tensor.device() == device && tensor.scalar_type() == dtype &&
+                tensor.is_contiguous() && tensor.sizes() == shape,
+                "expected contiguous ", name, " of shape ", shape, " and dtype ", dtype,
+                " on ", device);
+}
+
+inline int validate(const Tensor& residual, const Tensor& fn, const Tensor& scale,
+                    const Tensor& base) {
+    TORCH_CHECK(residual.is_cuda() && residual.scalar_type() == at::kBFloat16 &&
+                residual.dim() == 3 && residual.size(0) >= 1 && residual.size(0) <= 128 &&
+                residual.size(1) == 4 && residual.size(2) == D && residual.stride(2) == 1,
+                "expected CUDA BF16 [1..128, 4, 5120] with unit inner stride");
+    check(fn, residual.device(), {24, 4 * D}, "fn");
+    check(scale, residual.device(), {3}, "scale");
+    check(base, residual.device(), {24}, "base");
+    return static_cast<int>(residual.size(0));
+}
+
+inline bf16* data_bf16(const Tensor& tensor) {
+    return reinterpret_cast<bf16*>(tensor.data_ptr<at::BFloat16>());
+}
+
+template<bool Fused>
+inline auto mixes(const Tensor& residual, const Tensor& fn, const Tensor& scale,
+                  const Tensor& base, int m, cudaStream_t stream, PostTile tile,
+                  float* inv, float eps) {
+    Tensor partials = at::empty({m, splits, Fused ? 26 : 25}, fn.options());
+    auto pre = at::empty({m, 4}, fn.options());
+    auto post = at::empty_like(pre);
+    auto comb = at::empty({m, 4, 4}, fn.options());
+    auto launch = [&](auto size) {
+        constexpr int tile_m = decltype(size)::value;
+        dim3 grid(splits, (m + tile_m - 1) / tile_m);
+        project<Fused, tile_m><<<grid, 32, 0, stream>>>(
+            data_bf16(residual), residual.stride(0), residual.stride(1),
+            fn.data_ptr<float>(), partials.data_ptr<float>(), m, tile);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    };
+    if (m == 1) launch(std::integral_constant<int, 1>{});
+    else if (m == 2) launch(std::integral_constant<int, 2>{});
+    else launch(std::integral_constant<int, 4>{});
+    dsv41_sm90_hc_sinkhorn<Fused><<<m, 128, 0, stream>>>(
+        partials.data_ptr<float>(), scale.data_ptr<float>(), base.data_ptr<float>(),
+        pre.data_ptr<float>(), post.data_ptr<float>(), comb.data_ptr<float>(), inv, eps);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return std::make_tuple(pre, post, comb);
+}
+}  // namespace dsv41_hc
+
+inline auto dsv41_sm90_hc_mixes(const at::Tensor& residual, const at::Tensor& fn,
+                                const at::Tensor& scale, const at::Tensor& base) {
+    const int m = dsv41_hc::validate(residual, fn, scale, base);
+    c10::cuda::CUDAGuard guard(residual.device());
+    return dsv41_hc::mixes<false>(residual, fn, scale, base, m,
+                                  at::cuda::getCurrentCUDAStream(), {}, nullptr, 0.f);
+}
+
+inline auto dsv41_sm90_hc_post_pre_rms_mixes(
+    const at::Tensor& x, const at::Tensor& residual, const at::Tensor& post,
+    const at::Tensor& comb, const at::Tensor& next_pre, const at::Tensor& next_weight,
+    double eps, const at::Tensor& next_fn, const at::Tensor& next_scale,
+    const at::Tensor& next_base) {
+    using namespace dsv41_hc;
+    const int m = validate(residual, next_fn, next_scale, next_base);
+    const auto device = residual.device();
+    check(x, device, {m, D}, "x", at::kBFloat16);
+    check(post, device, {m, 4}, "post");
+    check(comb, device, {m, 4, 4}, "comb");
+    check(next_pre, device, {m, 4}, "next_pre");
+    check(next_weight, device, {D}, "next_weight");
+    c10::cuda::CUDAGuard guard(device);
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    auto h = at::empty({m, 4, D}, x.options());
+    auto y = at::empty({m, D}, x.options());
+    auto out = at::empty_like(y);
+    auto inv = at::empty({m}, next_fn.options());
+    PostTile tile{data_bf16(x), post.data_ptr<float>(), comb.data_ptr<float>(),
+                  next_pre.data_ptr<float>(), data_bf16(h), data_bf16(y)};
+    auto result = mixes<true>(residual, next_fn, next_scale, next_base, m, stream, tile,
+                              inv.data_ptr<float>(), static_cast<float>(eps));
+    dim3 grid(D / (8 * 128), m);
+    dsv41_sm90_hc_rms_apply<<<grid, 128, 0, stream>>>(
+        data_bf16(y), inv.data_ptr<float>(), next_weight.data_ptr<float>(), data_bf16(out));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return std::tuple_cat(std::make_tuple(h, out), result);
+}

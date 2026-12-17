@@ -100,7 +100,7 @@ def test_jit_signatures_and_bodies():
         "dsv41_v4_publish_kernel": "Q KIND RATIO NCOLS",
         "_publish_values": "NCOLS RATIO",
         "dsv41_kv_rms_rotary_v4_publish_kernel": "Q NCOLS",
-        "dsv41_v4_restore_kernel": "KIND COLS",
+        "dsv41_v4_restore_kernel": "KIND",
         "dsv41_v4_indices_kernel": "NCOLS Q K RATIO WINDOW BLOCK",
     }
     assert {f.name for f in funcs.values() if f.decorator_list} == constants.keys()
@@ -116,6 +116,8 @@ def test_jit_signatures_and_bodies():
         }
         assert [ast.literal_eval(d) for d in args.defaults] == defaults.get(name, [])
         params = args.args
+        if name == "dsv41_kv_rms_rotary_v4_publish_kernel":
+            assert [a.arg for a in params[11:13]] == ["sx_b", "sx_q"]
         if name == "dsv41_rotary_round_kernel":
             assert [a.arg for a in params[-3:]] == ["xb", "xq", "xh"]
             assert all(a.annotation is None for a in params[-3:])
@@ -457,6 +459,24 @@ def test_padded_rotary_and_strided_inverse(kernels, q):
         actual = inverse(view, pos, compressed=True)
         assert actual.is_contiguous()
         assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@_CUDA
+@pytest.mark.parametrize("shape", [(5,), (5, 1), (5, 3)])
+@pytest.mark.parametrize("layout", ["linear", "swizzle", "mn_fp32"])
+def test_qkv_strided_rms_quant(shape, layout):
+    from batchgen_kernels.triton.dsv41_mxfp8 import dsv41_rms_norm_quant_fp8
+
+    x = _rand(*shape, 1792)[..., :1280]
+    if shape == (5, 1):
+        x = x.squeeze(1)[:, None, :]
+    weight = torch.randn(1280, device="cuda")
+    opts = dict(return_norm=True, mn_fp32=layout == "mn_fp32", swizzle=layout == "swizzle")
+    expected = dsv41_rms_norm_quant_fp8(x.contiguous(), weight, 1e-20, **opts)
+    actual = dsv41_rms_norm_quant_fp8(x, weight, 1e-20, **opts)
+    for a, b in zip(actual, expected, strict=True):
+        assert a.dtype == b.dtype and a.stride() == b.stride()
+        assert torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
 
 
 @_CUDA

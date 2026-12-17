@@ -1,5 +1,8 @@
 """Shifted four-stream hyper-connections. All reductions and mixes use FP32."""
 
+from functools import cache
+from importlib import import_module
+
 import torch
 import triton
 import triton.language as tl
@@ -8,8 +11,17 @@ MODULE_CONTRACT = {
     "purpose": "Launch HC projection, Sinkhorn and residual kernels.",
     "state_lifetime": "stateless",
     "owned_mutable_state": (),
-    "allowed_collaborators": (),
+    "allowed_collaborators": ("batchgen_kernels.moe._C_marlin_grouped_gemm",),
 }
+
+
+@cache
+def _native_op(name):
+    try:
+        module = import_module("batchgen_kernels.moe._C_marlin_grouped_gemm")
+    except ImportError:
+        return None
+    return getattr(module, name, None)
 
 
 def _hc_mixes_split_k(m: int) -> int:
@@ -249,10 +261,16 @@ def dsv41_hc_mixes(x, hc_fn, hc_scale, hc_base):
     _check(hc_fn, x.device, (24, 4 * _D))
     _check(hc_scale, x.device, (3,))
     _check(hc_base, x.device, (24,))
+    m = len(stream)
+    if 0 < m <= 128 and torch.cuda.get_device_capability(x.device)[0] == 9:
+        native = _native_op("dsv41_sm90_hc_mixes")
+        if native is not None:
+            pre, post, comb = native(stream, hc_fn, hc_scale, hc_base)
+            shape = x.shape[:-1]
+            return pre.view(shape), post.view(shape), comb.view(*shape, 4)
     pre = x.new_empty(x.shape[:-1], dtype=torch.float32)
     post = torch.empty_like(pre)
     comb = pre.new_empty((*pre.shape, 4))
-    m = len(stream)
     split = _hc_mixes_split_k(m)
     if m:
         with torch.cuda.device(x.device):
@@ -411,6 +429,15 @@ def dsv41_hc_post_pre_rms_mixes(
     _check(next_scale, device, (3,))
     _check(next_base, device, (24,))
     m = len(stream)
+    if 0 < m <= 128 and torch.cuda.get_device_capability(device)[0] == 9:
+        native = _native_op("dsv41_sm90_hc_post_pre_rms_mixes")
+        if native is not None:
+            h, out, pre, post2, comb2 = native(
+                x.view(m, _D), stream, post.view(m, 4), comb.view(m, 4, 4),
+                next_pre.view(m, 4), next_weight, eps, next_fn, next_scale, next_base,
+            )
+            return (h.view_as(residual), out.view_as(x), pre.view_as(next_pre),
+                    post2.view_as(post), comb2.view_as(comb))
     with torch.cuda.device(device):
         h_out = residual.new_empty(residual.shape)
         x_out = x.new_empty(x.shape)

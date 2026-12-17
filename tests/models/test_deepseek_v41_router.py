@@ -217,3 +217,30 @@ def test_router_short_hidden(hidden):
     torch.testing.assert_close(ids, expected)
     scores = torch.nn.functional.softplus(expected.float()).sqrt()
     torch.testing.assert_close(weights, scores / scores.sum(1, keepdim=True), atol=1e-5, rtol=0)
+
+
+@requires_cuda
+@pytest.mark.parametrize("rows,step", [(1, 1), (7, 2), (64, 3), (65, 2)])
+def test_sm90_router_strides(rows, step):
+    if torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip("requires SM90")
+    pytest.importorskip("triton")
+    from batchgen_kernels.triton import dsv41_router as kernels
+
+    native = kernels._native_op("dsv41_sm90_router_linear")
+    if native is None:
+        pytest.skip("requires native router")
+    # Include an unaligned contiguous row and split widths of 128 elements.
+    x = torch.zeros(rows, 384 * step + 1, dtype=torch.bfloat16, device="cuda")[:, 1::step]
+    x[:, -1] = 1
+    gate = torch.zeros(512, 384, device="cuda")
+    gate[::64, -1] = 4
+    bias = torch.zeros(512, device="cuda")
+    args = (x, gate, bias, 8, 1.5)
+    with patch.object(kernels, "_native_op", return_value=None):
+        expected = kernels.dsv41_router_linear(*args)
+    with patch.object(kernels, "_native_op", return_value=native) as lookup:
+        actual = kernels.dsv41_router_linear(*args)
+        assert lookup.call_count == int(rows <= 64)
+    torch.testing.assert_close(actual[0], expected[0], atol=0, rtol=0)
+    torch.testing.assert_close(actual[1], expected[1], atol=1e-5, rtol=0)

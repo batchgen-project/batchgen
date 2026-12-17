@@ -2297,7 +2297,13 @@ static Tensor dsv41_sm90_mxfp8_gemv(Tensor a_q, Tensor a_s, Tensor w, Tensor w_s
 
 }  // namespace dsv41
 
+#include "dsv41_sm90_router.cuh"
+#include "dsv41_sm90_hc.cuh"
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("dsv41_sm90_router_linear", &dsv41_sm90_router_linear);
+    m.def("dsv41_sm90_hc_post_pre_rms_mixes", &dsv41_sm90_hc_post_pre_rms_mixes);
+    m.def("dsv41_sm90_hc_mixes", &dsv41_sm90_hc_mixes);
     m.def("dsv41_sm90_mxfp8_gemv", &dsv41::dsv41_sm90_mxfp8_gemv,
           pybind11::arg("a_q"), pybind11::arg("a_s"), pybind11::arg("w"), pybind11::arg("w_s"),
           pybind11::arg("out") = pybind11::none());

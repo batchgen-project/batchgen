@@ -1,5 +1,7 @@
 """SM90 CSA2 cache layout, publication and dispatch. CUDA cases check fused kernels."""
 
+import ast
+from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
@@ -401,6 +403,15 @@ def test_cuda_publish_graph():
     assert torch.equal(actual, expected)
 
 
+def test_restore_columns_are_runtime():
+    source = Path(__file__).resolve().parents[2] / "batchgen_kernels/triton/dsv41_microops.py"
+    kernel = next(fn for fn in ast.parse(source.read_text()).body
+                  if isinstance(fn, ast.FunctionDef) and fn.name == "dsv41_v4_restore_kernel")
+    cols, kind = kernel.args.args[-2:]
+    assert cols.arg == "cols" and cols.annotation is None
+    assert kind.arg == "KIND" and ast.unparse(kind.annotation) == "tl.constexpr"
+
+
 @_CUDA
 def test_cuda_restore():
     pytest.importorskip("triton")
@@ -483,6 +494,36 @@ def test_cuda_sparse_indices(ring):
         actual = ops.dsv41_v4_extra_indices(ids, widths, table, ratio)
         for a, e in zip(actual, expected):
             assert a.dtype == e.dtype and torch.equal(a, e)
+
+
+@_CUDA
+@pytest.mark.parametrize("q", [1, 3])
+@pytest.mark.parametrize("head_axis", [False, True])
+def test_strided_kv_publish(q, head_axis):
+    from batchgen_kernels.triton import dsv41_microops as ops
+
+    _, starts, table, _ = _cuda_rows()
+    qkv = torch.randn(5, 1792, device="cuda", dtype=torch.bfloat16)
+    kv = qkv[:, 1280:][:, None, :]
+    if q > 1:
+        kv = qkv.new_empty((5, q + 1, 1792)).normal_()[:, :q, 1280:]
+    if head_axis:
+        kv = kv.unsqueeze(2)
+    weight = torch.randn(512, device="cuda")
+    positions = starts[:, None] + torch.arange(q, device="cuda")
+    counts = torch.full_like(starts, q)
+    expected = pool(30).cuda()
+    actual = expected.clone()
+    reference = kv.new_empty((5, q, 528), dtype=torch.uint8)
+    window = torch.empty_like(reference)
+    for src, dst, out in ((kv.contiguous(), expected, reference), (kv, actual, window)):
+        ops.dsv41_kv_rms_rotary_v4_publish(
+            src, weight, 1e-20, positions, dst, starts, counts, table=table, window_out=out,
+            compressed=True, base=None, original_seq_len=65536, rope_factor=16.,
+            beta_fast=32., beta_slow=1., rotary_dim=64,
+        )
+    assert torch.equal(actual, expected)
+    assert torch.equal(window, reference)
 
 
 @_CUDA

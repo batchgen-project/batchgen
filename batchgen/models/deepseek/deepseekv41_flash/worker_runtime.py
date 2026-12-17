@@ -29,6 +29,7 @@ MODULE_CONTRACT = {
         "WorkerRuntime._bound",
         "WorkerRuntime._table_key",
         "WorkerRuntime._slots",
+        "WorkerRuntime._remote_cpu",
         "WorkerRuntime._pending",
         "WorkerRuntime._suspended",
     ),
@@ -115,7 +116,7 @@ class WorkerRuntime:
         self._suspended = False
         self.host = self.primary = self.pool = None
         self._pending = self._step_lengths = self._global_rows = None
-        self._table_key = self._slots = self._spec_verify_counts = None
+        self._table_key = self._slots = self._remote_cpu = self._spec_verify_counts = None
         self._bound = {}
 
     def attach_host(self, host):
@@ -365,12 +366,30 @@ class WorkerRuntime:
                 local = native[:, :cols].index_select(0, idx)
             # Graph slots are consecutive after the private padding row.
             rows = slice(1, len(sids) + 1)
-            remote = torch.tensor(
-                [list(row[:cols]) + [-1] * max(0, cols - len(row)) for row in host],
-                dtype=pool.host_table.dtype, device="cpu", pin_memory=self.device.type == "cuda",
-            )
+            remote = self._remote_cpu
+            if (
+                remote is None
+                or remote.shape[0] < len(sids)
+                or remote.shape[1] != cols
+                or remote.dtype != pool.host_table.dtype
+            ):
+                remote = torch.empty(
+                    (max(self.max_num_seq, len(sids)), cols),
+                    dtype=pool.host_table.dtype,
+                    device="cpu",
+                    pin_memory=self.device.type == "cuda",
+                )
+                self._remote_cpu = remote
+            remote_view = remote[:len(sids)]
+            remote_view.fill_(-1)
+            for i, row in enumerate(host):
+                n_cols = min(len(row), cols)
+                if n_cols:
+                    remote_view[i, :n_cols] = torch.as_tensor(
+                        row[:n_cols], dtype=pool.host_table.dtype, device="cpu"
+                    )
             pool.table[rows].copy_(local)
-            pool.host_table[rows].copy_(remote, non_blocking=True)
+            pool.host_table[rows].copy_(remote_view, non_blocking=True)
             fresh = [i for i, sid in enumerate(sids) if sid not in self._bound]
             if fresh:
                 index = _device_rows(fresh, self.device)

@@ -639,7 +639,7 @@ def _publish_values(
 @triton.jit
 def dsv41_kv_rms_rotary_v4_publish_kernel(
     X, W, eps, Positions, Freq, Pool, Starts, Counts, Table, Slots, Window,
-    pb, pq, ss, sc, sb, sCol, Q: tl.constexpr, NCOLS: tl.constexpr,
+    sx_b, sx_q, pb, pq, ss, sc, sb, sCol, Q: tl.constexpr, NCOLS: tl.constexpr,
 ):
     tid = tl.program_id(0).to(tl.int64)
     b, lane = tid // Q, tid % Q
@@ -648,7 +648,7 @@ def dsv41_kv_rms_rotary_v4_publish_kernel(
         if not live:
             return
     i = tl.arange(0, 512)
-    x = tl.load(X + tid * 512 + i).to(tl.float32)
+    x = tl.load(X + b * sx_b + lane * sx_q + i).to(tl.float32)
     inv = tl.rsqrt(tl.sum(x * x, 0) / 512 + eps)
     w = tl.load(W + i).to(tl.float32)
     y = (x * inv * w).to(tl.bfloat16)
@@ -660,25 +660,26 @@ def dsv41_kv_rms_rotary_v4_publish_kernel(
 
 @triton.jit
 def dsv41_v4_restore_kernel(
-    SrcPtrs, DstPtrs, Table, Slots, Positions, Ratios, sb, sc, ss, sp,
-    KIND: tl.constexpr, COLS: tl.constexpr,
+    SrcPtrs, DstPtrs, Table, Slots, Positions, Ratios, sb, sc, ss, sp, cols,
+    KIND: tl.constexpr,
 ):
     tid = tl.program_id(0).to(tl.int64)
+    cols64 = cols.to(tl.int64)
     layer = tl.program_id(1)
     off = tid % 64
     if KIND == "window":
         b = tid // 192
         end = tl.load(Positions + b * sp).to(tl.int64)
         col = (end + 63) // 64 - 1 - (tid % 192) // 64
-        if (col < 0) | (col >= COLS) | (col * 64 + off >= end):
+        if (col < 0) | (col >= cols64) | (col * 64 + off >= end):
             return
         slot = tl.load(Slots + b * ss).to(tl.int64)
         page = tl.load(Table + slot * sb + col * sc).to(tl.int64)
         src_row = page * 64 + off
         dst_row = (slot * 3 + col % 3) * 64 + off
     else:
-        b = tid // (COLS * 64)
-        col = (tid // 64) % COLS
+        b = tid // (cols64 * 64)
+        col = (tid // 64) % cols64
         ratio = tl.load(Ratios + layer)
         n = 64 // ratio
         end = tl.load(Positions + b * sp).to(tl.int64)
@@ -865,15 +866,16 @@ def _v4_mapping(device, b, table, slots, ratio):
     return table.stride(0), table.stride(1), table.size(1)
 
 
-def _publish_args(src, pool, starts, counts, kind, ratio, table, slots, window_out):
+def _publish_args(src, pool, starts, counts, kind, ratio, table, slots, window_out, *, strided=False):
     if kind not in ("bf16", "window", "compressed"):
         raise ValueError("expected bf16, window or compressed source")
     width = {"bf16": 512, "window": 528, "compressed": 288}[kind]
     dtype = torch.bfloat16 if kind == "bf16" else torch.uint8
     _v4_tensor(src, "src", 3, (dtype,))
     b, q, d = src.shape
-    if d != width or not src.is_contiguous():
-        raise ValueError(f"expected contiguous {kind} source [B,Q,{width}]")
+    if d != width or not (src.stride(-1) == 1 if strided else src.is_contiguous()):
+        layout = "inner-contiguous" if strided else "contiguous"
+        raise ValueError(f"expected {layout} {kind} source [B,Q,{width}]")
     _v4_tensor(pool, "pool", 4, (torch.uint8,), src.device)
     if pool.shape[1:] != (64, 1, 584) or not pool.is_contiguous() or pool.storage_offset() % 2:
         raise ValueError("expected aligned contiguous V4 pool [pages,64,1,584]")
@@ -895,8 +897,10 @@ def dsv41_kv_rms_rotary_v4_publish(
     """Warm the YaRN frequency cache before capture for single-launch publication."""
     if kv.ndim == 4 and kv.size(2) == 1:
         kv = kv.squeeze(2)
+    if kv.ndim == 3 and kv.stride(-1) != 1:
+        kv = kv.contiguous()
     b, q, sb, sc, cols = _publish_args(
-        kv, pool, starts, counts, "bf16", 1, table, slots, window_out,
+        kv, pool, starts, counts, "bf16", 1, table, slots, window_out, strided=True,
     )
     _check(norm_weight, "norm_weight", kv.device, (512,), (torch.float32, torch.bfloat16))
     _check(positions, "positions", kv.device, (b, q), _V4_INT)
@@ -910,7 +914,7 @@ def dsv41_kv_rms_rotary_v4_publish(
                              beta_fast, beta_slow, rotary_dim)
             dsv41_kv_rms_rotary_v4_publish_kernel[(b * q,)](
                 kv, norm_weight, eps, positions, freq, pool, starts, counts, table, slots,
-                window_out, *positions.stride(), starts.stride(0), counts.stride(0),
+                window_out, kv.stride(0), kv.stride(1), *positions.stride(), starts.stride(0), counts.stride(0),
                 sb, sc, q, cols, num_warps=4,
             )
     return window_out
@@ -956,7 +960,7 @@ def dsv41_v4_restore(src_ptrs, dst_ptrs, table, slots, positions, *, kind, colum
         with torch.cuda.device(device):
             dsv41_v4_restore_kernel[(len(slots) * rows, layers)](
                 src_ptrs, dst_ptrs, table, slots, positions, ratios, *table.stride(),
-                slots.stride(0), positions.stride(0), kind, columns,
+                slots.stride(0), positions.stride(0), columns, kind,
             )
 
 

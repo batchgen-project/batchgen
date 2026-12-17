@@ -72,7 +72,9 @@ def test_module_contract(module):
     assert contract["state_lifetime"] == "stateless"
     assert contract["owned_mutable_state"] == ()
     assert contract["allowed_collaborators"] == (
-        () if module == "hc" else ("batchgen_kernels.triton.ue8m0",)
+        ("batchgen_kernels.moe._C_marlin_grouped_gemm",)
+        if module == "hc"
+        else ("batchgen_kernels.triton.ue8m0",)
     )
     forbidden = {
         "item", "cpu", "tolist", "numpy", "nonzero", "synchronize", "atomic_add"
