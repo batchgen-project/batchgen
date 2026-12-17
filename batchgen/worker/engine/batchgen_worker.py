@@ -1388,9 +1388,8 @@ class BatchGenWorker:
             self._kv_state.update_host_kv_views(worker_view_aux=self._kv_state.host_paged_kv_worker_view.auxiliary)
         else:
             self.core_engine.host_paged_kv_worker_view = self._kv_state.host_paged_kv_worker_view
-        # The server-owned FlashHostPages arena memfd, reachable from the
-        # hy_v4_flash model through the same engine handle as the host KV view
-        # it is indexed by ((-1, -1) = none published).
+        # The native engine only accepts bound properties. Keep the arena
+        # identity on the Python config shared with the model manager.
         self.engine_config.Basic_Config.flash_host_pages_memfd_identity = (
             int(getattr(self.args, "flash_host_pages_memfd_pid", -1)),
             int(getattr(self.args, "flash_host_pages_memfd_fd", -1)),
