@@ -61,7 +61,7 @@ from batchgen.server.io_struct import (
     batchgen_debug_refusal,
 )
 from batchgen.server.intake_pool import IntakeEntry, IntakePool, Priority
-from batchgen.server.island_router import IslandRouter
+from batchgen.server.island_router import IslandRouter, startup_transient_contract
 from batchgen.server.scheduling_pool import SchedulingPool
 from batchgen.server.server_args import ServerArgs
 from batchgen.server.storage import StorageManager
@@ -2152,10 +2152,13 @@ class BatchScheduler:
         if self._deployment_ready.is_set() or len(self._deployments) != self._num_islands:
             return
         leader = self._deployments[0]
+        leader_transient = startup_transient_contract(leader["startup_transient"])
         for report in self._deployments.values():
-            for key in ("max_model_len", "code_identity", "startup_transient", "cohort"):
+            for key in ("max_model_len", "code_identity", "cohort"):
                 if report[key] != leader[key]:
                     raise ValueError(f"inconsistent island deployment field {key}")
+            if startup_transient_contract(report["startup_transient"]) != leader_transient:
+                raise ValueError("inconsistent island deployment field startup_transient")
         self._scheduling_pool.set_island_capacities(capacities)
         self._publish_deployment(leader)
 

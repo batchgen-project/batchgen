@@ -106,3 +106,38 @@ class IslandRouter:
                 slots[preferred] -= 1
                 loads[preferred] += len(entry.raw_request["input_ids"])
         return plan
+
+
+def startup_transient_contract(raw):
+    """Extract structural startup-transient contract for cross-island equality.
+
+    Live CUDA counters (allocator_gib, external_gib, retained_gib) vary by a
+    few MiB across physical GPUs/islands. Islands must still agree on flavor,
+    seam, padding_bsz, and availability, with finite non-negative measured
+    counters when available.
+    """
+    if not isinstance(raw, (list, tuple)):
+        return raw
+    contract = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            contract.append(entry)
+            continue
+        unavailable = entry.get("unavailable")
+        if unavailable is None and ("allocator_gib" in entry or "external_gib" in entry):
+            for key in ("allocator_gib", "external_gib", "retained_gib"):
+                val = entry.get(key)
+                if val is not None and (
+                    isinstance(val, bool)
+                    or not isinstance(val, (int, float))
+                    or val < 0
+                    or not isfinite(val)
+                ):
+                    raise ValueError(f"invalid startup_transient {key}={val!r}")
+        contract.append((
+            entry.get("flavor"),
+            entry.get("seam"),
+            entry.get("padding_bsz"),
+            unavailable,
+        ))
+    return tuple(contract)
