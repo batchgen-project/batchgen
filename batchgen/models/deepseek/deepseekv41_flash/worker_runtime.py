@@ -258,7 +258,8 @@ class WorkerRuntime:
                 )
                 if self.pool.v4_ptrs is not None:
                     zero = torch.zeros(1, dtype=torch.long, device=self.device)
-                    max_cols = self.pool.table.size(1)
+                    table = getattr(self.pool, "table", None)
+                    max_cols = table.size(1) if isinstance(table, torch.Tensor) else 1
                     # Warm Triton's ==1, generic i32, and div16 specialization buckets.
                     for warm_cols in sorted({1, min(2, max_cols), min(16, max_cols)}):
                         self.pool._restore_v4_fused(

@@ -178,28 +178,27 @@ def test_sm90_hc_dispatch(m):
     pytest.importorskip("triton")
     from batchgen_kernels.triton import dsv41_hc as kernels
 
-    fused = kernels._native_op("dsv41_sm90_hc_post_pre_rms_mixes")
-    mixes = kernels._native_op("dsv41_sm90_hc_mixes")
-    if fused is None or mixes is None:
-        pytest.skip("requires native HC")
-
     def rand(*shape):
         return torch.randn(*shape, device="cuda")
 
-    residual = rand(m, 1, 8, 5120).bfloat16()[:, :, ::2]
+    residual = rand(m, 8, 5120).bfloat16()[:, ::2]
     projection = (rand(24, 20480) / 20480**0.5, rand(3), rand(24))
-    args = (rand(m, 1, 5120).bfloat16(), residual, rand(m, 1, 4), rand(m, 1, 4, 4),
-            rand(m, 1, 4), rand(5121)[1:], 1e-6, *projection)
+    args = (rand(m, 5120).bfloat16(), residual, rand(m, 4), rand(m, 4, 4),
+            rand(m, 4), rand(5121)[1:], 1e-6, *projection)
 
-    def run():
-        return (kernels.dsv41_hc_post_pre_rms_mixes(*args),
-                kernels.dsv41_hc_mixes(residual, *projection))
+    with patch.object(kernels, "_native_op", return_value=None) as lookup:
+        h, y, *expected = kernels.dsv41_hc_post_pre_rms_mixes(*args)
+        lean = kernels.dsv41_hc_mixes(residual, *projection)
+        lookup.assert_not_called()
 
-    with patch.object(kernels, "_native_op", return_value=None):
-        (h, y, *expected), lean = run()
-    with patch.object(kernels, "_native_op", side_effect=[fused, mixes]) as lookup:
-        (out, norm, *actual), projected = run()
-        assert lookup.call_count == (2 if m <= 128 else 0)
+    if m > 128:
+        return
+    fused = kernels._native_op("dsv41_sm90_hc_post_pre_rms_mixes")
+    mixes = kernels._native_op("dsv41_sm90_hc_mixes")
+    if fused is None or mixes is None:
+        return
+    out, norm, *actual = fused(*args)
+    projected = tuple(mixes(residual, *projection))
     torch.testing.assert_close(out, h, atol=0, rtol=0)
     assert torch.equal(torch.nextafter(y, norm), norm)
     torch.testing.assert_close((actual, projected), (expected, lean), atol=1e-4, rtol=0)

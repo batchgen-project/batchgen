@@ -176,6 +176,7 @@ _sm90a_extensions = [
     CUDAExtension(
         name="batchgen_kernels.moe._C_marlin_grouped_gemm",
         sources=["src/moe/marlin_grouped_gemm.cu"],
+        libraries=["cublas"],
         extra_compile_args={
             "cxx": ["-O3"],
             "nvcc": ["-O3", _CXX_STD, "-gencode", "arch=compute_90a,code=sm_90a",

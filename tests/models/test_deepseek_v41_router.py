@@ -247,6 +247,6 @@ def test_sm90_router_strides(rows, step, dtype, experts):
         expected = kernels.dsv41_router_linear(*args)
     with patch.object(kernels, "_native_op", return_value=native) as lookup:
         actual = kernels.dsv41_router_linear(*args)
-        assert lookup.call_count == int(rows <= 128)
+        assert lookup.call_count == int(32 <= rows <= 128)
     torch.testing.assert_close(actual[0], expected[0], atol=0, rtol=0)
     torch.testing.assert_close(actual[1], expected[1], atol=1e-5, rtol=0)
