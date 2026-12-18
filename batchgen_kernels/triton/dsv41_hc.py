@@ -1,11 +1,14 @@
 """Shifted four-stream hyper-connections. All reductions and mixes use FP32."""
 
+import logging
 from functools import cache
 from importlib import import_module
 
 import torch
 import triton
 import triton.language as tl
+
+logger = logging.getLogger(__name__)
 
 MODULE_CONTRACT = {
     "purpose": "Launch HC projection, Sinkhorn and residual kernels.",
@@ -19,7 +22,12 @@ MODULE_CONTRACT = {
 def _native_op(name):
     try:
         module = import_module("batchgen_kernels.moe._C_marlin_grouped_gemm")
-    except ImportError:
+    except ImportError as exc:
+        logger.warning(
+            "Native HC CUDA op %s unavailable; falling back to Triton: %s",
+            name,
+            exc,
+        )
         return None
     return getattr(module, name, None)
 

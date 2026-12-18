@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from functools import cache
 from importlib import import_module
 
@@ -9,6 +10,8 @@ import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
+
+logger = logging.getLogger(__name__)
 
 MODULE_CONTRACT = {
     "purpose": "Project gates, select experts with modality bias and emit unbiased weights in expert order.",
@@ -22,7 +25,12 @@ MODULE_CONTRACT = {
 def _native_op(name):
     try:
         module = import_module("batchgen_kernels.moe._C_marlin_grouped_gemm")
-    except ImportError:
+    except ImportError as exc:
+        logger.warning(
+            "Native router CUDA op %s unavailable; falling back to Triton: %s",
+            name,
+            exc,
+        )
         return None
     return getattr(module, name, None)
 

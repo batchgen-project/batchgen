@@ -1,13 +1,17 @@
 """Source contracts, CUDA parity and graph replay for V4.1 micro-ops."""
 
 import ast
+import logging
 from pathlib import Path
 
 import pytest
 
+logger = logging.getLogger(__name__)
+
 try:
     import torch
-except ImportError:
+except ImportError as exc:
+    logger.warning("PyTorch unavailable; running AST-only V4.1 micro-op contract tests: %s", exc)
     torch = None
 
 MODULE_CONTRACT = {

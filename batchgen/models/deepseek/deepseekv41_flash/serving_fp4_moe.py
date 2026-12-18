@@ -5,11 +5,14 @@ SM90 Humming uses fused finalization, so exact lanes stay on Marlin.
 """
 
 import inspect
+import logging
 
 import torch
 import torch.nn.functional as F
 
 from batchgen_kernels.ue8m0 import decode_ue8m0
+
+logger = logging.getLogger(__name__)
 
 from .serving_mxfp8 import (
     interleave_mx_scales,
@@ -146,7 +149,11 @@ def _sm90_humming_ops():
         )
 
         params = inspect.signature(cutlass_fused_moe).parameters
-    except (ImportError, OSError, TypeError, ValueError):
+    except (ImportError, OSError, TypeError, ValueError) as exc:
+        logger.warning(
+            "SM90 Humming MoE backend unavailable; falling back to Marlin v2: %s",
+            exc,
+        )
         return None
     if (
         "use_wfp4afp8_humming" not in params

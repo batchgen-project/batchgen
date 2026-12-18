@@ -1,11 +1,14 @@
 """V4.1 dense FP8 projections. CUDA callers never enter the eager oracles."""
 
+import logging
 from math import prod
 
 import torch
 import torch.nn.functional as F
 
 from batchgen_kernels.ue8m0 import ceil_to_ue8m0, decode_ue8m0
+
+logger = logging.getLogger(__name__)
 
 MODULE_CONTRACT = {
     "purpose": "Dispatch V4.1 block-32 FP8 projections by CUDA architecture.",
@@ -180,7 +183,8 @@ def _sm90_bf16_gemv(x, weight, weight_scale, *, out=None, limit=None):
 def _deepgemm_nt():
     try:
         from deep_gemm import fp8_gemm_nt
-    except (ImportError, OSError):
+    except (ImportError, OSError) as exc:
+        logger.warning("deep_gemm fp8_gemm_nt unavailable on SM90: %s", exc)
         return None
     return fp8_gemm_nt
 
