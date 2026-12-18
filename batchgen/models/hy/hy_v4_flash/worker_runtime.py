@@ -5,6 +5,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from batchgen.contracts.kv_profile import FP8_DS_MLA_BYTES_PER_TOKEN
 from batchgen.models.wrappers.attention import AttnWrapperBase
 from .decode_cuda_graph import DECODE_REGIMES
 from .host_prefix import FlashHostPages
@@ -32,6 +33,14 @@ class FlashWorkerModel(nn.Module):
         self.network = phase.model
         self.config = phase.config
         self.device = phase.device
+        basic_cfg = getattr(getattr(manager, "engine_config", None), "Basic_Config", None)
+        packed = getattr(basic_cfg, "kv_dtype", "bfloat16") == "fp8_ds_mla"
+        self.kv_width = (
+            FP8_DS_MLA_BYTES_PER_TOKEN
+            if packed
+            else getattr(self.config, "compressed_kv_dim", 576)
+        )
+        self.kv_dtype = torch.uint8 if packed else torch.bfloat16
         self.bound = {}
         self.shared_group_pages = {}
         self.widths = ()
@@ -91,15 +100,15 @@ class FlashWorkerModel(nn.Module):
         if self.owner.host_pages is None:
             layers = [i for i, kind in enumerate(self.config.layer_types)
                       if kind == "deepseek_sparse_attention"]
-            # Every physical page has the same contiguous BF16 MLA geometry.
+            # Every physical page has the same contiguous MLA geometry.
             page_bytes = view.k_page_ptr(0, 1) - view.k_page_ptr(0, 0)
-            token_bytes = self.config.compressed_kv_dim * 2
-            if page_bytes % token_bytes:
+            token_bytes = self.kv_width * self.kv_dtype.itemsize
+            if page_bytes <= 0 or page_bytes % token_bytes:
                 raise ValueError("Invalid host MLA page stride")
             self.owner.host_pages = FlashHostPages.create(
                 view.get_stats().num_total_pages, page_bytes // token_bytes, layers,
                 self.owner.world_size, self.owner.rank)
-        if not hasattr(self.owner.host_pages, "address"):
+        if self.device.type == "cuda" and not hasattr(self.owner.host_pages, "address"):
             self.owner.host_pages.map_device(self.device)
         return view, self.owner.host_pages
 
@@ -122,7 +131,9 @@ class FlashWorkerModel(nn.Module):
                 raise RuntimeError("Flash decode requires the planned distributed world before prewarm")
             self.decode_gloo = dist.new_group(backend="gloo")
             self.step_maxima = torch.empty(2, dtype=torch.int64, device="cpu")
-        self._host()
+        _, host = self._host()
+        if kv[0].dtype != self.kv_dtype or (host is not None and kv[0].size(1) != host.page_tokens):
+            raise ValueError("Flash decode KV pool disagrees with host MLA geometry")
         cap = widths[-1]
         table = primary.get_cuda_graph_page_table_storage()
         page_size = int(primary.config.page_size_tokens)
@@ -134,8 +145,8 @@ class FlashWorkerModel(nn.Module):
         state = PagedFlashBatch(self.config, kv, pages, cap, self.device)
         state.host_arena = self.owner.host_pages
         state.decode_kv_staging = torch.empty(
-            (self.config.num_hidden_layers, cap, self.config.compressed_kv_dim),
-            dtype=torch.bfloat16, device=self.device,
+            (self.config.num_hidden_layers, cap, self.kv_width),
+            dtype=self.kv_dtype, device=self.device,
         )
         self._ensure_meta_buffers(cap)
         self.group_table = torch.zeros((cap, group_cols), dtype=torch.int32, device=self.device)
@@ -448,7 +459,7 @@ class FlashWorkerModel(nn.Module):
                         callback(i, step_kv[i].reshape(n, 1, 1, -1), None)
                 else:
                     for i, cache in enumerate(self.state.kv_stores):
-                        callback(i, cache.view(-1, self.config.compressed_kv_dim)[physical.long()]
+                        callback(i, cache.view(-1, self.kv_width)[physical.long()]
                                  .reshape(n, 1, 1, -1), None)
         elif self.bound:
             self.retire_decode_rows(())
@@ -495,11 +506,14 @@ class FlashWorkerModel(nn.Module):
                 runs.append(list(range(next_kv, next_kv + size)) + [0] * (cols - size))
                 next_kv += size
             table = _device_rows(runs, self.device)
-            scratch = torch.empty((next_kv, host.page_tokens, 1, self.config.compressed_kv_dim), dtype=torch.bfloat16, device=self.device)
+            scratch = torch.empty((next_kv, host.page_tokens, 1, self.kv_width),
+                                  dtype=self.kv_dtype, device=self.device)
             kv = [scratch] * self.config.num_hidden_layers
         else:
             table = rows.page_table
             kv = list(ps.prefill_pool.k)
+        if kv[0].dtype != self.kv_dtype or kv[0].size(1) != host.page_tokens:
+            raise ValueError("Flash prefill KV pool disagrees with host MLA geometry")
         state = PagedFlashBatch(self.config, kv, next_page, len(sids), self.device)
         in_chunk_segments = {}
         if rows is not None:
@@ -583,11 +597,10 @@ class FlashWorkerModel(nn.Module):
             tail_rows = torch.empty(0, dtype=torch.long, device=self.device)
         offsets = ps.prefill_pool_row_starts if rows is not None else [0]*len(sids)
         leader = self.owner.rank % tp == 0
-        dense = rows is None and max(counts) <= self.config.sliding_window
 
         def offload(layer, cache):
             AttnWrapperBase.retire_pending_prefill_offloads_before_layer(layer)
-            packed = cache.view(-1, self.config.compressed_kv_dim)[physical.long()]
+            packed = cache.view(-1, self.kv_width)[physical.long()]
             for i, chunk in enumerate(packed.split(counts)):
                 payload = chunk.view(1, counts[i], 1, -1)
                 task = view.async_offload_layer_kv_range_to_host(
@@ -598,8 +611,8 @@ class FlashWorkerModel(nn.Module):
 
         logits = state.prefill(self.phase, plan, input_ids, table, physical, rows_per_rank=ntp,
                                logit_rows=tail_rows, offload=offload if leader else None,
-                               dense_cu_seqlens=cu if dense else None,
-                               max_fresh_length=max(counts) if dense else None, layer_probe=layer_probe)
+                               dense_cu_seqlens=cu if rows is None else None,
+                               max_fresh_length=max(counts) if rows is None else None, layer_probe=layer_probe)
         if self.owner.rank % tp == 0:
             if from_host is None:
                 from_host = list(input_ids.detach().cpu().split(counts))
