@@ -73,19 +73,23 @@ def check_dist_work_error(work) -> bool:
     return True
 
 
-def drain_cuda_stream_bounded(device, *, probe, sleep_s=0.0005, stream=None) -> bool:
+def drain_cuda_stream_bounded(device, *, probe, sleep_s=0.0005, stream=None, spin_iters=256) -> bool:
     if probe is not None and probe():
         return False
     event = torch.cuda.Event()
     event.record(torch.cuda.current_stream(device) if stream is None else stream)
+    spins = 0
     while not event.query():
         if probe is not None and probe():
             return False
-        time.sleep(sleep_s)
+        if spins < spin_iters:
+            spins += 1
+        else:
+            time.sleep(sleep_s)
     return True
 
 
-def poll_dist_work_bounded(work, *, comm_device, probe, sleep_s=0.0005) -> bool:
+def poll_dist_work_bounded(work, *, comm_device, probe, sleep_s=0.0005, spin_iters=256) -> bool:
     if work is None:
         raise RuntimeError("async collective returned no Work handle")
     work_verified = False
@@ -93,10 +97,14 @@ def poll_dist_work_bounded(work, *, comm_device, probe, sleep_s=0.0005) -> bool:
     if is_cuda and callable(getattr(work, "block_current_stream", None)):
         work.block_current_stream()
     else:
+        spins = 0
         while not work.is_completed():
             if probe is not None and probe():
                 return False
-            time.sleep(sleep_s)
+            if spins < spin_iters:
+                spins += 1
+            else:
+                time.sleep(sleep_s)
         work_verified = check_dist_work_error(work)
         if not work_verified:
             work.wait()
@@ -104,12 +112,16 @@ def poll_dist_work_bounded(work, *, comm_device, probe, sleep_s=0.0005) -> bool:
     if is_cuda:
         event = torch.cuda.Event()
         event.record(torch.cuda.current_stream(comm_device))
+        spins = 0
         while not event.query():
             if not work_verified:
                 work_verified = check_dist_work_error(work)
             if probe is not None and probe():
                 return False
-            time.sleep(sleep_s)
+            if spins < spin_iters:
+                spins += 1
+            else:
+                time.sleep(sleep_s)
         if not work_verified:
             work_verified = check_dist_work_error(work)
     return True
