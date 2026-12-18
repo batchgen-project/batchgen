@@ -659,7 +659,7 @@ def test_cuda_v4_attend_graph_variable_seqlen():
         v4_meta_cache={},
         v4_q_buf=q_buf,
     )
-    host = NS(page_size=64, scratch=32, mapped=pages)
+    host = NS(page_size=64, count=32, scratch=32, mapped=pages)
     cfg = NS(sliding_window=128, head_dim=512, compress_ratios=(1,), index_topk=512)
 
     def run_once():
