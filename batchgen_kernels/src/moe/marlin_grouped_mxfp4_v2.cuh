@@ -135,19 +135,16 @@ __host__ __device__ constexpr int smem_bytes(int stages) {
   return 16 * smem_int4<TM, TN, FUSED>(stages);
 }
 
-// Deepest pipeline that fits the CTA budget and the variant's stage cap.
-template <int TM, int TN, bool FUSED, bool SMALL_SMEM = (TN == 4), int CAP = MAX_STAGES>
+// Deepest pipeline that fits the CTA budget, capped at MAX_STAGES.
+template <int TM, int TN, bool FUSED, bool SMALL_SMEM = (TN == 4)>
 __host__ __device__ constexpr int pick_stages() {
-  static_assert(CAP >= 3 && CAP <= MAX_STAGES);
-  int s = CAP;
+  int s = MAX_STAGES;
   while (s > 3 && smem_bytes<TM, TN, FUSED>(s) > Layout<TM, TN, SMALL_SMEM>::budget) --s;
   return s;
 }
 
 static_assert(pick_stages<1, 8, false, true>() == 4 && smem_bytes<1, 8, false>(4) == 51200);
 static_assert(pick_stages<1, 8, true, true>() == 4 && smem_bytes<1, 8, true>(4) == 55552);
-static_assert(smem_bytes<1, 4, false>(4) == 33792 && smem_bytes<1, 4, true>(4) == 36096);
-static_assert(smem_bytes<1, 4, false>(3) == 25344 && smem_bytes<1, 4, true>(3) == 27648);
 
 __device__ __forceinline__ int transform_a(int i) {
   // XOR swizzle of the 16-int4 A rows (same as v1's transform_a).
@@ -525,8 +522,8 @@ __device__ __forceinline__ void grouped_body(
 
 // Fused S1: SiTU(x @ gate^T, x @ up^T) with v1's rounding points (each branch
 // rounded to bf16 before the fp32 epilogue).
-template <int TM, int TN, int STAGES, bool SMALL_SMEM = (TN == 4), int OCC = SMALL_SMEM ? 4 : 2>
-__global__ void __launch_bounds__(threads<TN>, OCC) GroupedS1(
+template <int TM, int TN, int STAGES, bool SMALL_SMEM = (TN == 4)>
+__global__ void __launch_bounds__(threads<TN>, SMALL_SMEM ? 4 : 2) GroupedS1(
     const int4* __restrict__ A,
     const int4* const* __restrict__ gate_B_ptrs,
     const int4* const* __restrict__ up_B_ptrs,
@@ -549,8 +546,8 @@ __global__ void __launch_bounds__(threads<TN>, OCC) GroupedS1(
 // S3 / standalone grouped GEMM. Pointer arrays are indexed by matrix
 // (num_matrices >= num_experts); rows come from expert matrix % num_experts.
 template <int TM, int TN, int STAGES, bool SPLIT, bool PERSISTENT = false,
-          bool SMALL_SMEM = (TN == 4), int OCC = SMALL_SMEM ? 4 : 2>
-__global__ void __launch_bounds__(threads<TN>, OCC) Grouped(
+          bool SMALL_SMEM = (TN == 4)>
+__global__ void __launch_bounds__(threads<TN>, SMALL_SMEM ? 4 : 2) Grouped(
     const int4* __restrict__ A,
     const int4* const* __restrict__ B_ptrs,
     int4* const* __restrict__ C_ptrs,

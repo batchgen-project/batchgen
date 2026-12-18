@@ -1713,7 +1713,7 @@ void grouped_marlin_gemm_m16_mxfp4(
 // (prob_n / 256) and max_m_tiles is validated but does not shape the grid:
 // each CTA walks every row of its expert. Scale bytes must be <= 128 (see the
 // header); that is a weight-build-time check, not a per-launch one.
-// Variants 6 and 7 retain the (1,4) tile of variant 4 with shorter pipelines.
+// variant: 0 = (TM=1, TN=16), 1 = (TM=2, TN=16), 2 = (2,8), 3 = (1,8), 4 = (1,4).
 // ----------------------------------------------------------------------------
 #include <c10/cuda/CUDAException.h>
 #include <tuple>
@@ -1722,9 +1722,9 @@ void grouped_marlin_gemm_m16_mxfp4(
 #include <c10/cuda/CUDAGuard.h>
 
 static int mxfp4_v2_tn(int64_t variant) {
-    TORCH_CHECK(variant >= 0 && variant <= 7,
-        "mxfp4 v2 launch: variant must be in [0, 7], got ", variant);
-    return variant <= 1 ? 16 : (variant == 4 || variant >= 6 ? 4 : 8);
+    TORCH_CHECK(variant >= 0 && variant <= 5,
+        "mxfp4 v2 launch: variant must be in [0, 5], got ", variant);
+    return variant <= 1 ? 16 : (variant == 4 ? 4 : 8);
 }
 
 static void check_mxfp4_v2_tile(int variant, int prob_n) {
@@ -1734,8 +1734,7 @@ static void check_mxfp4_v2_tile(int variant, int prob_n) {
         " (variant ", variant, ")");
 }
 
-template <int TM, int TN, bool SMALL_SMEM = (TN == 4),
-          int CAP = marlin_v2::MAX_STAGES, int OCC = SMALL_SMEM ? 4 : 2>
+template <int TM, int TN, bool SMALL_SMEM = (TN == 4)>
 static void launch_mxfp4_v2_s1(
     torch::Tensor& A,
     torch::Tensor& gate_B_ptrs, torch::Tensor& up_B_ptrs,
@@ -1744,14 +1743,14 @@ static void launch_mxfp4_v2_s1(
     torch::Tensor& expert_starts, torch::Tensor& expert_counts,
     int num_experts, int prob_n, int prob_k)
 {
-    constexpr int stages = marlin_v2::pick_stages<TM, TN, true, SMALL_SMEM, CAP>();
+    constexpr int stages = marlin_v2::pick_stages<TM, TN, true, SMALL_SMEM>();
     constexpr int smem_bytes = marlin_v2::smem_bytes<TM, TN, true>(stages);
-    C10_CUDA_CHECK(cudaFuncSetAttribute((void*)marlin_v2::GroupedS1<TM, TN, stages, SMALL_SMEM, OCC>,
+    C10_CUDA_CHECK(cudaFuncSetAttribute((void*)marlin_v2::GroupedS1<TM, TN, stages, SMALL_SMEM>,
         cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes));
 
     auto stream = at::cuda::getCurrentCUDAStream();
     const int total_ctas = num_experts * (prob_n / (16 * TN));
-    marlin_v2::GroupedS1<TM, TN, stages, SMALL_SMEM, OCC>
+    marlin_v2::GroupedS1<TM, TN, stages, SMALL_SMEM>
         <<<total_ctas, marlin_v2::threads<TN>, smem_bytes, stream>>>(
         reinterpret_cast<const int4*>(A.data_ptr()),
         reinterpret_cast<const int4* const*>(gate_B_ptrs.data_ptr()),
@@ -1765,8 +1764,7 @@ static void launch_mxfp4_v2_s1(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-template <int TM, int TN, bool SPLIT, bool PERSISTENT, bool SMALL_SMEM = (TN == 4),
-          int CAP = marlin_v2::MAX_STAGES, int OCC = SMALL_SMEM ? 4 : 2>
+template <int TM, int TN, bool SPLIT, bool PERSISTENT, bool SMALL_SMEM = (TN == 4)>
 static void launch_mxfp4_v2(
     torch::Tensor& A, torch::Tensor& B_ptrs, torch::Tensor& C_ptrs,
     torch::Tensor& scales_ptrs,
@@ -1775,17 +1773,17 @@ static void launch_mxfp4_v2(
     int split_k, float* partials, const int* active_experts, const int* active_count,
     int4* output_base)
 {
-    constexpr int stages = marlin_v2::pick_stages<TM, TN, false, SMALL_SMEM, CAP>();
+    constexpr int stages = marlin_v2::pick_stages<TM, TN, false, SMALL_SMEM>();
     constexpr int smem_bytes = marlin_v2::smem_bytes<TM, TN, false>(stages);
-    C10_CUDA_CHECK(cudaFuncSetAttribute((void*)marlin_v2::Grouped<TM, TN, stages, SPLIT, PERSISTENT, SMALL_SMEM, OCC>,
+    C10_CUDA_CHECK(cudaFuncSetAttribute((void*)marlin_v2::Grouped<TM, TN, stages, SPLIT, PERSISTENT, SMALL_SMEM>,
         cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes));
 
     auto stream = at::cuda::getCurrentCUDAStream();
     const int64_t total_ctas = int64_t(num_matrices) * (prob_n / (16 * TN)) * split_k;
     TORCH_CHECK(total_ctas <= INT32_MAX, "Marlin grid too large");
-    constexpr int grid_limit = OCC * 132;
+    constexpr int grid_limit = (SMALL_SMEM ? 4 : 2) * 132;
     const int grid = PERSISTENT ? std::min<int64_t>(grid_limit, total_ctas) : total_ctas;
-    marlin_v2::Grouped<TM, TN, stages, SPLIT, PERSISTENT, SMALL_SMEM, OCC>
+    marlin_v2::Grouped<TM, TN, stages, SPLIT, PERSISTENT, SMALL_SMEM>
         <<<grid, marlin_v2::threads<TN>, smem_bytes, stream>>>(
         reinterpret_cast<const int4*>(A.data_ptr()),
         reinterpret_cast<const int4* const*>(B_ptrs.data_ptr()),
@@ -1823,9 +1821,7 @@ void grouped_marlin_gemm_m16_s1_mxfp4_situ_v2(
         case 2: launch_mxfp4_v2_s1<2, 8>(MXFP4_V2_S1_ARGS); break;
         case 3: launch_mxfp4_v2_s1<1, 8>(MXFP4_V2_S1_ARGS); break;
         case 5: launch_mxfp4_v2_s1<1, 8, true>(MXFP4_V2_S1_ARGS); break;
-        case 4: launch_mxfp4_v2_s1<1, 4>(MXFP4_V2_S1_ARGS); break;
-        case 6: launch_mxfp4_v2_s1<1, 4, true, 4, 6>(MXFP4_V2_S1_ARGS); break;
-        case 7: launch_mxfp4_v2_s1<1, 4, true, 3, 8>(MXFP4_V2_S1_ARGS); break;
+        default: launch_mxfp4_v2_s1<1, 4>(MXFP4_V2_S1_ARGS); break;
     }
 #undef MXFP4_V2_S1_ARGS
 }
@@ -1920,9 +1916,7 @@ void grouped_marlin_gemm_m16_mxfp4_v2(
             case 2: launch_mxfp4_v2<2, 8, S, P>(MXFP4_V2_ARGS); break;
             case 3: launch_mxfp4_v2<1, 8, S, P>(MXFP4_V2_ARGS); break;
             case 5: launch_mxfp4_v2<1, 8, S, P, true>(MXFP4_V2_ARGS); break;
-            case 4: launch_mxfp4_v2<1, 4, S, P>(MXFP4_V2_ARGS); break;
-            case 6: launch_mxfp4_v2<1, 4, S, P, true, 4, 6>(MXFP4_V2_ARGS); break;
-            case 7: launch_mxfp4_v2<1, 4, S, P, true, 3, 8>(MXFP4_V2_ARGS); break;
+            default: launch_mxfp4_v2<1, 4, S, P>(MXFP4_V2_ARGS); break;
         }
     };
     auto launch = [&](auto persistent) {
@@ -1934,11 +1928,10 @@ void grouped_marlin_gemm_m16_mxfp4_v2(
 #undef MXFP4_V2_ARGS
 }
 
-template <int TM, int TN, bool SMALL_SMEM = (TN == 4),
-          int CAP = marlin_v2::MAX_STAGES>
+template <int TM, int TN, bool SMALL_SMEM = (TN == 4)>
 static std::tuple<int64_t, int64_t> mxfp4_v2_cfg(bool fused) {
-    constexpr int s1_stages = marlin_v2::pick_stages<TM, TN, true, SMALL_SMEM, CAP>();
-    constexpr int gr_stages = marlin_v2::pick_stages<TM, TN, false, SMALL_SMEM, CAP>();
+    constexpr int s1_stages = marlin_v2::pick_stages<TM, TN, true, SMALL_SMEM>();
+    constexpr int gr_stages = marlin_v2::pick_stages<TM, TN, false, SMALL_SMEM>();
     if (fused) {
         return std::make_tuple(static_cast<int64_t>(s1_stages),
             static_cast<int64_t>(marlin_v2::smem_bytes<TM, TN, true>(s1_stages)));
@@ -1958,10 +1951,7 @@ std::tuple<int64_t, int64_t> marlin_mxfp4_v2_launch_config(int64_t variant, bool
         case 2: return mxfp4_v2_cfg<2, 8>(fused);
         case 3: return mxfp4_v2_cfg<1, 8>(fused);
         case 5: return mxfp4_v2_cfg<1, 8, true>(fused);
-        case 4: return mxfp4_v2_cfg<1, 4>(fused);
-        case 6: return mxfp4_v2_cfg<1, 4, true, 4>(fused);
-        case 7: return mxfp4_v2_cfg<1, 4, true, 3>(fused);
-        default: TORCH_CHECK(false, "invalid MXFP4 v2 variant");
+        default: return mxfp4_v2_cfg<1, 4>(fused);
     }
 }
 

@@ -22,8 +22,6 @@ from batchgen.ops.moe import marlin_grouped_moe as marlin
         (3, (1, 8), (8, 102400), (8, 106752)),
         (4, (1, 4), (6, 50688), (6, 52992)),
         (5, (1, 8), (4, 51200), (4, 55552)),
-        (6, (1, 4), (4, 33792), (4, 36096)),
-        (7, (1, 4), (3, 25344), (3, 27648)),
     ],
 )
 def test_layout(variant, tile, plain, fused):
@@ -34,7 +32,7 @@ def test_layout(variant, tile, plain, fused):
             assert marlin._module.marlin_mxfp4_v2_launch_config(variant, bool(flag)) == expected
 
 
-@pytest.mark.parametrize("variant", [-1, 8, 1.5, True])
+@pytest.mark.parametrize("variant", [-1, 6, 1.5, True])
 def test_invalid_variant(variant):
     with pytest.raises(ValueError, match="variant"):
         marlin.marlin_mxfp4_v2_launch_config(variant)
@@ -47,7 +45,7 @@ def test_policy_and_workspace(tokens):
     for experts, lanes in ((48, 6), (16, 3)):
         routes = tokens * lanes
         if routes <= 96:
-            expected = (6, 4, 1)
+            expected = (4, 4, 1)
         elif routes <= 192:
             expected = (4, 2, 1)
         else:

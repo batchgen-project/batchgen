@@ -322,7 +322,7 @@ def _sm90_launch_policy(tokens, experts):
     # DSpark selects three experts per token, half the backbone fan-out.
     routes = tokens * (3 if experts == 16 else 6)
     if routes <= 96:
-        return 6, 4, 1
+        return 4, 4, 1
     if routes <= 192:
         return 4, 2, 1
     return 0, 1, 1

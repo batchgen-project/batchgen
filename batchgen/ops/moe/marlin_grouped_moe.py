@@ -287,10 +287,7 @@ _warned_mxfp4_v2 = False
 _warned_mxfp4_v3 = False
 
 # v2 variant -> (TM 16-row m-blocks per CTA, TN 16-column n-blocks per CTA).
-MXFP4_V2_VARIANTS = {
-    0: (1, 16), 1: (2, 16), 2: (2, 8), 3: (1, 8),
-    4: (1, 4), 5: (1, 8), 6: (1, 4), 7: (1, 4),
-}
+MXFP4_V2_VARIANTS = {0: (1, 16), 1: (2, 16), 2: (2, 8), 3: (1, 8), 4: (1, 4), 5: (1, 8)}
 # The v2 kernels fold the E2M1 2^126 rebias into the scale (bf16 2^(e-1));
 # byte 129 would reach the bf16 Inf/NaN exponent.
 MXFP4_V2_MAX_SCALE_BYTE = 128
@@ -612,10 +609,9 @@ def marlin_mxfp4_v2_launch_config(variant: int, fused: bool = False):
     _check_v2_variant(variant, 256)
     tm, tn = MXFP4_V2_VARIANTS[variant]
     threads = 128 if tn == 4 else 256
-    budget = (56 if tn == 4 or variant == 5 else 112) * 1024
-    stage_cap = {6: 4, 7: 3}.get(variant, 8)
+    budget = (56 if variant in (4, 5) else 112) * 1024
     staging = (2 * tn + 1) * 16 * tm
-    for stages in range(stage_cap, 2, -1):
+    for stages in range(8, 2, -1):
         b = max(stages * 64 * tn, 4 * threads, staging)
         size = 16 * (b + stages * (4 * tn + 256 * tm) + (staging if fused else 0))
         if size <= budget:
