@@ -513,7 +513,9 @@ class HyV4FlashParallelStrategyManager(HyV4WorkerDiagnostics):
 
     def arm_late_compile_guard(self):
         graphs = self.engine_config.Basic_Config.enable_cuda_graphs
-        if self._decode_state is None or (graphs and self.graphs.manager is None):
+        decode = self._instances.get("decode")
+        has_verify = decode is not None and decode[1].has_captured_verify_graphs
+        if self._decode_state is None or (graphs and self.graphs.manager is None and not has_verify):
             raise RuntimeError("Flash decode has not been prewarmed before readiness")
         if not self._prefill_prewarmed:
             raise RuntimeError("Flash prefill has not been prewarmed before readiness")
