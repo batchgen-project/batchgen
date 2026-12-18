@@ -35,11 +35,13 @@ import os
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
 from batchgen.server.agent_sessions import TurnError
+from batchgen.server.intake_pool import IntakeEntry, IntakePool, Priority
 from batchgen.server.io_struct import (
     BatchEndpoint,
     BatchObject,
@@ -56,7 +58,6 @@ from batchgen.server.io_struct import (
     ToolCallFunction,
     batchgen_debug_refusal,
 )
-from batchgen.server.intake_pool import IntakeEntry, IntakePool, Priority
 from batchgen.server.scheduling_pool import SchedulingPool
 from batchgen.server.server_args import ServerArgs
 from batchgen.server.storage import StorageManager
@@ -190,6 +191,26 @@ def prompt_ids_array(token_ids: Any) -> np.ndarray:
             f"[{array.min()}, {array.max()}]"
         )
     return np.ascontiguousarray(array, dtype=np.int32)
+
+
+@dataclass(frozen=True)
+class _MultimodalPrompt:
+    input_ids: np.ndarray
+    token_types: Any
+    multimodal_inputs: Any
+
+    def __len__(self):
+        return len(self.input_ids)
+
+
+def _prompt_fields(prompt):
+    if isinstance(prompt, _MultimodalPrompt):
+        return {
+            "input_ids": prompt.input_ids,
+            "token_types": prompt.token_types,
+            "multimodal_inputs": prompt.multimodal_inputs,
+        }
+    return {"input_ids": prompt}
 
 
 def tokenizer_family_mismatch(
@@ -805,7 +826,7 @@ class BatchScheduler:
         self, batch_id: str, batch: Any, input_path: Any,
     ) -> Optional[
         Tuple[
-            List[BatchRequestItem], List[Optional[np.ndarray]],
+            List[BatchRequestItem], List[Optional[np.ndarray | _MultimodalPrompt]],
             List[Optional[int]], List[Dict[str, Any]], Dict[int, str],
         ]
     ]:
@@ -858,7 +879,7 @@ class BatchScheduler:
 
     def _build_prompt(
         self, request: BatchRequestItem, tokenizer: Any,
-    ) -> Tuple[Optional[np.ndarray], Optional[str]]:
+    ) -> Tuple[Optional[np.ndarray | _MultimodalPrompt], Optional[str]]:
         """One request's (prompt ids, None), or (None, reason) if it is rejected.
 
         The one prompt construction of both the batch path and the turn path.
@@ -884,7 +905,7 @@ class BatchScheduler:
 
     async def _build_prompts(
         self, requests: List[BatchRequestItem], tokenizer: Any,
-    ) -> List[Tuple[Optional[np.ndarray], Optional[str]]]:
+    ) -> List[Tuple[Optional[np.ndarray | _MultimodalPrompt], Optional[str]]]:
         """Every request's _build_prompt result, in request order.
 
         Runs on the bounded prompt-build pool in contiguous chunks, so the
@@ -910,10 +931,10 @@ class BatchScheduler:
     def _convert_requests_to_worker_inputs(
         self,
         requests: List[BatchRequestItem],
-        built: List[Tuple[Optional[np.ndarray], Optional[str]]],
+        built: List[Tuple[Optional[np.ndarray | _MultimodalPrompt], Optional[str]]],
         batch=None,
     ) -> Tuple[
-        List[Optional[np.ndarray]], List[Optional[int]], List[Dict[str, Any]],
+        List[Optional[np.ndarray | _MultimodalPrompt]], List[Optional[int]], List[Dict[str, Any]],
         Dict[int, str],
     ]:
         """Convert batch requests to worker inputs with per-request sampling params.
@@ -932,7 +953,7 @@ class BatchScheduler:
             A rejected request's prompt is None; it fails on its own and
             never reaches a worker.
         """
-        prompts: List[Optional[np.ndarray]] = []
+        prompts: List[Optional[np.ndarray | _MultimodalPrompt]] = []
         per_request_max_tokens: List[Optional[int]] = []
         sampling_params: List[Dict[str, Any]] = []
         rejections: Dict[int, str] = {}
@@ -1001,11 +1022,11 @@ class BatchScheduler:
 
     def _construct_prompt(
         self, request: BatchRequestItem, tokenizer: Any,
-    ) -> np.ndarray:
+    ) -> np.ndarray | _MultimodalPrompt:
         """The prompt token ids for one request; ValueError rejects the request.
 
-        Token ids are the only prompt representation sent to the worker. A
-        chat request takes the ids the chat template defines
+        A chat request uses the tokenizer's preparation hook when available.
+        Otherwise it takes the ids the chat template defines
         (``apply_chat_template(tokenize=True)``); rendering to text and
         re-encoding is not the identity for templates defined on token
         segments. A completion request's text is encoded exactly as the
@@ -1054,7 +1075,7 @@ class BatchScheduler:
             if body.preserve_thinking is not None:
                 template_kwargs["preserve_thinking"] = body.preserve_thinking
             try:
-                token_ids = self._chat_prompt_ids(
+                token_ids, types, inputs = self._chat_prompt_ids(
                     messages, body.model, tokenizer, **template_kwargs
                 )
             except Exception as exc:
@@ -1065,7 +1086,12 @@ class BatchScheduler:
                     f"request {custom_id!r}: the chat template rejected "
                     f"this conversation: {type(exc).__name__}: {exc}"
                 ) from exc
-            return prompt_ids_array(token_ids)
+            ids = prompt_ids_array(token_ids)
+            if types is not None and tuple(types.shape) != ids.shape:
+                raise ValueError("Expected one token type per prompt token")
+            if inputs is not None or types is not None:
+                return _MultimodalPrompt(ids, types, inputs)
+            return ids
         if isinstance(body, CompletionRequest):
             encoded = tokenizer(
                 [completion_prompt_to_text(body.prompt)],
@@ -1104,7 +1130,11 @@ class BatchScheduler:
             if msg.get("role") == "system" and not system_found:
                 # Prepend reasoning effort to system content
                 original_content = msg.get("content", "")
-                new_content = f"Reasoning: {reasoning_effort}\n{original_content}"
+                prefix = f"Reasoning: {reasoning_effort}\n"
+                new_content = (
+                    [{"type": "text", "text": prefix}, *original_content]
+                    if isinstance(original_content, list) else prefix + (original_content or "")
+                )
                 modified.append({**msg, "content": new_content})
                 system_found = True
             else:
@@ -1121,14 +1151,32 @@ class BatchScheduler:
 
     def _chat_prompt_ids(
         self, messages: List[dict], model: str, tokenizer: Any, **kwargs,
-    ) -> Any:
+    ) -> tuple[Any, Any, Any]:
+        """Return token IDs, optional 1-D CPU token types and model-owned media."""
+        def has_media_parts(content):
+            return isinstance(content, list) and any(
+                has_media_parts(part.get("content")) if part.get("type") == "tool_result"
+                else part.get("type") != "text"
+                for part in content
+            )
+
+        has_media = any(has_media_parts(message.get("content")) for message in messages)
+        prepare = getattr(tokenizer, "prepare_chat_inputs", None)
+        if prepare is not None:
+            ids, types, inputs = prepare(messages, add_generation_prompt=True, **kwargs)
+            if has_media and inputs is None:
+                raise ValueError(f"Tokenizer for {model} did not prepare multimodal content")
+            return ids, types, inputs
+        if has_media:
+            raise ValueError(f"Tokenizer for {model} does not support multimodal chat inputs")
         if not hasattr(tokenizer, "apply_chat_template"):
             raise RuntimeError(
                 f"Tokenizer for {model} does not support apply_chat_template"
             )
-        return tokenizer.apply_chat_template(
+        ids = tokenizer.apply_chat_template(
             messages, tokenize=True, add_generation_prompt=True, **kwargs
         )
+        return ids, None, None
 
     def _parse_output(
         self,
@@ -1305,7 +1353,7 @@ class BatchScheduler:
             request_id=turn_id,
             batch_id=turn_id,
             raw_request={
-                "input_ids": prompts[0],
+                **_prompt_fields(prompts[0]),
                 "max_tokens": max_tokens[0],
                 "priority": 0,
                 "sampling_params": sampling_params[0],
@@ -1510,7 +1558,7 @@ class BatchScheduler:
         batch_id: str,
         batch: Any,
         requests: List[BatchRequestItem],
-        prompts: List[Optional[np.ndarray]],
+        prompts: List[Optional[np.ndarray | _MultimodalPrompt]],
         per_request_max_tokens: List[Optional[int]],
         sampling_params: List[Dict[str, Any]],
         rejections: Optional[Dict[int, str]] = None,
@@ -1563,7 +1611,7 @@ class BatchScheduler:
                 request_id=request_ids[idx],
                 batch_id=batch_id,
                 raw_request={
-                    "input_ids": prompts[idx],
+                    **_prompt_fields(prompts[idx]),
                     "max_tokens": per_request_max_tokens[idx],
                     "priority": 0,  # TODO: support per-batch priority from API
                     "sampling_params": sampling_params[idx] if sampling_params else {},
@@ -1803,6 +1851,11 @@ class BatchScheduler:
                     "session_id": entry.raw_request.get("session_id"),
                     "parent_session_id": entry.raw_request.get("parent_session_id"),
                 })
+                if "multimodal_inputs" in entry.raw_request or "token_types" in entry.raw_request:
+                    admit_entries[-1].update(
+                        multimodal_inputs=entry.raw_request.get("multimodal_inputs"),
+                        token_types=entry.raw_request.get("token_types"),
+                    )
 
             admission_msg = {
                 "type": "admit",
@@ -1830,6 +1883,8 @@ class BatchScheduler:
                 f"scheduling active: {self._scheduling_pool.num_active_slots()}, "
                 f"free={self._scheduling_pool.num_free_slots()})"
             )
+            # The drain coroutine can idle indefinitely after this message.
+            del admission_msg, admit_entries, drained, entry
 
         logger.info("[POOL] Intake drain task stopped")
 

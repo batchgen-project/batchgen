@@ -54,8 +54,9 @@ def test_k3_h20_reserve_is_sized_and_below_the_h200_reserve():
     assert 0 < h20 < h200
 
 
-def test_every_family_has_a_48b_row():
-    assert set(KL48_PREFIX_POOL_WORKSPACE_BYTES) == set(MachineFamily)
+def test_every_supported_family_has_a_48b_row():
+    # PRO5000 has no measured Kimi 48B workspace profile.
+    assert set(KL48_PREFIX_POOL_WORKSPACE_BYTES) == set(MachineFamily) - {MachineFamily.PRO5000}
 
 
 def test_non_tp8_layouts_are_pool_off_without_a_machine_family():

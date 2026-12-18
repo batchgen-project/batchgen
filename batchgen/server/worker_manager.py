@@ -50,19 +50,21 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import torch
 import torch.multiprocessing as mp
 
-from batchgen.worker.engine.batchgen_worker import BatchGenWorkerArgs
 from batchgen.contracts.server_debug_state import DebugState
-from batchgen.kv_cache.host_kv_mananger_config import build_host_kv_config
-from batchgen.runtime.native_loader import core_engine as bg_lib
-from batchgen.server.parameter_server_client import ParameterServerClient
-from batchgen.server.gpu_arch import detect_gpu_arch  # noqa: F401  (re-export)
-from batchgen.runtime.memfd import create_memfd
 from batchgen.eventlog import process as eventlog_process
+from batchgen.kv_cache.host_kv_mananger_config import build_host_kv_config
+from batchgen.runtime.memfd import create_memfd
+from batchgen.runtime.native_loader import core_engine as bg_lib
+from batchgen.runtime.utils import config_torch_module_initializer
+from batchgen.server.gpu_arch import detect_gpu_arch  # noqa: F401  (re-export)
+from batchgen.server.parameter_server_client import ParameterServerClient
 from batchgen.server.process_utils import (
     cleanup_shm_files,
     get_hugepage_size,
     get_model_byte_size,
 )
+from batchgen.server.restart_coordinator import RestartCoordinator
+from batchgen.server.runtime_lease import LaneLease
 from batchgen.server.runtime_locks import (
     RuntimeLocks,
     hold_run_lock,
@@ -70,16 +72,14 @@ from batchgen.server.runtime_locks import (
     reclaim_dead_runs,
     release_run_lock,
 )
-from batchgen.server.runtime_lease import LaneLease
-from batchgen.server.restart_coordinator import RestartCoordinator
 from batchgen.server.server_args import (
     ServerArgs,
     cluster_fail_fast_enabled,
     parse_host_port,
     validate_shared_runtime_capability,
 )
-from batchgen.runtime.utils import config_torch_module_initializer
 from batchgen.worker.code_identity import CodeIdentity
+from batchgen.worker.engine.batchgen_worker import BatchGenWorkerArgs
 from batchgen.worker.server_config import ServerConfig
 from batchgen.worker.startup_phases import (
     PHASE_STORE_STAGING,
@@ -261,7 +261,9 @@ class WorkerManager:
         *,
         debug_state: DebugState,
     ):
-        from batchgen.worker.engine.composition_root import ensure_kv_catalog_initialized
+        from batchgen.worker.engine.composition_root import (
+            ensure_kv_catalog_initialized,
+        )
 
         ensure_kv_catalog_initialized()
         self.args = server_args
@@ -1826,7 +1828,8 @@ class WorkerManager:
             )
 
     def _load_model_resources(self) -> None:
-        import sys as _diag_sys, time as _diag_time
+        import sys as _diag_sys
+        import time as _diag_time
         def _diag(msg):
             print(f"[DIAG {_diag_time.time():.3f}] {msg}", flush=True)
             _diag_sys.stdout.flush()
@@ -2023,7 +2026,9 @@ class WorkerManager:
             # same number on every node, failed restarts included.
             log_cohort=self._spawning_epoch,
         )
-        from batchgen.worker.engine.server_worker_main_loop import server_worker_main
+        from batchgen.worker.engine.server_worker_main_loop import (
+            server_worker_main,
+        )
         # Each worker arms PR_SET_PDEATHSIG, which the kernel delivers when the
         # THREAD that created it exits -- not when this process exits.  Spawning
         # from a helper thread would therefore kill every worker as soon as that
@@ -2041,6 +2046,11 @@ class WorkerManager:
             self._startup_phases.reset(
                 range(1, self._startup_phases.slots)
             )
+        # Match torchrun/vLLM/SGLang: default each spawned GPU worker rank to 1
+        # OpenMP thread unless the caller explicitly configured OMP_NUM_THREADS,
+        # preventing N_ranks * N_cores OpenMP barrier/mutex thrashing on
+        # many-core hosts (e.g. BuildPageTable during decode page boundaries).
+        os.environ.setdefault("OMP_NUM_THREADS", "1")
         self.worker_process = mp.spawn(
             server_worker_main,
             args=(
@@ -2669,7 +2679,9 @@ class WorkerManager:
         )
 
     def _load_model_from_distributed_store(self) -> None:
-        from batchgen.worker.engine.composition_root import get_distributed_weight_store_adapter
+        from batchgen.worker.engine.composition_root import (
+            get_distributed_weight_store_adapter,
+        )
 
         config = self.distributed_weight_config
         if config is None:
@@ -2701,9 +2713,11 @@ class WorkerManager:
     def _load_model_locally(
         self, _hf_cache_dir: Path, converted_ckpt_dir: Path
     ) -> None:
-        from batchgen.worker.engine.composition_root import create_local_parameter_server
         from batchgen.contracts.parameter_server import (
             LocalParameterServerRequest,
+        )
+        from batchgen.worker.engine.composition_root import (
+            create_local_parameter_server,
         )
 
         parameter_server = create_local_parameter_server(
@@ -2793,8 +2807,9 @@ class WorkerManager:
         if self.args.host_kv_cache_size is not None:
             available_mem = self.args.host_kv_cache_size
         else:
-            import psutil
             import shutil
+
+            import psutil
 
             # Calculate host memory based budget: host_mem * 0.9 - model_size
             mem = psutil.virtual_memory()
@@ -2813,7 +2828,9 @@ class WorkerManager:
 
             # Warn if /dev/shm is limiting
             if shm_free_gb < host_mem_budget:
-                from batchgen.server.weight_store_staging import shm_remount_command
+                from batchgen.server.weight_store_staging import (
+                    shm_remount_command,
+                )
 
                 logger.warning(
                     "Host KV cache size limited by /dev/shm free space (%d GB). "
@@ -2845,7 +2862,9 @@ class WorkerManager:
         aux_shm_name: str,
         enable_thp: bool = False,
     ) -> Any:
-        from batchgen.kv_cache.dual_host_kv_coordinator import DualHostKVCoordinator
+        from batchgen.kv_cache.dual_host_kv_coordinator import (
+            DualHostKVCoordinator,
+        )
 
         # DSA models: split budget into primary + auxiliary
         dual = DualHostKVCoordinator.create_managers(
@@ -2878,13 +2897,12 @@ class WorkerManager:
         return host_paged_kv_manager
 
     def _initialize_prefix_cache_owner(self) -> None:
+        from batchgen.kv_cache.dual_host_kv_coordinator import (
+            DualHostKVCoordinator,
+        )
         from batchgen.prefix_reuse.config import (
             build_prefix_cache_runtime_config,
             create_host_prefix_cache_coordinator,
-        )
-
-        from batchgen.kv_cache.dual_host_kv_coordinator import (
-            DualHostKVCoordinator,
         )
 
         # Size the index from the same Host-KV split the workers use.

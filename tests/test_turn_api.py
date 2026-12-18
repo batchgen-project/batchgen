@@ -322,6 +322,33 @@ async def _until(predicate, timeout=5.0):
 # ---------------------------------------------------------------- parsing
 
 
+def test_standalone_chat_media_and_unsupported_tokenizer(tmp_path):
+    import torch
+
+    async def scenario(client, scheduler, worker, app):
+        body = {"model": MODEL, "messages": [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+        ]}]}
+        rejected = await client.post("/v1/chat/completions", json=body)
+        assert rejected.status_code == 400
+        assert "multimodal" in rejected.text
+        assert not worker.admitted
+
+        tok = _Tokenizer()
+        tok.prepare_chat_inputs = lambda messages, **kwargs: (
+            [65, 66], torch.tensor([-1, 0]), ["image"]
+        )
+        scheduler._get_tokenizer = lambda model: tok
+        response = await client.post("/v1/chat/completions", json=body)
+        assert response.status_code == 200
+        assert "batchgen" not in response.json()
+        entry, = worker.admitted
+        assert entry["multimodal_inputs"] == ["image"]
+        assert entry["token_types"].tolist() == [-1, 0]
+
+    asyncio.run(_serve(tmp_path, scenario))
+
+
 def test_turn_request_requires_session_identity():
     ok = io_struct.TurnRequest(**_turn_body("s1", parent="main"))
     assert ok.session.parent_session_id == "main"

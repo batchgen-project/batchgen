@@ -16,11 +16,12 @@
 #  limitations under the license.                                               #
 # ---------------------------------------------------------------------------- #
 
-from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Any, Union
-from pathlib import Path
-import torch
 import logging
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Union
+
+import torch
 
 
 def detect_gpu_arch() -> str:
@@ -29,7 +30,7 @@ def detect_gpu_arch() -> str:
         raise RuntimeError("No CUDA devices available for GPU architecture detection")
 
     major, minor = torch.cuda.get_device_capability(0)
-    if major == 10:
+    if major in (10, 12):
         arch = "blackwell"
     elif major == 9:
         arch = "hopper"

@@ -475,13 +475,55 @@ def test_a_missing_launch_named_path_fails(tmp_path):
     assert "cannot be read" in result.evidence
 
 
-def test_a_converted_checkpoint_without_a_sidecar_fails(tmp_path):
+@pytest.mark.parametrize(
+    "files, expected",
+    [
+        (["model.safetensors.index.json"], "model.safetensors.index.json"),
+        (["b.safetensors", "a.safetensors"], "a.safetensors"),
+        (["a.safetensors", "model.safetensors.index.json"], "model.safetensors.index.json"),
+    ],
+)
+def test_raw_checkpoint_reads_index_or_first_shard(tmp_path, files, expected):
     converted = tmp_path / "converted"
     converted.mkdir()
-    result = probe(
-        LaunchTarget(model="m", converted_ckpt_dir=converted)
-    ).check_path_reads()
+    (tmp_path / "config.json").write_text("{}")
+    for name in files:
+        (tmp_path / name).write_bytes(b"{}")
+    target = LaunchTarget(
+        model="raw-ckpt-model",
+        cache_dir=tmp_path,
+        converted_ckpt_dir=converted,
+        requires_converted_ckpt=False,
+    )
+    result = probe(target).check_path_reads()
+    assert result.status == STATUS_OK
+    assert "config.json" in result.evidence
+    assert expected in result.evidence
+    assert all(name not in result.evidence for name in files if name != expected)
+
+
+def test_raw_checkpoint_without_index_or_shards_fails(tmp_path):
+    (tmp_path / "config.json").write_text("{}")
+    target = LaunchTarget(
+        model="raw-ckpt-model",
+        cache_dir=tmp_path,
+        requires_converted_ckpt=False,
+    )
+    result = probe(target).check_path_reads()
     assert result.status == STATUS_FAIL
+    assert str(tmp_path / "*.safetensors") in result.evidence
+
+
+@pytest.mark.parametrize("args", [{}, {"model": ""}, {"model": "DeepSeek-V3"}])
+def test_a_converted_checkpoint_without_a_sidecar_fails(tmp_path, args):
+    converted = tmp_path / "converted"
+    converted.mkdir()
+    target = LaunchTarget.from_server_args(
+        types.SimpleNamespace(converted_ckpt_dir=converted, **args)
+    )
+    result = probe(target).check_path_reads()
+    assert result.status == STATUS_FAIL
+    assert str(converted / "*.json") in result.evidence
 
 
 def test_a_stalled_store_read_fails_the_path_check(tmp_path):

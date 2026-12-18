@@ -263,16 +263,8 @@ from batchgen.config.max_model_len import (
     verify_max_model_len,
 )
 from batchgen.kv_cache.host_kv_health import format_host_kv_health
-from batchgen.sequence.lifespan import SeqEvent
-from batchgen.worker.state.query_book import (
-    QueryBook,
-    QueryBookPoolCapacityError,
-)
-from batchgen.worker.state.query_slots import (
-    refresh_query_book_entry,
-    release_query_book_slot,
-)
 from batchgen.sequence import SequenceEntry, SequenceStatus
+from batchgen.sequence.lifespan import SeqEvent
 from batchgen.worker.admission.context import DecodePhaseContext, WaitOutcome
 from batchgen.worker.admission.plan import (
     StatusEdge,
@@ -330,6 +322,14 @@ from batchgen.worker.prefix_reuse_state import (
 )
 from batchgen.worker.rank_context import node_of_rank
 from batchgen.worker.server_config import BATCHGEN_CB_DEBUG
+from batchgen.worker.state.query_book import (
+    QueryBook,
+    QueryBookPoolCapacityError,
+)
+from batchgen.worker.state.query_slots import (
+    refresh_query_book_entry,
+    release_query_book_slot,
+)
 
 if TYPE_CHECKING:
     from batchgen.kv_cache.dual_host_kv_coordinator import DualAsyncKVTask
@@ -1095,7 +1095,7 @@ class KVCapacityEngine:
         ``initialize()`` on a reserved-range pool maps fresh physical memory
         under the SAME virtual addresses, zeroes it the way a freshly built
         pool hands out zeroed pages, and refreshes the page-pointer tables in
-        place. Nothing is allocated, nothing is sized: the page count is the
+        place. The pool is not resized: the page count is the
         one the first decode configure measured.
 
         Called from inside the activation so the pool is live before the
@@ -1126,6 +1126,10 @@ class KVCapacityEngine:
             # reached if a future caller activates an already-active instance.
             return
         start = time.perf_counter()
+        if torch.cuda.is_available():
+            # VMM needs driver memory, including segments cached during prefill.
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
         manager.initialize()
         stats = manager.get_stats()
         logging.info(
@@ -1970,12 +1974,12 @@ class KVCapacityEngine:
         probe = make_wait_probe(
             "boundary KV reclaim_host_prefix_pages_collective", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
         )
-        from batchgen.runtime.native_loader import core_engine
         from batchgen.prefix_reuse.eviction import (
             EvictedPageRecorder,
             reclaim_prefix_pages_for_host_admission,
             retire_node_frontiers,
         )
+        from batchgen.runtime.native_loader import core_engine
         node_id = ctx.facts.rank_ctx.node_id
         failure = 0
         local_frontier_hook = ctx.sched.trajectories.trajectory_frontier_eviction_hook()
@@ -3479,10 +3483,14 @@ class KVCapacityEngine:
                     return aborted_outcome()
                 if not callable(getattr(task, "done", None)):
                     raise ValueError("bounded KV append wait requires task.done()")
+                spins = 0
                 while not task.done():
                     if cohort_shutdown_probe():
                         return aborted_outcome()
-                    time.sleep(0.0005)
+                    if spins < 4096:
+                        spins += 1
+                    else:
+                        time.sleep(0.0005)
             try:
                 task.wait()
             except Exception as e:
@@ -3839,10 +3847,14 @@ class KVCapacityEngine:
             dist.barrier()
         else:
             if pending_async_task is not None:
+                spins = 0
                 while not pending_async_task.done():
                     if probe():
                         raise BoundedCollectiveShutdown("cohort shutdown during boundary pending load")
-                    time.sleep(0.0005)
+                    if spins < 4096:
+                        spins += 1
+                    else:
+                        time.sleep(0.0005)
                 pending_async_task.result()
             if not bounded_barrier(device=ctx.facts.device, probe=probe):
                 raise BoundedCollectiveShutdown("cohort shutdown during boundary pending load barrier")
@@ -5003,7 +5015,9 @@ class KVCapacityEngine:
                 invalid_pending.append(f"{uuid[:8]} gid={seq.global_idx} has no assigned_rank")
                 continue
             if group_size > 1:
-                from batchgen.distributed.decode_dp_group import rank_in_decode_group
+                from batchgen.distributed.decode_dp_group import (
+                    rank_in_decode_group,
+                )
                 must_confirm_local = rank_in_decode_group(
                     seq.decode_dp_group, ctx.facts.rank, group_size
                 )

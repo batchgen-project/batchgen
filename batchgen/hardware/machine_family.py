@@ -40,6 +40,7 @@ class MachineFamily(str, enum.Enum):
     B200 = "b200"
     B300 = "b300"
     GB300 = "gb300"
+    PRO5000 = "pro5000"
 
 
 class UnknownMachineFamilyError(RuntimeError):
@@ -111,6 +112,9 @@ FAMILY_SIGNATURES: tuple[FamilySignature, ...] = (
     # Blackwell Ultra on a Grace host (C2C), 10.3, 152 SM, 4 GPUs per tray.
     FamilySignature(
         MachineFamily.GB300, frozenset({(10, 3)}), 152, (280_000, 290_000), _ARM, 4,
+    ),
+    FamilySignature(
+        MachineFamily.PRO5000, frozenset({(12, 0)}), 110, (70_000, 78_000), _X86, 8,
     ),
 )
 

@@ -101,6 +101,7 @@ MODULE_CONTRACT = {
         "geometry.num_k_heads",
         "geometry.num_layers",
         "input_ids.numel",
+        "input_ids.shape",
         "new_tokens.cpu",
         "new_tokens.shape",
         "parallel_manager.cross_seam_enabled",
@@ -118,6 +119,7 @@ MODULE_CONTRACT = {
         "plan.chunks[].items[].token_start",
         "plan.chunks[].release_after",
         "plan.segments",
+        "token_types.shape",
         "prefix_reuse.prefix_cache_coordinator",
         "prefix_reuse.prefix_cache_coordinator.get_stats",
         "prefix_states.get",
@@ -185,7 +187,6 @@ import torch
 import torch.distributed as dist
 from tqdm import tqdm
 
-from batchgen.sequence.lifespan import SeqEvent
 from batchgen.contracts.phase_lifecycle import AdmitContext
 from batchgen.prefill.batch_order import (
     build_prefill_sequence_spans,
@@ -197,14 +198,8 @@ from batchgen.prefill.prepack import (
     get_prepack_stats,
     prepack_sequences,
 )
-from batchgen.worker.state.query_book import (
-    QueryBookPoolCapacityError,
-)
-from batchgen.worker.state.query_slots import (
-    bind_query_book_slot,
-    refresh_query_book_entry,
-)
 from batchgen.sequence import SequenceStatus
+from batchgen.sequence.lifespan import SeqEvent
 from batchgen.worker.admission.context import (
     DecodePhaseContext,
     PrefillPhaseContext,
@@ -242,8 +237,15 @@ from batchgen.worker.protocols import (
     PrefillRankSyncProtocol,
     PrefillTransportProtocol,
 )
-from batchgen.worker.state.sequence_table import SequenceTable
 from batchgen.worker.server_config import BATCHGEN_CB_DEBUG
+from batchgen.worker.state.query_book import (
+    QueryBookPoolCapacityError,
+)
+from batchgen.worker.state.query_slots import (
+    bind_query_book_slot,
+    refresh_query_book_entry,
+)
+from batchgen.worker.state.sequence_table import SequenceTable
 from batchgen.worker.state.trajectory_store import TrajectoryStore
 
 native_core_engine = None
@@ -642,6 +644,36 @@ class AttentionWrapperPrefillModelStateBinder:
                 )
             layers.append(attn)
         return layers
+
+
+def _has_prompt_media(seq):
+    return (
+        getattr(seq, "multimodal_inputs", None) is not None
+        or getattr(seq, "token_types", None) is not None
+    )
+
+
+def _prefill_media(sequences, lengths, *, padded_width=None):
+    """Pack complete, prompt-relative media rows in the same order as input_ids."""
+    if not any(map(_has_prompt_media, sequences)):
+        return {}
+    samples = []
+    shape = (sum(lengths),) if padded_width is None else (len(lengths), padded_width)
+    types = torch.full(shape, -1, dtype=torch.long, device="cpu")
+    offset = 0
+    for i, (seq, length) in enumerate(zip(sequences, lengths, strict=True)):
+        samples.append(getattr(seq, "multimodal_inputs", None))
+        if _has_prompt_media(seq):
+            if length != seq.prompt_length:
+                raise ValueError("Multimodal prefill requires complete prompt rows")
+            source = seq.token_types
+            if source is not None:
+                if source.shape != (length,) or source.device.type != "cpu":
+                    raise ValueError("Expected one CPU token type per prompt token")
+                row = types[offset:offset + length] if padded_width is None else types[i, :length]
+                row.copy_(source)
+        offset += length
+    return {"multimodal_inputs": samples, "token_types": types}
 
 
 class PrefillEngine:
@@ -2851,6 +2883,16 @@ class PrefillEngine:
                     cur_batch_start += cur_batch_size
                     assert len(cur_batch_local) == cur_batch_size
 
+                    cur_batch_sequences = [
+                        self._global_batch.get_sequence(local_to_uuid[local_idx])
+                        for local_idx in cur_batch_local
+                    ]
+                    media = _prefill_media(
+                        cur_batch_sequences,
+                        batch_seq_lengths[cur_batch_start - cur_batch_size:cur_batch_start],
+                        padded_width=batch_max_len,
+                    )
+
                     if capture_spec_prefill is not None:
                         row_width = prefill_micro_batch_input_ids[micro_batch_idx].shape[1]
                         capture_rows = [(local_to_uuid[index], row * row_width,
@@ -2863,17 +2905,15 @@ class PrefillEngine:
                                 prefill_micro_batch_input_ids[micro_batch_idx].to(self._config.torch_device, dtype=torch.int64),
                                 attention_mask=prefill_micro_batch_attention_masks[micro_batch_idx].to(self._config.torch_device),
                                 use_cache=False,
+                                **media,
                             )
                     else:
                         outputs = self._model(
                             prefill_micro_batch_input_ids[micro_batch_idx].to(self._config.torch_device, dtype=torch.int64),
                             attention_mask=prefill_micro_batch_attention_masks[micro_batch_idx].to(self._config.torch_device),
                             use_cache=False,
+                            **media,
                         )
-                    cur_batch_sequences = [
-                        self._global_batch.get_sequence(local_to_uuid[local_idx])
-                        for local_idx in cur_batch_local
-                    ]
                     new_tokens = self._select_prefill_tokens(
                         outputs.logits[:, -1, :], cur_batch_sequences, completion_ctx, attn_group_size
                     )
@@ -2910,14 +2950,18 @@ class PrefillEngine:
         trace=None,
         layer_probe=None,
         capture_rows=None,
+        **media,
     ):
         from contextlib import nullcontext
         scope = capture_spec_prefill(capture_rows, input_ids) if capture_rows is not None else nullcontext()
         with scope:
             return self._run_prefill_model_pass(input_ids, tail_rows, lmhead_fp32=lmhead_fp32,
-                                                trace=trace, layer_probe=layer_probe)
+                                                trace=trace, layer_probe=layer_probe, **media)
 
-    def _run_prefill_model_pass(self, input_ids, tail_rows, *, lmhead_fp32, trace, layer_probe):
+    def _run_prefill_model_pass(
+        self, input_ids, tail_rows, *, lmhead_fp32, trace, layer_probe,
+        multimodal_inputs=None, token_types=None,
+    ):
         """One prefill model pass: embed -> layers -> depth-mix -> norm ->
         tail gather -> lm_head.
 
@@ -2926,6 +2970,15 @@ class PrefillEngine:
         host-synchronizing calls.
         """
         model_pass = getattr(self._model, "run_prefill_model_pass", None)
+        if multimodal_inputs is not None or token_types is not None:
+            if model_pass is None:
+                raise ValueError("Model does not implement multimodal prefill")
+            if token_types is not None and token_types.shape != input_ids.shape:
+                raise ValueError("Packed token types disagree with input_ids")
+            return model_pass(
+                input_ids, tail_rows, layer_probe=layer_probe,
+                multimodal_inputs=multimodal_inputs, token_types=token_types,
+            )
         if model_pass is not None:
             return model_pass(input_ids, tail_rows, layer_probe=layer_probe)
 
@@ -3301,6 +3354,7 @@ class PrefillEngine:
 
                 batch_local_indices = batch[seq_start:seq_end]
                 local_to_global_seq_id_map = {}
+                batch_sequences = []
                 for local_idx in batch_local_indices:
                     uuid = local_to_uuid.get(local_idx)
                     if uuid is None:
@@ -3313,6 +3367,7 @@ class PrefillEngine:
                             f"Rank {rank}: missing SequenceEntry for prefill uuid={uuid[:8]}"
                         )
                     local_to_global_seq_id_map[local_idx] = seq.global_idx
+                    batch_sequences.append(seq)
 
                 batch_spans = build_prefill_sequence_spans(
                     batch_local_indices,
@@ -3433,15 +3488,12 @@ class PrefillEngine:
                     lmhead_fp32=_lmhead_fp32,
                     trace=unpooled_trace,
                     layer_probe=_memprof_probe,
+                    **_prefill_media(batch_sequences, batch_seq_lengths),
                     **capture_kwargs,
                 )
                 if _prefill_profile_enabled:
                     _prefill_profile_logits.append(logits.detach())
 
-                batch_sequences = [
-                    self._global_batch.get_sequence(local_to_uuid[local_idx])
-                    for local_idx in batch_local_indices
-                ]
                 batch_new_tokens = self._select_prefill_tokens(
                     logits, batch_sequences, completion_ctx, attn_group_size
                 )
@@ -3595,6 +3647,16 @@ class PrefillEngine:
             if constructed_base is not None:
                 pool_base = constructed_base
         index_of = {uuid: index for index, uuid in enumerate(wave.uuids)}
+        # Shared segments are identified by token IDs alone. Image placeholders
+        # cannot establish that two prompts have identical image embeddings.
+        media_rows = {
+            index: seq for uuid, index in index_of.items()
+            if _has_prompt_media(seq := self._global_batch.get_sequence(uuid))
+        }
+        if media_rows and any(
+            index in media_rows for segment in wave.plan.segments for index in segment.members
+        ):
+            raise ValueError("Multimodal prefill cannot share token-only prefix segments")
         order = [index_of[local_to_uuid[local_idx]] for local_idx in batch]
         if sorted(order) != list(range(len(wave.uuids))):
             raise RuntimeError(
@@ -3671,6 +3733,11 @@ class PrefillEngine:
                             capture_rows.append((wave.uuids[index], rows.row_bounds[row],
                                                  rows.row_bounds[row + 1], item.token_start))
                     capture_kwargs.update(capture_rows=capture_rows, capture_spec_prefill=capture_spec_prefill)
+                if media_rows:
+                    capture_kwargs.update(_prefill_media(
+                        [media_rows.get(item.ref) if item.kind == "tail" else None for item in rows.items],
+                        [item.tokens for item in rows.items],
+                    ))
                 logits = self._prefill_model_pass(
                     rows.input_ids,
                     rows.tail_rows if rows.tail_wave_indices else None,

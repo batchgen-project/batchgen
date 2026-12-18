@@ -34,7 +34,10 @@ MODULE_CONTRACT = {
 
 import torch
 
-from batchgen.runtime.kernel_compat import check_flashinfer_version, check_kernels_version
+from batchgen.runtime.kernel_compat import (
+    check_flashinfer_version,
+    check_kernels_version,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +115,8 @@ class RuntimeContract:
     require_deepgemm: bool = False
     deepgemm_symbols: tuple[str, ...] = ()
     blackwell: RuntimeContract | None = None
+    sm120: RuntimeContract | None = None
+    capabilities: tuple[tuple[int, int], ...] = ()
 
 
 _COMMON_EXTENSIONS = (
@@ -292,6 +297,19 @@ _CONTRACTS: dict[str, RuntimeContract] = {
         ),
         hopper_extensions=_ext("attention._C_fused_q_split"),
     ),
+    "deepseek_v41": RuntimeContract(
+        capabilities=((9, 0), (10, 0), (12, 0)),
+        modules=("libucx",),
+        extensions=_ext("moe._C_marlin_grouped_gemm"),
+        blackwell=RuntimeContract(
+            modules=("flashinfer", "libucx"),
+            extensions=_ext("moe._C_marlin_grouped_gemm"),
+        ),
+        sm120=RuntimeContract(
+            modules=("flashinfer", "libucx"),
+            extensions=_ext("moe._C_marlin_grouped_gemm"),
+        ),
+    ),
     "deepseek_v4": RuntimeContract(
         modules=("flash_attn", "libucx"),
         extensions=_COMMON_EXTENSIONS,
@@ -443,6 +461,8 @@ def _decode_backend_for_capability(
         return "wgmma" if sm_count == 78 else "fa3"
     if capability[0] == 10:
         return "flashmla"
+    if capability == (12, 0):
+        return "flashinfer"
     raise RuntimePreflightError(
         f"unsupported CUDA compute capability {capability}; no decode backend"
     )
@@ -452,6 +472,16 @@ def _contract_for_capability(
     model_type: str, capability: tuple[int, int]
 ) -> RuntimeContract:
     """Select the exact model contract from the one capability snapshot."""
+    supported = _CONTRACTS[model_type].capabilities
+    if supported and capability not in supported:
+        raise RuntimePreflightError(f"{model_type} unsupported capability {capability}")
+    if capability == (12, 0):
+        contract = _CONTRACTS[model_type].sm120
+        if contract is None:
+            raise RuntimePreflightError(
+                f"model type {model_type!r} has no declared sm_120 runtime contract"
+            )
+        return contract
     if capability[0] == 10 and model_type in _BLACKWELL_CONTRACTS:
         return _BLACKWELL_CONTRACTS[model_type]
     return _CONTRACTS[model_type]
@@ -583,7 +613,7 @@ def _check_core_engine() -> None:
 
 # Pinned Torch per CUDA channel. Keep in sync with the check in
 # scripts/build_source_runtime.sh.
-_TORCH_PINS = {"cu128": "2.9.0", "cu130": "2.13.0", "cu132": "2.15.0"}
+_TORCH_PINS = {"cu128": ("2.9.0",), "cu130": ("2.13.0", "2.14."), "cu132": ("2.15.0",)}
 
 
 def _check_torch() -> None:
@@ -596,8 +626,9 @@ def _check_torch() -> None:
             f"expected one of {sorted(_TORCH_PINS)}"
         )
     if not version.startswith(pinned):
+        expected = " or ".join(p + "x" if p.endswith(".") else p for p in pinned)
         raise RuntimePreflightError(
-            f"Torch {version!r} is unsupported; expected {pinned} for "
+            f"Torch {version!r} is unsupported; expected {expected} for "
             f"{expected_channel} with the pinned CUDA ABI"
         )
     expected_cuda = (

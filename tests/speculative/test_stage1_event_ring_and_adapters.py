@@ -1029,7 +1029,7 @@ def guarded(name, *args, **kwargs):
     return original(name, *args, **kwargs)
 builtins.__import__ = guarded
 from batchgen.worker.engine.composition_root import list_spec_algorithms, create_spec_scheduling_policy, create_decode_step_executor
-assert list_spec_algorithms() == ('dflash', 'dfly', 'eagle3', 'mtp')
+assert list_spec_algorithms() == ('dflash', 'dfly', 'dspark', 'eagle3', 'mtp')
 create_spec_scheduling_policy()
 try:
     create_decode_step_executor(algorithm='unknown')
@@ -1048,7 +1048,10 @@ def test_final_verify_masks_page_overflow_before_lookup_and_host_append(monkeypa
     from batchgen.contracts.decode_step import DecodeAdmissionConfig
     from batchgen.models.spec_verify_contexts import BoundedVerifyWriter
     from tests.kv_cache.test_multi_token_decode_kv_write import (
-        GPU_GLOBALS, _copy_captured, _inputs, _manager,
+        GPU_GLOBALS,
+        _copy_captured,
+        _inputs,
+        _manager,
     )
 
     batch, width, budget = 32, 7, 5184
