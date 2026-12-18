@@ -234,9 +234,10 @@ def test_v4_decode_reuse(monkeypatch, inference):
     second = attend()
     assert sink._dsv41_v4_sink is cached
     assert pad.call_count == 1 and pad.call_args.args[0].ndim == 1
-    for key in ("indices", "topk_length", "extra_indices_in_kvcache",
-                "extra_topk_length", "attn_sink"):
+    for key in ("indices", "extra_indices_in_kvcache", "attn_sink"):
         assert first[key] is second[key]
+    assert first["topk_length"] is second["topk_length"] is None
+    assert first["extra_topk_length"] is second["extra_topk_length"] is None
     assert attend(1)["extra_indices_in_kvcache"] is not first["extra_indices_in_kvcache"]
     if not inference:
         sink.add_(2)
@@ -301,15 +302,14 @@ def test_decode_wiring(monkeypatch):
         assert idx[0, 0].tolist() == list(range(256, 320)) + [-1] * 64
         assert idx[1, 0].tolist() == list(range(195, 256)) + list(range(67))
         assert (idx[2] == -1).all()
-        assert kw["topk_length"].dtype == torch.int32
-        assert kw["topk_length"].tolist() == [64, 128, 0]
+        assert kw["topk_length"] is None
         assert kw["tile_scheduler_metadata"] is b.v4_meta_cache[3, i < 2, 3 if i < 2 else 0]
         if i < 2:
             assert kw["extra_k_cache"] is b.v4_compressed[0]
             ext = kw["extra_indices_in_kvcache"]
-            assert ext.dtype == kw["extra_topk_length"].dtype == torch.int32
+            assert ext.dtype == torch.int32
             assert ext.tolist() == [[[128, 159, -1]], [[97, 0, 32]], [[-1] * 3]]
-            assert kw["extra_topk_length"].tolist() == [2, 3, 0]
+            assert kw["extra_topk_length"] is None
         else:
             assert kw["extra_k_cache"] is kw["extra_indices_in_kvcache"] is None
             assert kw["extra_topk_length"] is None
@@ -629,3 +629,85 @@ def test_cuda_side_commit_all(tails, history, comp_bytes, idx_bytes, head_dim):
         expected_hist[1] = hist_src[2, 1:1 + h]
     assert torch.equal(hist, expected_hist)
     assert torch.equal(lengths, lengths.new_tensor([-1, 3, -1, -1, 63 + accepted, -1]))
+
+
+@_CUDA
+def test_cuda_v4_attend_graph_variable_seqlen():
+    """Captured _attend_v4 must attend beyond block 0 when replayed past pos=64."""
+    device = torch.device("cuda")
+    ops = kv._sm90_flash_mla_ops(device)
+    if ops is None:
+        pytest.skip("SM90 FlashMLA legacy ops required")
+    from batchgen_kernels.triton import dsv41_microops as microops
+
+    torch.manual_seed(0)
+    q_buf = torch.zeros(1, 1, 64, 512, device=device, dtype=torch.bfloat16)
+    v4_win = torch.zeros(12, 64, 1, 584, device=device, dtype=torch.uint8)
+    v4_comp = torch.zeros(32, 64, 1, 584, device=device, dtype=torch.uint8)
+    sink = torch.randn(8, device=device, dtype=torch.float32) * 0.1
+    table = torch.zeros(1, 16, device=device, dtype=torch.int64)
+    starts = torch.zeros(1, device=device, dtype=torch.int64)
+    widths = torch.zeros(1, device=device, dtype=torch.int64)
+    slots = torch.zeros(1, device=device, dtype=torch.int64)
+    ids = torch.full((1, 1, 512), -1, device=device, dtype=torch.int64)
+    pages = NS(
+        page_size=64,
+        count=32,
+        v4_ops=ops,
+        v4_window=[v4_win],
+        v4_compressed={0: v4_comp},
+        v4_meta_cache={},
+        v4_q_buf=q_buf,
+    )
+    host = NS(scratch=32, mapped=pages)
+    cfg = NS(sliding_window=128, head_dim=512, compress_ratios=(1,), index_topk=512)
+
+    def run_once():
+        batch = attn.CSA2Batch(
+            cfg, starts, widths, 1, 1024, table, pages, [v4_win], table, host,
+            publish_host=False, slots=slots,
+        )
+        batch.source = 0
+        batch.indices = ids
+        return attn._attend(q_buf[:, :, :8, :], None, batch, 0, 1, sink, q_padded=q_buf)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            out_cap = run_once()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out_cap = run_once()
+
+    table[0, :8].copy_(torch.tensor([5, 2, 9, 1, 7, 3, 11, 4], device=device))
+    slots.fill_(1)
+    widths.fill_(1)
+    for seq_len in (32, 64, 65, 128, 300):
+        q = torch.randn(1, 1, 8, 512, device=device, dtype=torch.bfloat16) * 0.5
+        q_buf.zero_()
+        q_buf[:, :, :8, :] = q
+        kv_win = torch.randn(1, seq_len, 512, device=device, dtype=torch.bfloat16) * 0.5
+        kv_comp = torch.randn(1, seq_len, 512, device=device, dtype=torch.bfloat16) * 0.5
+        ws = max(0, seq_len - 128)
+        microops.dsv41_v4_publish(
+            kv_win[:, ws:], v4_win, torch.tensor([ws], device=device),
+            torch.tensor([seq_len - ws], device=device), kind="bf16", ratio=1, slots=slots,
+        )
+        microops.dsv41_v4_publish(
+            kv_comp, v4_comp, torch.tensor([0], device=device),
+            torch.tensor([seq_len], device=device), kind="bf16", ratio=1, table=table,
+        )
+        starts.fill_(seq_len - 1)
+        ids.fill_(-1)
+        ids[0, 0, :seq_len] = torch.arange(seq_len, device=device)
+        graph.replay()
+        torch.cuda.synchronize()
+        all_kv = torch.cat((kv_win[:, ws:], kv_comp), dim=1)
+        ref_idx = torch.arange(all_kv.size(1), device=device)[None, None, :]
+        out_ref = attn.sparse_attention(q, all_kv, sink, ref_idx)
+        cos = torch.nn.functional.cosine_similarity(
+            out_cap.float().flatten(), out_ref.float().flatten(), dim=0
+        ).item()
+        assert cos > 0.998, f"seq_len={seq_len} graph replay cos={cos:.6f}"

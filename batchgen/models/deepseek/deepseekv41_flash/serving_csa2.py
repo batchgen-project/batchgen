@@ -708,14 +708,14 @@ def _v4_sink(sink):
 def _attend_v4(q, batch, layer, ratio, sink, *, q_padded=None):
     flash, metadata = batch.pages.v4_ops
     heads = sink.numel()
-    indices, lengths = _v4_window_meta(batch)
-    extra = ext_indices = ext_lengths = None
+    indices, _ = _v4_window_meta(batch)
+    extra = ext_indices = None
     k = 0
     if ratio and batch.indices is not None and batch.indices.size(-1):
         # Both rank_keys and chronological live_topk put padding last.
         k = batch.indices.size(-1)
         extra = batch.v4_compressed[batch.source]
-        ext_indices, ext_lengths = _v4_extra_meta(batch, ratio)
+        ext_indices, _ = _v4_extra_meta(batch, ratio)
     key = (len(q), extra is not None, k)
     cache = batch.v4_meta_cache
     if key not in cache:
@@ -724,13 +724,17 @@ def _attend_v4(q, batch, layer, ratio, sink, *, q_padded=None):
         q = q_padded
     elif q.size(2) != 64:
         q = F.pad(q, (0, 0, 0, 64 - q.size(2)))
+    # FlashMLASchedMeta freezes split-KV scheduling on its first invocation and
+    # does not re-read dynamic topk_length / extra_topk_length on subsequent
+    # calls or CUDA-graph replays. Omit both so scheduling covers the fixed
+    # index widths and FlashMLA masks -1 padding entries cleanly at every step.
     out, _ = flash(
         q, batch.v4_window[layer], None, None,
         head_dim_v=512, tile_scheduler_metadata=cache[key], num_splits=None,
         softmax_scale=512**-0.5, is_fp8_kvcache=True, use_legacy=True,
         attn_sink=_v4_sink(sink),
-        indices=indices, topk_length=lengths, extra_k_cache=extra,
-        extra_indices_in_kvcache=ext_indices, extra_topk_length=ext_lengths,
+        indices=indices, topk_length=None, extra_k_cache=extra,
+        extra_indices_in_kvcache=ext_indices, extra_topk_length=None,
     )
     return out[:, :, :heads, :]
 
