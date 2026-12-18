@@ -30,6 +30,8 @@ def test_native_publication(release, precision):
     for i in range(5):
         prefix = f"model.dfly_layers.{i}."
         assert state[prefix + "self_attn.post_proj_norm.weight"].shape == (3072,)
+        assert state[prefix + "mlp.down_proj.weight"].shape == (3072, 9216)
+        assert state[prefix + "mlp.gate_proj.weight"].shape == (9216, 3072)
         for projection in DRAFT_QUANTIZED:
             name = prefix + projection
             if precision == "fp8":
