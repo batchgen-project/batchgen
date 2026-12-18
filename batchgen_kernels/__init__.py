@@ -15,9 +15,9 @@ import os
 import torch
 
 from batchgen_kernels._version import (
-    __version__,
-    __version_full__,
-    version_info,
+    __version__ as __version__,
+    __version_full__ as __version_full__,
+    version_info as version_info,
 )
 
 logger = logging.getLogger(__name__)

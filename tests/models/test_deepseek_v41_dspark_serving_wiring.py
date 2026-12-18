@@ -312,7 +312,7 @@ def test_tp8_shared_draws_and_synchronized_rows(monkeypatch):
         manager = NS(model=model, attn_tp_size=8, set_num_tokens_per_rank=model.set_num_tokens_per_rank)
         control = SpecServingControl(
             world_size=8, process_group=None, tp_size=8, rank=rank, tp_group=tp_group,
-            bind_counts=lambda **kw: bind_serving_spec_counts(manager=manager, device="cpu", **kw),
+            bind_counts=lambda _manager=manager, **kw: bind_serving_spec_counts(manager=_manager, device="cpu", **kw),
             begin_forward=lambda **kw: None, end_forward=lambda: None, max_draft_k=5,
         )
         control._gather = lambda value, **kw: [value] * 8

@@ -1,6 +1,5 @@
 """V4.1 serving contracts. CPU fixtures replace only the named CUDA operators."""
 
-import sys
 from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
