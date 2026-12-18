@@ -274,6 +274,7 @@ __global__ void dsv41_sm90_mxfp8_smallm_kernel(
 // The original pybind GEMV accepts only prequantized operands. Register
 // the BF16 overload in the same extension without changing that ABI.
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/ops/empty.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
 #include <torch/library.h>
@@ -568,17 +569,17 @@ static at::Tensor sm90_mxfp4_moe(
             check_tensor(*out_opt, x, at::kBFloat16, {m, hidden}, "out");
             out = *out_opt;
         } else {
-            out = torch::empty({m, hidden}, x.options());
+            out = at::empty({m, hidden}, x.options());
         }
     }
     if (m == 0) {
-        return return_lanes ? torch::empty({0, top_k, hidden}, x.options()) : out;
+        return return_lanes ? at::empty({0, top_k, hidden}, x.options()) : out;
     }
     const c10::cuda::CUDAGuard guard(x.device());
     auto stream = at::cuda::getCurrentCUDAStream();
     const int slots = m * top_k;
-    auto inter_buf = torch::empty({slots, inter}, x.options());
-    auto lanes_buf = torch::empty({slots, hidden}, x.options());
+    auto inter_buf = at::empty({slots, inter}, x.options());
+    auto lanes_buf = at::empty({slots, hidden}, x.options());
     auto launch = [&](auto id_tag) {
         using IdT = decltype(id_tag);
         const IdT* id_ptr = ids.data_ptr<IdT>();
