@@ -288,10 +288,8 @@ def _use_mn_fp32(x, major, n=0):
 
 
 def act_quant_for_linear(x, *, n=0):
-    """Defer BF16 quantization for GEMV until the projection sees the weight."""
+    """Quantize activations for the SM90/SM120 block-32 FP8 projection backend."""
     major = _cuda_major(x)
-    if x.dtype == torch.bfloat16 and _use_sm90_gemv(major, prod(x.shape[:-1]), n):
-        return x, None
     if _use_mn_fp32(x, major, n):
         from batchgen_kernels.triton.dsv41_mxfp8 import (
             dsv41_act_quant_fp8_mn_fp32,

@@ -189,7 +189,7 @@ def test_sm90_hc_dispatch(m):
     with patch.object(kernels, "_native_op", return_value=None) as lookup:
         h, y, *expected = kernels.dsv41_hc_post_pre_rms_mixes(*args)
         lean = kernels.dsv41_hc_mixes(residual, *projection)
-        lookup.assert_not_called()
+        assert lookup.call_count == (2 if m <= 128 else 0)
 
     if m > 128:
         return

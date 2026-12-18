@@ -228,31 +228,31 @@ __global__ void dsv41_sm90_hc_sinkhorn_rms_kernel(
         }
         __syncwarp();
         if constexpr (HasRms) {
-            if (lane == 0) sh_inv = rsqrtf(divide(sums[0][25], D) + eps);
+            if (lane == 0) sh_inv = rsqrtf(sums[0][25] * (1.f / float(D)) + eps);
         }
     }
     if constexpr (HasRms) {
         __syncthreads();
     }
     if (warp == 0) {
-        float inv = rsqrtf(divide(sums[0][0], 4 * D) + 1.e-20f);
+        float inv = rsqrtf(sums[0][0] * (1.f / float(4 * D)) + 1.e-20f);
         if (lane < 4) {
             float a = __fmul_rn(sums[0][1 + lane] * inv, scale[0]) + base[lane];
             float b = __fmul_rn(sums[0][5 + lane] * inv, scale[1]) + base[4 + lane];
-            pre[4 * t + lane] = divide(1.f, 1.f + expf(-a)) + hc_eps;
-            post[4 * t + lane] = divide(2.f, 1.f + expf(-b));
+            pre[4 * t + lane] = __fdividef(1.f, 1.f + expf(-a)) + hc_eps;
+            post[4 * t + lane] = __fdividef(2.f, 1.f + expf(-b));
         }
         if (lane < 16) {
             float raw = __fmul_rn(sums[0][9 + lane] * inv, scale[2]) + base[8 + lane];
             float mx = fmaxf(raw, __shfl_xor_sync(0xffffu, raw, 1));
             mx = fmaxf(mx, __shfl_xor_sync(0xffffu, mx, 2));
             float v = expf(raw - mx);
-            v = divide(v, sum4<1>(v)) + hc_eps;
-            v = divide(v, sum4<4>(v) + hc_eps);
-            #pragma unroll 1
+            v = __fdividef(v, sum4<1>(v)) + hc_eps;
+            v = __fdividef(v, sum4<4>(v) + hc_eps);
+            #pragma unroll
             for (int i = 1; i < 20; ++i) {
-                v = divide(v, sum4<1>(v) + hc_eps);
-                v = divide(v, sum4<4>(v) + hc_eps);
+                v = __fdividef(v, sum4<1>(v) + hc_eps);
+                v = __fdividef(v, sum4<4>(v) + hc_eps);
             }
             comb[16 * t + lane] = v;
         }

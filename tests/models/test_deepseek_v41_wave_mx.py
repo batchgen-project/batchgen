@@ -398,7 +398,7 @@ def test_sm90_dense_dispatch(kernel, sm90_gemv, m, n, k):
     expected = mx.reference_fp8_block32_gemm(a, sa, w, sw)
     actual = mx.fp8_block32_gemm(a, sa, w, sw)
     torch.testing.assert_close(actual, expected, atol=1e-2, rtol=1e-2)
-    if m <= 2 or (m <= 16 and n <= 8192):
+    if m <= 2:
         dest = torch.empty_like(actual)
         assert sm90_gemv(a, sa, w, sw, out=dest).data_ptr() == dest.data_ptr()
         assert torch.equal(actual, dest)
@@ -442,7 +442,10 @@ def test_smallm_shared_w2(kernel, sm90_gemv, m):
     expected = sm90_gemv(a, sa, w, sw)
     dest = torch.empty_like(expected)
     assert mx.swiglu_clamp_mxfp8_linear(x, 10, w, sw, out=dest) is dest
-    assert torch.equal(dest, expected)
+    if m <= 2:
+        assert torch.equal(dest, expected)
+    else:
+        torch.testing.assert_close(dest, expected, atol=1e-2, rtol=1e-2)
 
 
 @pytest.mark.parametrize("groups", [16, 17])

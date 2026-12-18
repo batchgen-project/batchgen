@@ -105,8 +105,12 @@ def test_router_linear_replay(rows, experts, k, dtype, vision):
             patch.object(kernels, "dsv41_router", wraps=kernels.dsv41_router) as router,
         ):
             check(route(buf, gpu, k, 1.5, image), serving=True)
+            use_linear = (
+                (rows == 1 and dtype == torch.bfloat16)
+                or (1 <= rows <= 64 and dtype == torch.float32)
+            )
             assert (gemv.call_count, router.call_count) == (
-                (1, 0) if 1 <= rows <= 64 else (0, 1)
+                (1, 0) if use_linear else (0, 1)
             )
         if not rows:
             return
@@ -247,7 +251,6 @@ def test_sm90_router_strides(rows, step, dtype, experts):
         expected = kernels.dsv41_router_linear(*args)
     with patch.object(kernels, "_native_op", return_value=native) as lookup:
         actual = kernels.dsv41_router_linear(*args)
-        expected = int((rows == 1 and dtype == torch.bfloat16) or (32 <= rows <= 128))
-        assert lookup.call_count == expected
+        assert lookup.call_count == int(32 <= rows <= 128)
     torch.testing.assert_close(actual[0], expected[0], atol=0, rtol=0)
     torch.testing.assert_close(actual[1], expected[1], atol=1e-5, rtol=0)

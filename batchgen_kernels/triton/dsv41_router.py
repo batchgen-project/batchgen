@@ -34,7 +34,7 @@ def _route(Logits, Bias, Image, VisionBias, Ids, Weights, scale,
     row = tl.program_id(0).to(tl.int64)
     expert = tl.arange(0, BLOCK)
     valid = expert < E
-    x = tl.load(Logits + row * E + expert, valid, 0.)
+    x = tl.load(Logits + row * E + expert, valid, 0.).to(tl.float32)
     _select(x, row, expert, valid, Bias, Image, VisionBias, Ids, Weights, scale,
             ep_start, ep_size, foreign_id, MASK_EP, K)
 
@@ -116,17 +116,6 @@ def dsv41_router(
         if b is not None and (b.shape != (experts,) or b.device != logits.device
                               or not b.is_contiguous()):
             raise ValueError("router requires a contiguous bias vector per modality")
-    if (1 <= rows <= 128 and 1 <= experts <= 512 and bias.dtype == torch.float32
-            and (vision_bias is None or vision_bias.dtype == torch.float32)
-            and torch.cuda.get_device_capability(logits.device)[0] == 9):
-        native = _native_op("dsv41_sm90_router_select")
-        if native is not None:
-            return native(
-                logits, bias, image_mask, vision_bias, top_k, float(route_scale),
-                start, size, foreign_id, ep_rank is not None, ids_dtype,
-            )
-    if logits.dtype != torch.float32:
-        logits = logits.float()
     ids = torch.empty((rows, top_k), dtype=ids_dtype, device=logits.device)
     weights = torch.empty_like(ids, dtype=torch.float32)
     if rows:
@@ -202,8 +191,7 @@ def dsv41_router_linear(
     for b in (bias,) if image_mask is None else (bias, vision_bias):
         if b is None or b.shape != (experts,) or b.device != x.device or not b.is_contiguous():
             raise ValueError("router requires a contiguous bias vector per modality")
-    sm90_ok = (rows == 1 and gate_weight.dtype == torch.bfloat16) or (32 <= rows <= 128)
-    if (sm90_ok and bias.dtype == torch.float32
+    if (32 <= rows <= 128 and bias.dtype == torch.float32
             and (vision_bias is None or vision_bias.dtype == torch.float32)
             and torch.cuda.get_device_capability(x.device)[0] == 9):
         native = _native_op("dsv41_sm90_router_linear")
