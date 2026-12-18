@@ -526,36 +526,6 @@ def dsv41_moe_quantize_kernel(
 
 
 @triton.jit
-def dsv41_moe_quantize_scatter_kernel(
-    X,
-    ROWS,
-    Y,
-    TOTAL_LIVE,
-    K: tl.constexpr,
-    TOP_K: tl.constexpr,
-    GROUPS: tl.constexpr,
-):
-    # Quantize each live token once and scatter to all its local expert rows.
-    token = tl.program_id(0).to(tl.int64)
-    total_live = tl.load(TOTAL_LIVE).to(tl.int64)
-    any_live = tl.zeros((), dtype=tl.int32)
-    for lane in tl.static_range(TOP_K):
-        row = tl.load(ROWS + token * TOP_K + lane).to(tl.int64)
-        any_live |= (row < total_live).to(tl.int32)
-    if any_live == 0:
-        return
-    g = tl.program_id(1) * GROUPS + tl.arange(0, GROUPS)
-    col = g[:, None] * 32 + tl.arange(0, 32)[None, :]
-    x = tl.load(X + token * K + col).to(tl.float32)
-    q, scale = _quantize_groups(x)
-    rounded = (q.to(tl.float32) * scale[:, None]).to(tl.bfloat16)
-    for lane in tl.static_range(TOP_K):
-        row = tl.load(ROWS + token * TOP_K + lane).to(tl.int64)
-        if row < total_live:
-            tl.store(Y + row * K + col, rounded)
-
-
-@triton.jit
 def dsv41_moe_reduce_kernel(
     X, ROWS, OUT, TOTAL_LIVE, H: tl.constexpr, TOP_K: tl.constexpr, BLOCK: tl.constexpr
 ):

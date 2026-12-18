@@ -197,7 +197,7 @@ __global__ void dsv41_sm90_hc_rms_apply(
 
 template<bool HasRms>
 __global__ void dsv41_sm90_hc_sinkhorn_rms_kernel(
-    const float* __restrict__ partials, int n_splits,
+    const float* __restrict__ partials, int n_splits, bool field_major,
     const float* __restrict__ scale, const float* __restrict__ base,
     float* __restrict__ pre, float* __restrict__ post, float* __restrict__ comb,
     const bf16* __restrict__ y_tmp, const float* __restrict__ weight,
@@ -207,43 +207,49 @@ __global__ void dsv41_sm90_hc_sinkhorn_rms_kernel(
     const int t = blockIdx.x;
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
-    constexpr int half = (fields + 1) / 2;
-    const int field = (warp / 4) * half + lane;
-    __shared__ float sums[8][32];
+    __shared__ float sums[fields];
     __shared__ float sh_inv;
-    if (lane < half && field < fields) {
-        float acc = 0.f;
-        const float* row_base = partials + int64_t(t) * n_splits * fields + field;
-        #pragma unroll 4
-        for (int s = warp & 3; s < n_splits; s += 4)
-            acc += row_base[int64_t(s) * fields];
-        sums[warp][field] = acc;
+    const float* row = partials + int64_t(t) * n_splits * fields;
+    if (field_major) {
+        #pragma unroll
+        for (int field = warp; field < fields; field += 8) {
+            const float* src = row + int64_t(field) * n_splits;
+            float acc = 0.f;
+            #pragma unroll 5
+            for (int s = lane; s < n_splits; s += 32) acc += src[s];
+            #pragma unroll
+            for (int d = 16; d; d >>= 1)
+                acc += __shfl_down_sync(0xffffffffu, acc, d);
+            if (!lane) sums[field] = acc;
+            if constexpr (HasRms) {
+                if (field == 25 && !lane) sh_inv = rsqrtf(acc * (1.f / float(D)) + eps);
+            }
+        }
+    } else if (warp == 0 && lane < fields) {
+        // Legacy split-major inputs retain their four interleaved FP32 sums.
+        float a[4] = {};
+        for (int s = 0; s < n_splits; s += 4) {
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                if (s + i < n_splits) a[i] += row[int64_t(s + i) * fields + lane];
+        }
+        float acc = (a[0] + a[1]) + (a[2] + a[3]);
+        sums[lane] = acc;
+        if constexpr (HasRms) {
+            if (lane == 25) sh_inv = rsqrtf(acc * (1.f / float(D)) + eps);
+        }
     }
     __syncthreads();
     if (warp == 0) {
-        if (lane < fields) {
-            const int w = lane < half ? 0 : 4;
-            sums[0][lane] = (sums[w][lane] + sums[w + 1][lane]) +
-                            (sums[w + 2][lane] + sums[w + 3][lane]);
-        }
-        __syncwarp();
-        if constexpr (HasRms) {
-            if (lane == 0) sh_inv = rsqrtf(sums[0][25] * (1.f / float(D)) + eps);
-        }
-    }
-    if constexpr (HasRms) {
-        __syncthreads();
-    }
-    if (warp == 0) {
-        float inv = rsqrtf(sums[0][0] * (1.f / float(4 * D)) + 1.e-20f);
+        float inv = rsqrtf(sums[0] * (1.f / float(4 * D)) + 1.e-20f);
         if (lane < 4) {
-            float a = __fmul_rn(sums[0][1 + lane] * inv, scale[0]) + base[lane];
-            float b = __fmul_rn(sums[0][5 + lane] * inv, scale[1]) + base[4 + lane];
+            float a = __fmul_rn(sums[1 + lane] * inv, scale[0]) + base[lane];
+            float b = __fmul_rn(sums[5 + lane] * inv, scale[1]) + base[4 + lane];
             pre[4 * t + lane] = __fdividef(1.f, 1.f + expf(-a)) + hc_eps;
             post[4 * t + lane] = __fdividef(2.f, 1.f + expf(-b));
         }
         if (lane < 16) {
-            float raw = __fmul_rn(sums[0][9 + lane] * inv, scale[2]) + base[8 + lane];
+            float raw = __fmul_rn(sums[9 + lane] * inv, scale[2]) + base[8 + lane];
             float mx = fmaxf(raw, __shfl_xor_sync(0xffffu, raw, 1));
             mx = fmaxf(mx, __shfl_xor_sync(0xffffu, mx, 2));
             float v = expf(raw - mx);
@@ -383,14 +389,18 @@ inline std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> dsv41_sm90_hc_
     double eps) {
     using namespace dsv41_hc;
     const bool has_rms = y_tmp.has_value();
+    const int fields = has_rms ? 26 : 25;
     TORCH_CHECK(has_rms == weight.has_value(), "y_tmp and weight must be provided together");
     TORCH_CHECK(partials.is_cuda() && partials.is_contiguous() &&
                 partials.scalar_type() == at::kFloat && partials.dim() == 3 &&
                 partials.size(0) >= 1 && partials.size(0) <= 128 &&
-                partials.size(1) >= 1 && partials.size(2) == (has_rms ? 26 : 25),
-                "expected contiguous CUDA FP32 partials[1..128, n_splits, 25|26]");
+                partials.size(1) >= 1 && partials.size(2) >= 1 &&
+                (partials.size(1) == fields || partials.size(2) == fields),
+                "expected contiguous CUDA FP32 partials[m, fields, splits] or [m, splits, fields]");
     const int m = static_cast<int>(partials.size(0));
-    const int n_splits = static_cast<int>(partials.size(1));
+    // A square trailing shape is indistinguishable from the original ABI.
+    const bool field_major = partials.size(2) != fields;
+    const int n_splits = static_cast<int>(partials.size(field_major ? 2 : 1));
     const auto device = partials.device();
     check(scale, device, {3}, "scale");
     check(base, device, {24}, "base");
@@ -405,14 +415,14 @@ inline std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> dsv41_sm90_hc_
         check(*weight, device, {D}, "weight");
         x_out = at::empty_like(*y_tmp);
         dsv41_sm90_hc_sinkhorn_rms_kernel<true><<<m, 256, 0, stream>>>(
-            partials.data_ptr<float>(), n_splits, scale.data_ptr<float>(), base.data_ptr<float>(),
+            partials.data_ptr<float>(), n_splits, field_major, scale.data_ptr<float>(), base.data_ptr<float>(),
             pre.data_ptr<float>(), post.data_ptr<float>(), comb.data_ptr<float>(),
             data_bf16(*y_tmp), weight->data_ptr<float>(), data_bf16(x_out),
             static_cast<float>(eps));
     } else {
         x_out = at::empty({0}, partials.options().dtype(at::kBFloat16));
         dsv41_sm90_hc_sinkhorn_rms_kernel<false><<<m, 256, 0, stream>>>(
-            partials.data_ptr<float>(), n_splits, scale.data_ptr<float>(), base.data_ptr<float>(),
+            partials.data_ptr<float>(), n_splits, field_major, scale.data_ptr<float>(), base.data_ptr<float>(),
             pre.data_ptr<float>(), post.data_ptr<float>(), comb.data_ptr<float>(),
             nullptr, nullptr, nullptr, 0.f);
     }

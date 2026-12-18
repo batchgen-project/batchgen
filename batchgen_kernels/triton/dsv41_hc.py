@@ -30,6 +30,16 @@ def _hc_mixes_split_k(m: int) -> int:
     return 128 if m <= 32 else 32
 
 
+def _hc_partials(x, m, fields, split):
+    native = (
+        _native_op("dsv41_sm90_hc_sinkhorn_rms")
+        if m <= 128 and torch.cuda.get_device_capability(x.device)[0] == 9
+        else None
+    )
+    # Both tails consume the same contiguous split axis.
+    return x.new_empty((m, fields, split), dtype=torch.float32), native
+
+
 @triton.jit
 def dsv41_hc_mixes_splitk_partial_kernel(
     X, FN, PARTIALS, m, stride_token, stride_copy,
@@ -55,11 +65,11 @@ def dsv41_hc_mixes_splitk_partial_kernel(
         a += tl.load(p)[None, :, :] * x[:, None, :]
         b += tl.load(p + 4 * (4 * D))[None, :, :] * x[:, None, :]
         c += tl.load(q)[None, :, :] * x[:, None, :]
-    dst = PARTIALS + (token * SPLIT_K + split) * 25
+    dst = PARTIALS + token * (SPLIT_K * 25) + split
     tl.store(dst, tl.sum(sq, axis=1), valid)
-    tl.store(dst[:, None] + 1 + row[None, :], tl.sum(a, axis=2), valid[:, None])
-    tl.store(dst[:, None] + 5 + row[None, :], tl.sum(b, axis=2), valid[:, None])
-    tl.store(dst[:, None] + 9 + pair[None, :], tl.sum(c, axis=2), valid[:, None])
+    tl.store(dst[:, None] + (1 + row[None, :]) * SPLIT_K, tl.sum(a, axis=2), valid[:, None])
+    tl.store(dst[:, None] + (5 + row[None, :]) * SPLIT_K, tl.sum(b, axis=2), valid[:, None])
+    tl.store(dst[:, None] + (9 + pair[None, :]) * SPLIT_K, tl.sum(c, axis=2), valid[:, None])
 
 
 @triton.jit
@@ -75,16 +85,15 @@ def dsv41_hc_mixes_splitk_sinkhorn_kernel(
     src = PARTIALS + token * SPLIT_K * fields
     idx = tl.arange(0, SPLIT_PAD)
     valid = idx < SPLIT_K
-    offsets = idx * fields
     if INV_RMS is not None:
-        y_sq = tl.sum(tl.load(src + offsets + 25, valid, 0.), axis=0)
+        y_sq = tl.sum(tl.load(src + 25 * SPLIT_K + idx, valid, 0.), axis=0)
         tl.store(INV_RMS + token, tl.rsqrt(y_sq / D + eps))
-    sq = tl.sum(tl.load(src + offsets, valid, 0.), axis=0)
+    sq = tl.sum(tl.load(src + idx, valid, 0.), axis=0)
     inv = tl.rsqrt(sq / (4 * D) + NORM_EPS)
-    p = src + offsets[:, None] + row[None, :]
-    a = tl.sum(tl.load(p + 1, valid[:, None], 0.), axis=0)
-    b = tl.sum(tl.load(p + 5, valid[:, None], 0.), axis=0)
-    q = src + offsets[:, None] + 9 + pair[None, :]
+    p = src + idx[:, None] + row[None, :] * SPLIT_K
+    a = tl.sum(tl.load(p + SPLIT_K, valid[:, None], 0.), axis=0)
+    b = tl.sum(tl.load(p + 5 * SPLIT_K, valid[:, None], 0.), axis=0)
+    q = src + idx[:, None] + (9 + pair[None, :]) * SPLIT_K
     c = tl.sum(tl.load(q, valid[:, None], 0.), axis=0)
     pre = a * inv * tl.load(SCALE) + tl.load(BASE + row)
     post = b * inv * tl.load(SCALE + 1) + tl.load(BASE + 4 + row)
@@ -265,17 +274,12 @@ def dsv41_hc_mixes(x, hc_fn, hc_scale, hc_base):
     split = _hc_mixes_split_k(m)
     if m:
         with torch.cuda.device(x.device):
-            partials = x.new_empty((m, split, 25), dtype=torch.float32)
+            partials, native_tail = _hc_partials(x, m, 25, split)
             block_m = min(triton.next_power_of_2(m), 8)
             dsv41_hc_mixes_splitk_partial_kernel[(triton.cdiv(m, block_m), split)](
                 stream, hc_fn, partials, m, stream.stride(0), stream.stride(1),
                 D=_D, SPLIT_K=split, BLOCK_K=32, BLOCK_M=block_m,
                 num_warps=4,
-            )
-            native_tail = (
-                _native_op("dsv41_sm90_hc_sinkhorn_rms")
-                if m <= 128 and torch.cuda.get_device_capability(x.device)[0] == 9
-                else None
             )
             if native_tail is not None:
                 p_out, post_out, comb_out, _ = native_tail(
@@ -392,7 +396,7 @@ def dsv41_hc_post_pre_rms_mixes_stage1_kernel(
         X, RESIDUAL, POST, COMB, H_OUT, token[:, None], col[None, :],
         stride_token, stride_copy, D, valid[:, None],
     )
-    dst = PARTIALS + (token * SPLIT_K + split) * 26
+    dst = PARTIALS + token * (SPLIT_K * 26) + split
     y = tl.zeros((BLOCK_M, width), tl.float32)
     sq = tl.zeros((BLOCK_M, width), tl.float32)
     for j in tl.static_range(4):
@@ -402,7 +406,7 @@ def dsv41_hc_post_pre_rms_mixes_stage1_kernel(
     y_bf = y.to(tl.bfloat16)
     tl.store(Y_TMP + token[:, None] * D + col[None, :], y_bf, valid[:, None])
     rounded = y_bf.to(tl.float32)
-    tl.store(dst + 25, tl.sum(rounded * rounded, axis=1), valid)
+    tl.store(dst + 25 * SPLIT_K, tl.sum(rounded * rounded, axis=1), valid)
     tl.store(dst, tl.sum(sq, axis=1), valid)
 
     # Group the 24 projection rows in fours to bound live registers.
@@ -412,7 +416,7 @@ def dsv41_hc_post_pre_rms_mixes_stage1_kernel(
         for j in tl.static_range(4):
             w = tl.load(FN + row[:, None] * (4 * D) + j * D + col[None, :])
             acc += streams[j].to(tl.float32)[:, None, :] * w[None, :, :]
-        tl.store(dst[:, None] + 1 + row[None, :], tl.sum(acc, axis=2), valid[:, None])
+        tl.store(dst[:, None] + (1 + row[None, :]) * SPLIT_K, tl.sum(acc, axis=2), valid[:, None])
 
 
 @triton.jit
@@ -444,17 +448,12 @@ def dsv41_hc_post_pre_rms_mixes(
         if m:
             block_m = min(triton.next_power_of_2(m), 8)
             split = 160
-            partials = residual.new_empty((m, split, 26), dtype=torch.float32)
+            partials, native_tail = _hc_partials(residual, m, 26, split)
             y_tmp = x.new_empty((m, _D))
             dsv41_hc_post_pre_rms_mixes_stage1_kernel[(triton.cdiv(m, block_m), split)](
                 x, stream, post, comb, next_pre, next_fn, h_out, y_tmp, partials,
                 m, stream.stride(0), stream.stride(1), D=_D, SPLIT_K=split,
                 BLOCK_M=block_m, num_warps=4, enable_fp_fusion=False,
-            )
-            native_tail = (
-                _native_op("dsv41_sm90_hc_sinkhorn_rms")
-                if m <= 128 and torch.cuda.get_device_capability(device)[0] == 9
-                else None
             )
             if native_tail is not None:
                 p_out, post_out, comb_out, rms_out = native_tail(

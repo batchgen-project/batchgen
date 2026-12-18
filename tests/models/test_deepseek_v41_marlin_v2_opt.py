@@ -22,6 +22,8 @@ from batchgen.ops.moe import marlin_grouped_moe as marlin
         (3, (1, 8), (8, 102400), (8, 106752)),
         (4, (1, 4), (6, 50688), (6, 52992)),
         (5, (1, 8), (4, 51200), (4, 55552)),
+        (6, (1, 4), (4, 33792), (4, 36096)),
+        (7, (1, 4), (3, 25344), (3, 27648)),
     ],
 )
 def test_layout(variant, tile, plain, fused):
@@ -32,7 +34,7 @@ def test_layout(variant, tile, plain, fused):
             assert marlin._module.marlin_mxfp4_v2_launch_config(variant, bool(flag)) == expected
 
 
-@pytest.mark.parametrize("variant", [-1, 6, 1.5, True])
+@pytest.mark.parametrize("variant", [-1, 8, 1.5, True])
 def test_invalid_variant(variant):
     with pytest.raises(ValueError, match="variant"):
         marlin.marlin_mxfp4_v2_launch_config(variant)
@@ -40,16 +42,14 @@ def test_invalid_variant(variant):
         marlin._check_v2_variant(4, 96)
 
 
-@pytest.mark.parametrize("tokens", [1, 4, 5, 8, 9, 16, 32, 33, 64, 65, 128])
+@pytest.mark.parametrize("tokens", [1, 4, 5, 8, 9, 16, 17, 32, 33, 64, 65, 128])
 def test_policy_and_workspace(tokens):
     for experts, lanes in ((48, 6), (16, 3)):
         routes = tokens * lanes
-        if routes <= 24:
-            expected = (4, 4, 1)
-        elif routes <= 96:
-            expected = (0, 4, 1)
+        if routes <= 96:
+            expected = (6, 4, 1)
         elif routes <= 192:
-            expected = (0, 2, 1)
+            expected = (4, 2, 1)
         else:
             expected = (0, 1, 1)
         assert moe._sm90_launch_policy(tokens, experts) == expected
@@ -423,7 +423,7 @@ def test_split_gemm_and_reductions(batch):
     gate, up = baseline.float().chunk(2, dim=1)
     weights = routes.flatten()[slots.argsort()[:2 * batch]]
     expected = F.silu(gate.clamp_max(10)) * up.clamp(-10, 10) * weights[:, None]
-    for variant in (3, 4, 5):
+    for variant in (3, 4, 5, 6, 7):
         for splits in (1, 2, 4):
             actual, p = run(variant, splits, active)
             assert torch.equal(actual, baseline)

@@ -321,12 +321,10 @@ def _sm90_launch_policy(tokens, experts):
         return (2 if tokens <= 4 else 0), 1, 1
     # DSpark selects three experts per token, half the backbone fan-out.
     routes = tokens * (3 if experts == 16 else 6)
-    if routes <= 24:
-        return 4, 4, 1
     if routes <= 96:
-        return 0, 4, 1
+        return 6, 4, 1
     if routes <= 192:
-        return 0, 2, 1
+        return 4, 2, 1
     return 0, 1, 1
 
 
@@ -587,7 +585,6 @@ class DeepSeekV41FP4MoEBackend:
     def _project(self, x, routes, layout, matrix, *, swiglu, counts, active):
         from batchgen_kernels.triton.dsv41_mxfp8 import (
             dsv41_moe_quantize_kernel,
-            dsv41_moe_quantize_scatter_kernel,
         )
 
         ptr, rows, sf_rows, capacity, sf_capacity = layout
@@ -600,11 +597,6 @@ class DeepSeekV41FP4MoEBackend:
         if not self._native_mx and swiglu and gate_splits > 1:
             # The split reduction already wrote FP8-rounded BF16 in grouped order.
             a = x
-        elif not self._native_mx and not swiglu:
-            a = x.new_empty((capacity, k), dtype=torch.bfloat16)
-            dsv41_moe_quantize_scatter_kernel[(len(routes), k // 256)](
-                x, rows, a, ptr[-1], k, self.top_k, 8,
-            )
         else:
             dtype = torch.float8_e4m3fn if self._native_mx else torch.bfloat16
             a = x.new_empty((capacity, k), dtype=dtype)

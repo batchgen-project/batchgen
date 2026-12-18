@@ -120,45 +120,63 @@ __device__ __forceinline__ float score(float x) {
     return result;
 }
 
-// 1-pass M=1 BF16 GEMV: one warp per expert, 16-byte coalesced loads, no split-K.
-__global__ void project_m1_bf16(const BF* __restrict__ x, const BF* __restrict__ gate,
-                                float* __restrict__ logits, int experts, int64_t hidden) {
-    const int expert = blockIdx.x * 4 + (threadIdx.x >> 5);
-    if (expert >= experts) return;
+// Each CTA shares one activation tile across four expert warps. Even the
+// last, incomplete expert group must participate in both tile barriers.
+template<int B>
+__global__ void project_smallm_bf16(const BF* __restrict__ x, const BF* __restrict__ gate,
+                                    float* __restrict__ partials, int rows, int experts,
+                                    int64_t hidden) {
+    __shared__ __align__(16) BF sh_x[B][256];
     const int lane = threadIdx.x & 31;
-    const BF* w_row = gate + int64_t(expert) * hidden;
-    float acc = 0.f;
-    const bool aligned = !((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w_row)) & 15);
-    if (aligned) {
-        const uint4* xv = reinterpret_cast<const uint4*>(x);
-        const uint4* wv = reinterpret_cast<const uint4*>(w_row);
-        const int64_t vecs = hidden >> 3;
-        for (int64_t i = lane; i < vecs; i += 32) {
-            uint4 ax = __ldg(xv + i);
-            uint4 aw = __ldg(wv + i);
-            BF bx[8], bw[8];
-            memcpy(bx, &ax, sizeof(ax));
-            memcpy(bw, &aw, sizeof(aw));
-            #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                asm("fma.rn.f32 %0, %1, %2, %0;"
-                    : "+f"(acc) : "f"(__bfloat162float(bx[j])), "f"(__bfloat162float(bw[j])));
+    const int warp = threadIdx.x >> 5;
+    const int expert = blockIdx.x * 4 + warp;
+    const int64_t tiles = hidden / 256;
+    const int64_t first = tiles * blockIdx.z / gridDim.z;
+    const int64_t end = tiles * (blockIdx.z + 1) / gridDim.z;
+    float acc[B] = {};
+    for (int64_t tile = first; tile < end; ++tile) {
+        const int64_t k = tile * 256 + lane * 8;
+        float w[8];
+        if (expert < experts) load8(gate + expert * hidden + k, 1, w);
+        #pragma unroll
+        for (int b = warp; b < B; b += 4) {
+            if (b < rows) {
+                const BF* src = x + b * hidden + k;
+                BF* dst = &sh_x[b][lane * 8];
+                if (!(reinterpret_cast<uintptr_t>(src) & 15)) {
+                    *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(src);
+                } else {
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i) dst[i] = src[i];
+                }
             }
         }
-    } else {
-        for (int64_t k = lane * 8; k < hidden; k += 256) {
-            float vx[8], vw[8];
-            load8(x + k, 1, vx);
-            load8(w_row + k, 1, vw);
+        __syncthreads();
+        if (expert < experts) {
             #pragma unroll
-            for (int j = 0; j < 8; ++j)
-                asm("fma.rn.f32 %0, %1, %2, %0;" : "+f"(acc) : "f"(vx[j]), "f"(vw[j]));
+            for (int b = 0; b < B; ++b) {
+                if (b < rows) {
+                    uint4 packed = *reinterpret_cast<const uint4*>(&sh_x[b][lane * 8]);
+                    BF v[8];
+                    memcpy(v, &packed, sizeof(packed));
+                    #pragma unroll
+                    for (int i = 0; i < 8; ++i)
+                        asm("fma.rn.f32 %0, %1, %2, %0;"
+                            : "+f"(acc[b]) : "f"(__bfloat162float(v[i])), "f"(w[i]));
+                }
+            }
         }
+        if (tile + 1 < end) __syncthreads();
     }
+    if (expert >= experts) return;
     #pragma unroll
-    for (int d = 16; d; d >>= 1)
-        acc = add(acc, __shfl_down_sync(0xffffffffu, acc, d));
-    if (!lane) logits[expert] = acc;
+    for (int b = 0; b < B; ++b) {
+        #pragma unroll
+        for (int d = 16; d; d >>= 1)
+            acc[b] = add(acc[b], __shfl_down_sync(0xffffffffu, acc[b], d));
+        if (!lane && b < rows)
+            partials[(blockIdx.z * rows + b) * experts + expert] = acc[b];
+    }
 }
 
 template<class LogitT, class Id>
@@ -255,9 +273,10 @@ __global__ void select_routes(const float* partials, const float* bias, const bo
         c = warp_best(c);
         if (!lane) winners[tid / 32] = c;
         __syncthreads();
-        if (tid < 32) {
-            c = warp_best(lane < 4 ? winners[lane] : invalid);
-            if (!tid) chosen[n] = c.id;
+        if (!tid) {
+            Candidate left = best(winners[0], winners[1]);
+            Candidate right = best(winners[2], winners[3]);
+            chosen[n] = best(left, right).id;
         }
         __syncthreads();
         #pragma unroll
@@ -325,13 +344,27 @@ inline std::tuple<at::Tensor, at::Tensor> dsv41_sm90_router_linear(
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     int splits = 1;
     at::Tensor logits;
-    if (gate_weight.scalar_type() == at::kBFloat16 && rows == 1
-        && x.is_contiguous() && x.size(1) % 256 == 0) {
-        logits = at::empty({1, experts}, bias.options());
-        dsv41_router::project_m1_bf16<<<(experts + 3) / 4, 128, 0, stream>>>(
-            reinterpret_cast<const dsv41_router::BF*>(x.data_ptr()),
-            reinterpret_cast<const dsv41_router::BF*>(gate_weight.data_ptr()),
-            logits.data_ptr<float>(), experts, x.size(1));
+    if (gate_weight.scalar_type() == at::kBFloat16 && rows <= 16 &&
+        x.is_contiguous() && x.size(1) % 256 == 0) {
+        const int groups = (experts + 3) / 4;
+        const int64_t tiles = x.size(1) / 256;
+        splits = 4;
+        while (groups * splits < 132 && splits < 16) splits *= 2;
+        if (tiles < splits) splits = static_cast<int>(tiles);
+        logits = at::empty({splits, rows, experts}, bias.options());
+        dim3 grid(groups, 1, splits);
+        auto launch_small = [&](auto tag) {
+            constexpr int B = decltype(tag)::value;
+            dsv41_router::project_smallm_bf16<B><<<grid, 128, 0, stream>>>(
+                reinterpret_cast<const dsv41_router::BF*>(x.data_ptr()),
+                reinterpret_cast<const dsv41_router::BF*>(gate_weight.data_ptr()),
+                logits.data_ptr<float>(), rows, experts, x.size(1));
+        };
+        if (rows == 1) launch_small(std::integral_constant<int, 1>{});
+        else if (rows == 2) launch_small(std::integral_constant<int, 2>{});
+        else if (rows <= 4) launch_small(std::integral_constant<int, 4>{});
+        else if (rows <= 8) launch_small(std::integral_constant<int, 8>{});
+        else launch_small(std::integral_constant<int, 16>{});
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     } else if (gate_weight.scalar_type() == at::kBFloat16 && x.stride(1) == 1 && x.stride(0) >= x.size(1)) {
         logits = at::empty({rows, experts}, bias.options());
@@ -371,17 +404,10 @@ inline std::tuple<at::Tensor, at::Tensor> dsv41_sm90_router_linear(
     auto select = [&](auto* out) {
         const bool* image = image_mask ? image_mask->data_ptr<bool>() : nullptr;
         const float* vision = vision_bias ? vision_bias->data_ptr<float>() : nullptr;
-        if (splits == 1) {
-            dsv41_router::select_routes_warp<float><<<rows, 32, 0, stream>>>(
-                logits.data_ptr<float>(), bias.data_ptr<float>(), image, vision,
-                out, weights.data_ptr<float>(), experts, top_k, route_scale,
-                ep_start, ep_size, foreign_id, mask_ep);
-        } else {
-            dsv41_router::select_routes<<<rows, 128, 0, stream>>>(
-                logits.data_ptr<float>(), bias.data_ptr<float>(), image, vision,
-                out, weights.data_ptr<float>(), experts, splits, top_k, route_scale,
-                ep_start, ep_size, foreign_id, mask_ep);
-        }
+        dsv41_router::select_routes<<<rows, 128, 0, stream>>>(
+            logits.data_ptr<float>(), bias.data_ptr<float>(), image, vision,
+            out, weights.data_ptr<float>(), experts, splits, top_k, route_scale,
+            ep_start, ep_size, foreign_id, mask_ep);
     };
     if (ids_dtype == at::kInt) select(ids.data_ptr<int32_t>());
     else select(ids.data_ptr<int64_t>());
