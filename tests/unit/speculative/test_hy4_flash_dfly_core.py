@@ -57,6 +57,9 @@ def test_flash_checkpoint_config():
     cfg = native_config(settings(t), t)
     assert cfg.hidden_state_layers == (37,) and cfg.hidden_correction_intermediate_size == 512
     assert cfg.dfly_quantization == "fp8"
+    t.dfly_config.update(dfly_intermediate_size=9216, hidden_correction_intermediate_size=None)
+    cfg = native_config(settings(t), t)
+    assert cfg.intermediate_size == 9216 and cfg.hidden_correction_intermediate_size == 3072
 
 
 @pytest.mark.parametrize("width", [5, 7])
