@@ -148,10 +148,10 @@ def test_batch_intake_queue_and_dp8_prefill(tmp_path, monkeypatch):
         pool = SequenceBatch()
         ctx = SimpleNamespace(rank=rank, world_size=8)
 
-        def bind(uuids, prompts):
+        def bind(uuids, prompts, *, _pool=pool, _ctx=ctx):
             for uuid, prompt in zip(uuids, prompts, strict=True):
-                pool.get_sequence(uuid).bind_admitted_prompt(len(prompt))
-            assign_admitted_sequences_to_ranks(uuids, pool, rank_ctx=ctx)
+                _pool.get_sequence(uuid).bind_admitted_prompt(len(prompt))
+            assign_admitted_sequences_to_ranks(uuids, _pool, rank_ctx=_ctx)
 
         IntakePolicy.admit_sequences_from_message(
             None, pickle.loads(wire), rank_ctx=ctx, pool=pool, bind_prompts=bind,
@@ -170,9 +170,9 @@ def test_batch_intake_queue_and_dp8_prefill(tmp_path, monkeypatch):
         with pytest.raises(ValueError, match="complete"):
             _prefill_media([seq], [4])
 
-        def model_pass(ids, tails, *, layer_probe, multimodal_inputs, token_types):
+        def model_pass(ids, tails, *, layer_probe, multimodal_inputs, token_types, _seq=seq):
             assert tails.tolist() == [1, 8]
-            assert multimodal_inputs == [None, seq.multimodal_inputs, None]
+            assert multimodal_inputs == [None, _seq.multimodal_inputs, None]
             assert token_types.shape == ids.shape
             assert token_types.tolist() == [-1, -1, -1, 0, 1, 2, 3, -1, -1]
             return ids[tails]

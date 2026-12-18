@@ -161,8 +161,8 @@ def oracle(alg, taps, token):
     for layer in model.mtp:
         for kind in ["attn", "ffn"]:
 
-            def param(suffix):
-                return getattr(layer, "hc_" + kind + "_" + suffix)
+            def param(suffix, *, _layer=layer, _kind=kind):
+                return getattr(_layer, "hc_" + _kind + "_" + suffix)
 
             flat = x.flatten(2)
             raw = F.linear(flat, param("fn")) * torch.rsqrt(
