@@ -73,7 +73,7 @@ def check_dist_work_error(work) -> bool:
     return True
 
 
-def drain_cuda_stream_bounded(device, *, probe, sleep_s=0.0005, stream=None, spin_iters=256) -> bool:
+def drain_cuda_stream_bounded(device, *, probe, sleep_s=0.0005, stream=None, spin_iters=4096) -> bool:
     if probe is not None and probe():
         return False
     event = torch.cuda.Event()
@@ -89,7 +89,7 @@ def drain_cuda_stream_bounded(device, *, probe, sleep_s=0.0005, stream=None, spi
     return True
 
 
-def poll_dist_work_bounded(work, *, comm_device, probe, sleep_s=0.0005, spin_iters=256) -> bool:
+def poll_dist_work_bounded(work, *, comm_device, probe, sleep_s=0.0005, spin_iters=4096) -> bool:
     if work is None:
         raise RuntimeError("async collective returned no Work handle")
     work_verified = False
@@ -191,7 +191,7 @@ def bounded_all_gather_object(
         return True, [None] * world_size
     host = torch.zeros(max_len, dtype=torch.uint8, device="cpu")
     if payload:
-        host[:len(payload)] = torch.tensor(list(payload), dtype=torch.uint8, device="cpu")
+        host[:len(payload)] = torch.tensor(bytearray(payload), dtype=torch.uint8, device="cpu")
     local_buf = _stage_to_comm_device(host, comm_device, probe=probe)
     if local_buf is None:
         return False, []
@@ -201,7 +201,10 @@ def bounded_all_gather_object(
         comm_device=comm_device, probe=probe,
     ):
         return False, []
-    return True, [decode(bytes(buf[:n].tolist())) if n else None for buf, n in zip(buffers, lengths)]
+    return True, [
+        decode(buf[:n].cpu().numpy().tobytes()) if n else None
+        for buf, n in zip(buffers, lengths)
+    ]
 
 
 def bounded_broadcast_object_list(object_list, *, src=0, rank, device, probe, group=None) -> bool:
@@ -223,7 +226,7 @@ def bounded_broadcast_object_list(object_list, *, src=0, rank, device, probe, gr
         return False
     host = torch.zeros(int(length.item()), dtype=torch.uint8, device="cpu")
     if payload:
-        host[:] = torch.tensor(list(payload), dtype=torch.uint8, device="cpu")
+        host[:] = torch.tensor(bytearray(payload), dtype=torch.uint8, device="cpu")
     buffer = _stage_to_comm_device(host, comm_device, probe=probe)
     if buffer is None:
         return False
@@ -232,7 +235,7 @@ def bounded_broadcast_object_list(object_list, *, src=0, rank, device, probe, gr
         comm_device=comm_device, probe=probe,
     ):
         return False
-    object_list[:] = pickle.loads(bytes(buffer.tolist()))
+    object_list[:] = pickle.loads(buffer.cpu().numpy().tobytes())
     return True
 
 

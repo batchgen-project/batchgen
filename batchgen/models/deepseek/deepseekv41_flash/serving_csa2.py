@@ -846,36 +846,50 @@ class ServingCSA2Attention(nn.Module):
             if pad == 64 and batch.v4_q_buf is not None and len(q) <= len(batch.v4_q_buf)
             else None
         )
-        q = rotary(
-            q, batch.positions, c, compressed=bool(ratio), pad_heads=pad,
-            out=q_out, zero_pad=q_out is None,
-        )
-        if v4_decode and kv.is_cuda:
+        if v4_decode and kv.is_cuda and q.is_cuda:
             from batchgen_kernels.triton.dsv41_microops import (
-                dsv41_kv_rms_rotary_v4_publish,
+                dsv41_q_kv_rotary_v4_publish,
             )
 
             dst = None if batch.staged_window is None else batch.staged_window[i]
-            current = dsv41_kv_rms_rotary_v4_publish(
-                kv, weights["kv_norm.weight"], c.rms_norm_eps, batch.positions,
+            q, current = dsv41_q_kv_rotary_v4_publish(
+                q, kv, weights["kv_norm.weight"], c.rms_norm_eps, batch.positions,
                 batch.v4_window[i], batch.starts, batch.widths, compressed=bool(ratio),
+                pad_heads=pad, q_out=q_out, zero_pad=q_out is None,
                 table=None if batch.slots is not None else batch.table, slots=batch.slots,
                 window_out=dst, **_rope_params(c, bool(ratio)),
             )
         else:
-            kv = rms(kv, weights["kv_norm.weight"], c.rms_norm_eps)
-            kv = rotary(kv, batch.positions, c, compressed=bool(ratio))
-            if v4_decode:
-                batch.store_v4(batch.v4_window[i], kv, batch.widths, "bf16")
-            if kv.is_cuda:
+            q = rotary(
+                q, batch.positions, c, compressed=bool(ratio), pad_heads=pad,
+                out=q_out, zero_pad=q_out is None,
+            )
+            if v4_decode and kv.is_cuda:
                 from batchgen_kernels.triton.dsv41_microops import (
-                    dsv41_quantize_window_pack,
+                    dsv41_kv_rms_rotary_v4_publish,
                 )
 
                 dst = None if batch.staged_window is None else batch.staged_window[i]
-                current = dsv41_quantize_window_pack(kv, out=dst)
+                current = dsv41_kv_rms_rotary_v4_publish(
+                    kv, weights["kv_norm.weight"], c.rms_norm_eps, batch.positions,
+                    batch.v4_window[i], batch.starts, batch.widths, compressed=bool(ratio),
+                    table=None if batch.slots is not None else batch.table, slots=batch.slots,
+                    window_out=dst, **_rope_params(c, bool(ratio)),
+                )
             else:
-                current = pack(QuantizedKV.window(kv))
+                kv = rms(kv, weights["kv_norm.weight"], c.rms_norm_eps)
+                kv = rotary(kv, batch.positions, c, compressed=bool(ratio))
+                if v4_decode:
+                    batch.store_v4(batch.v4_window[i], kv, batch.widths, "bf16")
+                if kv.is_cuda:
+                    from batchgen_kernels.triton.dsv41_microops import (
+                        dsv41_quantize_window_pack,
+                    )
+
+                    dst = None if batch.staged_window is None else batch.staged_window[i]
+                    current = dsv41_quantize_window_pack(kv, out=dst)
+                else:
+                    current = pack(QuantizedKV.window(kv))
         if i in c.kv_source_layer_ids:
             _publish_source(x, batch, weights, i, ratio)
         if i in c.index_source_layer_ids:

@@ -3483,10 +3483,14 @@ class KVCapacityEngine:
                     return aborted_outcome()
                 if not callable(getattr(task, "done", None)):
                     raise ValueError("bounded KV append wait requires task.done()")
+                spins = 0
                 while not task.done():
                     if cohort_shutdown_probe():
                         return aborted_outcome()
-                    time.sleep(0.0005)
+                    if spins < 4096:
+                        spins += 1
+                    else:
+                        time.sleep(0.0005)
             try:
                 task.wait()
             except Exception as e:
@@ -3843,10 +3847,14 @@ class KVCapacityEngine:
             dist.barrier()
         else:
             if pending_async_task is not None:
+                spins = 0
                 while not pending_async_task.done():
                     if probe():
                         raise BoundedCollectiveShutdown("cohort shutdown during boundary pending load")
-                    time.sleep(0.0005)
+                    if spins < 4096:
+                        spins += 1
+                    else:
+                        time.sleep(0.0005)
                 pending_async_task.result()
             if not bounded_barrier(device=ctx.facts.device, probe=probe):
                 raise BoundedCollectiveShutdown("cohort shutdown during boundary pending load barrier")

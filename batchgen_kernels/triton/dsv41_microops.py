@@ -659,6 +659,41 @@ def dsv41_kv_rms_rotary_v4_publish_kernel(
 
 
 @triton.jit
+def dsv41_q_kv_rotary_v4_publish_kernel(
+    QIn, QOut, KV, W, eps, Positions, Freq, Pool, Starts, Counts, Table, Slots, Window,
+    sx_b, sx_q, pb, pq, ss, sc, sb, sCol,
+    Q: tl.constexpr, H: tl.constexpr, OUT_H: tl.constexpr,
+    ZERO_PAD: tl.constexpr, NCOLS: tl.constexpr,
+):
+    tid = tl.program_id(0).to(tl.int64)
+    task = tl.program_id(1)
+    b, lane = tid // Q, tid % Q
+    angle_pos = tl.load(Positions + b * pb + lane * pq).to(tl.float32)
+    q_tasks: tl.constexpr = OUT_H if ZERO_PAD else H
+    i = tl.arange(0, 512)
+    if task < q_tasks:
+        out_row = (tid * OUT_H + task) * 512
+        if ZERO_PAD and OUT_H > H:
+            if task >= H:
+                tl.store(QOut + out_row + i, 0.)
+                return
+        x = tl.load(QIn + (tid * H + task) * 512 + i)
+        tl.store(QOut + out_row + i, _rotate_row(x, angle_pos, Freq, 512, 64, False))
+        return
+    live = lane < tl.load(Counts + b * sc)
+    if Window is None:
+        if not live:
+            return
+    x = tl.load(KV + b * sx_b + lane * sx_q + i).to(tl.float32)
+    inv = tl.rsqrt(tl.sum(x * x, 0) / 512 + eps)
+    w = tl.load(W + i).to(tl.float32)
+    y = (x * inv * w).to(tl.bfloat16)
+    values = _rotate_row(y, angle_pos, Freq, 512, 64, False)
+    pos = tl.load(Starts + b * ss).to(tl.int64) + lane
+    _publish_values(Pool, Table, Slots, Window, values, tid, b, pos, live, sb, sCol, NCOLS, 1)
+
+
+@triton.jit
 def dsv41_v4_restore_kernel(
     SrcPtrs, DstPtrs, Table, Slots, Positions, Ratios, sb, sc, ss, sp, cols,
     KIND: tl.constexpr,
@@ -918,6 +953,49 @@ def dsv41_kv_rms_rotary_v4_publish(
                 sb, sc, q, cols, num_warps=4,
             )
     return window_out
+
+
+def dsv41_q_kv_rotary_v4_publish(
+    q_in, kv, norm_weight, eps, positions, pool, starts, counts, *, compressed, base,
+    original_seq_len, rope_factor, beta_fast, beta_slow, rotary_dim,
+    pad_heads=None, q_out=None, zero_pad=True, table=None, slots=None, window_out=None,
+):
+    """Fuse Q rotary (with optional head padding) and KV RMS+rotary+V4 publish in one launch."""
+    if _width(q_in) != 512 or q_in.ndim != 4:
+        raise ValueError("expected contiguous [B,Q,H,512] q_in")
+    heads = q_in.size(2)
+    if pad_heads is not None and (type(pad_heads) is not int or pad_heads < heads):
+        raise ValueError("pad_heads must be an integer >= H")
+    skip_pad = pad_heads is not None and q_out is not None and not zero_pad
+    q_out = _output(q_in, q_out, 512, q_in.dtype, pad_heads)
+    if kv.ndim == 4 and kv.size(2) == 1:
+        kv = kv.squeeze(2)
+    if kv.ndim == 3 and kv.stride(-1) != 1:
+        kv = kv.contiguous()
+    b, q, sb, sc, cols = _publish_args(
+        kv, pool, starts, counts, "bf16", 1, table, slots, window_out, strided=True,
+    )
+    if q_in.shape[:2] != (b, q) or q_in.device != kv.device:
+        raise ValueError("q_in and kv must share [B,Q] geometry and device")
+    _check(norm_weight, "norm_weight", kv.device, (512,), (torch.float32, torch.bfloat16))
+    _check(positions, "positions", kv.device, (b, q), _V4_INT)
+    if not norm_weight.is_contiguous() or rotary_dim != 64:
+        raise ValueError("expected contiguous KV weight and rotary_dim=64")
+    if base is None:
+        base = 160000.0 if compressed else 10000.0
+    out_h = heads if pad_heads is None else pad_heads
+    q_tasks = heads if skip_pad else out_h
+    if b * q:
+        with torch.cuda.device(kv.device):
+            freq = _inv_freq(kv.device, compressed, base, original_seq_len, rope_factor,
+                             beta_fast, beta_slow, rotary_dim)
+            dsv41_q_kv_rotary_v4_publish_kernel[(b * q, q_tasks + 1)](
+                q_in, q_out, kv, norm_weight, eps, positions, freq, pool, starts, counts,
+                table, slots, window_out, kv.stride(0), kv.stride(1), *positions.stride(),
+                starts.stride(0), counts.stride(0), sb, sc, q, heads, out_h, not skip_pad, cols,
+                num_warps=4,
+            )
+    return q_out, window_out
 
 
 def dsv41_v4_publish(
