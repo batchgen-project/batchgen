@@ -65,7 +65,10 @@ def test_elementwise_formulas(monkeypatch):
             ptr.data[ptr.offset] = value
         else:
             m = mask.expand_as(ptr.offset)
-            ptr.data[ptr.offset[m]] = value[m]
+            if ptr.data.dtype == FP8:
+                ptr.data.view(torch.uint8)[ptr.offset[m]] = value.view(torch.uint8)[m]
+            else:
+                ptr.data[ptr.offset[m]] = value[m]
 
     tl = SimpleNamespace(
         program_id=lambda axis: torch.tensor(0), int64=torch.int64, float32=torch.float32,
