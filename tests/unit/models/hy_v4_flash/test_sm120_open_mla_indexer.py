@@ -303,7 +303,11 @@ def test_cuda_index(cuda, prefill):
     args = _index_inputs(prefill)
     expected = ref_compressed_indexer_coarse_logits(*args, 137)
     actual = indexer.sm120_compressed_indexer_coarse_logits(*(x.to(cuda) for x in args), max_pools=137)
-    torch.testing.assert_close(actual.cpu(), expected, atol=2e-4, rtol=1e-4)
+    # Hopper (sm90) lowers M>=64 FP8 tl.dot to WGMMA (13-bit mantissa
+    # accumulator); SM120 uses full-FP32 mma.sync accumulation.
+    is_hopper_wgmma = prefill and torch.cuda.get_device_capability(cuda) == (9, 0)
+    atol, rtol = (3e-2, 5e-2) if is_hopper_wgmma else (2e-4, 1e-4)
+    torch.testing.assert_close(actual.cpu(), expected, atol=atol, rtol=rtol)
 
 
 @pytest.mark.parametrize("heads,topk", [(32, 2048), (64, 512)])
