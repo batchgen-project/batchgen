@@ -127,7 +127,7 @@ def dfly_schema(config):
     h, n = config.hidden_size, config.num_attention_heads
     m = config.dfly_config.get("dfly_intermediate_size")
     if m is None:
-        m = config.intermediate_size
+        m = 3 * h
     q, k = config.q_lora_rank, config.kv_lora_rank
     d, r, v = config.qk_nope_head_dim, config.qk_rope_head_dim, config.v_head_dim
     correction = config.dfly_config.get("hidden_correction_intermediate_size")
