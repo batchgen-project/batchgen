@@ -43,8 +43,15 @@ def test_invalid_variant(variant):
 @pytest.mark.parametrize("tokens", [1, 4, 5, 8, 9, 16, 32, 33, 64, 65, 128])
 def test_policy_and_workspace(tokens):
     for experts, lanes in ((48, 6), (16, 3)):
-        small, medium = (16, 32) if experts == 48 else (32, 64)
-        expected = (4, 4, 2) if tokens <= small else (4, 2, 2) if tokens <= medium else (0, 1, 1)
+        routes = tokens * lanes
+        if routes <= 24:
+            expected = (4, 4, 1)
+        elif routes <= 96:
+            expected = (0, 4, 1)
+        elif routes <= 192:
+            expected = (0, 2, 1)
+        else:
+            expected = (0, 1, 1)
         assert moe._sm90_launch_policy(tokens, experts) == expected
         for splits, n, k in ((expected[1], 4608, 5120), (expected[2], 5120, 2304)):
             a = torch.empty(tokens * lanes, k, dtype=torch.bfloat16)

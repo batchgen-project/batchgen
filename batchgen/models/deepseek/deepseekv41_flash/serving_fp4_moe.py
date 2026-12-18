@@ -321,10 +321,12 @@ def _sm90_launch_policy(tokens, experts):
         return (2 if tokens <= 4 else 0), 1, 1
     # DSpark selects three experts per token, half the backbone fan-out.
     routes = tokens * (3 if experts == 16 else 6)
+    if routes <= 24:
+        return 4, 4, 1
     if routes <= 96:
-        return 4, 4, 2
+        return 0, 4, 1
     if routes <= 192:
-        return 4, 2, 2
+        return 0, 2, 1
     return 0, 1, 1
 
 
@@ -345,6 +347,7 @@ class DeepSeekV41FP4MoEBackend:
     supports_premasked = True
     supports_out = True
     supports_shared_out = True
+    supports_shared_ready = True
     _humming = None
     _humming_tune_max = 128
 
@@ -493,7 +496,8 @@ class DeepSeekV41FP4MoEBackend:
         self._humming = prepared
 
     def _run_humming(
-        self, x, ids, weights, *, out=None, premasked=False, premasked_humming=False, shared=None
+        self, x, ids, weights, *, out=None, premasked=False, premasked_humming=False,
+        shared=None, shared_ready=None,
     ):
         fused_moe, _, activation = self._humming_ops
         w13, s13, r13, act_scale, w2, s2, r2, limit = self._humming
@@ -526,6 +530,8 @@ class DeepSeekV41FP4MoEBackend:
             use_fused_finalize=True,
             use_wfp4afp8_humming=True,
         )
+        if shared_ready is not None:
+            torch.cuda.current_stream(x.device).wait_event(shared_ready)
         if shared is not None:
             out.add_(shared)
         return out
@@ -581,6 +587,7 @@ class DeepSeekV41FP4MoEBackend:
     def _project(self, x, routes, layout, matrix, *, swiglu, counts, active):
         from batchgen_kernels.triton.dsv41_mxfp8 import (
             dsv41_moe_quantize_kernel,
+            dsv41_moe_quantize_scatter_kernel,
         )
 
         ptr, rows, sf_rows, capacity, sf_capacity = layout
@@ -593,6 +600,11 @@ class DeepSeekV41FP4MoEBackend:
         if not self._native_mx and swiglu and gate_splits > 1:
             # The split reduction already wrote FP8-rounded BF16 in grouped order.
             a = x
+        elif not self._native_mx and not swiglu:
+            a = x.new_empty((capacity, k), dtype=torch.bfloat16)
+            dsv41_moe_quantize_scatter_kernel[(len(routes), k // 256)](
+                x, rows, a, ptr[-1], k, self.top_k, 8,
+            )
         else:
             dtype = torch.float8_e4m3fn if self._native_mx else torch.bfloat16
             a = x.new_empty((capacity, k), dtype=dtype)
@@ -637,7 +649,7 @@ class DeepSeekV41FP4MoEBackend:
     @torch.no_grad()
     def forward(
         self, x, topk_indices, topk_weights, *, return_lanes=False, premasked=False, out=None,
-        shared=None, premasked_humming=False,
+        shared=None, premasked_humming=False, shared_ready=None,
     ):
         """Return BF16 routed rows, optionally before the FP32 reduction."""
         if x.device != self.device:
@@ -662,6 +674,7 @@ class DeepSeekV41FP4MoEBackend:
                 return self._run_humming(
                     x, topk_indices, topk_weights, out=out, premasked=premasked,
                     shared=shared, premasked_humming=premasked_humming,
+                    shared_ready=shared_ready,
                 )
         if not premasked and self.experts in (48, 16):
             foreign = (topk_indices < 0) | (topk_indices >= self.experts)
@@ -692,20 +705,36 @@ class DeepSeekV41FP4MoEBackend:
                     self.experts,
                     out=out,
                 )
+                if shared_ready is not None:
+                    torch.cuda.current_stream(x.device).wait_event(shared_ready)
                 return result if shared is None else result.add_(shared)
 
         with torch.cuda.device(x.device):
             routes = topk_weights.contiguous()
             filter_routes = self.experts in (48, 16)
             rows = counts = None
+            active = (None, None)
             if not self._native_mx and self.experts <= 64 and topk_indices.numel() <= 1024:
                 from batchgen_kernels.triton.dsv41_marlin import (
                     dsv41_marlin_route_layout,
                 )
 
-                ptr, counts, slots, rows = dsv41_marlin_route_layout(
-                    topk_indices, routes if filter_routes else None, self.experts
+                fuse_active = (
+                    filter_routes
+                    and topk_indices.is_cuda
+                    and topk_indices.numel() <= 128
                 )
+                if fuse_active:
+                    ptr, counts, slots, rows, active_ids, active_cnt = (
+                        dsv41_marlin_route_layout(
+                            topk_indices, routes, self.experts, return_active=True
+                        )
+                    )
+                    active = (active_ids, active_cnt)
+                else:
+                    ptr, counts, slots, rows = dsv41_marlin_route_layout(
+                        topk_indices, routes if filter_routes else None, self.experts
+                    )
                 layout = ptr, slots, None, slots.numel(), 0
             else:
                 layout = _route_layout(
@@ -713,8 +742,12 @@ class DeepSeekV41FP4MoEBackend:
                 )
                 if not self._native_mx:
                     counts = layout[0].diff()
-            active = (None, None)
-            if not self._native_mx and self.experts in (48, 16) and counts.is_cuda:
+            if (
+                active[0] is None
+                and not self._native_mx
+                and filter_routes
+                and counts.is_cuda
+            ):
                 from batchgen.ops.moe.marlin_grouped_moe import (
                     marlin_v2_compact_active_experts,
                 )
@@ -736,6 +769,8 @@ class DeepSeekV41FP4MoEBackend:
             # global expert order even when top-k returns a different order.
             if rows is None:
                 rows = layout[1].view_as(topk_indices).sort(dim=1).values
+            if shared_ready is not None:
+                torch.cuda.current_stream(x.device).wait_event(shared_ready)
             if shared is not None:
                 from batchgen_kernels.triton.dsv41_mxfp8 import dsv41_moe_reduce
 

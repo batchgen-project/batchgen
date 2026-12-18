@@ -14,8 +14,9 @@ MODULE_CONTRACT = {
 
 @triton.jit
 def dsv41_marlin_route_layout_kernel(
-    Ids, Live, Starts, Counts, Rows, Reduce, tokens,
+    Ids, Live, Starts, Counts, Rows, Reduce, ActiveExperts, ActiveCount, tokens,
     E: tl.constexpr, K: tl.constexpr, BLOCK: tl.constexpr, LANES: tl.constexpr,
+    E_PAD: tl.constexpr,
 ):
     pid = tl.program_id(0)
     slot = tl.arange(0, BLOCK)
@@ -23,7 +24,19 @@ def dsv41_marlin_route_layout_kernel(
     expert = tl.load(Ids + slot, valid, E + 1).to(tl.int32)
     if Live is not None:
         expert = tl.where(tl.load(Live + slot, valid, 1) != 0, expert, E)
-    if pid >= tokens:
+    if ActiveExperts is not None and pid == tokens + E:
+        e_idx = tl.arange(0, E_PAD)
+        in_e = e_idx < E
+        live_slot = valid & (expert < E)
+        has_e = tl.sum(
+            ((expert[:, None] == e_idx[None, :]) & live_slot[:, None]).to(tl.int32),
+            axis=0,
+        ) > 0
+        active = has_e & in_e
+        pos = tl.cumsum(active.to(tl.int32), axis=0) - 1
+        tl.store(ActiveExperts + pos, e_idx, mask=active)
+        tl.store(ActiveCount, tl.sum(active.to(tl.int32), axis=0))
+    elif pid >= tokens:
         e = pid - tokens
         start = tl.sum((expert < e).to(tl.int32), 0)
         count = tl.sum((expert == e).to(tl.int32), 0)
@@ -47,7 +60,7 @@ def dsv41_marlin_route_layout_kernel(
         tl.store(Reduce + index, ordered, lane < K)
 
 
-def dsv41_marlin_route_layout(ids, live, experts):
+def dsv41_marlin_route_layout(ids, live, experts, *, return_active=False):
     """Group all slots or select them with a bool mask or nonzero FP32 routes."""
     if live is not None and (live.dtype not in (torch.bool, torch.float32)
                              or live.shape != ids.shape or live.device != ids.device):
@@ -55,16 +68,26 @@ def dsv41_marlin_route_layout(ids, live, experts):
     tokens, k = ids.shape
     if not 0 < experts <= 64 or not 0 < ids.numel() <= 1024 or not 0 < k <= 8:
         raise ValueError("expected up to 1024 Marlin slots with at most eight routes per token")
+    if return_active and ids.numel() > 128:
+        raise ValueError("fused active expert compaction supports up to 128 Marlin slots")
     starts = ids.new_empty(experts + 1, dtype=torch.int32)
     counts = ids.new_empty(experts, dtype=torch.int32)
     rows = ids.new_empty(ids.numel(), dtype=torch.int64)
     reduce = ids.new_empty(ids.shape, dtype=torch.int64)
+    active_experts = ids.new_empty(experts, dtype=torch.int32) if return_active else None
+    active_count = ids.new_empty((1,), dtype=torch.int32) if return_active else None
+    grid = (tokens + experts + (1 if return_active else 0),)
     with torch.cuda.device(ids.device):
-        dsv41_marlin_route_layout_kernel[(tokens + experts,)](
+        dsv41_marlin_route_layout_kernel[grid](
             ids.contiguous(), None if live is None else live.contiguous(),
-            starts, counts, rows, reduce, tokens, experts, k,
-            triton.next_power_of_2(ids.numel()), max(2, triton.next_power_of_2(k)),
+            starts, counts, rows, reduce, active_experts, active_count,
+            tokens, experts, k,
+            triton.next_power_of_2(ids.numel()),
+            max(2, triton.next_power_of_2(k)),
+            triton.next_power_of_2(experts),
         )
+    if return_active:
+        return starts, counts, rows, reduce, active_experts, active_count
     return starts, counts, rows, reduce
 
 

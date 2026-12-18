@@ -446,12 +446,14 @@ def test_moe_serving_dispatch_with_full_checkpoint_shapes(
     monkeypatch.setattr(
         moe, "reference_eager_fp4_moe", Mock(side_effect=AssertionError)
     )
-    quant, reduce = _Launch(), _Launch()
+    quant, quant_scatter, reduce = _Launch(), _Launch(), _Launch()
     monkeypatch.setitem(
         sys.modules,
         _TRITON,
         SimpleNamespace(
-            dsv41_moe_quantize_kernel=quant, dsv41_moe_reduce_kernel=reduce
+            dsv41_moe_quantize_kernel=quant,
+            dsv41_moe_quantize_scatter_kernel=quant_scatter,
+            dsv41_moe_reduce_kernel=reduce,
         ),
     )
     hopper, hopper_v1 = Mock(), Mock()
@@ -504,16 +506,23 @@ def test_moe_serving_dispatch_with_full_checkpoint_shapes(
             )
     if major == 12:
         fused.assert_called_once()
-        assert not quant.calls and not reduce.calls
+        assert not quant.calls and not quant_scatter.calls and not reduce.calls
         hopper.assert_not_called()
         native.assert_not_called()
         return
-    assert [args[-2] for _, args, _ in quant.calls] == [False, True]
-    assert [args[-1] for _, args, _ in quant.calls] == [major >= 10] * 2
-    assert [grid for grid, _, _ in quant.calls] == [
-        (2 * top_k, 20),
-        (2 * top_k, 9),
-    ]
+    if major == 9:
+        assert [grid for grid, _, _ in quant_scatter.calls] == [(2, 20)]
+        assert [args[-2] for _, args, _ in quant.calls] == [True]
+        assert [args[-1] for _, args, _ in quant.calls] == [False]
+        assert [grid for grid, _, _ in quant.calls] == [(2 * top_k, 9)]
+    else:
+        assert not quant_scatter.calls
+        assert [args[-2] for _, args, _ in quant.calls] == [False, True]
+        assert [args[-1] for _, args, _ in quant.calls] == [True] * 2
+        assert [grid for grid, _, _ in quant.calls] == [
+            (2 * top_k, 20),
+            (2 * top_k, 9),
+        ]
     assert len(reduce.calls) == 1 and reduce.calls[0][0] == (2, 20)
     if major == 9:
         native.assert_not_called()

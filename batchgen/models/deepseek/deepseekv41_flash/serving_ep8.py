@@ -226,17 +226,22 @@ def routed_tp_ep8(
         kwargs["premasked"] = True
     ar_buf = tp_ar_buffer(comm, len(x), x.dtype)
     if already_masked and ids.dtype == torch.int32:
-        kwargs.update(out=ar_buf, premasked_humming=True)
-    elif ar_buf is not None:
-        if (
-            shared_partial is not None
-            and shared_ready is None
-            and getattr(backend, "supports_shared_out", False)
-        ):
-            kwargs.update(out=ar_buf, shared=shared_partial)
-            shared_partial = None
-        elif getattr(backend, "supports_out", False):
+        kwargs["premasked_humming"] = True
+        if ar_buf is not None:
             kwargs["out"] = ar_buf
+    elif ar_buf is not None and getattr(backend, "supports_out", False):
+        kwargs["out"] = ar_buf
+    if (
+        ar_buf is not None
+        and shared_partial is not None
+        and getattr(backend, "supports_shared_out", False)
+        and (shared_ready is None or getattr(backend, "supports_shared_ready", False))
+    ):
+        kwargs["shared"] = shared_partial
+        if shared_ready is not None:
+            kwargs["shared_ready"] = shared_ready
+        shared_partial = None
+        shared_ready = None
     subtotal = backend(x, ids, scales, return_lanes=False, **kwargs)
     if shared_ready is not None:
         torch.cuda.current_stream(x.device).wait_event(shared_ready)
