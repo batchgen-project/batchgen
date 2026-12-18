@@ -650,7 +650,12 @@ class LaunchReadinessProbe:
                     checkpoint = index if index.exists() else min(
                         target.cache_dir.glob("*.safetensors"), default=missing
                     )
-                except OSError:
+                except OSError as error:
+                    logger.warning(
+                        "Failed to inspect raw checkpoint directory %s: %s",
+                        target.cache_dir,
+                        error,
+                    )
                     checkpoint = missing
                 probes.append(("raw checkpoint", checkpoint, 1 << 16))
         elif converted is not None:
