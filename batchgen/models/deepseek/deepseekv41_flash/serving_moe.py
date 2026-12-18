@@ -137,21 +137,41 @@ class ServingMoE(nn.Module):
             raise ValueError("router and expert layout disagree")
         tp_ep8 = self.tp_size == 8 and backend.experts in (48, 16)
         if tp_ep8 and x.is_cuda:
+            from .serving_ep8 import routed_tp_ep8, tp_aux_stream
+
             use_humming = getattr(backend, "_humming", None) is not None and len(x) >= 16
+            aux = None if self.draft else tp_aux_stream(self.comm)
+            shared_ready = None
+            if aux is not None:
+                aux_stream, ev_start, ev_done = aux
+                ev_start.record(torch.cuda.current_stream(x.device))
+                with torch.cuda.stream(aux_stream):
+                    aux_stream.wait_event(ev_start)
+                    partial = shared_expert(x, weights, self.limit)
+                    ev_done.record(aux_stream)
+                shared_ready = ev_done
             ids, scales = route(
                 x, weights, self.top_k, self.route_scale, image_mask,
                 ep_rank=self.comm.rank, ep_experts=backend.experts,
                 foreign_id=backend.experts if use_humming else 0,
                 ids_dtype=torch.int32 if use_humming else torch.long,
             )
-        else:
-            ids, scales = route(x, weights, self.top_k, self.route_scale, image_mask)
+            if aux is None:
+                partial = None if self.draft else shared_expert(x, weights, self.limit)
+            total = routed_tp_ep8(
+                x, ids, scales, backend, self.comm,
+                shared_partial=partial, shared_ready=shared_ready, already_masked=True,
+            )
+            if self.draft:
+                total.add_(shared_expert(x, weights, self.limit))
+            return total.bfloat16().view(original)
+        ids, scales = route(x, weights, self.top_k, self.route_scale, image_mask)
         if tp_ep8:
             from .serving_ep8 import routed_tp_ep8
 
             partial = None if self.draft else shared_expert(x, weights, self.limit)
             total = routed_tp_ep8(
-                x, ids, scales, backend, self.comm, shared_partial=partial, already_masked=x.is_cuda
+                x, ids, scales, backend, self.comm, shared_partial=partial, already_masked=False
             )
             if self.draft:
                 total.add_(shared_expert(x, weights, self.limit))

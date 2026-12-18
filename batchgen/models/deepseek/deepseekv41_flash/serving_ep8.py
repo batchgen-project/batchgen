@@ -106,9 +106,14 @@ def prewarm_ep8(comm, device, rows, hidden, top_k, *, tp_size=1, graph_widths=No
     if tp_size == 8:
         ar = symm_mem.empty((rows, hidden), device=device, dtype=torch.bfloat16)
         vocab = symm_mem.empty((rows, vocab_size), device=device, dtype=torch.bfloat16)
+        aux = (
+            torch.cuda.Stream(device=device),
+            torch.cuda.Event(),
+            torch.cuda.Event(),
+        )
         comm._v41_tp8 = (
             "symm_mem", ar, group.group_name, symm_mem.rendezvous(ar, group),
-            vocab, symm_mem.rendezvous(vocab, group),
+            vocab, symm_mem.rendezvous(vocab, group), aux,
         )
         return
     cols = _columns(hidden, top_k)
@@ -196,7 +201,17 @@ def tp_ar_buffer(comm, rows, dtype=torch.bfloat16):
     return None
 
 
-def routed_tp_ep8(x, ids, scales, backend, comm, *, shared_partial=None, already_masked=False):
+def tp_aux_stream(comm):
+    """Return pre-allocated (stream, ev_start, ev_done) for SM90 shared-expert overlap."""
+    workspace = getattr(comm, "_v41_tp8", None)
+    if workspace is not None and workspace[0] == "symm_mem" and len(workspace) > 6:
+        return workspace[6]
+    return None
+
+
+def routed_tp_ep8(
+    x, ids, scales, backend, comm, *, shared_partial=None, shared_ready=None, already_masked=False
+):
     if not already_masked:
         ids = ids.long() - comm.rank * backend.experts
         foreign = (ids < 0) | (ids >= backend.experts)
@@ -209,12 +224,18 @@ def routed_tp_ep8(x, ids, scales, backend, comm, *, shared_partial=None, already
     if already_masked and ids.dtype == torch.int32:
         kwargs.update(out=ar_buf, premasked_humming=True)
     elif ar_buf is not None:
-        if shared_partial is not None and getattr(backend, "supports_shared_out", False):
+        if (
+            shared_partial is not None
+            and shared_ready is None
+            and getattr(backend, "supports_shared_out", False)
+        ):
             kwargs.update(out=ar_buf, shared=shared_partial)
             shared_partial = None
         elif getattr(backend, "supports_out", False):
             kwargs["out"] = ar_buf
     subtotal = backend(x, ids, scales, return_lanes=False, **kwargs)
+    if shared_ready is not None:
+        torch.cuda.current_stream(x.device).wait_event(shared_ready)
     if shared_partial is not None:
         subtotal.add_(shared_partial)
     return all_reduce_tp(subtotal, comm, borrow=True)
