@@ -307,6 +307,8 @@ def native_config(settings, target_config):
     for name in ("dfly_num_hidden_layers", "dfly_block_size"):
         if name not in declared:
             raise ValueError(f"missing {name}")
+    if "dfly_intermediate_size" in declared and declared["dfly_intermediate_size"] is not None:
+        values["intermediate_size"] = declared["dfly_intermediate_size"]
     for field in fields(HyV4DflyConfig):
         if field.name.startswith("dfly_") and field.name in declared:
             values[field.name] = declared[field.name]
@@ -330,9 +332,12 @@ def native_config(settings, target_config):
     if ("dfly_anchor_layer" in declared or hasattr(target_config, "dfly_anchor_layer")) and taps[0] != anchor:
         raise ValueError("conflicting DFly anchor layers")
     values["hidden_state_layers"] = tuple(taps)
-    values["hidden_correction_intermediate_size"] = declared.get(
-        "hidden_correction_intermediate_size",
-        getattr(target_config, "hidden_correction_intermediate_size", target_config.hidden_size))
+    hc_inter = declared.get("hidden_correction_intermediate_size")
+    if hc_inter is None:
+        hc_inter = getattr(target_config, "hidden_correction_intermediate_size", None)
+    values["hidden_correction_intermediate_size"] = (
+        target_config.hidden_size if hc_inter is None else hc_inter
+    )
     topk = getattr(target_config, "index_topk", None)
     if "dfly_target_index_topk" in declared and (
         declared["dfly_target_index_topk"] is None or
