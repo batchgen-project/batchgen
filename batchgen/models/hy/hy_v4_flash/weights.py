@@ -124,10 +124,15 @@ def dfly_schema(config):
     spec = HyV4FlashDflySpec.from_config(config)
     if config.quantization not in ("bf16", "fp8") or not config.sandwich_norm:
         raise ValueError("Unsupported Flash DFly precision or normalization")
-    h, m, n = config.hidden_size, config.intermediate_size, config.num_attention_heads
+    h, n = config.hidden_size, config.num_attention_heads
+    m = config.dfly_config.get("dfly_intermediate_size")
+    if m is None:
+        m = config.intermediate_size
     q, k = config.q_lora_rank, config.kv_lora_rank
     d, r, v = config.qk_nope_head_dim, config.qk_rope_head_dim, config.v_head_dim
-    correction = config.dfly_config.get("hidden_correction_intermediate_size", h)
+    correction = config.dfly_config.get("hidden_correction_intermediate_size")
+    if correction is None:
+        correction = h
     shapes = {
         "confidence_head.proj.weight": (1, h), "confidence_head.proj.bias": (1,),
         "final_norm.weight": (h,), "hidden_correction.down_proj.weight": (h, correction),
