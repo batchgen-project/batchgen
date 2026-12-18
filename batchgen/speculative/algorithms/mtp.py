@@ -6,6 +6,7 @@ model runtime. DFly linears retain the released checkpoint names.
 """
 
 import logging
+import math
 from dataclasses import dataclass
 
 import torch
@@ -40,6 +41,8 @@ MODULE_CONTRACT = {
     ),
     "allowed_collaborators": (
         "batchgen.contracts.spec_algorithm",
+        "batchgen.ops.gemm.w8a8",
+        "batchgen.ops.quantization.act_quant",
         "batchgen.speculative.accept",
         "batchgen.speculative.algorithms.common",
     ),
@@ -280,6 +283,9 @@ class HyV4DflyConfig:
     hc_mult: int = 4
     dfly_target_kv_layers: tuple[int, ...] = (61, 65, 69, 73, 77)
     dfly_target_index_layer: tuple[int, ...] = (61, 65, 69, 73, 77)
+    dfly_target_index_topk: int | None = None
+    dfly_post_proj_norm: bool = False
+    dfly_quantization: str | None = None
     dfly_mask_token_id: int = 0
     dfly_attn_causal: bool = True
     dfly_enable_hidden_correction: bool = True
@@ -326,7 +332,18 @@ class HyV4DflyConfig:
                 raise ValueError(
                     f"{name} must identify one target layer per draft layer"
                 )
-        if not 0 <= self.dfly_mask_token_id < self.vocab_size:
+        if type(self.rope_theta) not in (float, int) or not math.isfinite(self.rope_theta) or self.rope_theta <= 0:
+            raise ValueError("invalid DFly rope_theta")
+        for name in ("dfly_post_proj_norm", "dfly_enable_hidden_correction", "dfly_attn_causal", "dfly_enable_ihc"):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f"{name} must be boolean")
+        if self.dfly_quantization not in (None, "bf16", "fp8"):
+            raise ValueError("unsupported DFly quantization")
+        if self.dfly_target_index_topk is not None and (
+            type(self.dfly_target_index_topk) is not int or self.dfly_target_index_topk < 1
+        ):
+            raise ValueError("dfly_target_index_topk must be positive")
+        if type(self.dfly_mask_token_id) is not int or not 0 <= self.dfly_mask_token_id < self.vocab_size:
             raise ValueError("DFly mask token outside vocabulary")
         if self.dfly_mtp_fusion != "slot0":
             raise ValueError("only slot0 DFly fusion is implemented")
@@ -357,6 +374,29 @@ class DflyRMSNorm(RMSNorm):
         return (self.weight.float() * normalized).to(x.dtype)
 
 
+def _block_fp8_ops():
+    from batchgen.ops.gemm.w8a8 import w8a8_gemm
+    from batchgen.ops.quantization.act_quant import act_quant
+    return act_quant, w8a8_gemm
+
+
+class DflyBlockFP8Linear(nn.Module):
+    """Keep checkpoint blocks intact and quantize each activation row along K."""
+
+    def __init__(self, linear):
+        super().__init__()
+        n, k = linear.weight.shape
+        self.register_buffer("weight", linear.weight.new_empty((n, k), dtype=torch.float8_e4m3fn))
+        self.register_buffer("weight_scale_inv", linear.weight.new_empty(
+            ((n + 127) // 128, (k + 127) // 128), dtype=torch.bfloat16))
+
+    def forward(self, x):
+        rows = x.reshape(-1, self.weight.shape[1]).contiguous()
+        quantized, scales = self.quantize(rows, block_size=128, use_ue8m0=False)
+        result = self.gemm(quantized, scales, self.weight, self.weight_scale_inv)
+        return result.view(*x.shape[:-1], self.weight.shape[0])
+
+
 class DflyMLA(nn.Module):
     def __init__(self, cfg):
         super().__init__()
@@ -379,6 +419,8 @@ class DflyMLA(nn.Module):
             cfg.hidden_size, n * cfg.v_head_dim, bias=False
         )
         self.o_proj = nn.Linear(n * cfg.v_head_dim, cfg.hidden_size, bias=False)
+        post_norm = getattr(cfg, "dfly_post_proj_norm", getattr(cfg, "sandwich_norm", False))
+        self.post_proj_norm = DflyRMSNorm(cfg.hidden_size, cfg.rms_norm_eps) if post_norm else None
         self.learnable_sink_param = nn.Parameter(
             torch.zeros(n, dtype=torch.float32)
         )
@@ -444,7 +486,8 @@ class DflyMLA(nn.Module):
         output = (
             output.float() * torch.sigmoid(self.linear_gate(x).float())
         ).to(x.dtype)
-        return self.o_proj(output)
+        output = self.o_proj(output)
+        return self.post_proj_norm(output) if self.post_proj_norm is not None else output
 
 
 class DflyDecoder(nn.Module):
@@ -525,7 +568,7 @@ class HyV4DflyHead(nn.Module):
     def forward(self, embeddings, target_hidden, positions, contexts):
         anchor = self.mtp_fusion(embeddings[:, :1], target_hidden)
         hidden = torch.cat((anchor, embeddings[:, 1:]), dim=1)
-        for layer, context in zip(self.layers, contexts):
+        for layer, context in zip(self.layers, contexts, strict=True):
             hidden = layer(hidden, positions, context)
         return self.final_norm(hidden)
 
@@ -592,13 +635,38 @@ class HyV4DflyAlgorithm(AlgorithmBase):
                 else key: value
                 for key, value in state.items()
             }
-        # Native parameters declare their own released precision in the checkpoint.
-        # Preserve it before strict loading instead of coercing all state to BF16.
+        # Standalone heads may infer precision from the checkpoint. A declared
+        # release must match all six projections in every layer, including scales.
+        precision = self.cfg.dfly_quantization
+        if precision is None:
+            precision = "fp8" if any(t.dtype == torch.float8_e4m3fn or k.endswith(".weight_scale_inv")
+                                     for k, t in state.items()) else "bf16"
+        projections = []
+        if precision == "fp8":
+            if self.dtype != torch.bfloat16:
+                raise ValueError("DFly block FP8 requires BF16 activations")
+            for layer in head.layers:
+                for module, names in ((layer.self_attn, ("linear_gate", "q_b_proj", "o_proj")),
+                                      (layer.mlp, ("gate_proj", "up_proj", "down_proj"))):
+                    for name in names:
+                        projection = DflyBlockFP8Linear(getattr(module, name))
+                        setattr(module, name, projection)
+                        projections.append(projection)
+        # The native attention sink is released in both BF16 and FP32.
         for name, parameter in head.named_parameters():
-            if name in state and state[name].dtype in (torch.bfloat16, torch.float32):
+            if name.endswith(".learnable_sink_param") and name in state and state[name].dtype in (
+                torch.bfloat16, torch.float32
+            ):
                 parameter.data = parameter.data.to(dtype=state[name].dtype)
-        # Unsupported precision remains a mismatch, diagnosed by strict_load.
         strict_load(head, state)
+        if projections:
+            # Validate all scales at load time, before any GEMM or graph capture.
+            scales = torch.cat([p.weight_scale_inv.flatten() for p in projections])
+            if not (torch.isfinite(scales) & (scales > 0)).all():
+                raise ValueError("DFly weight_scale_inv must be finite and positive")
+            quantize, gemm = _block_fp8_ops()
+            for projection in projections:
+                projection.quantize, projection.gemm = quantize, gemm
         self.head = head
         self._loaded = True
 
