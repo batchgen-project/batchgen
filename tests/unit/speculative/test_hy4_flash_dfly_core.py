@@ -47,7 +47,7 @@ def test_flash_checkpoint_config():
     assert cfg.dfly_enable_hidden_correction and cfg.dfly_target_index_topk == 2048
     assert cfg.dfly_post_proj_norm and cfg.rms_norm_eps == 1e-5 and cfg.rope_theta == 1e7
     assert cfg.hidden_size == cfg.hidden_correction_intermediate_size == 3072
-    assert (cfg.intermediate_size, cfg.num_attention_heads, cfg.hc_mult) == (13824, 32, 4)
+    assert (cfg.intermediate_size, cfg.num_attention_heads, cfg.hc_mult) == (9216, 32, 4)
     assert (cfg.q_lora_rank, cfg.kv_lora_rank, cfg.qk_nope_head_dim,
             cfg.qk_rope_head_dim, cfg.v_head_dim, cfg.head_dim) == (1024, 512, 192, 64, 256, 576)
     with pytest.raises(ValueError, match="exceeds"):
@@ -57,9 +57,9 @@ def test_flash_checkpoint_config():
     cfg = native_config(settings(t), t)
     assert cfg.hidden_state_layers == (37,) and cfg.hidden_correction_intermediate_size == 512
     assert cfg.dfly_quantization == "fp8"
-    t.dfly_config.update(dfly_intermediate_size=9216, hidden_correction_intermediate_size=None)
+    t.dfly_config.update(dfly_intermediate_size=12288, hidden_correction_intermediate_size=None)
     cfg = native_config(settings(t), t)
-    assert cfg.intermediate_size == 9216 and cfg.hidden_correction_intermediate_size == 3072
+    assert cfg.intermediate_size == 12288 and cfg.hidden_correction_intermediate_size == 3072
 
 
 @pytest.mark.parametrize("width", [5, 7])

@@ -307,8 +307,14 @@ def native_config(settings, target_config):
     for name in ("dfly_num_hidden_layers", "dfly_block_size"):
         if name not in declared:
             raise ValueError(f"missing {name}")
-    if "dfly_intermediate_size" in declared and declared["dfly_intermediate_size"] is not None:
-        values["intermediate_size"] = declared["dfly_intermediate_size"]
+    dfly_inter = declared.get("dfly_intermediate_size")
+    if dfly_inter is not None:
+        values["intermediate_size"] = dfly_inter
+    elif getattr(target_config, "model_type", None) == "hy_v4_flash":
+        # Official Hy4-flash / Hy4-flash-FP8 config.json omits dfly_intermediate_size
+        # while shipping dense DFly MLP projections of width 3 * hidden_size (9216 vs
+        # layer-0 dense intermediate_size=13824).
+        values["intermediate_size"] = 3 * target_config.hidden_size
     for field in fields(HyV4DflyConfig):
         if field.name.startswith("dfly_") and field.name in declared:
             values[field.name] = declared[field.name]
