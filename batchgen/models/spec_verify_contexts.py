@@ -37,6 +37,7 @@ MODULE_CONTRACT = {
         "batchgen.contracts.spec_algorithm",
         "batchgen.models.moonshotai.kimi_linear.layer_body",
         "batchgen.models.glm.glm5.spec_seam",
+        "batchgen.models.hy.hy_v4_flash.serving_dfly",
         "batchgen.models.hy.hy_v4.serving_attn",
         "batchgen.models.hy.hy_v4.serving_indexer",
         "batchgen.speculative.algorithms.mtp",
@@ -130,6 +131,15 @@ class ServingVerifyContexts:
         self.native_resources = native_resources
         self.collapse_ihc = collapse_ihc
         self.interface = interface
+        self.flash_spec = None
+        self._flash_lengths = None
+        if model_name.lower().rsplit("/", 1)[-1] in ("hy_v4_flash", "hy4-flash", "hy4-flash-fp8"):
+            from batchgen.models.hy.hy_v4_flash.serving_dfly import HyV4FlashDflySpec
+
+            dtype = primary.config.kv_dtype
+            if dtype not in ("bf16", "bfloat16", torch.bfloat16):
+                raise ValueError(f"DFly requires unpacked BF16 target KV, got kv_dtype={dtype!r}")
+            self.flash_spec = HyV4FlashDflySpec.from_config(model.config)
         self.kda_state_manager = None
         if model_name.lower().rsplit("/", 1)[-1] in ("kimi-k3.1", "kimi-k3.1-pro"):
             if interface is None:
@@ -152,7 +162,9 @@ class ServingVerifyContexts:
         config = self.model.config
         dfly = getattr(config, "dfly_config", {})
         layers = tuple(dfly.get("dfly_target_index_layer", ()))
-        if getattr(self.model, "mtp_head", None) is not None:
+        if self.flash_spec is not None:
+            self._flash_lengths = tuple(lengths)
+        elif getattr(self.model, "mtp_head", None) is not None:
             layers = (77,)
         topk_width = getattr(config, "index_topk", 2048)
         for layer in layers:
@@ -160,7 +172,7 @@ class ServingVerifyContexts:
             for entry, length in zip(entries, lengths):
                 selection = entry.selections.get(layer)
                 if selection is None:
-                    if length > topk_width:
+                    if self.flash_spec is not None or length > topk_width:
                         raise ValueError("sparse target prefill omitted native draft index selection")
                     keys = torch.arange(topk_width, dtype=torch.int32)
                     last.append(torch.where(keys < length, keys, -1))
@@ -267,6 +279,10 @@ class ServingVerifyContexts:
     def target_kv(self, view, *, kv_layer, index_layer, query_positions):
         from batchgen.speculative.algorithms.mtp import DflyTargetKV
         config = self.model.config
+        if self.flash_spec is not None and (kv_layer, index_layer) not in zip(
+            self.flash_spec.target_kv_layers, self.flash_spec.target_index_layers
+        ):
+            raise ValueError("DFly requested an undeclared Flash target layer pair")
         # The five drafter layers share one query block and page-table row
         # binding. Retain sources with the cache so tensor identities cannot
         # be recycled, and rebuild on the very next proposal.
@@ -325,6 +341,21 @@ class ServingVerifyContexts:
         b = len(view.plan.batch_key)
         writer = BoundedVerifyWriter(view, self.primary, self.auxiliary, self.capture)
         name = self.model_name.lower().rsplit("/", 1)[-1]
+        if self.flash_spec is not None:
+            if ids.shape != (b, view.draft_k + 1) or not 1 <= ids.shape[1] <= self.flash_spec.verify_width:
+                raise ValueError("invalid Flash DFly verify shape")
+            sids = view.plan.batch_key
+            # bind_rows supplies CPU lengths. The first launch plan after
+            # admission supplies the matching sequence IDs for host restore.
+            if self._flash_lengths is not None:
+                if len(self._flash_lengths) != b:
+                    raise ValueError("Flash admission and verify batch sizes differ")
+                self.model.bind_speculative_rows(sids, self._flash_lengths)
+                self._flash_lengths = None
+            return dict(prefix_lengths=view.state.cache_seqlens,
+                        valid_token_widths=view.write_widths, sequence_ids=sids,
+                        verify_context=self, kv_capture=writer.capture_graph,
+                        capture_collapse_ihc=self.collapse_ihc)
         if name == "gpt-oss-120b":
             return {"verify_context": writer}
         if name in speculative_model_algorithms():
@@ -659,6 +690,36 @@ def capture_prefill_hidden(model, layer_indices, *, gather_hidden=None, num_inpu
             raise ValueError("attn_res prefill capture requires Block AttnRes")
     captures = CapturedHiddenStates(capture_spec=spec)
     captures.selections = {}
+    if getattr(model.config, "model_type", None) == "hy_v4_flash":
+        from batchgen.models.hy.hy_v4_flash.serving_dfly import HyV4FlashDflySpec
+
+        flash = HyV4FlashDflySpec.from_config(model.config)
+        if layer_indices != (flash.anchor_layer,):
+            raise ValueError("Flash DFly requires its configured anchor layer")
+        if hasattr(model, "_flash_prefill_capture"):
+            raise RuntimeError("nested Flash prefill capture")
+
+        def hidden_callback(layer, carrier):
+            if spec.hidden_width is not None and carrier.shape[-1] != spec.hidden_width:
+                raise ValueError("prefill hidden width differs from capture spec")
+            hidden = model.model.hc_head(carrier) if collapse_ihc else carrier
+            captures[layer] = hidden.detach().clone()
+
+        def selection_callback(layer, topk):
+            if layer in flash.target_index_layers:
+                # The packed Flash indexer already uses sequence-local positions.
+                captures.selections[layer] = (topk.detach().clone(), None, None)
+
+        model._flash_prefill_capture = dict(capture_layer_indices=layer_indices,
+                                            hidden_callback=hidden_callback,
+                                            selection_callback=selection_callback)
+        try:
+            yield captures
+            if set(captures) != set(layer_indices) or set(captures.selections) != set(flash.target_index_layers):
+                raise RuntimeError("Flash prefill omitted a DFly hidden or selection tap")
+        finally:
+            del model._flash_prefill_capture
+        return
     handles = []
     selection_callbacks = []
     try:

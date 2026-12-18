@@ -1,5 +1,6 @@
 """Packed Flash decoder forward over phase-owned layer weights and sequence state."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import partial
 
 import torch
 
@@ -8,6 +9,10 @@ from batchgen.contracts.kv_profile import FP8_DS_MLA_BYTES_PER_TOKEN
 from .fused_ops import fused_ihc_post_and_pre_rmsnorm, fused_ihc_pre_rmsnorm
 from .layers import hy4_hc_post, project_lm_head
 from .serving_attn import attention, prepare_dense_tiles
+from .serving_dfly import (
+    CompressedIndexerVerifyTransaction, EngramVerifyTransaction, HostPagesVerifyCommitter,
+    HyV4FlashDflySpec,
+)
 from .serving_engram import packed_hash, update_carrier
 from .serving_moe import latent_moe
 from .serving_swa import swa_rows
@@ -39,8 +44,13 @@ def _ihc_post_and_pre(sub_out, carrier, prev_gate, hc, norm, use_fused):
 def forward_packed(model, input_ids, positions, slots, block_table, kv_slots, *,
                    predecessors, external, kv_stores, index_rows, embeddings, moe_weights,
                    decode, dense_cu_seqlens=None, max_fresh_length=None, dense_bounds=None,
-                   logit_rows=None, offload=None, layer_probe=None, dense_dsa_cached=None, kv_staging=None, stage_kv_slots=None):
+                   logit_rows=None, offload=None, layer_probe=None, dense_dsa_cached=None, kv_staging=None,
+                   stage_kv_slots=None, capture_layer_indices=(), hidden_callback=None, selection_callback=None):
     """moe_weights(layer) is a context manager leasing the expert shard for this phase."""
+    if capture_layer_indices and hidden_callback is None:
+        raise ValueError("Layer capture requires a hidden callback")
+    selection_layers = (model.config.dfly_config["dfly_target_index_layer"]
+                        if selection_callback is not None else ())
     carrier = model.model.embed_tokens(input_ids)[:, None].expand(-1, 4, -1).contiguous()
     live_mask = positions >= 0 if decode else None
     use_fused_ihc = carrier.is_cuda and carrier.dtype in (torch.bfloat16, torch.float16) and len(carrier) > 0
@@ -98,7 +108,8 @@ def forward_packed(model, input_ids, positions, slots, block_table, kv_slots, *,
                         swa_cached=None if is_dsa else swa_cached,
                         dense_dsa_cached=dense_dsa_cached if is_dsa else None,
                         kv_staging_row=None if kv_staging is None else kv_staging[i, :len(input_ids)],
-                        stage_kv_slots=stage_kv_slots)
+                        stage_kv_slots=stage_kv_slots,
+                        selection_callback=partial(selection_callback, i) if i in selection_layers else None)
         if offload is not None:
             offload(i, kv_stores[i])
         x, gate = _ihc_post_and_pre(
@@ -110,9 +121,12 @@ def forward_packed(model, input_ids, positions, slots, block_table, kv_slots, *,
         else:
             with moe_weights(i) as kwargs:
                 out = latent_moe(layer.mlp, x, live_mask=live_mask, **kwargs)
-        if layer_probe is not None:
+        if layer_probe is not None or i in capture_layer_indices:
             carrier = hy4_hc_post(out, carrier, gate)
-            layer_probe(i, layer, None)
+            if i in capture_layer_indices:
+                hidden_callback(i, carrier if i + 1 == len(model.model.layers) else carrier.clone())
+            if layer_probe is not None:
+                layer_probe(i, layer, None)
         else:
             pending_out, pending_gate = out, gate
     if pending_out is not None:
@@ -206,7 +220,8 @@ class PagedFlashBatch:
                 pool.data[page, 8192:8192+4*n].copy_(dst[8192:8192+4*n])
 
     def prefill(self, phase, plan, input_ids, block_table, kv_slots, *, rows_per_rank,
-                logit_rows=None, dense_cu_seqlens=None, max_fresh_length=None, offload=None, layer_probe=None):
+                logit_rows=None, dense_cu_seqlens=None, max_fresh_length=None, offload=None, layer_probe=None,
+                capture_layer_indices=(), hidden_callback=None, selection_callback=None):
         if phase.layout.phase != "prefill":
             raise ValueError("Packed prefill requires a prefill phase")
         bounds = [0, *(end for _, end, _, _ in plan.sequences)] if dense_cu_seqlens is not None else None
@@ -216,7 +231,9 @@ class PagedFlashBatch:
                              kv_stores=self.kv_stores, index_rows=rows, kv_slots=kv_slots,
                              block_table=block_table, rows_per_rank=rows_per_rank, logit_rows=logit_rows,
                              dense_bounds=bounds, dense_cu_seqlens=dense_cu_seqlens,
-                             max_fresh_length=max_fresh_length, offload=offload, layer_probe=layer_probe)
+                             max_fresh_length=max_fresh_length, offload=offload, layer_probe=layer_probe,
+                             capture_layer_indices=capture_layer_indices, hidden_callback=hidden_callback,
+                             selection_callback=selection_callback)
 
     def decode(self, phase, *, input_ids, positions, slots, block_table, group_table, kv_slots, regime,
                state_slots=None, host_pages=None, stage_kv_slots=None):
@@ -249,3 +266,51 @@ class PagedFlashBatch:
             self.host_arena.commit_decode(self, input_ids, positions, state_slots, host_pages, group_table,
                                           phase.rank % tp == 0)
         return logits
+
+    def verify(self, phase, *, input_ids, prev_lens, slots, state_slots, block_table, group_table,
+               kv_slots, regime):
+        """Score six causal inputs per row. Only tentative MLA slots are writable."""
+        from .serving_compressed_indexer import prepare_decode_index
+
+        if (phase.layout.phase != "decode" or self.kv_stores[0].dtype != torch.bfloat16
+                or input_ids.shape != (len(prev_lens), 6) or kv_slots.shape != input_ids.shape):
+            raise ValueError("Flash verify requires BF16 KV and six decode inputs per row")
+        steps = torch.arange(6, device=input_ids.device)
+        positions = torch.where(kv_slots >= 0, prev_lens[:, None] + steps, -1).flatten().int()
+        flat_slots = torch.where(kv_slots >= 0, slots[:, None], -1).flatten().int()
+        preds = EngramVerifyTransaction.build_block_predecessors(
+            self.history.device, input_ids, slot_indices=state_slots, newest_first=True).reshape(-1, 2)
+        external = torch.stack((steps == 0, steps < 2), 1).repeat(len(prev_lens), 1)
+        # Score committed groups via the decode kernels. Newly completed groups
+        # live only in the layer snapshot until the acceptance decision.
+        score_positions = positions if regime == "dense" else torch.minimum(
+            positions, prev_lens.int().repeat_interleave(6))
+        layers = HyV4FlashDflySpec.dsa_layer_indices
+        cache = self.pools[layers[0]].data.view(-1, 64, 1, 132)
+        dense, scorer = prepare_decode_index(regime, score_positions, flat_slots, group_table, cache)
+        views, hidden, selections = {}, {}, {}
+        rows = {i: self.pools[i].bind_verify(positions, prev_lens, state_slots, dense, scorer,
+                                           partial(views.__setitem__, i)) for i in layers}
+        tp = phase.layout.attention.group_size
+        logits = phase.forward(
+            input_ids.flatten(), positions=positions, slots=flat_slots, predecessors=preds,
+            external=external, kv_stores=self.kv_stores, index_rows=rows, kv_slots=kv_slots.flatten(),
+            block_table=block_table, rows_per_rank=(input_ids.numel() + tp - 1) // tp,
+            capture_layer_indices=(HyV4FlashDflySpec.anchor_layer,), hidden_callback=hidden.__setitem__,
+            selection_callback=selections.__setitem__)
+        view = replace(views[layers[0]], **{
+            name: torch.cat([getattr(views[i], name) for i in layers])
+            for name in ("raw_keys", "prior_tail", "keys", "scales")})
+        return logits, hidden, selections, view
+
+    def commit_speculative_verify(self, accepted_counts, *, input_ids, view, slots, group_table,
+                                  host_arena, host_page_table):
+        """Publish the accepted prefix using the original history for both host and device."""
+        CompressedIndexerVerifyTransaction.commit_accepted(
+            view, accepted_counts, self.pools, group_table, page_rows=slots)
+        if host_arena is not None:  # Only the attention TP leader owns the page write lease.
+            HostPagesVerifyCommitter.plan_and_commit_accepted(
+                host_arena, view.slots, view.prev_lens, accepted_counts, host_page_table=host_page_table,
+                history_buf=self.history.device, verify_token_ids=input_ids, view=view)
+        EngramVerifyTransaction.commit_accepted(
+            self.history.device, input_ids, accepted_counts, slot_indices=view.slots)

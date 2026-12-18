@@ -60,12 +60,18 @@ def initialize_engine(config, model_config, storage):
 class PublishedWeights:
     """Borrow host tensor views from the attached worker storage."""
 
-    def __init__(self, weights_storage, skeleton_state_dict):
+    def __init__(self, weights_storage, skeleton_state_dict, *, dfly_config=None):
         self._weights_storage = weights_storage
         self.skeleton_state_dict = skeleton_state_dict
+        self.dfly_state_dict = None
+        if dfly_config is not None:
+            from .weights import load_dfly_state
+            self.dfly_state_dict = load_dfly_state(dfly_config, weights_storage.get_tensor)
 
     def get_weights(self, key):
-        refuse_deferred_module(key)
+        refuse_deferred_module(key, load_dfly=self.dfly_state_dict is not None)
+        if key in ("dfly", "dfly_drafter", "model.dfly_layers"):
+            return self.dfly_state_dict.copy()
         try:
             return self._weights_storage.get_tensor(key)
         except RuntimeError as exc:
@@ -74,4 +80,4 @@ class PublishedWeights:
             raise KeyError(f"HY4 Flash parameter server has no module key {key!r}") from exc
 
     def free_weights_buffer_async(self, key):
-        refuse_deferred_module(key)
+        refuse_deferred_module(key, load_dfly=self.dfly_state_dict is not None)

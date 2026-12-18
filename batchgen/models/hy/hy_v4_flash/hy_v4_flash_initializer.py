@@ -242,6 +242,9 @@ class HyV4FlashInitializer:
         self.args = input_arguments
         rich = self.loaded_model_config
         row_width, storage_dtype = kv_storage_layout(rich, kv_dtype)
+        self.load_dfly = getattr(input_arguments, "load_dfly", False)
+        if self.load_dfly and storage_dtype != torch.bfloat16:
+            raise ValueError("Flash DFly requires BF16 KV")
         self.model_config = ModelConfig()
         for name in ("model_type", "num_hidden_layers", "num_local_experts", "num_attention_heads",
                      "num_key_value_heads", "hidden_size", "intermediate_size", "compressed_kv_dim",
@@ -313,7 +316,8 @@ class HyV4FlashInitializer:
                     f"hy_v4_flash planned gpu_arch={basic.gpu_arch}, device reports {actual}"
                 )
             torch.cuda.set_device(basic.device_torch)
-            self.loaded_model_config.parameter_server = PublishedWeights(weights_storage, skeleton)
+            self.loaded_model_config.parameter_server = PublishedWeights(
+                weights_storage, skeleton, dfly_config=self.loaded_model_config if self.load_dfly else None)
             core = initialize_engine(self.engine_config, self.model_config, weights_storage)
         return core, self.engine_config, self.model_config, self.loaded_model_config
 
