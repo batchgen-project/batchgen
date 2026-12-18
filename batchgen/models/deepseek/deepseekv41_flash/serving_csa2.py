@@ -906,11 +906,14 @@ class ServingCSA2Attention(nn.Module):
                 rounded = round_fp8_groups(grouped)
         wo = weights["wo_a.weight"].view(self.local_o_groups, c.o_lora_rank, -1)
         if self.local_o_groups == 1:
-            out = F.linear(rounded.view(*x.shape[:2], -1), wo[0])
+            out_flat = F.linear(rounded.view(*x.shape[:2], -1), wo[0])
+        elif x.is_cuda and x.size(0) * x.size(1) == 1:
+            # Avoid einsum's extra transpose/copy launch on single-token decode.
+            grouped = rounded.view(self.local_o_groups, 1, -1)
+            out_flat = torch.bmm(grouped, wo.transpose(1, 2)).view(1, 1, -1)
         else:
             grouped = rounded.view(*x.shape[:2], self.local_o_groups, -1)
-            out = torch.einsum("bsgd,grd->bsgr", grouped, wo)
-        out_flat = out.flatten(2)
+            out_flat = torch.einsum("bsgd,grd->bsgr", grouped, wo).flatten(2)
         dst = None
         if self.tp_size > 1 and borrow:
             ar_buf = tp_ar_buffer(self.comm, out_flat.size(0) * out_flat.size(1), out_flat.dtype)

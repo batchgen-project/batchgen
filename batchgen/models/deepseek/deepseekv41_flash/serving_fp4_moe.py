@@ -25,6 +25,7 @@ MODULE_CONTRACT = {
         "DeepSeekV41FP4MoEBackend._down",
         "DeepSeekV41FP4MoEBackend._humming",
         "DeepSeekV41FP4MoEBackend._humming_tune_max",
+        "DeepSeekV41FP4MoEBackend._sm90_raw_gemv",
         "_HUMMING_TUNED_KEYS",
     ),
     "allowed_collaborators": (
@@ -136,6 +137,18 @@ def reference_eager_fp4_moe(
 
 
 _HUMMING_TUNED_KEYS = set()
+
+
+def _sm90_raw_gemv_op(device):
+    if device.type != "cuda" or torch.cuda.get_device_capability(device)[0] != 9:
+        return None
+    try:
+        from batchgen.ops.moe.marlin_grouped_moe import _load_module
+
+        _load_module()
+        return getattr(torch.ops.batchgen, "dsv41_sm90_mxfp4_moe", None)
+    except (ImportError, OSError, AttributeError, RuntimeError):
+        return None
 
 
 def _sm90_humming_ops():
@@ -347,6 +360,7 @@ class DeepSeekV41FP4MoEBackend:
     supports_shared_out = True
     _humming = None
     _humming_tune_max = 128
+    _sm90_raw_gemv = None
 
     def __init__(self, w1, s1, w2, s2, w3, s3):
         experts, hidden, inter = _check_experts(w1, s1, w2, s2, w3, s3)
@@ -429,18 +443,28 @@ class DeepSeekV41FP4MoEBackend:
             )
             self._humming = None
             self._humming_tune_max = 128
+            self._sm90_raw_gemv = None
             if self._humming_ops is not None:
                 # Owned Marlin packing overwrites both checkpoint projections.
                 self._prepare_sm90_humming(gate_up, gate_scale, down, down_scale)
-            self._gate_up = self._prepare(
-                gate_up, gate_scale, owned, swap_halves=self._sm120
-            )
-            self._down = self._prepare(
-                down, down_scale, owned, swap_halves=False
-            )
+                self._sm90_raw_gemv = _sm90_raw_gemv_op(gate_up.device)
+            if self._sm90_raw_gemv is not None:
+                # Humming owns M>=16 and the direct MXFP4 GEMV owns M<16 on the
+                # raw row-major checkpoint tensors, avoiding Marlin repacking.
+                self._gate_up = (gate_up, gate_scale)
+                self._down = (down, down_scale)
+            else:
+                self._gate_up = self._prepare(
+                    gate_up, gate_scale, owned, swap_halves=self._sm120
+                )
+                self._down = self._prepare(
+                    down, down_scale, owned, swap_halves=False
+                )
 
     def restore_layout(self):
         """Repack fresh DMA bytes without replacing graph-captured pointers."""
+        if self._sm90_raw_gemv is not None:
+            return
         with torch.cuda.device(self.device):
             if self._sm120:
                 _pack_sm120_projection(
@@ -662,6 +686,14 @@ class DeepSeekV41FP4MoEBackend:
                 return self._run_humming(
                     x, topk_indices, topk_weights, out=out, premasked=premasked,
                     shared=shared, premasked_humming=premasked_humming,
+                )
+        if self._sm90_raw_gemv is not None:
+            with torch.cuda.device(x.device):
+                return self._sm90_raw_gemv(
+                    x, topk_indices.contiguous(), topk_weights.contiguous(),
+                    self._gate_up[0], self._gate_up[1],
+                    self._down[0], self._down[1],
+                    out, shared, 10.0, return_lanes,
                 )
         if not premasked and self.experts in (48, 16):
             foreign = (topk_indices < 0) | (topk_indices >= self.experts)

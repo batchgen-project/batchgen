@@ -335,11 +335,289 @@ static void smallm_out(const at::Tensor& x, const at::Tensor& w, const at::Tenso
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+__device__ __forceinline__ float decode_e2m1_f32(uint32_t code) {
+    const uint32_t mag = code & 7u;
+    const uint32_t bits = (mag <= 1u) ? (mag * 0x3f000000u) : ((mag + 252u) << 22);
+    return __uint_as_float(bits | ((code & 8u) << 28));
+}
+
+template<typename IdT>
+__device__ __forceinline__ int load_expert_id(const IdT* ids, int slot) {
+    return static_cast<int>(__ldg(ids + slot));
+}
+
+// Quantize one BF16 row of length K (groups = K / 32 <= 160) into bank-conflict-free
+// shared memory (16 half2 pairs + 1 FP32 UE8M0 scale per 32-element group).
+__device__ __forceinline__ void quantize_row_to_smem(
+        const nv_bfloat16* __restrict__ src, int groups,
+        __half2 sh_pairs[][17], float* sh_scale) {
+    const int part = threadIdx.x & 3;
+    const unsigned qmask = 0xfu << (threadIdx.x & 28);
+    for (int g = threadIdx.x >> 2; g < groups; g += 32) {
+        const uint4 raw = __ldg(reinterpret_cast<const uint4*>(src + int64_t(g) * 32) + part);
+        float v[8];
+        float peak = 1.e-4f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int shift = (j & 1) * 16;
+            const float a = __uint_as_float((word(raw, j / 2) >> shift) << 16);
+            if ((__float_as_uint(a) & 0x7fffffffU) >= 0x7f800000U) asm volatile("trap;");
+            v[j] = a;
+            peak = fmaxf(peak, fabsf(a));
+        }
+        peak = fmaxf(peak, __shfl_xor_sync(qmask, peak, 1, 4));
+        peak = fmaxf(peak, __shfl_xor_sync(qmask, peak, 2, 4));
+        const unsigned bits = (__float_as_uint(__fdiv_rn(peak, 448.f)) + 0x7fffffu) & 0x7f800000u;
+        if (!part) sh_scale[g] = __uint_as_float(bits);
+        const float inv = __uint_as_float(0x7f000000u - bits);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 f = make_float2(v[j * 2] * inv, v[j * 2 + 1] * inv);
+            const auto q = __nv_cvt_float2_to_fp8x2(f, __NV_SATFINITE, __NV_E4M3);
+            const __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(q, __NV_E4M3);
+            sh_pairs[g][part * 4 + j] = __half2(h);
+        }
+    }
+}
+
+__device__ __forceinline__ float dot_e2m1_group32(
+        const uint4 w4, const __half2* __restrict__ a_pairs) {
+    float dot = 0.f;
+    #pragma unroll
+    for (int wi = 0; wi < 4; ++wi) {
+        const uint32_t packed = word(w4, wi);
+        #pragma unroll
+        for (int bi = 0; bi < 4; ++bi) {
+            const uint32_t byte = (packed >> (bi * 8)) & 0xffu;
+            const float2 a = __half22float2(a_pairs[wi * 4 + bi]);
+            dot += a.x * decode_e2m1_f32(byte & 0xfu);
+            dot += a.y * decode_e2m1_f32(byte >> 4);
+        }
+    }
+    return dot;
+}
+
+template<typename IdT>
+__global__ void dsv41_sm90_mxfp4_moe_gate_up_swiglu_kernel(
+        const nv_bfloat16* __restrict__ x,
+        const IdT* __restrict__ ids,
+        const float* __restrict__ weights,
+        const uint8_t* __restrict__ gate_up,
+        const uint8_t* __restrict__ gate_scale,
+        nv_bfloat16* __restrict__ inter_out,
+        int E, int top_k, int inter, int hidden, float limit) {
+    const int slot = blockIdx.y;
+    const float rw = __ldg(weights + slot);
+    const int exp = load_expert_id(ids, slot);
+    if (rw == 0.f || exp < 0 || exp >= E) return;
+
+    const int n = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int groups = hidden >> 5;
+    const int tok = slot / top_k;
+
+    __shared__ __half2 sh_pairs[160][17];
+    __shared__ float sh_scale[160];
+    quantize_row_to_smem(x + int64_t(tok) * hidden, groups, sh_pairs, sh_scale);
+    __syncthreads();
+
+    if (n >= inter) return;
+    const int half_k = hidden >> 1;
+    const int64_t exp_w_base = int64_t(exp) * (2 * inter) * half_k;
+    const int64_t exp_s_base = int64_t(exp) * (2 * inter) * groups;
+    const uint8_t* wg_row = gate_up + exp_w_base + int64_t(n) * half_k;
+    const uint8_t* wu_row = wg_row + int64_t(inter) * half_k;
+    const uint8_t* sg_row = gate_scale + exp_s_base + int64_t(n) * groups;
+    const uint8_t* su_row = sg_row + int64_t(inter) * groups;
+
+    float acc_g = 0.f, acc_u = 0.f;
+    for (int g = lane; g < groups; g += 32) {
+        const float sa = sh_scale[g];
+        const uint4 bg = __ldg(reinterpret_cast<const uint4*>(wg_row + g * 16));
+        const float swg = decode_ue8m0_f32(__ldg(sg_row + g));
+        acc_g = scaled_add(acc_g, dot_e2m1_group32(bg, sh_pairs[g]), sa, swg);
+        const uint4 bu = __ldg(reinterpret_cast<const uint4*>(wu_row + g * 16));
+        const float swu = decode_ue8m0_f32(__ldg(su_row + g));
+        acc_u = scaled_add(acc_u, dot_e2m1_group32(bu, sh_pairs[g]), sa, swu);
+    }
+    const float sum_g = warp_sum<32>(acc_g);
+    const float sum_u = warp_sum<32>(acc_u);
+    if (!lane) {
+        const float g_bf = fminf(__bfloat162float(__float2bfloat16_rn(sum_g)), limit);
+        const float u_bf = fmaxf(-limit, fminf(__bfloat162float(__float2bfloat16_rn(sum_u)), limit));
+        const float act = g_bf * (1.f / (1.f + exp2f(-g_bf * 1.4426950408889634f))) * u_bf * rw;
+        inter_out[int64_t(slot) * inter + n] = __float2bfloat16_rn(act);
+    }
+}
+
+template<typename IdT>
+__global__ void dsv41_sm90_mxfp4_moe_down_kernel(
+        const nv_bfloat16* __restrict__ inter_in,
+        const IdT* __restrict__ ids,
+        const float* __restrict__ weights,
+        const uint8_t* __restrict__ down,
+        const uint8_t* __restrict__ down_scale,
+        nv_bfloat16* __restrict__ lanes_out,
+        int E, int hidden, int inter, bool zero_dead) {
+    const int slot = blockIdx.y;
+    const float rw = __ldg(weights + slot);
+    const int exp = load_expert_id(ids, slot);
+    const int n = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (rw == 0.f || exp < 0 || exp >= E) {
+        if (zero_dead && !lane && n < hidden) {
+            lanes_out[int64_t(slot) * hidden + n] = __float2bfloat16_rn(0.f);
+        }
+        return;
+    }
+
+    const int groups = inter >> 5;
+    __shared__ __half2 sh_pairs[80][17];
+    __shared__ float sh_scale[80];
+    quantize_row_to_smem(inter_in + int64_t(slot) * inter, groups, sh_pairs, sh_scale);
+    __syncthreads();
+
+    if (n >= hidden) return;
+    const int half_k = inter >> 1;
+    const uint8_t* wd_row = down + (int64_t(exp) * hidden + n) * half_k;
+    const uint8_t* sd_row = down_scale + (int64_t(exp) * hidden + n) * groups;
+
+    float acc = 0.f;
+    for (int g = lane; g < groups; g += 32) {
+        const float sa = sh_scale[g];
+        const uint4 bd = __ldg(reinterpret_cast<const uint4*>(wd_row + g * 16));
+        const float swd = decode_ue8m0_f32(__ldg(sd_row + g));
+        acc = scaled_add(acc, dot_e2m1_group32(bd, sh_pairs[g]), sa, swd);
+    }
+    const float sum = warp_sum<32>(acc);
+    if (!lane) lanes_out[int64_t(slot) * hidden + n] = __float2bfloat16_rn(sum);
+}
+
+template<typename IdT>
+__global__ void dsv41_sm90_mxfp4_moe_reduce_kernel(
+        const nv_bfloat16* __restrict__ lanes_in,
+        const IdT* __restrict__ ids,
+        const float* __restrict__ weights,
+        const nv_bfloat16* __restrict__ shared,
+        nv_bfloat16* __restrict__ out,
+        int E, int top_k, int hidden) {
+    const int tok = blockIdx.x;
+    const int col = blockIdx.y * 256 + threadIdx.x;
+    if (col >= hidden) return;
+    int order[8];
+    int exps[8];
+    int live = 0;
+    const int base = tok * top_k;
+    for (int k = 0; k < top_k; ++k) {
+        const float rw = __ldg(weights + base + k);
+        const int exp = load_expert_id(ids, base + k);
+        if (rw != 0.f && exp >= 0 && exp < E) {
+            int pos = live++;
+            while (pos > 0 && exps[pos - 1] > exp) {
+                exps[pos] = exps[pos - 1];
+                order[pos] = order[pos - 1];
+                --pos;
+            }
+            exps[pos] = exp;
+            order[pos] = k;
+        }
+    }
+    float total = 0.f;
+    for (int i = 0; i < live; ++i) {
+        total += __bfloat162float(__ldg(lanes_in + int64_t(base + order[i]) * hidden + col));
+    }
+    nv_bfloat16 subtotal = __float2bfloat16_rn(total);
+    if (shared != nullptr) {
+        const float s = __bfloat162float(__ldg(shared + int64_t(tok) * hidden + col));
+        subtotal = __float2bfloat16_rn(__bfloat162float(subtotal) + s);
+    }
+    out[int64_t(tok) * hidden + col] = subtotal;
+}
+
+static at::Tensor sm90_mxfp4_moe(
+        const at::Tensor& x, const at::Tensor& ids, const at::Tensor& weights,
+        const at::Tensor& gate_up, const at::Tensor& gate_scale,
+        const at::Tensor& down, const at::Tensor& down_scale,
+        std::optional<at::Tensor> out_opt, std::optional<at::Tensor> shared_opt,
+        double limit, bool return_lanes) {
+    check_matrix(x);
+    TORCH_CHECK(x.scalar_type() == at::kBFloat16 && x.size(1) == 5120,
+                "expected contiguous BF16 [M, 5120] activation");
+    const int m = x.size(0);
+    const int e = gate_up.size(0);
+    const int inter = 2304;
+    const int hidden = 5120;
+    const int top_k = ids.size(1);
+    TORCH_CHECK(ids.dim() == 2 && ids.size(0) == m && top_k > 0 && top_k <= 8 &&
+                ids.device() == x.device() && ids.is_contiguous() &&
+                (ids.scalar_type() == at::kInt || ids.scalar_type() == at::kLong),
+                "expected contiguous int32/int64 ids [M, top_k]");
+    check_tensor(weights, x, at::kFloat, {m, top_k}, "weights");
+    check_tensor(gate_up, x, at::kByte, {e, 2 * inter, hidden / 2}, "gate_up");
+    check_tensor(gate_scale, x, at::kByte, {e, 2 * inter, hidden / 32}, "gate_scale");
+    check_tensor(down, x, at::kByte, {e, hidden, inter / 2}, "down");
+    check_tensor(down_scale, x, at::kByte, {e, hidden, inter / 32}, "down_scale");
+    const nv_bfloat16* shared_ptr = nullptr;
+    if (shared_opt.has_value()) {
+        check_tensor(*shared_opt, x, at::kBFloat16, {m, hidden}, "shared");
+        shared_ptr = static_cast<const nv_bfloat16*>(shared_opt->data_ptr());
+    }
+    at::Tensor out;
+    if (!return_lanes) {
+        if (out_opt.has_value()) {
+            check_tensor(*out_opt, x, at::kBFloat16, {m, hidden}, "out");
+            out = *out_opt;
+        } else {
+            out = at::empty({m, hidden}, x.options());
+        }
+    }
+    if (m == 0) {
+        return return_lanes ? at::empty({0, top_k, hidden}, x.options()) : out;
+    }
+    const c10::cuda::CUDAGuard guard(x.device());
+    auto stream = at::cuda::getCurrentCUDAStream();
+    const int slots = m * top_k;
+    auto inter_buf = at::empty({slots, inter}, x.options());
+    auto lanes_buf = at::empty({slots, hidden}, x.options());
+    auto launch = [&](auto id_tag) {
+        using IdT = decltype(id_tag);
+        const IdT* id_ptr = ids.data_ptr<IdT>();
+        dsv41_sm90_mxfp4_moe_gate_up_swiglu_kernel<IdT>
+            <<<dim3((inter + 3) / 4, slots), 128, 0, stream>>>(
+                static_cast<const nv_bfloat16*>(x.data_ptr()),
+                id_ptr, weights.data_ptr<float>(),
+                gate_up.data_ptr<uint8_t>(), gate_scale.data_ptr<uint8_t>(),
+                static_cast<nv_bfloat16*>(inter_buf.data_ptr()),
+                e, top_k, inter, hidden, static_cast<float>(limit));
+        dsv41_sm90_mxfp4_moe_down_kernel<IdT>
+            <<<dim3((hidden + 3) / 4, slots), 128, 0, stream>>>(
+                static_cast<const nv_bfloat16*>(inter_buf.data_ptr()),
+                id_ptr, weights.data_ptr<float>(),
+                down.data_ptr<uint8_t>(), down_scale.data_ptr<uint8_t>(),
+                static_cast<nv_bfloat16*>(lanes_buf.data_ptr()),
+                e, hidden, inter, return_lanes);
+        if (!return_lanes) {
+            dsv41_sm90_mxfp4_moe_reduce_kernel<IdT>
+                <<<dim3(m, (hidden + 255) / 256), 256, 0, stream>>>(
+                    static_cast<const nv_bfloat16*>(lanes_buf.data_ptr()),
+                    id_ptr, weights.data_ptr<float>(),
+                    shared_ptr, static_cast<nv_bfloat16*>(out.data_ptr()),
+                    e, top_k, hidden);
+        }
+    };
+    if (ids.scalar_type() == at::kInt) launch(int32_t{});
+    else launch(int64_t{});
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return return_lanes ? lanes_buf.view({m, top_k, hidden}) : out;
+}
+
 TORCH_LIBRARY_FRAGMENT(batchgen, lib) {
     lib.def("dsv41_sm90_mxfp8_smallm(Tensor x, Tensor w, Tensor ws, Tensor(a!) out, float? limit) -> ()");
+    lib.def("dsv41_sm90_mxfp4_moe(Tensor x, Tensor ids, Tensor weights, Tensor gate_up, Tensor gate_scale, Tensor down, Tensor down_scale, Tensor? out, Tensor? shared, float limit, bool return_lanes) -> Tensor");
 }
 TORCH_LIBRARY_IMPL(batchgen, CUDA, lib) {
     lib.impl("dsv41_sm90_mxfp8_smallm", TORCH_FN(smallm_out));
+    lib.impl("dsv41_sm90_mxfp4_moe", TORCH_FN(sm90_mxfp4_moe));
 }
 
 }  // namespace dsv41

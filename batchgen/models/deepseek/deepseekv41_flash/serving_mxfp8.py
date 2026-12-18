@@ -307,6 +307,14 @@ def act_quant_for_linear(x, *, n=0):
 
 def mxfp8_linear(x, weight, weight_scale, *, out=None):
     """BF16 to BF16 projection using V4.1's dynamic block-32 activations."""
+    if (
+        x.is_cuda
+        and x.dtype == torch.bfloat16
+        and prod(x.shape[:-1]) == 1
+        and weight.size(1) <= 1536
+        and _cuda_major(x) == 9
+    ):
+        return _sm90_bf16_gemv(x, weight, weight_scale, out=out)
     return fp8_block32_gemm(
         *act_quant_for_linear(x, n=weight.size(0)), weight, weight_scale, out=out
     )
