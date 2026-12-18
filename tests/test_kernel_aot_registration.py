@@ -329,7 +329,7 @@ def test_wgmma_pipeline_flags_match_between_setup_and_registry():
             assert [f for f in nvcc if f.startswith("-DNUM_STAGES")] == stages, nvcc
             assert "--use_fast_math" not in nvcc, nvcc
         # The C++ standard is derived from the active Torch at evaluation
-        # time (>= 2.15 needs C++20). The AST view of setup.py resolves its
+        # time (>= 2.14 needs C++20). The AST view of setup.py resolves its
         # static default (c++17) while the imported registry resolves the
         # live Torch, so compare the std token against the live rule and
         # normalize it out of the positional comparison.
@@ -337,7 +337,7 @@ def test_wgmma_pipeline_flags_match_between_setup_and_registry():
 
         expected_std = (
             "-std=c++20"
-            if tuple(int(x) for x in _torch.__version__.split("+")[0].split(".")[:2]) >= (2, 15)
+            if tuple(int(x) for x in _torch.__version__.split("+")[0].split(".")[:2]) >= (2, 14)
             else "-std=c++17"
         )
         assert [f for f in registry_flags if f.startswith("-std=")] == [expected_std], name

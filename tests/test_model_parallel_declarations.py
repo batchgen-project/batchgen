@@ -38,6 +38,14 @@ REGISTERED_MANAGERS = {
         "batchgen/models/moonshotai/kimi_k25/Parallel_Strategy_Manager.py",
         "KimiK25ParallelStrategyManager",
     ),
+    "deepseek-v41-flash": (
+        "batchgen/models/deepseek/deepseekv41_flash/Parallel_Strategy_Manager.py",
+        "DeepSeekV41FlashParallelStrategyManager",
+    ),
+    "hy-v4-flash": (
+        "batchgen/models/hy/hy_v4_flash/Parallel_Strategy_Manager.py",
+        "HyV4FlashParallelStrategyManager",
+    ),
     "deepseek-v4-flash": (
         "batchgen/models/deepseek/deepseekv4_flash/Parallel_Strategy_Manager.py",
         "DeepSeekV4FlashParallelStrategyManager",
@@ -70,6 +78,7 @@ def test_registration_seam_and_this_list_agree():
         for node in ast.walk(tree)
         if isinstance(node, ast.ImportFrom)
         for alias in node.names
+        if node.module and node.module.endswith(".Parallel_Strategy_Manager")
     }
     assert imported == {cls for _, cls in REGISTERED_MANAGERS.values()}, (
         "a manager was registered or removed without updating this ratchet"
@@ -233,7 +242,9 @@ def test_kimi_k3_declares_head_parallel_attention_and_resident_ep():
         "decode_attention": "tp8:resident",
         "decode_moe": "ep16:resident",
     }
-    from batchgen.contracts.parallel_declaration import server_layout_from_declaration
+    from batchgen.contracts.parallel_declaration import (
+        server_layout_from_declaration,
+    )
 
     layout = server_layout_from_declaration(declared, pm.world_size)
     # Prefill: a DP worker is one attention group; decode EP spans the world.

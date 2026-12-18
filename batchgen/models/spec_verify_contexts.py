@@ -8,6 +8,7 @@ import torch
 
 from batchgen.contracts.spec_algorithm import CapturedHiddenStates, CaptureSpec
 from batchgen.models.glm.glm5.releases import speculative_model_algorithms
+from batchgen.models.model_identifiers import is_deepseek_v41_flash
 
 
 def bind_gpt_verify_context(*args, **kwargs):
@@ -33,6 +34,7 @@ MODULE_CONTRACT = {
     ),
     "allowed_collaborators": (
         "batchgen.models.glm.glm5.releases",
+        "batchgen.models.model_identifiers",
         "batchgen.models.openai.gpt_oss_120b.verify_context",
         "batchgen.contracts.spec_algorithm",
         "batchgen.models.moonshotai.kimi_linear.layer_body",
@@ -124,6 +126,7 @@ class ServingVerifyContexts:
     def __init__(self, *, model, model_name, primary, auxiliary, capture, max_seqlen,
                  native_resources=None, interface=None, collapse_ihc=True):
         self.model, self.model_name = model, model_name
+        self._dspark = is_deepseek_v41_flash(model_name)
         self.primary, self.auxiliary = primary, auxiliary
         self.capture, self.max_seqlen = capture, max_seqlen
         self.last_topk = {}
@@ -149,10 +152,14 @@ class ServingVerifyContexts:
         self._target_kv_query = None
         self._target_kv_tables.clear()
         self._target_kv_buffers.clear()
+        if self._dspark:
+            # DSpark consumes hidden history only. CSA2 owns its own index.
+            return
         config = self.model.config
         dfly = getattr(config, "dfly_config", {})
         layers = tuple(dfly.get("dfly_target_index_layer", ()))
-        if getattr(self.model, "mtp_head", None) is not None:
+        if (self.model_name.lower().rsplit("/", 1)[-1] in speculative_model_algorithms()
+                and getattr(self.model, "mtp_head", None) is not None):
             layers = (77,)
         topk_width = getattr(config, "index_topk", 2048)
         for layer in layers:
@@ -325,6 +332,11 @@ class ServingVerifyContexts:
         b = len(view.plan.batch_key)
         writer = BoundedVerifyWriter(view, self.primary, self.auxiliary, self.capture)
         name = self.model_name.lower().rsplit("/", 1)[-1]
+        if self._dspark:
+            return dict(sequence_ids=view.plan.batch_key,
+                        prefix_lengths=view.state.cache_seqlens,
+                        valid_token_widths=view.write_widths,
+                        kv_capture=writer.capture_only)
         if name == "gpt-oss-120b":
             return {"verify_context": writer}
         if name in speculative_model_algorithms():
@@ -645,7 +657,7 @@ def create_native_spec_resources(*, settings, model, max_rows, max_cache_tokens,
 @contextmanager
 def capture_prefill_hidden(model, layer_indices, *, gather_hidden=None, num_input_rows=None,
                            streamed_sp8=False, collapse_ihc=True):
-    """Capture post-layer residuals while the existing prefill forward runs."""
+    """Capture the requested layer streams during the existing prefill forward."""
     spec = layer_indices if isinstance(layer_indices, CaptureSpec) else CaptureSpec(tuple(layer_indices))
     layer_indices = spec.target_layer_ids
     if spec.stream_kind == "attn_res":
@@ -665,6 +677,16 @@ def capture_prefill_hidden(model, layer_indices, *, gather_hidden=None, num_inpu
         dfly = getattr(model.config, "dfly_config", {})
         selection_layers = tuple(dfly.get("dfly_target_index_layer", ()))
         for index in sorted(set(layer_indices) | set(selection_layers)):
+            if spec.stream_kind == "pre_layer_hc_mean":
+                # The block publishes the pre-layer HC mean alongside its
+                # shifted residual and mixing weights, without DSA selections.
+                def capture_mean(module, args, output, layer=index):
+                    hidden = output[0]
+                    if hidden.ndim != 2 or hidden.shape[-1] != spec.hidden_width:
+                        raise ValueError("expected a [T, hidden_width] pre-layer HC mean")
+                    captures[layer] = hidden.detach().clone()
+                handles.append(model.model.layers[index].register_forward_hook(capture_mean))
+                continue
             wrapper = model.model.layers[index].self_attn
             previous = getattr(wrapper, "_prefill_selection_callback", None)
             selection_callbacks.append((wrapper, previous))
