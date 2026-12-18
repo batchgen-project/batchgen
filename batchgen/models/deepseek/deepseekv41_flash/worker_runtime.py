@@ -452,10 +452,10 @@ class WorkerRuntime:
         batch = self._interval(slots, positions, active.long(), 1)
         logits, _ = self._network(input_ids.masked_fill(batch.widths == 0, 0), [batch])
         batch.commit(batch.widths)
-        return {
-            "logits": logits,
-            "window": batch.decode_window(positions, active),
-        }
+        out = {"logits": logits}
+        if batch.publish_host:
+            out["window"] = batch.decode_window(positions, active)
+        return out
 
     def _verify_graph_forward(self, input_ids, positions, slots, widths):
         if self.layout.attention.group_size > 1:

@@ -30,7 +30,8 @@ def route(x, weights, top_k, route_scale, image_mask, *, ep_rank=None,
           ep_experts=None, foreign_id=0, ids_dtype=torch.long):
     gate = weights["gate.weight"]
     if (x.is_cuda and x.dtype == torch.bfloat16 and x.size(1) == 5120
-            and 1 <= x.size(0) <= 64 and gate.dtype in (torch.float32, torch.bfloat16)):
+            and ((x.size(0) == 1 and gate.dtype == torch.bfloat16)
+                 or (1 <= x.size(0) <= 64 and gate.dtype == torch.float32))):
         from batchgen_kernels.triton.dsv41_router import dsv41_router_linear
 
         return dsv41_router_linear(
@@ -39,7 +40,7 @@ def route(x, weights, top_k, route_scale, image_mask, *, ep_rank=None,
             ep_rank=ep_rank, ep_experts=ep_experts, foreign_id=foreign_id, ids_dtype=ids_dtype,
         )
     if x.is_cuda and gate.dtype == torch.bfloat16:
-        logits = F.linear(x, gate).float()
+        logits = F.linear(x, gate)
     else:
         logits = F.linear(x.float(), gate.float())
     if logits.is_cuda:

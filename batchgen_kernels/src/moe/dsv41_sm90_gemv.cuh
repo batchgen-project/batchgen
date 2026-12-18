@@ -143,6 +143,78 @@ __device__ __forceinline__ void quantize_group(
 }
 
 
+// Single-barrier M=1 fast path for K <= 5120 (groups <= 160): quantizes all groups
+// once into bank-conflict-free shared memory (stride 17), then streams weights barrier-free.
+template<bool SWIGLU>
+__global__ void dsv41_sm90_mxfp8_m1_kernel(
+        const nv_bfloat16* __restrict__ x, const uint8_t* __restrict__ w,
+        const uint8_t* __restrict__ ws, nv_bfloat16* __restrict__ out,
+        int N, int K, float limit) {
+    __shared__ __half2 sh_pairs[160][17];
+    __shared__ float sh_scale[160];
+    __shared__ float sh_ws[160];
+    const int n = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    const int groups = K >> 5;
+    const uint8_t* ws_row = ws + int64_t(n >> 5) * groups;
+    for (int g = threadIdx.x; g < groups; g += 128)
+        sh_ws[g] = decode_ue8m0_f32(__ldg(ws_row + g));
+    const int part = threadIdx.x & 3;
+    const unsigned qmask = 0xfu << (threadIdx.x & 28);
+    for (int g = threadIdx.x >> 2; g < groups; g += 32) {
+        const nv_bfloat16* src = x + int64_t(g) * 32;
+        uint4 gate = __ldg(reinterpret_cast<const uint4*>(src) + part);
+        uint4 up = {};
+        if constexpr (SWIGLU) up = __ldg(reinterpret_cast<const uint4*>(src + K) + part);
+        float v[8];
+        float peak = 1.e-4f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int shift = (j & 1) * 16;
+            float a = __uint_as_float((word(gate, j / 2) >> shift) << 16);
+            if constexpr (SWIGLU) {
+                float b = __uint_as_float((word(up, j / 2) >> shift) << 16);
+                a = fminf(a, limit);
+                float act = a * (1.f / (1.f + exp2f(-a * 1.4426950408889634f)))
+                            * fminf(limit, fmaxf(-limit, b));
+                a = __bfloat162float(__float2bfloat16_rn(act));
+            }
+            if ((__float_as_uint(a) & 0x7fffffffU) >= 0x7f800000U) asm volatile("trap;");
+            v[j] = a;
+            peak = fmaxf(peak, fabsf(a));
+        }
+        peak = fmaxf(peak, __shfl_xor_sync(qmask, peak, 1, 4));
+        peak = fmaxf(peak, __shfl_xor_sync(qmask, peak, 2, 4));
+        unsigned bits = (__float_as_uint(__fdiv_rn(peak, 448.f)) + 0x7fffffu) & 0x7f800000u;
+        if (!part) sh_scale[g] = __uint_as_float(bits);
+        float inv = __uint_as_float(0x7f000000u - bits);
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 f = make_float2(v[j * 2] * inv, v[j * 2 + 1] * inv);
+            auto q = __nv_cvt_float2_to_fp8x2(f, __NV_SATFINITE, __NV_E4M3);
+            __half2_raw h = __nv_cvt_fp8x2_to_halfraw2(q, __NV_E4M3);
+            sh_pairs[g][part * 4 + j] = __half2(h);
+        }
+    }
+    __syncthreads();
+    const uint8_t* w_row = w + int64_t(n) * K;
+    float acc = 0.f;
+    for (int g = lane; g < groups; g += 32) {
+        FP8Group b(w_row + int64_t(g) * 32);
+        float dot = 0.f;
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            float2 a = __half22float2(sh_pairs[g][j]);
+            float2 y = b.pair(j);
+            dot += a.x * y.x;
+            dot += a.y * y.y;
+        }
+        acc = scaled_add(acc, dot, sh_scale[g], sh_ws[g]);
+    }
+    float sum = warp_sum<32>(acc);
+    if (!lane) out[n] = __float2bfloat16(sum);
+}
+
 template<int ROWS, int WIDTH, bool SWIGLU>
 __global__ void dsv41_sm90_mxfp8_smallm_kernel(
         const nv_bfloat16* __restrict__ x, const uint8_t* __restrict__ w,
@@ -248,7 +320,12 @@ static void smallm_out(const at::Tensor& x, const at::Tensor& w, const at::Tenso
         else run(rows, std::integral_constant<int, 32>{}, fused);
     };
     auto dispatch = [&](auto fused) {
-        if (m == 1) launch(std::integral_constant<int, 1>{}, fused);
+        if (m == 1 && k <= 5120 && !(k <= 512 && n >= 132 * 8)) {
+            dsv41_sm90_mxfp8_m1_kernel<decltype(fused)::value>
+                <<<n / 4, 128, 0, at::cuda::getCurrentCUDAStream()>>>(
+                    static_cast<const nv_bfloat16*>(x.data_ptr()), b, sb,
+                    static_cast<nv_bfloat16*>(out.data_ptr()), n, k, float(limit.value_or(0)));
+        } else if (m == 1) launch(std::integral_constant<int, 1>{}, fused);
         else if (m == 2) launch(std::integral_constant<int, 2>{}, fused);
         else if (m <= 4) launch(std::integral_constant<int, 4>{}, fused);
         else launch(std::integral_constant<int, 8>{}, fused);

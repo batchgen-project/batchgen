@@ -264,7 +264,10 @@ class DeepSeekV41FlashServingModel(WorkerRuntime, nn.Module):
         else:
             self.graphs = DecodeGraphs(
                 self.device, c.vocab_size,
-                window_shape=(c.num_hidden_layers, c.head_dim + c.head_dim // 32),
+                window_shape=(
+                    (c.num_hidden_layers, c.head_dim + c.head_dim // 32)
+                    if tp_rank == 0 else None
+                ),
             )
             self.draft = DraftWeights(c, weights, self.device)
 

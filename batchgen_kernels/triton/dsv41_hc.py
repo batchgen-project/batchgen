@@ -262,25 +262,41 @@ def dsv41_hc_mixes(x, hc_fn, hc_scale, hc_base):
     _check(hc_scale, x.device, (3,))
     _check(hc_base, x.device, (24,))
     m = len(stream)
-    pre = x.new_empty(x.shape[:-1], dtype=torch.float32)
-    post = torch.empty_like(pre)
-    comb = pre.new_empty((*pre.shape, 4))
     split = _hc_mixes_split_k(m)
     if m:
         with torch.cuda.device(x.device):
-            partials = pre.new_empty((m, split, 25))
+            partials = x.new_empty((m, split, 25), dtype=torch.float32)
             block_m = min(triton.next_power_of_2(m), 8)
             dsv41_hc_mixes_splitk_partial_kernel[(triton.cdiv(m, block_m), split)](
                 stream, hc_fn, partials, m, stream.stride(0), stream.stride(1),
                 D=_D, SPLIT_K=split, BLOCK_K=32, BLOCK_M=block_m,
                 num_warps=4,
             )
+            native_tail = (
+                _native_op("dsv41_sm90_hc_sinkhorn_rms")
+                if m <= 128 and torch.cuda.get_device_capability(x.device)[0] == 9
+                else None
+            )
+            if native_tail is not None:
+                p_out, post_out, comb_out, _ = native_tail(
+                    partials, hc_scale, hc_base, None, None, 0.0
+                )
+                return (
+                    p_out.view(x.shape[:-1]),
+                    post_out.view(x.shape[:-1]),
+                    comb_out.view(*x.shape[:-1], 4),
+                )
+            pre = x.new_empty(x.shape[:-1], dtype=torch.float32)
+            post = torch.empty_like(pre)
+            comb = pre.new_empty((*pre.shape, 4))
             dsv41_hc_mixes_splitk_sinkhorn_kernel[(m,)](
                 partials, hc_scale, hc_base, pre, post, comb, None, 0., SPLIT_PAD=split,
                 D=_D, SPLIT_K=split, NORM_EPS=1e-20, HC_EPS=1e-6,
                 ITERS=20, num_warps=2 if split == 128 else 1,
             )
-    return pre, post, comb
+            return pre, post, comb
+    pre = x.new_empty(x.shape[:-1], dtype=torch.float32)
+    return pre, torch.empty_like(pre), pre.new_empty((*pre.shape, 4))
 
 
 def dsv41_hc_pre(x, pre_mix):
@@ -425,21 +441,37 @@ def dsv41_hc_post_pre_rms_mixes(
     m = len(stream)
     with torch.cuda.device(device):
         h_out = residual.new_empty(residual.shape)
-        x_out = x.new_empty(x.shape)
-        pre = residual.new_empty(residual.shape[:-1], dtype=torch.float32)
-        post2 = torch.empty_like(pre)
-        comb2 = pre.new_empty((*pre.shape, 4))
         if m:
             block_m = min(triton.next_power_of_2(m), 8)
             split = 160
-            partials = pre.new_empty((m, split, 26))
+            partials = residual.new_empty((m, split, 26), dtype=torch.float32)
             y_tmp = x.new_empty((m, _D))
-            inv = pre.new_empty((m,))
             dsv41_hc_post_pre_rms_mixes_stage1_kernel[(triton.cdiv(m, block_m), split)](
                 x, stream, post, comb, next_pre, next_fn, h_out, y_tmp, partials,
                 m, stream.stride(0), stream.stride(1), D=_D, SPLIT_K=split,
                 BLOCK_M=block_m, num_warps=4, enable_fp_fusion=False,
             )
+            native_tail = (
+                _native_op("dsv41_sm90_hc_sinkhorn_rms")
+                if m <= 128 and torch.cuda.get_device_capability(device)[0] == 9
+                else None
+            )
+            if native_tail is not None:
+                p_out, post_out, comb_out, rms_out = native_tail(
+                    partials, next_scale, next_base, y_tmp, next_weight, float(eps)
+                )
+                return (
+                    h_out,
+                    rms_out.view(x.shape),
+                    p_out.view(residual.shape[:-1]),
+                    post_out.view(residual.shape[:-1]),
+                    comb_out.view(*residual.shape[:-1], 4),
+                )
+            x_out = x.new_empty(x.shape)
+            pre = residual.new_empty(residual.shape[:-1], dtype=torch.float32)
+            post2 = torch.empty_like(pre)
+            comb2 = pre.new_empty((*pre.shape, 4))
+            inv = pre.new_empty((m,))
             dsv41_hc_mixes_splitk_sinkhorn_kernel[(m,)](
                 partials, next_scale, next_base, pre, post2, comb2, inv, eps,
                 SPLIT_PAD=triton.next_power_of_2(split), D=_D, SPLIT_K=split,
@@ -450,4 +482,7 @@ def dsv41_hc_post_pre_rms_mixes(
             dsv41_hc_rms_apply_kernel[(m, _D // block)](
                 y_tmp, inv, next_weight, x_out, D=_D, BLOCK=block, num_warps=block // 32,
             )
-    return h_out, x_out, pre, post2, comb2
+            return h_out, x_out, pre, post2, comb2
+        x_out = x.new_empty(x.shape)
+        pre = residual.new_empty(residual.shape[:-1], dtype=torch.float32)
+        return h_out, x_out, pre, torch.empty_like(pre), pre.new_empty((*pre.shape, 4))

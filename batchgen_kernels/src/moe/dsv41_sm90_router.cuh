@@ -120,22 +120,66 @@ __device__ __forceinline__ float score(float x) {
     return result;
 }
 
-template<class Id>
-__global__ void select_routes_warp(const float* logits, const float* bias, const bool* image,
+// 1-pass M=1 BF16 GEMV: one warp per expert, 16-byte coalesced loads, no split-K.
+__global__ void project_m1_bf16(const BF* __restrict__ x, const BF* __restrict__ gate,
+                                float* __restrict__ logits, int experts, int64_t hidden) {
+    const int expert = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (expert >= experts) return;
+    const int lane = threadIdx.x & 31;
+    const BF* w_row = gate + int64_t(expert) * hidden;
+    float acc = 0.f;
+    const bool aligned = !((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w_row)) & 15);
+    if (aligned) {
+        const uint4* xv = reinterpret_cast<const uint4*>(x);
+        const uint4* wv = reinterpret_cast<const uint4*>(w_row);
+        const int64_t vecs = hidden >> 3;
+        for (int64_t i = lane; i < vecs; i += 32) {
+            uint4 ax = __ldg(xv + i);
+            uint4 aw = __ldg(wv + i);
+            BF bx[8], bw[8];
+            memcpy(bx, &ax, sizeof(ax));
+            memcpy(bw, &aw, sizeof(aw));
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                asm("fma.rn.f32 %0, %1, %2, %0;"
+                    : "+f"(acc) : "f"(__bfloat162float(bx[j])), "f"(__bfloat162float(bw[j])));
+            }
+        }
+    } else {
+        for (int64_t k = lane * 8; k < hidden; k += 256) {
+            float vx[8], vw[8];
+            load8(x + k, 1, vx);
+            load8(w_row + k, 1, vw);
+            #pragma unroll
+            for (int j = 0; j < 8; ++j)
+                asm("fma.rn.f32 %0, %1, %2, %0;" : "+f"(acc) : "f"(vx[j]), "f"(vw[j]));
+        }
+    }
+    #pragma unroll
+    for (int d = 16; d; d >>= 1)
+        acc = add(acc, __shfl_down_sync(0xffffffffu, acc, d));
+    if (!lane) logits[expert] = acc;
+}
+
+template<class LogitT, class Id>
+__global__ void select_routes_warp(const LogitT* logits, const float* bias, const bool* image,
                                    const float* vision, Id* ids, float* weights, int experts,
                                    int k, float scale, int64_t start, int64_t size,
                                    int64_t foreign, bool mask) {
     int row = blockIdx.x, lane = threadIdx.x;
     const float* offset = image && image[row] ? vision : bias;
     const Candidate invalid{-CUDART_INF_F, 512};
-    float scores[8] = {};
-    Candidate cand[8];
+    float scores[16] = {};
+    Candidate cand[16];
     #pragma unroll
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < 16; ++i) {
         int e = lane + i * 32;
         cand[i] = invalid;
         if (e < experts) {
-            scores[i] = score(logits[row * experts + e]);
+            float raw;
+            if constexpr (std::is_same_v<LogitT, BF>) raw = __bfloat162float(logits[row * experts + e]);
+            else raw = logits[row * experts + e];
+            scores[i] = score(raw);
             cand[i] = {add(scores[i], offset[e]), e};
         }
     }
@@ -146,12 +190,12 @@ __global__ void select_routes_warp(const float* logits, const float* bias, const
     for (int n = 0; n < k; ++n) {
         Candidate c = cand[0];
         #pragma unroll
-        for (int i = 1; i < 8; ++i) c = best(c, cand[i]);
+        for (int i = 1; i < 16; ++i) c = best(c, cand[i]);
         c = warp_best(c);
         int winner = __shfl_sync(0xffffffff, c.id, 0);
         float value = 0.f;
         #pragma unroll
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < 16; ++i) {
             if (cand[i].id == winner) {
                 value = scores[i];
                 cand[i] = invalid;
@@ -281,7 +325,15 @@ inline std::tuple<at::Tensor, at::Tensor> dsv41_sm90_router_linear(
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     int splits = 1;
     at::Tensor logits;
-    if (gate_weight.scalar_type() == at::kBFloat16 && x.stride(1) == 1 && x.stride(0) >= x.size(1)) {
+    if (gate_weight.scalar_type() == at::kBFloat16 && rows == 1
+        && x.is_contiguous() && x.size(1) % 256 == 0) {
+        logits = at::empty({1, experts}, bias.options());
+        dsv41_router::project_m1_bf16<<<(experts + 3) / 4, 128, 0, stream>>>(
+            reinterpret_cast<const dsv41_router::BF*>(x.data_ptr()),
+            reinterpret_cast<const dsv41_router::BF*>(gate_weight.data_ptr()),
+            logits.data_ptr<float>(), experts, x.size(1));
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    } else if (gate_weight.scalar_type() == at::kBFloat16 && x.stride(1) == 1 && x.stride(0) >= x.size(1)) {
         logits = at::empty({rows, experts}, bias.options());
         // Column-major view of the row-major result: logits.T = gate_weight @ x.T.
         int hidden = x.size(1);
@@ -319,8 +371,8 @@ inline std::tuple<at::Tensor, at::Tensor> dsv41_sm90_router_linear(
     auto select = [&](auto* out) {
         const bool* image = image_mask ? image_mask->data_ptr<bool>() : nullptr;
         const float* vision = vision_bias ? vision_bias->data_ptr<float>() : nullptr;
-        if (experts <= 256 && splits == 1) {
-            dsv41_router::select_routes_warp<<<rows, 32, 0, stream>>>(
+        if (splits == 1) {
+            dsv41_router::select_routes_warp<float><<<rows, 32, 0, stream>>>(
                 logits.data_ptr<float>(), bias.data_ptr<float>(), image, vision,
                 out, weights.data_ptr<float>(), experts, top_k, route_scale,
                 ep_start, ep_size, foreign_id, mask_ep);
@@ -333,6 +385,55 @@ inline std::tuple<at::Tensor, at::Tensor> dsv41_sm90_router_linear(
     };
     if (ids_dtype == at::kInt) select(ids.data_ptr<int32_t>());
     else select(ids.data_ptr<int64_t>());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {ids, weights};
+}
+
+inline std::tuple<at::Tensor, at::Tensor> dsv41_sm90_router_select(
+    const at::Tensor& logits, const at::Tensor& bias,
+    const std::optional<at::Tensor>& image_mask, const std::optional<at::Tensor>& vision_bias,
+    int64_t top_k, double route_scale, int64_t ep_start, int64_t ep_size,
+    int64_t foreign_id, bool mask_ep, at::ScalarType ids_dtype) {
+    TORCH_CHECK(logits.is_cuda() && logits.is_contiguous() && logits.dim() == 2 &&
+                (logits.scalar_type() == at::kFloat || logits.scalar_type() == at::kBFloat16) &&
+                logits.size(0) >= 1 && logits.size(0) <= 128 &&
+                logits.size(1) >= 1 && logits.size(1) <= 512,
+                "expected contiguous CUDA FP32/BF16 logits[1..128, 1..512]");
+    int rows = logits.size(0), experts = logits.size(1);
+    auto vector_ok = [&](const at::Tensor& t, int len, at::ScalarType dtype) {
+        return t.device() == logits.device() && t.is_contiguous() && t.dim() == 1 &&
+               t.size(0) == len && t.scalar_type() == dtype;
+    };
+    TORCH_CHECK(vector_ok(bias, experts, at::kFloat), "expected FP32 bias[experts]");
+    TORCH_CHECK(image_mask.has_value() == vision_bias.has_value() &&
+                (!image_mask || (vector_ok(*image_mask, rows, at::kBool) &&
+                                 vector_ok(*vision_bias, experts, at::kFloat))),
+                "expected paired bool image_mask[rows] and FP32 vision_bias[experts]");
+    TORCH_CHECK(top_k >= 1 && top_k <= 8 && top_k <= experts, "invalid top_k");
+    TORCH_CHECK(!mask_ep || (ep_start >= 0 && ep_size > 0), "invalid EP range");
+    TORCH_CHECK(ids_dtype == at::kInt || ids_dtype == at::kLong, "expected int32/int64 ids");
+
+    c10::cuda::CUDAGuard guard(logits.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    auto ids = at::empty({rows, top_k}, logits.options().dtype(ids_dtype));
+    auto weights = at::empty({rows, top_k}, bias.options());
+    const bool* image = image_mask ? image_mask->data_ptr<bool>() : nullptr;
+    const float* vision = vision_bias ? vision_bias->data_ptr<float>() : nullptr;
+    auto launch_sel = [&](auto* out) {
+        if (logits.scalar_type() == at::kBFloat16) {
+            dsv41_router::select_routes_warp<dsv41_router::BF><<<rows, 32, 0, stream>>>(
+                reinterpret_cast<const dsv41_router::BF*>(logits.data_ptr()),
+                bias.data_ptr<float>(), image, vision, out, weights.data_ptr<float>(),
+                experts, top_k, route_scale, ep_start, ep_size, foreign_id, mask_ep);
+        } else {
+            dsv41_router::select_routes_warp<float><<<rows, 32, 0, stream>>>(
+                logits.data_ptr<float>(), bias.data_ptr<float>(), image, vision, out,
+                weights.data_ptr<float>(), experts, top_k, route_scale,
+                ep_start, ep_size, foreign_id, mask_ep);
+        }
+    };
+    if (ids_dtype == at::kInt) launch_sel(ids.data_ptr<int32_t>());
+    else launch_sel(ids.data_ptr<int64_t>());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return {ids, weights};
 }

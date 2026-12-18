@@ -85,7 +85,7 @@ def test_router_linear_replay(rows, experts, k, dtype, vision):
         )
 
         def check(pair, *, serving=False):
-            if serving and rows > 64 and dtype == torch.bfloat16:
+            if serving and rows >= 2 and dtype == torch.bfloat16:
                 # Match cuBLAS rounding at the BF16 output boundary.
                 logits = torch.nn.functional.linear(buf, gpu["gate.weight"]).float().cpu()
             else:
@@ -247,6 +247,7 @@ def test_sm90_router_strides(rows, step, dtype, experts):
         expected = kernels.dsv41_router_linear(*args)
     with patch.object(kernels, "_native_op", return_value=native) as lookup:
         actual = kernels.dsv41_router_linear(*args)
-        assert lookup.call_count == int(32 <= rows <= 128)
+        expected = int((rows == 1 and dtype == torch.bfloat16) or (32 <= rows <= 128))
+        assert lookup.call_count == expected
     torch.testing.assert_close(actual[0], expected[0], atol=0, rtol=0)
     torch.testing.assert_close(actual[1], expected[1], atol=1e-5, rtol=0)
