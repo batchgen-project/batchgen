@@ -566,7 +566,10 @@ def _index(x, qr, batch, weights, layer, ratio):
             dsv41_paged_fp4_indexer_scores,
         )
 
-        filtered = 0 <= c.candidate_source_layer_id < layer
+        num_blocks = (width + c.candidate_block_size - 1) // c.candidate_block_size
+        topk_blocks = getattr(c, "candidate_topk_blocks", None)
+        needs_filter = topk_blocks is None or num_blocks > topk_blocks
+        filtered = needs_filter and 0 <= c.candidate_source_layer_id < layer
         if filtered and batch.candidates is None:
             raise RuntimeError("missing CSA2 candidate source")
         if history is not None:
@@ -594,7 +597,7 @@ def _index(x, qr, batch, weights, layer, ratio):
                 )
                 if filtered:
                     selected = _filtered_selection(scores, selected)
-                if layer == c.candidate_source_layer_id:
+                if layer == c.candidate_source_layer_id and needs_filter:
                     lengths = (batch.positions[sl, :, None] + 1) // ratio
                     candidates.append(_candidate_blocks(scores, lengths, c))
             else:
@@ -603,12 +606,14 @@ def _index(x, qr, batch, weights, layer, ratio):
                     scores, lengths, c, layer, previous, premasked=filtered, key_ids=key_ids,
                     width=width,
                 )
-                if layer == c.candidate_source_layer_id:
+                if layer == c.candidate_source_layer_id and needs_filter:
                     candidates.append(keep)
             results.append(selected)
         batch.indices = _join_tiles(results)
         if candidates:
             batch.candidates = _join_tiles(candidates)
+        elif layer == c.candidate_source_layer_id:
+            batch.candidates = None
         return
     # Fixed tile sizes bound score scratch. Neither the live length nor
     # the selected token count is materialized on the host.

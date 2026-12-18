@@ -123,7 +123,7 @@ def dsv41_router(
             _route[(rows,)](
                 logits, bias, image_mask, vision_bias, ids, weights, float(route_scale),
                 start, size, foreign_id, ep_rank is not None,
-                experts, top_k, triton.next_power_of_2(experts), num_warps=1,
+                experts, top_k, triton.next_power_of_2(experts), num_warps=4,
             )
     return ids, weights
 
