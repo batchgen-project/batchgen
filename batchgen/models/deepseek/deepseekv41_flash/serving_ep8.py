@@ -107,9 +107,13 @@ def prewarm_ep8(comm, device, rows, hidden, top_k, *, tp_size=1, graph_widths=No
         ar = symm_mem.empty((rows, hidden), device=device, dtype=torch.bfloat16)
         vocab = symm_mem.empty((rows, vocab_size), device=device, dtype=torch.bfloat16)
         aux = (
-            torch.cuda.Stream(device=device),
-            torch.cuda.Event(),
-            torch.cuda.Event(),
+            (
+                torch.cuda.Stream(device=device),
+                torch.cuda.Event(),
+                torch.cuda.Event(),
+            )
+            if torch.device(device).type == "cuda"
+            else None
         )
         comm._v41_tp8 = (
             "symm_mem", ar, group.group_name, symm_mem.rendezvous(ar, group),
