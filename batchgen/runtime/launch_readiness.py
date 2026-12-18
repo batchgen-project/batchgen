@@ -43,7 +43,10 @@ MODULE_CONTRACT = {
     "purpose": "Run bounded cold-start node readiness gates before allocating ports, SHM, or GPUs.",
     "state_lifetime": "stateless",
     "owned_mutable_state": (),
-    "allowed_collaborators": ("batchgen.server.weight_store_staging",),
+    "allowed_collaborators": (
+        "batchgen.server.server_args",
+        "batchgen.server.weight_store_staging",
+    ),
 }
 
 STATUS_OK = "ok"
@@ -211,6 +214,7 @@ class LaunchTarget:
     nnodes: int = 1
     node_rank: int = 0
     world_size: int = 1
+    requires_converted_ckpt: bool = True
 
     @classmethod
     def from_server_args(cls, server_args: Any) -> "LaunchTarget":
@@ -219,8 +223,20 @@ class LaunchTarget:
         def _path(value: Any) -> Optional[Path]:
             return None if value is None else Path(str(value))
 
+        model = str(getattr(server_args, "model", "") or "")
+        requires_converted_ckpt = True
+        if model:
+            from batchgen.server.server_args import (
+                get_model_launch_capabilities,
+            )
+
+            requires_converted_ckpt = get_model_launch_capabilities(
+                model
+            ).requires_converted_ckpt
+
         return cls(
-            model=str(getattr(server_args, "model", "")),
+            model=model,
+            requires_converted_ckpt=requires_converted_ckpt,
             distributed_weight_config=_path(
                 getattr(server_args, "distributed_weight_config", None)
             ),
@@ -626,7 +642,18 @@ class LaunchReadinessProbe:
         if target.cache_dir is not None:
             probes.append(("model config", target.cache_dir / "config.json", 1 << 16))
         converted = target.effective_converted_ckpt_dir()
-        if converted is not None:
+        if not target.requires_converted_ckpt:
+            if target.cache_dir is not None:
+                index = target.cache_dir / "model.safetensors.index.json"
+                missing = target.cache_dir / "*.safetensors"
+                try:
+                    checkpoint = index if index.exists() else min(
+                        target.cache_dir.glob("*.safetensors"), default=missing
+                    )
+                except OSError:
+                    checkpoint = missing
+                probes.append(("raw checkpoint", checkpoint, 1 << 16))
+        elif converted is not None:
             sidecars: Sequence[Path] = ()
             try:
                 sidecars = sorted(converted.glob("*.json"))
@@ -875,20 +902,7 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[List[str]] = None) -> int:
     args = _build_parser().parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    target = LaunchTarget(
-        model=args.model,
-        distributed_weight_config=args.distributed_weight_config,
-        listen_port=args.listen_port,
-        cache_dir=args.cache_dir,
-        converted_ckpt_dir=args.converted_ckpt_dir,
-        fast_init=args.fast_init,
-        dist_init_addr=args.dist_init_addr,
-        restart_control_addr=args.restart_control_addr,
-        pynccl_port_base=args.pynccl_port_base,
-        nnodes=args.nnodes,
-        node_rank=args.node_rank,
-        world_size=args.world_size,
-    )
+    target = LaunchTarget.from_server_args(args)
     report = probe_launch_readiness(target, read_deadline_s=args.read_deadline_s)
     if args.json:
         sys.stdout.write(json.dumps(report.to_json(), indent=2) + "\n")

@@ -41,12 +41,17 @@ Usage:
     batch = tokenizer(["Hello", "World"], return_tensors="pt", padding=True)
 """
 
-from typing import Dict, Type, Optional, TYPE_CHECKING
 import importlib
 import logging
+from typing import TYPE_CHECKING, Dict, Optional, Type
 
-from .model_registry import HY4_MODEL_TYPES, resolve_hy4_model_type
+from batchgen.models.model_identifiers import (
+    DEEPSEEK_V41_MODEL_TYPES,
+    is_deepseek_v41_flash,
+)
+
 from .model_name_utils import KIMI_K25_BACKEND_MODEL_IDS
+from .model_registry import HY4_MODEL_TYPES, resolve_hy4_model_type
 
 if TYPE_CHECKING:
     from .base_tokenizer import BaseTokenizer
@@ -110,6 +115,7 @@ for model_id in KIMI_K25_BACKEND_MODEL_IDS:
 # Retain the public alias inventory, including the exact-match HY4 names.
 _HY4_TOKENIZER_TYPES = {"hy_v4_vl": "hy_v4", "hy_v4_flash": "hy_v4_flash"}
 TOKENIZER_NAME_PATTERNS = {
+    **DEEPSEEK_V41_MODEL_TYPES,
     **_TOKENIZER_SUBSTRINGS,
     **{name: _HY4_TOKENIZER_TYPES[kind] for name, kind in HY4_MODEL_TYPES.items()},
 }
@@ -143,6 +149,8 @@ def resolve_tokenizer_type(model_identifier: str) -> Optional[str]:
     render the same chat template and encode with the same vocabulary. Returns
     None when no pattern matches.
     """
+    if is_deepseek_v41_flash(model_identifier):
+        return "deepseek_v41"
     hy4_type = resolve_hy4_model_type(model_identifier)
     if hy4_type is not None:
         return _HY4_TOKENIZER_TYPES[hy4_type]
@@ -216,6 +224,7 @@ def get_registered_tokenizers() -> Dict[str, Type["BaseTokenizer"]]:
 
 
 _TOKENIZER_MODULES = {
+    "deepseek_v41": "batchgen.models.deepseek.deepseekv41_flash.tokenizer",
     "deepseek_v4": "batchgen.models.deepseek.deepseekv4_flash.tokenizer",
     "deepseek_v3": "batchgen.models.deepseek.deepseekv3.tokenizer",
     "gpt_oss": "batchgen.models.openai.gpt_oss_120b.tokenizer",

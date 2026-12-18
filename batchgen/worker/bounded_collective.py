@@ -73,19 +73,23 @@ def check_dist_work_error(work) -> bool:
     return True
 
 
-def drain_cuda_stream_bounded(device, *, probe, sleep_s=0.0005, stream=None) -> bool:
+def drain_cuda_stream_bounded(device, *, probe, sleep_s=0.0005, stream=None, spin_iters=4096) -> bool:
     if probe is not None and probe():
         return False
     event = torch.cuda.Event()
     event.record(torch.cuda.current_stream(device) if stream is None else stream)
+    spins = 0
     while not event.query():
         if probe is not None and probe():
             return False
-        time.sleep(sleep_s)
+        if spins < spin_iters:
+            spins += 1
+        else:
+            time.sleep(sleep_s)
     return True
 
 
-def poll_dist_work_bounded(work, *, comm_device, probe, sleep_s=0.0005) -> bool:
+def poll_dist_work_bounded(work, *, comm_device, probe, sleep_s=0.0005, spin_iters=4096) -> bool:
     if work is None:
         raise RuntimeError("async collective returned no Work handle")
     work_verified = False
@@ -93,10 +97,14 @@ def poll_dist_work_bounded(work, *, comm_device, probe, sleep_s=0.0005) -> bool:
     if is_cuda and callable(getattr(work, "block_current_stream", None)):
         work.block_current_stream()
     else:
+        spins = 0
         while not work.is_completed():
             if probe is not None and probe():
                 return False
-            time.sleep(sleep_s)
+            if spins < spin_iters:
+                spins += 1
+            else:
+                time.sleep(sleep_s)
         work_verified = check_dist_work_error(work)
         if not work_verified:
             work.wait()
@@ -104,12 +112,16 @@ def poll_dist_work_bounded(work, *, comm_device, probe, sleep_s=0.0005) -> bool:
     if is_cuda:
         event = torch.cuda.Event()
         event.record(torch.cuda.current_stream(comm_device))
+        spins = 0
         while not event.query():
             if not work_verified:
                 work_verified = check_dist_work_error(work)
             if probe is not None and probe():
                 return False
-            time.sleep(sleep_s)
+            if spins < spin_iters:
+                spins += 1
+            else:
+                time.sleep(sleep_s)
         if not work_verified:
             work_verified = check_dist_work_error(work)
     return True
@@ -179,7 +191,7 @@ def bounded_all_gather_object(
         return True, [None] * world_size
     host = torch.zeros(max_len, dtype=torch.uint8, device="cpu")
     if payload:
-        host[:len(payload)] = torch.tensor(list(payload), dtype=torch.uint8, device="cpu")
+        host[:len(payload)] = torch.tensor(bytearray(payload), dtype=torch.uint8, device="cpu")
     local_buf = _stage_to_comm_device(host, comm_device, probe=probe)
     if local_buf is None:
         return False, []
@@ -189,7 +201,10 @@ def bounded_all_gather_object(
         comm_device=comm_device, probe=probe,
     ):
         return False, []
-    return True, [decode(bytes(buf[:n].tolist())) if n else None for buf, n in zip(buffers, lengths)]
+    return True, [
+        decode(buf[:n].cpu().numpy().tobytes()) if n else None
+        for buf, n in zip(buffers, lengths)
+    ]
 
 
 def bounded_broadcast_object_list(object_list, *, src=0, rank, device, probe, group=None) -> bool:
@@ -211,7 +226,7 @@ def bounded_broadcast_object_list(object_list, *, src=0, rank, device, probe, gr
         return False
     host = torch.zeros(int(length.item()), dtype=torch.uint8, device="cpu")
     if payload:
-        host[:] = torch.tensor(list(payload), dtype=torch.uint8, device="cpu")
+        host[:] = torch.tensor(bytearray(payload), dtype=torch.uint8, device="cpu")
     buffer = _stage_to_comm_device(host, comm_device, probe=probe)
     if buffer is None:
         return False
@@ -220,7 +235,7 @@ def bounded_broadcast_object_list(object_list, *, src=0, rank, device, probe, gr
         comm_device=comm_device, probe=probe,
     ):
         return False
-    object_list[:] = pickle.loads(bytes(buffer.tolist()))
+    object_list[:] = pickle.loads(buffer.cpu().numpy().tobytes())
     return True
 
 

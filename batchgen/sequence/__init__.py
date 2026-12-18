@@ -1,10 +1,11 @@
 """Sequence metadata and exact page-size-aware decode reservations."""
 import itertools
+import math
 from dataclasses import dataclass
 from enum import Enum, IntEnum
 from typing import Dict, List, Optional, Set, Tuple
+
 import torch
-import math
 
 from batchgen.contracts.decode_step import DecodeAdmissionConfig
 
@@ -72,7 +73,7 @@ class SequenceEntry:
     __slots__ = (
         'uuid', 'global_idx', 'prompt_length', 'max_decode_length',
         'status', 'decoded_length', 'current_context_length',
-        'input_ids', 'decoded_tokens',
+        'input_ids', 'decoded_tokens', 'multimodal_inputs', 'token_types',
         'kv_token_budget', 'assigned_rank', 'eos_reached', 'completion_delivered',
         # Prefix-grouped admission order, the default assignment; a wave on
         # prefix_rank_assignment_mode 'global_idx' leaves this unset.
@@ -156,6 +157,9 @@ class SequenceEntry:
         global_idx: int,
         prompt_length: int,
         max_decode_length: int,
+        *,
+        multimodal_inputs: Optional[object] = None,
+        token_types: Optional[torch.Tensor] = None,
     ):
         self.uuid = uuid
         self.global_idx = global_idx
@@ -165,6 +169,9 @@ class SequenceEntry:
         self.decoded_length = 0
         self.current_context_length = prompt_length
         self.input_ids: Optional[torch.Tensor] = None
+        # Host metadata survives allocation resets until the prefill wave completes.
+        self.multimodal_inputs = multimodal_inputs
+        self.token_types = token_types  # -1 for text, nonnegative for image tokens
         self.decoded_tokens: Optional[torch.Tensor] = None
         self.kv_token_budget: int = prompt_length + max_decode_length
         self.assigned_rank: Optional[int] = None
@@ -239,7 +246,13 @@ class SequenceEntry:
     def log_event(self, event: int, rank: int, detail: str = "") -> None:
         """Log a lifespan event. No-op when BATCHGEN_SEQ_LIFESPAN is not set."""
         import logging
-        from batchgen.sequence.lifespan import ENABLED, MAX_EVENTS, SeqEvent, SeqEventRecord
+
+        from batchgen.sequence.lifespan import (
+            ENABLED,
+            MAX_EVENTS,
+            SeqEvent,
+            SeqEventRecord,
+        )
         if not ENABLED:
             return
         expected_ctx = self.original_prompt_length + self.decoded_length
@@ -453,6 +466,9 @@ class SequenceEntry:
     def status_transition(self, new_status: SequenceStatus) -> None:
         if new_status in self.VALID_TRANSITIONS[self.status]:
             self.status = new_status
+            if new_status == SequenceStatus.PREFILLED:
+                # The transition runs on every rank, including non-owning DP replicas.
+                self.multimodal_inputs = self.token_types = None
         else:
             raise ValueError(
                 f"Invalid status transition from {self.status.name} to {new_status.name} "

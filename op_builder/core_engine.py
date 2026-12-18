@@ -6,11 +6,11 @@ BATCHGEN_CORE_ROOT = "core/"
 
 
 def _torch_cxx_std() -> str:
-    """C++ standard required by the active Torch (>=2.15 headers need C++20)."""
+    """C++ standard required by the active Torch (>=2.14 headers need C++20)."""
     import torch
 
     major, minor = (int(part) for part in torch.__version__.split("+")[0].split(".")[:2])
-    return "-std=c++20" if (major, minor) >= (2, 15) else "-std=c++17"
+    return "-std=c++20" if (major, minor) >= (2, 14) else "-std=c++17"
 
 
 def _libucx_paths():

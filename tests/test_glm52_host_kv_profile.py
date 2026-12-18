@@ -74,13 +74,8 @@ def test_glm53_uses_glm5_primary_and_glm52_indexer_host_kv_profiles(monkeypatch)
         )
 
 
-def test_only_glm52_aux_is_page_split_fp8(monkeypatch):
-    """The page-split FP8 flip lives in the GLM-5.2/5.3 aux profile only.
-
-    Every other profile — the GLM-5.x MLA primary, the GLM-5/5.1 indexer,
-    DeepSeek-V3.2's indexer, the MLA and GQA caches — must stay bf16 AoS, so a
-    reader of any of those regions keeps seeing token-major bf16 records.
-    """
+def test_page_split_indexers_and_contiguous_kv_profiles(monkeypatch):
+    """V4.1 stores interleaved FP8 window rows, distinct from split indexer pages."""
 
     config = _load_host_kv_config(monkeypatch)
     profiles = kv_profiles.DEFAULT_KV_CATALOG.profiles
@@ -98,7 +93,8 @@ def test_only_glm52_aux_is_page_split_fp8(monkeypatch):
         if name in ("glm5_2_indexer", "hy4_indexer", "kimi_k31_indexer"):
             continue
         assert profile.page_format == config.PAGE_FORMAT_CONTIGUOUS_AOS, name
-        assert profile.kv_dtype == "bfloat16", name
+        expected = "float8_e4m3fn" if name == "deepseek_v41_flash" else "bfloat16"
+        assert profile.kv_dtype == expected, name
         assert not profile.is_page_split, name
         assert profile.k_data_dim() == profile.k_head_dim, name
 

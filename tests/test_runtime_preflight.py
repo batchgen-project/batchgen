@@ -45,7 +45,12 @@ def test_blackwell_kimi_contracts_remain_selected(model_type, capability):
     assert contract.require_deepgemm == preflight._CONTRACTS[model_type].require_deepgemm
 
 
-@pytest.mark.parametrize("version", ["2.13.0", "2.13.0+cu130"])
+def test_deepseek_v41_hopper_does_not_require_flash_attn():
+    contract = preflight._contract_for_capability("deepseek_v41", (9, 0))
+    assert contract.modules == ("libucx",)
+
+
+@pytest.mark.parametrize("version", ["2.13.0", "2.13.0+cu130", "2.14.1", "2.14.1+cu130"])
 def test_cu130_pinned_torch_passes(monkeypatch, version):
     monkeypatch.setenv("TORCH_CUDA_CHANNEL", "cu130")
     monkeypatch.setattr(preflight.torch, "__version__", version)
@@ -54,8 +59,8 @@ def test_cu130_pinned_torch_passes(monkeypatch, version):
 
 
 @pytest.mark.parametrize("version,cuda,match", [
-    ("2.9.0+cu130", "13.0", "expected 2.13.0 for cu130"),
-    ("2.15.0+cu130", "13.0", "expected 2.13.0 for cu130"),
+    ("2.9.0+cu130", "13.0", r"expected 2\.13\.0 or 2\.14\.x for cu130"),
+    ("2.15.0+cu130", "13.0", r"expected 2\.13\.0 or 2\.14\.x for cu130"),
     ("2.13.0+cu128", "12.8", "does not match"),
     ("2.13.0", None, "does not match"),
 ])
