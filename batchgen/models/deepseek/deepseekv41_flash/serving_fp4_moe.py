@@ -252,6 +252,18 @@ def _run_sm120_once(ops, x, ids, weights, gate_up, down, experts, *, out=None):
     return output
 
 
+def _reduce_prefill(down, rows, shared, out):
+    from batchgen_kernels.triton.dsv41_mxfp8 import dsv41_moe_reduce
+
+    # The decode shared= epilogue rounds routed rows to BF16 before addition.
+    # Include the shared expert last in the FP32 sum for DP prefill instead.
+    end = len(down)
+    tail = torch.arange(end - len(shared), end, device=rows.device, dtype=rows.dtype)
+    down[-len(shared):].copy_(shared)
+    rows = torch.cat((rows, tail[:, None]), dim=1)
+    return dsv41_moe_reduce(down, rows, tail[-1] + 1, out=out)
+
+
 def _fp4_backend(major):
     if major == 9:
         try:
@@ -589,7 +601,7 @@ class DeepSeekV41FP4MoEBackend:
             weight, scale = packed, permuted
         return weight, scale
 
-    def _project(self, x, routes, layout, matrix, *, swiglu, counts, active):
+    def _project(self, x, routes, layout, matrix, *, swiglu, counts, active, extra_rows=0):
         from batchgen_kernels.triton.dsv41_mxfp8 import (
             dsv41_moe_quantize_kernel,
         )
@@ -614,9 +626,12 @@ class DeepSeekV41FP4MoEBackend:
                 swiglu, self._native_mx,
             )
         if self._native_mx:
-            return self._gemm(
+            result = self._gemm(
                 a, weight, sa, scales, ptr, out_dtype=torch.bfloat16
             )
+            if extra_rows:
+                result = F.pad(result, (0, 0, 0, extra_rows))
+            return result
         starts = ptr[:-1]
         workspace = ptr.new_empty(0)
         outputs = rows[:0]
@@ -624,7 +639,7 @@ class DeepSeekV41FP4MoEBackend:
         if split_k > 1:
             partials = a.new_empty((split_k, capacity, n), dtype=torch.float32)
         else:
-            output = a.new_empty((capacity, n))
+            output = a.new_empty((capacity + extra_rows, n))
         # Top-k selects each expert at most once per token. The down
         # projection's x is already expanded, so count tokens via routes.
         max_m_blocks = max(1, (len(routes) + 15) // 16)
@@ -632,7 +647,8 @@ class DeepSeekV41FP4MoEBackend:
             a, matrix[2], outputs, matrix[3], starts, counts,
             self.experts, n, k, workspace, self.experts, n // 256,
             max_m_blocks, variant=variant, split_k=split_k, partials=partials,
-            active_experts=active[0], active_count=active[1], output=output,
+            active_experts=active[0], active_count=active[1],
+            output=output[:capacity] if extra_rows else output,
         )
         if split_k == 1:
             return output
@@ -678,8 +694,24 @@ class DeepSeekV41FP4MoEBackend:
         if not premasked and self.experts in (48, 16):
             foreign = (topk_indices < 0) | (topk_indices >= self.experts)
             topk_weights = topk_weights.masked_fill(foreign, 0)
+        dp_shared = self.experts in (384, 128) and shared is not None and not return_lanes
         if self._sm120:
             with torch.cuda.device(x.device):
+                if dp_shared:
+                    # FC2 finalizes per token. Give each route a separate
+                    # destination so one grouped call preserves all lanes.
+                    pairs = topk_indices.numel()
+                    down = x.new_empty((pairs + len(x), x.size(1)))
+                    _run_sm120_once(
+                        self._gemm, x.repeat_interleave(self.top_k, dim=0),
+                        topk_indices.reshape(-1, 1), topk_weights.reshape(-1, 1),
+                        self._gate_up, self._down, self.experts, out=down[:pairs],
+                    )
+                    rows = topk_indices.argsort(dim=1)
+                    rows += torch.arange(len(x), device=x.device)[:, None] * self.top_k
+                    if shared_ready is not None:
+                        torch.cuda.current_stream(x.device).wait_event(shared_ready)
+                    return _reduce_prefill(down, rows, shared, out)
                 if return_lanes:
                     lanes = [
                         _run_sm120_once(
@@ -753,7 +785,10 @@ class DeepSeekV41FP4MoEBackend:
 
                 active = marlin_v2_compact_active_experts(counts)
             pair = self._project(x, routes, layout, self._gate_up, swiglu=False, counts=counts, active=active)
-            down = self._project(pair, routes, layout, self._down, swiglu=True, counts=counts, active=active)
+            down = self._project(
+                pair, routes, layout, self._down, swiglu=True, counts=counts, active=active,
+                extra_rows=len(x) if dp_shared else 0,
+            )
             total_live = layout[0][-1]
             if return_lanes:
                 if filter_routes:
@@ -770,6 +805,8 @@ class DeepSeekV41FP4MoEBackend:
                 rows = layout[1].view_as(topk_indices).sort(dim=1).values
             if shared_ready is not None:
                 torch.cuda.current_stream(x.device).wait_event(shared_ready)
+            if dp_shared:
+                return _reduce_prefill(down, rows, shared, out)
             if shared is not None:
                 from batchgen_kernels.triton.dsv41_mxfp8 import dsv41_moe_reduce
 

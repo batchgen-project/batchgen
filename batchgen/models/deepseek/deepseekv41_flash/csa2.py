@@ -679,9 +679,10 @@ class DeepSeekV41CSA2Attention(nn.Module):
             idx.clamp_min_(-1)
         else:
             end = torch.arange(chunk.length)[:, None]
-            idx = (end - win + 1).clamp_min(0) + torch.arange(
-                min(win, chunk.length)
-            )
+            # Compressed keys must start at the same column for every suffix.
+            # Moving them between online softmax tiles changes BF16 rounding.
+            width = win if self.ratio else min(win, chunk.length)
+            idx = (end - win + 1).clamp_min(0) + torch.arange(width)
             idx.masked_fill_(idx > end, -1)
         return rows, idx.int().expand(kv.size(0), -1, -1)
 

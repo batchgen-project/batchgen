@@ -258,6 +258,20 @@ class DeepSeekV41FlashParallelStrategyManager:
     def default_prefill_moe_mode(self):
         return self.server_layout.prefill.moe.residency
 
+    def prefill_pool_layout(self):
+        """Pool the packed window rows including their UE8M0 scales."""
+        from batchgen.models.kv_profiles import DEEPSEEK_V41_FLASH_PROFILE
+
+        profile = DEEPSEEK_V41_FLASH_PROFILE
+        layers = self.config.num_hidden_layers
+        return {
+            "num_layers": layers,
+            "num_kv_heads": profile.num_k_heads,
+            "k_head_dim": profile.k_head_dim,
+            "v_head_dim": profile.v_head_dim,
+            "layer_map": tuple(range(layers)),
+        }
+
     def set_prefill_moe_mode(self, mode):
         if mode != self.default_prefill_moe_mode():
             raise UnsupportedLayoutError(

@@ -3,7 +3,7 @@
 import ast
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
@@ -14,6 +14,9 @@ MODULE_CONTRACT = {
     "owned_mutable_state": (),
     "allowed_collaborators": (
         "batchgen.models.deepseek.deepseekv41_flash.serving_csa2",
+        "batchgen.models.deepseek.deepseekv41_flash.serving_moe",
+        "batchgen.models.deepseek.deepseekv41_flash.serving_fp4_moe",
+        "batchgen.models.deepseek.deepseekv41_flash.wrappers",
         "batchgen_kernels.triton.dsv41_csa2",
     ),
 }
@@ -63,6 +66,10 @@ def test_jit_signatures_and_bodies():
         _NAMES[0] + "_kernel": "Q PAGES PAGE R ROWS MAX_K C BLOCK_K BLOCK_SIZE",
         _NAMES[2] + "_kernel": "Q PAGES PAGE R WROWS CROWS WIN K H BLOCK_H BLOCK_N SPLIT_N",
         "dsv41_csa2_reduce_kernel": "H SPLIT_N",
+        "_varlen_rows": "N PAGES R SIZE COUNT",
+        "dsv41_varlen_fp4_indexer_scores_kernel": "N PAGES R COUNT WIDTH C",
+        "_varlen_update": "COMPRESSED",
+        "dsv41_varlen_csa2_attend_kernel": "N PAGES R WCOUNT CCOUNT WIN K H",
     }
     assert {f.name for f in functions.values() if f.decorator_list} == constants.keys()
     for name, suffix in constants.items():
@@ -377,3 +384,187 @@ def test_graph_replay(kernels, b):
         graph.replay()
         _check_scores(c, scores)
         _check_attention(c, out)
+
+
+@_CUDA
+@pytest.mark.parametrize("ratio", (1, 2))
+def test_varlen_index_and_candidates(kernels, ratio):
+    from batchgen.models.deepseek.deepseekv41_flash import serving_csa2 as ref
+
+    torch.manual_seed(41)
+    context = 65536
+    rows = torch.tensor([1, 0, 1, 0, 1], device="cuda", dtype=torch.int32)
+    positions = torch.tensor([0, 63, 64, 128, context - 1], device="cuda", dtype=torch.int32)
+    table = torch.randperm(2 * context // 64, device="cuda").int().view(2, -1)
+    keys = _packed("index", table.numel(), 64 // ratio)
+    q, coeff = _rand(len(rows), 32, 128), _rand(len(rows), 32) / 64
+    args = (q, coeff.float() if ratio == 1 else coeff, rows, positions, table, keys, ratio, context)
+    scores = kernels.dsv41_varlen_fp4_indexer_scores(*args, q_tile_size=2)
+    k = torch.arange(context // ratio, device="cuda")
+    live = (positions[:, None] + 1) // ratio
+    # Translate in logical sequence order independently of the kernel's address arithmetic.
+    logical = ref.unpack(keys[table.long()].flatten(1, 2), 128, "index")
+    expected = torch.einsum("thd,tkd->thk", q.float(), logical[rows.long()].float())
+    expected = (expected.relu() * coeff.float()[..., None]).sum(1).masked_fill(k >= live, -torch.inf)
+    torch.testing.assert_close(scores, expected, atol=2e-4, rtol=2e-4)
+    ids, blocks = kernels.dsv41_varlen_fp4_indexer_topk(
+        *args, q_tile_size=2, return_candidate_blocks=True,
+    )
+    config = SimpleNamespace(index_topk=512, candidate_block_size=8,
+                             candidate_source_layer_id=2, candidate_topk_blocks=2048)
+    selected, candidates = ref.rank_keys(scores, live, config, 2, None)
+    torch.testing.assert_close(ids, selected.int())
+    assert blocks.dtype == torch.int32 and blocks.shape == (len(rows), 2048)
+    torch.testing.assert_close(blocks[-1].sort().values, candidates[-1].sort().values.int())
+    assert ((blocks == (live - 1) // 8).any(-1) | (live.squeeze(-1) == 0)).all()
+
+    subset = torch.tensor([[3, 0, 1, -1, 3]], device="cuda", dtype=torch.int32).repeat(len(rows), 1)
+    masked = scores.masked_fill(~(k // 8 == subset[..., None]).any(1), -torch.inf)
+    restricted = kernels.dsv41_varlen_fp4_indexer_scores(*args, candidate_blocks=subset, q_tile_size=2)
+    torch.testing.assert_close(restricted, masked)
+    result = kernels.dsv41_varlen_fp4_indexer_topk(*args, candidate_blocks=subset, q_tile_size=2)
+    selected, _ = ref.rank_keys(masked, live, config, 3, subset, premasked=True)
+    torch.testing.assert_close(result, selected.int())
+
+
+@_CUDA
+def test_varlen_large_token_tile_tail(kernels):
+    count = 16385
+    rows = torch.arange(count, device="cuda", dtype=torch.int32)
+    positions = torch.full_like(rows, 1)
+    positions[-1] = 3
+    args = (_rand(count, 32, 128), _rand(count, 32), rows, positions,
+            torch.zeros_like(rows[:, None]), _packed("index", 1, 32), 2, 64)
+    out = kernels.dsv41_varlen_fp4_indexer_topk(*args, topk=4)
+    expected = torch.full((count, 4), -1, device="cuda", dtype=torch.int32)
+    expected[:, 0] = 0
+    expected[-1, 1] = 1
+    torch.testing.assert_close(out, expected)
+
+
+@_CUDA
+@pytest.mark.parametrize("compressed", (False, True))
+def test_varlen_attention(kernels, compressed):
+    from batchgen.models.deepseek.deepseekv41_flash import serving_csa2 as ref
+
+    torch.manual_seed(41)
+    rows = torch.tensor([1, 0, 1, 0, 1], device="cuda", dtype=torch.int32)
+    pos = torch.tensor([0, 63, 64, 128, 255], device="cuda", dtype=torch.int32)
+    table = torch.randperm(8, device="cuda").int().view(2, 4)
+    window = _packed("window", 8, 64)
+    q = _rand(len(rows), 64, 512)
+    sink = torch.linspace(-3, 7, 64, device="cuda")
+    logical = ref.unpack(window[table.long()].flatten(1, 2), 512, "window")
+    keys = pos[:, None] - torch.arange(127, -1, -1, device="cuda")
+    pool = ids = None
+    if compressed:
+        pool = _packed("compressed", 8, 32)
+        extra = ref.unpack(pool[table.long()].flatten(1, 2), 512, "compressed")
+        logical = torch.cat((logical, extra), 1)
+        lane = torch.arange(512, device="cuda", dtype=torch.int32).expand(len(rows), -1)
+        ids = lane.masked_fill((lane >= (pos[:, None] + 1) // 2) | (lane % 5 == 1), -1)
+        keys = torch.cat((keys, torch.where(ids >= 0, ids + 256, -1)), 1)
+    expected = ref.sparse_attention(q[:, None], logical[rows.long()], sink, keys[:, None])
+    actual = kernels.dsv41_varlen_csa2_attend(q, rows, pos, table, window, pool, ids, sink)
+    torch.testing.assert_close(actual, expected[:, 0], atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("prepared", (False, True))
+def test_streamed_moe_chunking(prepared):
+    from batchgen.models.deepseek.deepseekv41_flash import serving_moe as moe
+
+    assert moe.PREFILL_MOE_CHUNK_ROWS == 16384
+    config = SimpleNamespace(num_experts_per_tok=6, routed_scaling_factor=1., swiglu_limit=10.)
+    module = moe.ServingMoE(config, None)
+    x = torch.arange(16386).remainder(17).bfloat16().view(2, -1, 1)
+    mask = x.flatten() == 3
+    sizes = []
+
+    def route(tokens, weights, top_k, scale, image_mask):
+        assert torch.equal(image_mask, tokens.flatten() == 3)
+        return torch.arange(top_k).expand(len(tokens), -1), torch.ones(len(tokens), top_k)
+
+    def reduce(tokens, ids, scales, *, return_lanes, shared):
+        assert return_lanes is False
+        assert ids.shape == scales.shape == (len(tokens), 6)
+        sizes.append(len(tokens))
+        return tokens + shared
+
+    backend = MagicMock(experts=384, side_effect=reduce)
+    weights = {"gate.weight": torch.empty(384, 1), "packed": ()}
+    if prepared:
+        weights["backend"] = backend
+    with (
+        patch.object(moe, "route", route),
+        patch.object(moe, "shared_expert", lambda rows, *_: torch.ones_like(rows)),
+        patch.object(moe.DeepSeekV41FP4MoEBackend, "from_packed", return_value=backend) as bind,
+    ):
+        actual = module(x, mask, weights=weights)
+    assert bind.call_count == (0 if prepared else 1)
+    assert sizes == [16384, 2]
+    torch.testing.assert_close(actual, x + 1)
+
+
+@pytest.mark.parametrize("major", (8, 9, 10))
+def test_marlin_prefetch_order(major):
+    from batchgen.models.deepseek.deepseekv41_flash import wrappers
+
+    copies = object.__new__(wrappers._LayerCopies)
+    events = []
+    stream = MagicMock(device=torch.device("cuda"))
+    stream.wait_event.side_effect = lambda event: events.append("wait")
+    copies.stream = stream
+    copies.layers = [{"experts.w": object()}]
+    slot = MagicMock()
+    slot.copy_.side_effect = lambda src, non_blocking: events.append(("dma", non_blocking))
+    copies.buffers = [{"experts.w": slot}]
+    copies.packed, copies.backends = [(slot,)], [None]
+    copies.ready, copies.consumed = [MagicMock()], [MagicMock()]
+    copies.ready[0].record.side_effect = lambda s: events.append(("ready", s))
+    copies.next_layer = 0
+    backend = MagicMock()
+    backend.restore_layout.side_effect = lambda: events.append("refresh")
+
+    def prepare(tensor, *, prepare_humming):
+        assert tensor is slot and not prepare_humming
+        events.append("prepare")
+        return backend
+
+    with (
+        patch.object(torch.cuda, "stream") as scope,
+        patch.object(torch.cuda, "current_stream"),
+        patch.object(torch.cuda, "get_device_capability", return_value=(major, 0)),
+        patch.object(wrappers.DeepSeekV41FP4MoEBackend, "from_packed", prepare),
+    ):
+        scope.return_value.__enter__.side_effect = lambda: events.append("enter")
+        scope.return_value.__exit__.side_effect = lambda *_: events.append("exit")
+        weights = copies.run(0, lambda weights: weights, (), {})
+        copies._prefetch(0)
+        scope.assert_called_with(stream)
+    assert weights.get("backend") is (backend if major == 9 else None)
+    expected = []
+    for op in ("prepare", "refresh"):
+        expected.extend(["enter", "wait", ("dma", True)])
+        if major == 9:
+            expected.append(op)
+        expected.extend([("ready", stream), "exit"])
+    assert events == expected
+
+
+@_CUDA
+def test_streamed_moe_shared_before_rounding():
+    from batchgen.models.deepseek.deepseekv41_flash.serving_fp4_moe import (
+        _reduce_prefill,
+    )
+
+    # BF16(256 + 1) would drop the unit contribution before cancellation.
+    down = torch.zeros(14, 5120, device="cuda", dtype=torch.bfloat16)
+    down[0].fill_(256)
+    down[2].fill_(1)
+    down[1].fill_(512)
+    down[3].fill_(2)
+    rows = torch.arange(12, device="cuda", dtype=torch.int32).view(6, 2).T.contiguous()
+    shared = -down[:2]
+    out = torch.empty_like(shared)
+    actual = _reduce_prefill(down, rows, shared, out)
+    torch.testing.assert_close(actual, down[2:4])
