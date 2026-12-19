@@ -3,6 +3,7 @@
 import ast
 import logging
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -21,6 +22,7 @@ MODULE_CONTRACT = {
     "allowed_collaborators": (
         "batchgen.models.deepseek.deepseekv41_flash.csa2",
         "batchgen.models.deepseek.deepseekv41_flash.serving_csa2",
+        "batchgen.models.deepseek.deepseekv41_flash.serving_kv",
         "batchgen_kernels.triton.dsv41_microops",
         "batchgen_kernels.triton.dsv41_mxfp8",
         "batchgen_kernels.ue8m0",
@@ -94,7 +96,7 @@ def test_jit_signatures_and_bodies():
         "dsv41_round_fp4_uncompressed_kernel": "",
         "dsv41_decode_window_gather_kernel": "LAYERS WIDTH LAYER_FIRST",
         "dsv41_side_kv_commit_all_kernel": "Q PAGE COLS COMP_BYTES COMP_PAD IDX_BYTES IDX_PAD",
-        "dsv41_side_meta_commit_all_kernel": "Q H BLOCK TAIL_FLOATS TAIL_PAD",
+        "dsv41_side_meta_commit_all_kernel": "PAGE COLS Q H BLOCK TAIL_FLOATS TAIL_PAD",
         "dsv41_window_commit_all_kernel": "WIDTH",
         "dsv41_quantize_fp4_pack_kernel": "D GROUP",
         "_decode_ue8m0_u8": "",
@@ -138,6 +140,51 @@ def test_jit_signatures_and_bodies():
                 assert node.step is None
             if isinstance(node, ast.Call):
                 assert not ast.unparse(node.func).startswith(("torch.", "math."))
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_CUDA)])
+def test_side_metadata_private_pages(device):
+    pytest.importorskip("torch")
+    from batchgen.models.deepseek.deepseekv41_flash.serving_kv import SidePages
+
+    # Strided page map, two branches sharing page zero and an inactive row.
+    table = torch.tensor([[0, 2, 3], [0, 1, -1], [-1, -1, -1]], device=device)
+    table = table.T.contiguous().T
+    starts = table.new_tensor([126, 64, 192])
+    counts = table.new_tensor([5, 3, 0])
+    history = table.new_full((5, 3), -7)
+    lengths = table.new_full((5,), -7)
+    tail = table.new_full((5, 2, 512), -7, dtype=torch.float32)
+    src = torch.arange(27, device=device).view(3, 9)
+    raw = torch.randn(1, 3, 6, 2, 512, device=device)
+    if device == "cuda":
+        pytest.importorskip("triton")
+        from batchgen_kernels.triton import dsv41_microops as ops
+
+        ptrs = ops.dsv41_window_pool_ptrs([tail])
+        live = torch.zeros_like(counts)
+
+        def commit():
+            ops.dsv41_side_meta_commit_all(
+                ptrs, raw, history, src, lengths, table, starts, live, 64,
+            )
+
+        commit()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            commit()
+        live.copy_(counts)
+        graph.replay()
+    else:
+        pages = SimpleNamespace(history=history, lengths=lengths, tails={2: tail},
+                                page_size=64, count=5)
+        SidePages.commit_metadata(pages, table, starts, counts, src, {2: raw[0]}, scratch=4)
+    assert lengths[:4].tolist() == [-7, 67, 128, 131]
+    assert history[:4].tolist() == [[-7] * 3, [12, 13, 14], [2, 3, 4], [5, 6, 7]]
+    assert (tail[0] == -7).all()
+    assert torch.equal(tail[1], raw[0, 1, 2])
+    assert (tail[2] == 0).all()
+    assert torch.equal(tail[3], raw[0, 0, 4])
 
 
 @pytest.fixture

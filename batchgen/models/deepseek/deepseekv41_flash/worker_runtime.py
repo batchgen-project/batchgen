@@ -2,19 +2,20 @@
 
 from __future__ import annotations
 
-from functools import partial
+from collections import Counter
 from types import SimpleNamespace
 
 import torch
 from torch.nn import functional as F
 
+from batchgen.contracts.phase_state import materialized_prefix_host_pages
 from batchgen.contracts.spec_algorithm import CapturedHiddenStates
 from batchgen.models.wrappers.attention import AttnWrapperBase
 
 from .decode_cuda_graph import decode_widths
 from .serving_csa2 import CSA2Batch
 from .serving_ep8 import prewarm_ep8, rebind_tp_stream, release_ep8
-from .serving_kv import PagedKV
+from .serving_kv import PagedKV, SidePages, tail_page_for_length
 
 MODULE_CONTRACT = {
     "purpose": "Bind worker page leases and stage graph and speculative KV publication.",
@@ -35,6 +36,7 @@ MODULE_CONTRACT = {
     ),
     "allowed_collaborators": (
         "batchgen.contracts.spec_algorithm",
+        "batchgen.contracts.phase_state",
         "batchgen.models.wrappers.attention",
         "batchgen.models.deepseek.deepseekv41_flash.decode_cuda_graph",
         "batchgen.models.deepseek.deepseekv41_flash.serving_csa2",
@@ -55,15 +57,55 @@ def _retired_width():
     raise RuntimeError("cannot draft with a retired V4.1 decode phase")
 
 
-def _offload(view, sid, start, layer, window):
-    AttnWrapperBase.retire_pending_prefill_offloads_before_layer(layer)
-    payload = window.view(torch.float8_e4m3fn).unsqueeze(2)
-    task = view.async_offload_layer_kv_range_to_host(
-        layer_idx=layer, sequence_ids=[sid], k_tensor=payload, v_tensor=None,
-        raw_start_positions=[start], token_counts=[payload.size(1)],
-    )
-    AttnWrapperBase.pin_prefill_offload_tensor(payload, layer)
-    AttnWrapperBase.track_prefill_offload_task(task, layer)
+def _prefill_leases(host, ps, rows, sids, counts, starts, offsets, cols):
+    """Pseudo-sequences contain only their own pages. Tails include ancestors."""
+    p = host.page_size
+    segments = {} if rows is None else {
+        item.ref: i for i, item in enumerate(rows.items) if item.kind == "segment"
+    }
+    tables = host.view.build_page_table(sids)
+    destinations, sources, parents, restore = [], [], [], []
+    written, prior = set(), set()
+    restored_chains = set()
+    for i, (row, start, n, offset) in enumerate(zip(tables, starts, counts, offsets, strict=True)):
+        if start < 0 or start % p or offset not in (0, start):
+            raise ValueError("V4.1 prefix boundaries must be page aligned")
+        size = (n + p - 1) // p
+        suffix = list(row[offset // p:offset // p + size])
+        if (len(set(suffix)) != size or written.intersection(suffix)
+                or any(page < 0 or page >= host.count for page in suffix)):
+            raise ValueError("missing or shared V4.1 prefill pages")
+        written.update(suffix)
+        destinations.append([-1] * (start // p) + suffix + [-1] * (cols - start // p - size))
+        source, parent = [], -1
+        if start:
+            item = rows.items[i]
+            refs = item.prefix_segments
+            if refs and refs[-1] in segments:
+                parent = segments[refs[-1]]
+                ancestor = rows.items[parent]
+                if (parent >= i or ancestor.token_end != start
+                        or ancestor.prefix_segments != refs[:-1]):
+                    raise ValueError("invalid V4.1 same-chunk prefix chain")
+            elif not refs or tuple(refs) not in restored_chains:
+                segment_sids = ps.prefill_pool_segment_sids
+                if refs and all(ref in segment_sids for ref in refs):
+                    chain = host.view.build_page_table([segment_sids[ref] for ref in refs])
+                    source = [page for pages in chain for page in pages]
+                elif item.kind == "tail":
+                    source = list(row[:start // p])
+                else:
+                    source = materialized_prefix_host_pages(ps.prefill_pool, refs)
+                if len(source) * p != start:
+                    raise ValueError("incomplete V4.1 prefix host table")
+                prior.update(source)
+                restored_chains.add(tuple(refs))
+        restore.append(len(source) * p)
+        sources.append(source + [-1] * (cols - len(source)))
+        parents.append(parent)
+    if prior.intersection(written):
+        raise ValueError("shared writable V4.1 prefix page")
+    return destinations, sources, parents, restore
 
 
 class _Verification:
@@ -355,13 +397,24 @@ class WorkerRuntime:
             slots = torch.arange(1, len(sids) + 1, device=self.device)
         if sids:
             host = self.host.view.build_page_table(list(sids))
-            page_count = sum(len(row) for row in host)
+            leases = Counter(p for row in host for p in row)
             if (
                 len(host) != len(sids) or any(not len(row) for row in host)
-                or any(p < 0 or p >= self.host.count for row in host for p in row)
-                or len({p for row in host for p in row}) != page_count
+                or any(p < 0 or p >= self.host.count for p in leases)
+                or any(len(set(row)) != len(row) for row in host)
             ):
-                raise ValueError("missing or shared V4.1 host page leases")
+                raise ValueError("invalid V4.1 host page leases")
+            # Every shared page must end before the first writable byte,
+            # including when another row owns it as an ancestor.
+            shared_ends = [
+                max((j + 1 for j, page in enumerate(row) if leases[page] > 1), default=0)
+                * pool.page_size for row in host
+            ]
+            if any(shared_ends):
+                torch._assert_async(
+                    ((positions < 0) | (positions >= _device_rows(shared_ends, self.device))).all(),
+                    "shared writable V4.1 host page",
+                )
             cols = pool.table.size(1)
             native = self.primary.get_cuda_graph_page_table()
             order = self.primary.page_table_slot_order
@@ -394,8 +447,19 @@ class WorkerRuntime:
                     remote_view[i, :n_cols] = torch.as_tensor(
                         row[:n_cols], dtype=pool.host_table.dtype, device="cpu"
                     )
-            pool.table[rows].copy_(local)
+            # A recycled page may still carry its previous owner's length.
+            # Reset only newly leased, uncommitted pages. Retain the state
+            # of a frozen row even when its graph slot changes.
+            previous = _device_rows([self._bound.get(sid, 0) for sid in sids], self.device)
+            old = pool.table.index_select(0, previous)
+            begin = torch.arange(cols, device=self.device) * pool.page_size
             pool.host_table[rows].copy_(remote_view, non_blocking=True)
+            unused = ((local >= 0) & (pool.host_table[rows] >= 0)
+                      & (old != local) & (begin >= positions[:, None]))
+            pool.pages.lengths.index_fill_(
+                0, local.long().masked_fill(~unused, pool.num_pages).flatten(), 0,
+            )
+            pool.table[rows].copy_(local)
             fresh = [i for i, sid in enumerate(sids) if sid not in self._bound]
             if fresh:
                 index = _device_rows(fresh, self.device)
@@ -424,12 +488,18 @@ class WorkerRuntime:
             ((widths >= 0) & (widths <= width)).all(), "invalid V4.1 write widths"
         )
         live = widths > 0
-        heads = table[:, 0].masked_fill(~live, pool.num_pages)
+        last = tail_page_for_length(table, positions.masked_fill(~live, 0), pool.page_size)
         torch._assert_async(
-            (~live | ((heads >= 0) & (heads < pool.num_pages))).all(),
-            "missing first GPU page for V4.1",
+            (last < pool.num_pages).all(), "missing tail GPU page for V4.1",
         )
-        expected = pool.pages.lengths.index_select(0, heads)
+        expected = pool.pages.lengths.index_select(0, last.masked_fill(last < 0, pool.num_pages))
+        expected.masked_fill_(last < 0, 0)
+        # At page boundaries the preceding page stays full even after a
+        # successful commit. Check the target to detect replay or frozen rows.
+        target = tail_page_for_length(table, (positions + 1).masked_fill(~live, 0), pool.page_size)
+        seen = pool.pages.lengths.index_select(0, target.masked_fill(~live, pool.num_pages))
+        expected = torch.where((positions % pool.page_size == 0) & (seen > positions),
+                               seen, expected)
         # Ordinary decode can keep completed rows at frozen positions.
         # Verify already marks those rows with a zero write width.
         allowed = positions == expected if verify else positions <= expected
@@ -558,41 +628,78 @@ class WorkerRuntime:
         ):
             raise ValueError("V4.1 packed lengths disagree with input IDs")
         rows = getattr(ps, "prefill_pool_batch", None)
-        if (
-            getattr(ps, "prefill_prefix_materialization", None) is not None
-            or (rows is not None and any(item.token_start for item in rows.items))
-        ):
-            raise ValueError("V4.1 prefill requires independent, complete prompt rows")
         p = self.host.page_size
-        tables = self.host.view.build_page_table(sids)
-        used = set()
-        batches = []
-        for sid, n, pages in zip(sids, counts, tables, strict=True):
-            size = (n + p - 1) // p
-            pages = pages[:size]
-            if (
-                len(pages) != size or len(set(pages)) != size or used.intersection(pages)
-                or any(index < 0 or index >= self.host.count for index in pages)
-            ):
-                raise ValueError("missing or shared V4.1 prefill pages")
-            used.update(pages)
-            table = _device_rows([pages], self.device)
-            starts = torch.zeros(1, dtype=torch.long, device=self.device)
-            batches.append(CSA2Batch(
-                self.config, starts, starts + n, n, n, table, self.host.mapped, None,
-                table, self.host, prefill=True, offload=partial(_offload, self.host.view, sid, 0),
-            ))
+        record = self.config.head_dim + self.config.head_dim // 32
+        layers = self.config.num_hidden_layers
+        if rows is None:
+            if getattr(ps, "prefill_prefix_materialization", None) is not None:
+                raise ValueError("V4.1 prefix hits require the prefill pool")
+            starts = offsets = [0] * len(sids)
+            cols = (max(counts) + p - 1) // p
+            runs, num_pages = [], 0
+            for n in counts:
+                size = (n + p - 1) // p
+                runs.append(list(range(num_pages, num_pages + size)) + [0] * (cols - size))
+                num_pages += size
+            table = _device_rows(runs, self.device)
+            # Offload consumes the packed projection, so layers can reuse one window.
+            scratch = torch.empty((num_pages * p, record), dtype=torch.uint8, device=self.device)
+            window = [scratch] * layers
+        else:
+            if ([item.tokens for item in rows.items] != counts
+                    or any(item.token_end > self.max_length for item in rows.items)):
+                raise ValueError("invalid V4.1 pool row lengths")
+            starts = [item.token_start for item in rows.items]
+            offsets = ps.prefill_pool_row_starts
+            table = rows.page_table
+            k = ps.prefill_pool.k
+            if (k.dtype != torch.float8_e4m3fn or k.shape != (layers, k.size(1), p, 1, record)
+                    or not k.is_contiguous()):
+                raise ValueError("invalid V4.1 prefill K pool")
+            window = list(k.view(torch.uint8).flatten(1, 3).unbind())
+            cpu_table = getattr(rows, "page_table_cpu", None)
+            num_pages = k.size(1) if cpu_table is None else int(cpu_table.max()) + 1
+            if num_pages > k.size(1):
+                raise ValueError("invalid V4.1 pool page")
+        dest, src, parents, restore = _prefill_leases(
+            self.host, ps, rows, sids, counts, starts, offsets, table.size(1),
+        )
+        pages = SidePages.empty(self.config, p, num_pages + 1, self.device)
+        if any(restore):
+            # Siblings read the same physical segment pages. Restore their
+            # shared chain once, without copying padding for the other rows.
+            rows_to_restore = [i for i, length in enumerate(restore) if length]
+            prefix_table = table.index_select(0, _device_rows(rows_to_restore, self.device))
+            pages.restore_pages(
+                self.host, _device_rows([src[i] for i in rows_to_restore], self.device), prefix_table,
+                _device_rows([restore[i] for i in rows_to_restore], self.device),
+            )
+
+        def offload(layer, raw):
+            AttnWrapperBase.retire_pending_prefill_offloads_before_layer(layer)
+            for sid, start, chunk in zip(sids, offsets, raw.reshape(-1, record).split(counts), strict=True):
+                payload = chunk.view(torch.float8_e4m3fn).view(1, len(chunk), 1, record)
+                task = self.host.view.async_offload_layer_kv_range_to_host(
+                    layer_idx=layer, sequence_ids=[sid], k_tensor=payload, v_tensor=None,
+                    raw_start_positions=[start], token_counts=[len(chunk)],
+                )
+                AttnWrapperBase.pin_prefill_offload_tensor(payload, layer)
+                AttnWrapperBase.track_prefill_offload_task(task, layer)
+
+        batch = CSA2Batch.packed(
+            self.config, starts, counts, table, pages, window,
+            _device_rows(dest, self.device), self.host, offload, parents=parents,
+        )
         if tail_rows is None:
             tail_rows = torch.empty(0, dtype=torch.long, device=self.device)
         if tail_rows.ndim != 1 or tail_rows.dtype not in (torch.int32, torch.int64):
             raise ValueError("expected a vector of packed logit rows")
         logits, _ = self._network(
-            ids.reshape(-1).long(), batches,
+            ids.reshape(-1).long(), [batch],
             tail_rows=tail_rows.to(self.device, torch.long, non_blocking=True),
             images=images, token_types=token_types, layer_probe=layer_probe,
         )
-        for batch in batches:
-            batch.commit(batch.widths)
+        batch.commit(batch.widths)
         return logits
 
     @torch.no_grad()
