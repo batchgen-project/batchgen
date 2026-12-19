@@ -452,17 +452,13 @@ class DeepSeekV41FlashServingModel(WorkerRuntime, nn.Module):
     def _network(
         self, ids, batches, *, tail_rows=None, images=None, token_types=None, layer_probe=None
     ):
-        counts = [len(batch.starts) * batch.width for batch in batches]
+        batch, = batches
+        counts = batch.counts_list if batch.varlen_prefill else [batch.width] * len(batch.starts)
         if ids.ndim != 1 or ids.numel() != sum(counts) or ids.device != self.device:
             raise ValueError("V4.1 expects one packed token for every CSA2 query")
         h, image_mask = self._embed(ids, counts, images, token_types)
-        hashes = []
-        for batch, row, mask in zip(
-            batches, ids.split(counts), image_mask.split(counts), strict=True
-        ):
-            shape = (len(batch.starts), batch.width)
-            hashes.append(hash_interval(self.hash_state, batch, row.view(shape), mask.view(shape)))
-        hashes = torch.cat(hashes)
+        shape = ids.shape if batch.varlen_prefill else (len(batch.starts), batch.width)
+        hashes = hash_interval(self.hash_state, batch, ids.view(shape), image_mask.view(shape))
         h = h.unsqueeze(1).expand(-1, self.config.hc_mult, -1).contiguous()
         pre = h.new_zeros(h.shape[:-1], dtype=torch.float32)
         pre[:, 0] = 1

@@ -5,6 +5,7 @@ from torch import nn
 
 from batchgen.cuda_graph.vmm_arena import VmmArena
 
+from .serving_fp4_moe import DeepSeekV41FP4MoEBackend
 from .serving_mxfp8 import interleave_mx_scales
 
 MODULE_CONTRACT = {
@@ -16,6 +17,7 @@ MODULE_CONTRACT = {
         "_LayerCopies.consumed",
         "_LayerCopies.next_layer",
         "_LayerCopies.packed",
+        "_LayerCopies.backends",
         "_WeightWrapper.resident",
         "ResidentExperts.arena",
         "ResidentExperts.copies",
@@ -142,6 +144,7 @@ class _LayerCopies:
         for event in self.consumed:
             event.synchronize()
         self.buffers = self.packed = None
+        self.backends = None
         self.ready = self.consumed = None
         if torch.cuda.is_available() and self.stream.device.type == "cuda":
             # Decode remaps its VMM arenas before the primary KV pool returns.
@@ -154,6 +157,7 @@ class _LayerCopies:
         stream = self.stream
         self.buffers = [{}, {}]
         self.packed = [None, None]
+        self.backends = [None, None]
         self.ready = [torch.cuda.Event(), torch.cuda.Event()]
         self.consumed = [torch.cuda.Event(), torch.cuda.Event()]
         self.next_layer = 0
@@ -196,6 +200,16 @@ class _LayerCopies:
             self.stream.wait_event(self.consumed[b])
             for name, tensor in self.layers[i].items():
                 self.buffers[b][name].copy_(tensor, non_blocking=True)
+            if (self.packed[b] is not None and self.stream.device.type == "cuda"
+                    and torch.cuda.get_device_capability(self.stream.device)[0] == 9):
+                # Slot addresses are stable across copies. Refresh the in-place
+                # Marlin layout only after the previous consumer has finished.
+                if self.backends[b] is None:
+                    self.backends[b] = DeepSeekV41FP4MoEBackend.from_packed(
+                        *self.packed[b], prepare_humming=False
+                    )
+                else:
+                    self.backends[b].restore_layout()
             self.ready[b].record(self.stream)
 
     def run(self, i, module, args, kwargs):
@@ -222,6 +236,8 @@ class _LayerCopies:
             tensor.record_stream(compute)
         if self.packed[b] is not None:
             weights["packed"] = self.packed[b]
+            if self.backends[b] is not None:
+                weights["backend"] = self.backends[b]
             for tensor in self.packed[b]:
                 tensor.record_stream(compute)
         try:
