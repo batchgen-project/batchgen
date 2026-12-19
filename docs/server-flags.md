@@ -231,7 +231,7 @@ python -m batchgen.launch_http_server \
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--host-kv-cache-size` | Required | Host KV cache size in GB. Critical for throughput. |
-| `--kv-dtype` | `bfloat16` | KV cache type. The parser accepts a string. HY4-Flash accepts only `bfloat16` or `bf16` for its MLA cache, including with Block-FP8 weights. |
+| `--kv-dtype` | `bfloat16` | KV cache type. The parser accepts a string. HY4-Flash accepts `bfloat16`/`bf16` (default) and explicit opt-in `fp8_ds_mla` for its MLA cache; native DFly speculative decoding requires `bfloat16`. |
 
 **Sizing guideline:**
 ```
@@ -252,7 +252,7 @@ so the size of the `/dev/shm` mount does not limit it and no remount is needed.
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--gpu-memory-frac` | `0.9` | Fraction of GPU memory for KV cache (0.0-1.0) |
-| `--gpu-arch` | Auto | String hint, auto-detected when omitted. HY4-Flash requires `hopper`. |
+| `--gpu-arch` | Auto | String hint, auto-detected when omitted. HY4-Flash supports `hopper` (`sm90`/`sm90a`) and `sm120`; `blackwell` (`sm100`/`sm103`) fails fast as postponed. |
 
 **GPU KV cache size formula:**
 ```
@@ -449,34 +449,37 @@ python -m batchgen.launch_http_server \
 
 ### Speculative Decoding
 
-HY4-Flash has no registered speculative serving provider. Leave these flags
-unset for HY4-Flash, including when the checkpoint contains DFly weights.
+Speculative providers are validated per exact model type at startup. For
+HY4-Flash, native 5-layer `dfly` (`--speculative-algorithm dfly
+--speculative-num-tokens 5`) is supported with `--kv-dtype bfloat16` and
+checkpoints converted with `--load-dfly` (combining `dfly` with `fp8_ds_mla`
+fails fast).
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--speculative-algorithm` | None | Provider name (`dflash`, `dfly`, `eagle3`, `mtp`). The server checks model compatibility. Omit for ordinary decoding. |
+| `--speculative-algorithm` | None | Provider name (`dflash`, `dfly`, `dspark`, `eagle3`, `mtp`). The server checks model compatibility. Omit for ordinary decoding. |
 | `--speculative-draft-model` | None | Local checkpoint directory or weights file with adjacent `config.json`. Required for `dflash` and `eagle3`. Native providers use the target checkpoint and reject this flag. |
 | `--speculative-num-tokens` | None | Positive integer draft depth, excluding the bonus token. Required with a provider. |
 | `--speculative-kda-checkpoint-budget-bytes` | `0` | Nonnegative integer byte budget per rank for KDA verification checkpoints. Zero selects read-only recomputation. A positive budget requires a supported KDA target. |
 
 ### CUDA Graph Acceleration
 
-CUDA graphs capture the GPU kernel launch sequence and replay it with minimal CPU overhead. For GPT-OSS-120B, Kimi K2.5/K2.6 and the GLM-5 FP8 family, the decode graph is captured only when `--enable-cuda-graph` is passed. Kimi-Linear and Kimi-K3 choose their decode graphs through the planner and do not accept the flag.
+CUDA graphs capture the GPU kernel launch sequence and replay it with minimal CPU overhead. For GPT-OSS-120B, Kimi K2.5/K2.6, HY4-Flash, and the GLM-5 FP8 family, the decode graph is captured when `--enable-cuda-graph` is passed. Kimi-Linear and Kimi-K3 choose their decode graphs through the planner and do not accept the flag.
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--enable-cuda-graph` | `false` | Explicitly enable the decode CUDA graph (alias: `--enable-cuda-graphs`). Supported: GPT-OSS-120B, Kimi K2.5/K2.6, GLM-5 FP8 family. For any other model the server refuses to start (`UnsupportedCudaGraphFlagError`); Kimi-Linear/K3 graphs are chosen by the planner and the debug-state key `kimi_decode_graph_mode` (see [Debug state](#debug-state)). Mutually exclusive with `--disable-cuda-graphs`. |
+| `--enable-cuda-graph` | `false` | Explicitly enable the decode CUDA graph (alias: `--enable-cuda-graphs`). Supported: GPT-OSS-120B, Kimi K2.5/K2.6, HY4-Flash, GLM-5 FP8 family. For any other model the server refuses to start (`UnsupportedCudaGraphFlagError`); Kimi-Linear/K3 graphs are chosen by the planner and the debug-state key `kimi_decode_graph_mode` (see [Debug state](#debug-state)). Mutually exclusive with `--disable-cuda-graphs`. |
 | `--disable-cuda-graphs` | `false` | Disable CUDA graph capture for decode. Use if encountering compatibility issues. Mutually exclusive with `--enable-cuda-graph`. |
 | `--cuda-graph-max-bucket-size` | `128` | Positive integer. The shared decode graph planner uses the larger of this value and the planned per-rank decode width as its top bucket. |
 | `--cuda-graph-num-buckets` | `16` | Integer target count for the shared planner. It adds the planned decode width as a separate bucket if missing. |
 | `--persistent-phase-instances` | `false` | Keep supported prefill and decode model instances alive across phase switches. For GLM-5/5.1/5.2 this also retains decode graphs and swaps only the routed experts needed by the active phase. |
 | `--glm5-disable-decode-host-kv-staging` | `false` | Diagnostic only. Captures the GLM-5 whole-model decode graphs without the per-layer host-KV staging copies, so decoded tokens are never appended to the host KV cache and migration or recovery of decode tails is broken. Do not use it for serving. |
 
-**HY4-Flash** enables its own decode graphs by default. Omit
-`--enable-cuda-graph` and its plural alias, which the server rejects for this
-model. Use `--disable-cuda-graphs` to turn capture off. The model chooses
-powers of two up to 128 below the planned decode width and adds the width
-itself. The two shared bucket flags do not select these sizes.
+**HY4-Flash** uses the shared opt-in `--enable-cuda-graph`,
+`--cuda-graph-max-bucket-size`, and `--cuda-graph-num-buckets` planner flags
+and captures all dense, sparse, and (when DFly is enabled) `W=6` verify buckets
+prior to readiness with zero post-readiness graph builds. Use
+`--disable-cuda-graphs` to force eager decode.
 
 For models using the shared planner, startup captures a graph for each
 bucket. The worker checks that the largest bucket covers the planned
