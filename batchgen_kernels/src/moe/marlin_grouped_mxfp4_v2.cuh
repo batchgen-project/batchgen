@@ -11,10 +11,11 @@
  *   - TM in {1, 2} 16-row m-blocks per CTA tile: each dequantised and scaled
  *     B fragment feeds TM MMAs, so an expert with up to 16*TM rows streams
  *     and dequantises its weights once.
- *   - TN in {16, 8} 16-column n-blocks per CTA. TN=16 keeps the v1 warp
- *     layout (4 warps along N x 2 K-slices); TN=8 uses 2 warps along N x 4
+ *   - TN in {16, 8, 4} 16-column n-blocks per CTA. TN=16 keeps the v1 warp
+ *     layout (4 warps along N x 2 K-slices); TN=4 and TN=8 use one and two warps along N x 4
  *     K-slices with a 4-way shared-memory K reduction.
- *   - grid = num_matrices x (prob_n / (16*TN)); each CTA walks its expert's
+ *   - Logical work = split_k x matrices x (prob_n / (16*TN)). Persistent
+ *     CTAs stride over active matrices only. Each CTA walks its expert's
  *     rows in super-tiles of 16*TM, so the grid does not depend on the
  *     worst-case per-expert row count.
  *   - The E2M1 2^126 rebias is folded into the E8M0 scale expansion. MMA
@@ -29,10 +30,27 @@
  *     (e == 0 is already rejected by the repack.)
  */
 #pragma once
+#include <cuda_fp8.h>
 
 namespace marlin_v2 {
 
-constexpr int THREADS = 256;
+// One warp scans consecutive chunks, preserving ascending expert IDs.
+__global__ void marlin_v2_compact_active_experts(
+    const int* expert_counts, int* active_experts, int* active_count, int num_experts) {
+  const unsigned lane = threadIdx.x;
+  int count = 0;
+  for (unsigned base = 0; base < num_experts; base += 32) {
+    const unsigned e = base + lane;
+    const bool live = e < num_experts && expert_counts[e] > 0;
+    const unsigned mask = __ballot_sync(0xffffffffu, live);
+    if (live) active_experts[count + __popc(mask & ((1u << lane) - 1))] = e;
+    count += __popc(mask);
+  }
+  if (lane == 0) *active_count = count;
+}
+
+template <int TN>
+constexpr int threads = TN == 4 ? 128 : 256;
 constexpr int TK = 8;                 // 16-K blocks per pipeline stage (128 K)
 constexpr int GROUP_BLOCKS = 2;       // MXFP4 group = 32 K = 2 blocks
 constexpr int GROUPS_PER_STAGE = TK / GROUP_BLOCKS;
@@ -43,19 +61,21 @@ __host__ __device__ constexpr int cmax(int a, int b) { return a > b ? a : b; }
 
 // Tile geometry. Marlin's weight and scale permutations operate on 16x64
 // tiles, so each warp owns 64 output columns (4 x n16 MMA column pairs) and
-// one 16-K slice per k-iteration; WARPS_N * KSLICES == 8 warps.
-template <int TM, int TN>
+// one 16-K slice per k-iteration; WARPS_N * KSLICES == THREADS / 32.
+template <int TM, int TN, bool SMALL_SMEM = (TN == 4)>
 struct Layout {
   static_assert(TM == 1 || TM == 2, "TM must be 1 or 2");
-  static_assert(TN == 16 || TN == 8, "TN must be 16 or 8");
+  static_assert(TN == 16 || TN == 8 || TN == 4, "invalid TN");
+  static constexpr int THREADS = threads<TN>;
+  static constexpr int budget = SMALL_SMEM ? 56 * 1024 : SMEM_BUDGET_BYTES;
 
   static constexpr int WARPS = THREADS / 32;
   static constexpr int WARPS_N = TN / 4;
-  static constexpr int KSLICES = WARPS / WARPS_N;   // 2 (TN=16) or 4 (TN=8)
+  static constexpr int KSLICES = WARPS / WARPS_N;   // 2 (TN=16) or 4 (TN=4/8)
   static constexpr int K_ITERS = TK / KSLICES;      // k-iterations per stage
 
   // A: 16*TM rows x 128 K per stage, 16 int4 per row, one int4 per thread
-  // per 16 rows.
+  // per 8 or 16 rows.
   static constexpr int a_sh_stride = 16 * TK / 8;
   static constexpr int a_gl_rd_delta_o = a_sh_stride;
   static constexpr int a_sh_wr_delta = a_sh_stride * (THREADS / a_gl_rd_delta_o);
@@ -88,7 +108,8 @@ struct Layout {
   static constexpr int red_size = red_off * red_sh_stride;
   static constexpr int sh_red_size = cmax(red_size, c_sh_size);
 
-  static_assert(a_sh_wr_iters == TM, "one A copy per thread per m-block");
+  static_assert(a_sh_wr_iters * THREADS == a_sh_stage && THREADS % 128 == 0,
+                "whole A copies preserving the eight-row XOR period");
   static_assert(b_sh_wr_iters == K_ITERS, "one B int4 per thread per k-iteration");
   static_assert(THREADS / b_sh_stride_threads == KSLICES,
                 "B rows read per k-iteration must match the warp K-slices");
@@ -114,13 +135,16 @@ __host__ __device__ constexpr int smem_bytes(int stages) {
   return 16 * smem_int4<TM, TN, FUSED>(stages);
 }
 
-// Deepest pipeline that fits the two-CTA budget, capped at MAX_STAGES.
-template <int TM, int TN, bool FUSED>
+// Deepest pipeline that fits the CTA budget, capped at MAX_STAGES.
+template <int TM, int TN, bool FUSED, bool SMALL_SMEM = (TN == 4)>
 __host__ __device__ constexpr int pick_stages() {
   int s = MAX_STAGES;
-  while (s > 3 && smem_bytes<TM, TN, FUSED>(s) > SMEM_BUDGET_BYTES) --s;
+  while (s > 3 && smem_bytes<TM, TN, FUSED>(s) > Layout<TM, TN, SMALL_SMEM>::budget) --s;
   return s;
 }
+
+static_assert(pick_stages<1, 8, false, true>() == 4 && smem_bytes<1, 8, false>(4) == 51200);
+static_assert(pick_stages<1, 8, true, true>() == 4 && smem_bytes<1, 8, true>(4) == 55552);
 
 __device__ __forceinline__ int transform_a(int i) {
   // XOR swizzle of the 16-int4 A rows (same as v1's transform_a).
@@ -161,7 +185,7 @@ __device__ __forceinline__ uint32_t folded_scale_pair(uint2 s, int j) {
   return __byte_perm(w, 0, (j & 1) ? 0x4342 : 0x4140) << 7;
 }
 
-template <int TM, int TN, int STAGES, bool FUSED>
+template <int TM, int TN, int STAGES, bool FUSED, bool SPLIT, bool SMALL_SMEM>
 __device__ __forceinline__ void grouped_body(
     const int4* __restrict__ A,
     const int4* const* __restrict__ B_ptrs,     // FUSED: gate (w1)
@@ -170,23 +194,17 @@ __device__ __forceinline__ void grouped_body(
     const int4* const* __restrict__ s_ptrs,     // FUSED: gate scales
     const int4* const* __restrict__ s2_ptrs,    // FUSED: up scales; else unused
     const int* __restrict__ expert_starts,
-    const int* __restrict__ expert_counts,
-    int num_experts, int prob_n, int prob_k) {
-  using L = Layout<TM, TN>;
+    int matrix_idx, int expert_idx, int expert_m, int tile_idx, int prob_n, int prob_k,
+    int k_start, int k_tiles, int sk = 0, float* partials = nullptr, int capacity = 0,
+    int4* output_base = nullptr) {
+  static_assert(!FUSED || !SPLIT, "SiTU consumes complete GEMMs");
+  constexpr int THREADS = threads<TN>;
+  using L = Layout<TM, TN, SMALL_SMEM>;
   static_assert(STAGES >= 3, "pipeline depth");
-  static_assert(smem_bytes<TM, TN, FUSED>(STAGES) <= SMEM_BUDGET_BYTES,
-                "shared memory exceeds the two-CTA budget");
+  static_assert(smem_bytes<TM, TN, FUSED>(STAGES) <= L::budget,
+                "shared memory exceeds the CTA budget");
 
-  const int n_tiles = prob_n / (16 * TN);
-  const int matrix_idx = blockIdx.x / n_tiles;
-  const int tile_idx = blockIdx.x % n_tiles;
-  const int expert_idx = matrix_idx % num_experts;
-
-  const int expert_m = expert_counts[expert_idx];
-  if (expert_m <= 0) return;
   const int token_base = expert_starts[expert_idx];
-
-  const int k_tiles = prob_k / (16 * TK);
   const int warp = threadIdx.x / 32;
   const int lane = threadIdx.x % 32;
   const int kslice = warp / L::WARPS_N;   // == threadIdx.x / b_sh_stride_threads
@@ -199,7 +217,7 @@ __device__ __forceinline__ void grouped_body(
                            threadIdx.x % L::a_gl_rd_delta_o;
   const int a_sh_wr = L::a_sh_stride * (threadIdx.x / L::a_gl_rd_delta_o) +
                       threadIdx.x % L::a_gl_rd_delta_o;
-  // Offsets of whole 16-row blocks keep row % 8, so the swizzle commutes with
+  // Offsets of whole 8-row blocks keep row % 8, so the swizzle commutes with
   // the m-block offset (a_sh_wr_delta, a_sh_rd_delta_i).
   const int a_sh_wr_trans = transform_a(a_sh_wr);
   const int a_sh_rd = L::a_sh_stride * (lane % 16) + lane / 16 + 2 * kslice;
@@ -247,7 +265,7 @@ __device__ __forceinline__ void grouped_body(
   const int4* A_ptr = A;
   const int4* B_base = nullptr;
   const int4* s_base = nullptr;
-  bool a_sh_wr_pred[TM];
+  bool a_sh_wr_pred[L::a_sh_wr_iters];
   int a_gl_rd = 0, b_gl_rd = 0, s_gl_rd = 0;
 
   auto fetch_to_shared = [&](int pipe, int k_off, bool pred) {
@@ -421,7 +439,7 @@ __device__ __forceinline__ void grouped_body(
     const int prob_m = min(16 * TM, expert_m - m0);
     A_ptr = A + (token_base + m0) * a_gl_stride;
 #pragma unroll
-    for (int i = 0; i < TM; i++)
+    for (int i = 0; i < L::a_sh_wr_iters; i++)
       a_sh_wr_pred[i] = L::a_sh_wr_delta * i + a_sh_wr < L::a_sh_stride * prob_m;
 
     // Pass 0: gate (FUSED) or the only GEMM; pass 1: up. One loop body keeps
@@ -430,9 +448,9 @@ __device__ __forceinline__ void grouped_body(
     for (int pass = 0; pass < NUM_PASSES; pass++) {
       B_base = (FUSED && pass) ? B2_ptrs[matrix_idx] : B_ptrs[matrix_idx];
       s_base = (FUSED && pass) ? s2_ptrs[matrix_idx] : s_ptrs[matrix_idx];
-      a_gl_rd = a_gl_rd_base;
-      b_gl_rd = b_gl_rd_base;
-      s_gl_rd = s_gl_rd_base;
+      a_gl_rd = a_gl_rd_base + k_start * L::a_gl_rd_delta_o;
+      b_gl_rd = b_gl_rd_base + k_start * b_gl_rd_delta_o;
+      s_gl_rd = s_gl_rd_base + k_start * GROUPS_PER_STAGE * s_gl_stride;
 #pragma unroll
       for (int i = 0; i < TM * 4 * 2 * 4; i++)
         reinterpret_cast<float*>(frag_c)[i] = 0;
@@ -441,12 +459,36 @@ __device__ __forceinline__ void grouped_body(
       reduce();
       // The gate staging buffer is disjoint from the pipeline buffers, so the
       // up pass may refill them while the gate result sits there.
-      store_c((FUSED && pass == 0) ? sh_gate : sh_red);
+      if constexpr (SPLIT) {
+        // Same MMA coordinates as store_c, in float pairs without padding.
+        if (kslice == 0) {
+#pragma unroll
+          for (int r = 0; r < 2 * TM; ++r) {
+            const int row = 8 * r + lane / 4;
+            if (row >= prob_m) continue;
+            const int64_t grouped = int64_t(sk) * capacity + token_base + m0 + row;
+            float* dst = partials + grouped * prob_n + tile_idx * (16 * TN)
+                         + warp_n * 64 + 2 * (lane % 4);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+              auto& frag = frag_c[r / 2][j / 2][j % 2];
+              const int pos = 2 * (r % 2);
+              *reinterpret_cast<float2*>(dst + 8 * j) =
+                  make_float2(frag[pos], frag[pos + 1]);
+            }
+          }
+        }
+      } else {
+        store_c((FUSED && pass == 0) ? sh_gate : sh_red);
+      }
       __syncthreads();
     }
 
+    if constexpr (SPLIT) continue;
     // ---- Write-back of rows < prob_m of this super-tile ----
-    int4* C = C_ptrs[matrix_idx] + m0 * c_gl_stride;
+    int4* C = output_base
+        ? output_base + (int64_t(token_base) + m0) * c_gl_stride
+        : C_ptrs[matrix_idx] + m0 * c_gl_stride;
     int c_gl_wr = c_gl_stride * (threadIdx.x / (2 * TN)) + threadIdx.x % (2 * TN) +
                   (2 * TN) * tile_idx;
     int c_sh_rd = L::c_sh_stride * (threadIdx.x / (2 * TN)) + threadIdx.x % (2 * TN);
@@ -480,8 +522,8 @@ __device__ __forceinline__ void grouped_body(
 
 // Fused S1: SiTU(x @ gate^T, x @ up^T) with v1's rounding points (each branch
 // rounded to bf16 before the fp32 epilogue).
-template <int TM, int TN, int STAGES>
-__global__ void __launch_bounds__(THREADS, 2) GroupedS1(
+template <int TM, int TN, int STAGES, bool SMALL_SMEM = (TN == 4)>
+__global__ void __launch_bounds__(threads<TN>, SMALL_SMEM ? 4 : 2) GroupedS1(
     const int4* __restrict__ A,
     const int4* const* __restrict__ gate_B_ptrs,
     const int4* const* __restrict__ up_B_ptrs,
@@ -491,25 +533,95 @@ __global__ void __launch_bounds__(THREADS, 2) GroupedS1(
     const int* __restrict__ expert_starts,
     const int* __restrict__ expert_counts,
     int num_experts, int prob_n, int prob_k) {
-  grouped_body<TM, TN, STAGES, true>(
+  const int n_tiles = prob_n / (16 * TN);
+  const int expert = blockIdx.x / n_tiles;
+  const int expert_m = expert_counts[expert];
+  if (expert_m <= 0) return;
+  grouped_body<TM, TN, STAGES, true, false, SMALL_SMEM>(
       A, gate_B_ptrs, up_B_ptrs, C_ptrs, gate_scales_ptrs, up_scales_ptrs,
-      expert_starts, expert_counts, num_experts, prob_n, prob_k);
+      expert_starts, expert, expert, expert_m, blockIdx.x % n_tiles, prob_n, prob_k,
+      0, prob_k / (16 * TK));
 }
 
 // S3 / standalone grouped GEMM. Pointer arrays are indexed by matrix
 // (num_matrices >= num_experts); rows come from expert matrix % num_experts.
-template <int TM, int TN, int STAGES>
-__global__ void __launch_bounds__(THREADS, 2) Grouped(
+template <int TM, int TN, int STAGES, bool SPLIT, bool PERSISTENT = false,
+          bool SMALL_SMEM = (TN == 4)>
+__global__ void __launch_bounds__(threads<TN>, SMALL_SMEM ? 4 : 2) Grouped(
     const int4* __restrict__ A,
     const int4* const* __restrict__ B_ptrs,
     int4* const* __restrict__ C_ptrs,
     const int4* const* __restrict__ scales_ptrs,
     const int* __restrict__ expert_starts,
     const int* __restrict__ expert_counts,
-    int num_experts, int prob_n, int prob_k) {
-  grouped_body<TM, TN, STAGES, false>(
-      A, B_ptrs, nullptr, C_ptrs, scales_ptrs, nullptr,
-      expert_starts, expert_counts, num_experts, prob_n, prob_k);
+    int num_experts, int prob_n, int prob_k,
+    int split_k, float* partials, int capacity,
+    const int* active_experts = nullptr, const int* active_count = nullptr,
+    int4* output_base = nullptr) {
+  const int n_tiles = prob_n / (16 * TN);
+  const unsigned total_work = PERSISTENT ? *active_count * n_tiles * split_k : gridDim.x;
+  for (unsigned work = blockIdx.x; work < total_work; work += gridDim.x) {
+    const int sk = SPLIT ? work % split_k : 0;
+    const int tile = SPLIT ? work / split_k : work;
+    const int idx = tile / n_tiles;
+    const int matrix = PERSISTENT ? active_experts[idx] : idx;
+    const int expert = PERSISTENT ? matrix : matrix % num_experts;
+    const int expert_m = expert_counts[expert];
+    const int tiles = prob_k / (16 * TK);
+    const int k_start = SPLIT ? int(int64_t(tiles) * sk / split_k) : 0;
+    const int k_end = SPLIT ? int(int64_t(tiles) * (sk + 1) / split_k) : tiles;
+    if (expert_m <= 0 || k_start >= k_end) {
+      if constexpr (PERSISTENT) __syncthreads();
+      continue;
+    }
+    grouped_body<TM, TN, STAGES, false, SPLIT, SMALL_SMEM>(
+        A, B_ptrs, nullptr, C_ptrs, scales_ptrs, nullptr, expert_starts,
+        matrix, expert, expert_m, tile % n_tiles, prob_n, prob_k,
+        k_start, k_end - k_start, sk, partials, capacity, output_base);
+    if constexpr (!PERSISTENT) break;
+    // All warps must finish write-back before the next tile refills sh.
+    __syncthreads();
+  }
+}
+
+// One block per (original slot, column tile). Only the fused epilogue
+// needs the permutation. The plain reduction walks grouped rows directly.
+template <bool SWIGLU>
+__global__ void reduce_splits(const float* partials, scalar_t* output,
+                              const int* total_live, const int64_t* slots,
+                              const float* routes, int splits, int capacity, int n,
+                              bool round_fp8 = false) {
+  const int width = SWIGLU ? n / 2 : n;
+  const int tiles = div_ceil(width, int(blockDim.x));
+  const int slot = blockIdx.x / tiles;
+  const int64_t row = SWIGLU ? slots[slot] : slot;
+  const int col = (blockIdx.x % tiles) * blockDim.x + threadIdx.x;
+  if (row < 0 || row >= capacity || row >= *total_live || col >= width) return;
+  float gate = 0.f, up = 0.f;
+  for (int s = 0; s < splits; ++s) {
+    const float* src = partials + (int64_t(s) * capacity + row) * n + col;
+    gate += src[0];
+    if constexpr (SWIGLU) up += src[width];
+  }
+  if constexpr (SWIGLU) {
+    gate = fminf(num2float(float2num(gate)), 10.f);
+    up = fmaxf(-10.f, fminf(num2float(float2num(up)), 10.f));
+    gate = gate * (1.f / (1.f + __expf(-gate))) * up * routes[slot];
+    if (round_fp8) {
+      // Width is warp-aligned, so even the final group has all lanes.
+      const float x = num2float(float2num(gate));
+      float amax = isfinite(x) ? fmaxf(fabsf(x), 1e-4f) : INFINITY;
+#pragma unroll
+      for (int offset = 16; offset; offset >>= 1)
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, offset));
+      const float s = fmaxf(__fdiv_rn(amax, 448.f), 0x1p-24f);
+      if (!(s <= __uint_as_float(0x7f000000u))) __trap();
+      const float scale = __uint_as_float((__float_as_uint(s) + 0x007fffffu) & 0x7f800000u);
+      const float q = float(__nv_fp8_e4m3(fminf(fmaxf(x / scale, -448.f), 448.f)));
+      gate = q * scale;
+    }
+  }
+  output[row * width + col] = float2num(gate);
 }
 
 }  // namespace marlin_v2

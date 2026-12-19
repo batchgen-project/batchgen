@@ -8,13 +8,17 @@ Usage:
     from batchgen_kernels.moe.grouped_mxfp4 import grouped_mxfp4_stage1_swiglu
 """
 
-from batchgen_kernels._version import __version__, __version_full__, version_info
-
-import os
 import importlib
 import logging
+import os
 
 import torch
+
+from batchgen_kernels._version import (
+    __version__ as __version__,
+    __version_full__ as __version_full__,
+    version_info as version_info,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +52,7 @@ def load_extension(module_name: str, allow_dev_jit: bool = True):
 def _jit_compile(module_name: str):
     """JIT compile a CUDA extension from source (dev mode only)."""
     from torch.utils.cpp_extension import load as jit_load
+
     from batchgen_kernels._jit_registry import get_registry
 
     registry = get_registry()
@@ -102,7 +107,9 @@ def get_device_arch() -> str:
     if not torch.cuda.is_available():
         raise RuntimeError("batchgen_kernels requires CUDA")
     cc = torch.cuda.get_device_capability()
-    if cc == (10, 3):
+    if cc == (12, 0):
+        return "sm120"
+    elif cc == (10, 3):
         return "sm103"
     elif cc == (10, 0):
         return "sm100"

@@ -15,22 +15,34 @@ import pytest
 import torch
 
 from tests.triton_cpu_stub import install_triton_cpu_stub
+
 install_triton_cpu_stub()
 from batchgen.models.spec_verify_contexts import (
-    ServingVerifyContexts, NativePagedDraftCache, capture_prefill_hidden,
-    bind_gpt_verify_context, bind_serving_spec_counts,
+    NativePagedDraftCache,
+    ServingVerifyContexts,
+    bind_gpt_verify_context,
+    bind_serving_spec_counts,
+    capture_prefill_hidden,
 )
-from batchgen.worker.spec_tap_store import SpecHiddenTapStore
-from batchgen.worker.spec_serving_stepper import AcceptedHostKVAppend, SpecServingStepper, SpecServingControl
 from batchgen.speculative.algorithms.common import attend
 from batchgen.speculative.algorithms.draft_kv import DraftKVCacheStore
-from tests.integration.test_live_serving_worker_spec_wiring import (
-    DevicePool, HostPool, worker_method, live_runtime, retire_step,
+from batchgen.worker.spec_serving_stepper import (
+    AcceptedHostKVAppend,
+    SpecServingControl,
+    SpecServingStepper,
 )
-from tests.models import test_gpt_oss_spec_seam as gpt_model_tests
-from tests.models.test_gpt_oss_spec_seam import wrapper, phase
+from batchgen.worker.spec_tap_store import SpecHiddenTapStore
+from tests.integration.test_live_serving_worker_spec_wiring import (
+    DevicePool,
+    HostPool,
+    live_runtime,
+    retire_step,
+    worker_method,
+)
 from tests.models import test_glm53_spec_seam as glm_model_tests
-from tests.models.test_glm53_spec_seam import tiny_config, load_classes
+from tests.models import test_gpt_oss_spec_seam as gpt_model_tests
+from tests.models.test_glm53_spec_seam import load_classes, tiny_config
+from tests.models.test_gpt_oss_spec_seam import phase, wrapper
 from tests.speculative.test_stage5_algorithms import build
 
 gpt_cpu_ops = gpt_model_tests.cpu_ops
@@ -122,7 +134,9 @@ def test_p0_4_lm_head_keeps_every_block_position_and_tp_call(glm_model_ns, famil
         model.lm_head = head
         project = model.get_spec_target_interface()['lm_head']
     else:
-        from batchgen.models.moonshotai.kimi_linear.spec_target import KimiSpecTargetInterface
+        from batchgen.models.moonshotai.kimi_linear.spec_target import (
+            KimiSpecTargetInterface,
+        )
         project = KimiSpecTargetInterface.lm_head.__get__(NS(model=NS(lm_head=head)))
     x = torch.arange(2 * 16, dtype=torch.bfloat16)[:, None].expand(-1, hidden).reshape(2, 16, hidden)
     result = project(x)
@@ -157,12 +171,17 @@ def test_p0_5_empty_attention_keeps_model_moe_body():
     context = NS()
     assert obj.forward_verify(torch.empty(0,1,6144), context).shape == (0,1,6144)
     assert context.topk_indices.shape == (0,2048)
-    from batchgen.models.hy.hy_v4.serving_attn import verify_sparse_mla, HyV4ServingIndexerState
+    from batchgen.models.hy.hy_v4.serving_attn import (
+        HyV4ServingIndexerState,
+        verify_sparse_mla,
+    )
     carry = HyV4ServingIndexerState()
     result = verify_sparse_mla(NS(config=NS(index_topk=2048)), torch.empty(0,6144,dtype=torch.bfloat16), None, None,
             causal_lengths=torch.empty(0,dtype=torch.int32), context=None, indexer_state=carry, full=True)
     assert result.shape == (0,6144) and carry.topk_indices.shape == (0,2048)
-    from batchgen.models.moonshotai.kimi_linear.dsa_decode import dsa_verify_multi_token
+    from batchgen.models.moonshotai.kimi_linear.dsa_decode import (
+        dsa_verify_multi_token,
+    )
     step = dsa_verify_multi_token(NS(indexer=NS(index_head_dim=128)), torch.empty(0,16,7168), layer_idx=3,
         start_positions=torch.empty(0,dtype=torch.int32), page_table=None, aux_page_table=None, num_valid_sequences=None,
         page_size_tokens=64, blocked_k=torch.empty(1,64,1,576,dtype=torch.bfloat16), aux_blocked_k=None, aux_page_size=64, max_seqlen=131072)
@@ -247,7 +266,12 @@ def test_p0_9_draft_reservation_is_lazy_and_ragged():
 def test_p0_9_production_memory_budget_identity(batch,tokens):
     # Arithmetic bounds, not a hardware measurement. Account one jointly sized
     # 32 GiB KV budget; target admission, not offered B*T, bounds resident tokens.
-    from batchgen.models.kv_profiles import GPT_OSS_GQA_PROFILE, GLM5_MLA_PROFILE, HY4_MLA_PROFILE, KIMI_K3_MLA_PROFILE
+    from batchgen.models.kv_profiles import (
+        GLM5_MLA_PROFILE,
+        GPT_OSS_GQA_PROFILE,
+        HY4_MLA_PROFILE,
+        KIMI_K3_MLA_PROFILE,
+    )
     profiles=[GPT_OSS_GQA_PROFILE,GLM5_MLA_PROFILE,HY4_MLA_PROFILE,KIMI_K3_MLA_PROFILE]
     budget=32*2**30
     for profile in profiles:
@@ -320,7 +344,9 @@ def test_p1_4_spec_skips_vanilla_graph_and_rank_hooks():
     assert worker_method('_whole_model_decode_graphs_requested')(worker) is False
     assert worker_method('_sync_decode_moe_rank_counts')(worker,[1,2],reason='decode_step')==2
     worker._rank_sync_engine._sync_decode_moe_rank_counts.assert_not_called()
-    from batchgen.worker.decode_engine import prepare_decode_step_kv_and_profiling
+    from batchgen.worker.decode_engine import (
+        prepare_decode_step_kv_and_profiling,
+    )
     adapter=Mock()
     prepare_decode_step_kv_and_profiling(rank=0,local_iteration=0,cumulative_decode_iterations=0,batch=[],batch_sequences=[],
         gpu_manager=None,graph_state=NS(cuda_graph_adapter=adapter),live_max_rank_bsz=0,live_rank_counts=None,
@@ -358,7 +384,11 @@ def test_p2_4_native_dfly_checkpoint_fp32_is_preserved():
     algorithm.load(engine,cfg={'state_dict':state})
     for name,value in state.items():
         assert algorithm.head.state_dict()[name].dtype==value.dtype
-    from tests.speculative.test_stage5_algorithms import make_state, make_view, prime
+    from tests.speculative.test_stage5_algorithms import (
+        make_state,
+        make_view,
+        prime,
+    )
     serving_state = make_state(algorithm.cfg, dtype=torch.bfloat16)
     prime(algorithm, serving_state)
     proposal = algorithm.propose(make_view(serving_state, 4), serving_state.hidden_taps, serving_state.last_tokens)
@@ -367,7 +397,10 @@ def test_p2_4_native_dfly_checkpoint_fp32_is_preserved():
 
 @pytest.mark.parametrize('batch',[0,64,128])
 def test_p0_9_native_prefill_chunks_at_most_512_flat_rows(batch):
-    from batchgen.speculative.algorithms.mtp import NativeMtpAlgorithm, NativeMtpConfig
+    from batchgen.speculative.algorithms.mtp import (
+        NativeMtpAlgorithm,
+        NativeMtpConfig,
+    )
     cfg=NativeMtpConfig(hidden_size=6144, intermediate_size=2048, num_attention_heads=64,
                         num_key_value_heads=1,head_dim=576,vocab_size=154880,max_draft_k=15)
     algorithm=NativeMtpAlgorithm(cfg=cfg,max_cache_tokens=131072)
@@ -493,7 +526,8 @@ def test_p0_5_native_mtp_empty_rank_reads_empty_kv_and_runs_moe(glm_model_ns):
 def test_p0_5_empty_full_target_runs_every_moe_layer(family):
     calls = []
     if family == 'hy4':
-        from tests.models.test_hy4_spec_seam import tiny_config as config, bf16_model
+        from tests.models.test_hy4_spec_seam import bf16_model
+        from tests.models.test_hy4_spec_seam import tiny_config as config
         model = bf16_model(config())
         primary, auxiliary = DevicePool(0), DevicePool(0)
         primary.page_table_slot_index_tensor = None
@@ -514,7 +548,10 @@ def test_p0_5_empty_full_target_runs_every_moe_layer(family):
         assert result['logits'].shape == (0, model.config.vocab_size)
         assert len(calls) == len(model.model.layers)
     else:
-        from tests.models.test_kimi_k31_spec_and_kda_rollback import tiny_model, manager
+        from tests.models.test_kimi_k31_spec_and_kda_rollback import (
+            manager,
+            tiny_model,
+        )
         model = tiny_model(moe=True)
         state_manager = manager(layers=3, dtype=torch.float32)
         class Resident:
@@ -534,53 +571,42 @@ def test_p0_5_empty_full_target_runs_every_moe_layer(family):
         result.abort()
 
 
-@pytest.mark.parametrize('family', ['gpt', 'glm', 'hy4', 'kimi'])
+@pytest.mark.parametrize("model", [
+    "openai/gpt-oss-120b", "zai-org/GLM-5-FP8", "tencent/Hy4",
+    "moonshotai/Kimi-K3.1-Pro", "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+])
 @pytest.mark.parametrize('private_bytes', [0, 1152, 2048, 10240])
-def test_p0_9_live_pool_planner_charges_draft_and_auxiliary(monkeypatch, family, private_bytes):
+def test_p0_9_live_pool_planner_charges_draft_and_auxiliary(monkeypatch, model, private_bytes):
     import sys
-    from types import ModuleType
-    from tests.worker.test_kv_capacity_context import runtime
-    from batchgen.models import kv_profiles as profiles
-    from batchgen.kv_cache.gpu_paged_kv_manager import GPUPagedKVConfig
-    primary, auxiliary = {
-        'gpt': (profiles.GPT_OSS_GQA_PROFILE, None),
-        'glm': (profiles.GLM5_MLA_PROFILE, profiles.GLM5_INDEXER_PROFILE),
-        'hy4': (profiles.HY4_MLA_PROFILE, profiles.HY4_INDEXER_PROFILE),
-        'kimi': (profiles.KIMI_K3_MLA_PROFILE, profiles.KIMI_K31_INDEXER_PROFILE),
-    }[family]
-    config_module = ModuleType('batchgen.kv_cache.host_kv_mananger_config')
-    config_module.is_dsa_model = lambda name: auxiliary is not None
-    config_module._resolve_profile = lambda name: primary
-    config_module._resolve_indexer_profile = lambda name: auxiliary
-    config_module._torch_dtype_from_string = lambda dtype: torch.bfloat16
-    config_module.build_gpu_kv_config_fixed_size = lambda **kw: GPUPagedKVConfig(
-        num_pages=1, num_layers=primary.num_layers, page_size_tokens=64,
-        num_k_heads=primary.num_k_heads, k_head_dim=primary.k_head_dim,
-        num_v_heads=primary.num_v_heads, v_head_dim=primary.v_head_dim, kv_dtype=torch.bfloat16)
-    monkeypatch.setitem(sys.modules, config_module.__name__, config_module)
-    ns, engine, _ = runtime()
-    ns['torch'] = torch
-    class Pool:
-        def __init__(self, **kwargs):
-            self.__dict__.update(kwargs)
-        def initialize(self):
-            pass
-    ns['GPUPagedKVCacheManager'] = Pool
-    ns['DualKVCacheCoordinator'] = lambda primary, auxiliary: NS(primary=primary, auxiliary=auxiliary)
-    # Single-pool builder's original page count is used when no draft exists.
+
+    from batchgen.kv_cache import gpu_paged_kv_manager
+    from batchgen.models.kv_profiles import ensure_default_kv_catalog
+    from batchgen.worker.kv_capacity_engine import KVCapacityEngine
+    from batchgen.worker.kv_capacity_state import KVCapacityState
+
+    catalog = ensure_default_kv_catalog()
+    primary, auxiliary = catalog.resolve_primary(model), catalog.resolve_aux(model)
     budget = 32 * 2**30
     page_bytes = primary.bytes_per_page() * primary.num_layers
     if auxiliary is not None:
         page_bytes += auxiliary.bytes_per_page() * auxiliary.num_layers
-    if family == 'gpt' and private_bytes == 0:
-        config_module.build_gpu_kv_config_fixed_size = lambda **kw: GPUPagedKVConfig(
-            num_pages=budget // page_bytes, num_layers=36, page_size_tokens=64,
-            num_k_heads=8, k_head_dim=64, num_v_heads=8, v_head_dim=64, kv_dtype=torch.bfloat16)
-    ctx = ns['GPUKVFixedSizeContext'](1, 0, family, 32, draft_bytes_per_token=private_bytes)
-    pool, _ = engine._initialize_gpu_kv_manager_fixed_size(ctx,
-        _calculate_gpu_kv_cache_size=Mock(side_effect=AssertionError('pre-sized budget')),
+
+    class Pool(NS):
+        def initialize(self):
+            pass
+
+    monkeypatch.setattr(gpu_paged_kv_manager, "GPUPagedKVCacheManager", Pool)
+    monkeypatch.setitem(sys.modules, "batchgen.kv_cache.dual_kv_cache_coordinator",
+                        NS(DualKVCacheCoordinator=lambda a, b: NS(primary=a, auxiliary=b)))
+    engine = KVCapacityEngine(KVCapacityState())
+    engine._kv_fixed_address_pool_available = lambda **kwargs: False
+    engine._calculate_gpu_kv_cache_size = Mock(side_effect=AssertionError("pre-sized budget"))
+    pool = engine._initialize_gpu_kv_manager_fixed_size(
+        rank=1, local_rank=0, huggingface_ckpt_name=model, gpu_kv_cache_size_gb=32,
+        torch_device="cpu", gpu_memory_frac=1.0, draft_bytes_per_token=private_bytes,
         _with_cuda_graph_page_table_capacity=lambda config: config,
-        _kv_fixed_address_pool_available=lambda: False, _bind_gpu_paged_kv_manager=Mock())
+        _bind_gpu_paged_kv_manager=Mock(),
+    )
     pages = (pool if auxiliary is None else pool.primary).config.num_pages
     assert pages == budget // (page_bytes + private_bytes * 64)
     assert pages * (page_bytes + private_bytes * 64) <= budget

@@ -41,6 +41,7 @@ from batchgen.contracts.prefix_reuse import (
     PREFIX_REUSE_CATALOG_LOCK,
     is_prefix_reuse_catalog_installed,
 )
+from batchgen.contracts.server_debug_state import Registry
 from batchgen.contracts.server_launch import (
     DistributedWeightStorePreflightRequest,
     ModelLaunchCapabilities,
@@ -59,7 +60,6 @@ from batchgen.models.kv_profiles import ensure_default_kv_catalog
 from batchgen.models.prefix_reuse_profiles import (
     install_default_prefix_reuse_catalog,
 )
-from batchgen.contracts.server_debug_state import Registry
 
 logger = logging.getLogger(__name__)
 
@@ -136,6 +136,11 @@ def _is_hy_v4_registered_model(model_name: Optional[str]) -> bool:
 
 def get_model_launch_capabilities(model_name: Optional[str]) -> ModelLaunchCapabilities:
     """Resolve model-specific launch capabilities without leaking model rules into L1."""
+    from batchgen.models.model_identifiers import is_deepseek_v41_flash
+
+    if is_deepseek_v41_flash(model_name or ""):
+        return ModelLaunchCapabilities(requires_converted_ckpt=False)
+
     is_k3 = _is_kimi_k3_registered_model(model_name)
     is_hy4 = _is_hy_v4_registered_model(model_name)
     supports_dist = is_k3 or is_hy4
@@ -292,6 +297,18 @@ def create_local_parameter_server(
     """
     model_name = request.model_name
     model_lower = model_name.lower()
+
+    from batchgen.models.model_identifiers import is_deepseek_v41_flash
+
+    if is_deepseek_v41_flash(model_name):
+        from batchgen.models.deepseek.deepseekv41_flash.deepseekv41_flash_parameter_server import (
+            DeepSeekV41FlashParameterServer,
+        )
+
+        return DeepSeekV41FlashParameterServer(
+            model_name, request.cache_dir, request.converted_ckpt_dir,
+            enable_hugetlbfs=request.enable_hugetlbfs, enable_thp=request.enable_thp,
+        )
 
     if "deepseek-v4" in model_lower:
         from batchgen.models.deepseek.deepseekv4_flash.deepseekv4_flash_parameter_server import (

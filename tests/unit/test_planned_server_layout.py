@@ -16,13 +16,11 @@ from batchgen.contracts.parallel_declaration import (
     check_built_layout_is_planned,
     check_planned_server_layout,
     check_requested_group_sizes,
+    planned_resident_experts,
     replicated_prefill_world_ep_decode,
+    replicated_prefill_world_ep_decode_layout,
     resolve_server_layout,
     server_layout_from_declaration,
-)
-from batchgen.contracts.parallel_declaration import (
-    planned_resident_experts,
-    replicated_prefill_world_ep_decode_layout,
 )
 from batchgen.worker.phase_runtime import PhaseRuntime
 
@@ -177,7 +175,9 @@ def _kimi_config(
     ],
 )
 def test_kimi_layout_is_resolved_from_the_planned_config(config, world, expected):
-    from batchgen.models.moonshotai.kimi_linear.planner import kimi_linear_server_layout
+    from batchgen.models.moonshotai.kimi_linear.planner import (
+        kimi_linear_server_layout,
+    )
 
     assert _render(kimi_linear_server_layout(
         config, world, is_k3=True, attention_group_size=config.group
@@ -200,7 +200,9 @@ def test_kimi_layout_is_resolved_from_the_planned_config(config, world, expected
     ],
 )
 def test_kimi_refuses_a_mode_the_topology_cannot_run_before_any_model(config, message):
-    from batchgen.models.moonshotai.kimi_linear.planner import kimi_linear_server_layout
+    from batchgen.models.moonshotai.kimi_linear.planner import (
+        kimi_linear_server_layout,
+    )
 
     with pytest.raises(ValueError, match=message):
         kimi_linear_server_layout(
@@ -209,7 +211,9 @@ def test_kimi_refuses_a_mode_the_topology_cannot_run_before_any_model(config, me
 
 
 def test_kimi_non_k3_refuses_the_k3_modes():
-    from batchgen.models.moonshotai.kimi_linear.planner import kimi_linear_server_layout
+    from batchgen.models.moonshotai.kimi_linear.planner import (
+        kimi_linear_server_layout,
+    )
 
     with pytest.raises(ValueError, match="only for Kimi-K3"):
         kimi_linear_server_layout(
@@ -343,7 +347,8 @@ def test_every_family_with_an_implemented_table_plans_its_layout():
         for path in MODELS.rglob("Parallel_Strategy_Manager.py")
         if "SUPPORTED_LAYOUTS" in path.read_text()
     )
-    assert len(families) == 9
+    assert len(families) == 10
+    assert MODELS / "deepseek/deepseekv41_flash" in families
     assert MODELS / "hy/hy_v4_flash" in families
     missing = [
         str(family.relative_to(MODELS))

@@ -13,6 +13,8 @@
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "dsv41_sm90_gemv.cuh"
+#include <algorithm>
 #include <cstdint>
 
 // ============================================================================
@@ -1711,15 +1713,18 @@ void grouped_marlin_gemm_m16_mxfp4(
 // (prob_n / 256) and max_m_tiles is validated but does not shape the grid:
 // each CTA walks every row of its expert. Scale bytes must be <= 128 (see the
 // header); that is a weight-build-time check, not a per-launch one.
-// variant: 0 = (TM=1, TN=16), 1 = (TM=2, TN=16), 2 = (TM=2, TN=8).
+// variant: 0 = (TM=1, TN=16), 1 = (TM=2, TN=16), 2 = (2,8), 3 = (1,8), 4 = (1,4).
 // ----------------------------------------------------------------------------
 #include <c10/cuda/CUDAException.h>
 #include <tuple>
+#include <optional>
+#include <type_traits>
+#include <c10/cuda/CUDAGuard.h>
 
-static int mxfp4_v2_tn(int variant) {
-    TORCH_CHECK(variant >= 0 && variant <= 2,
-        "mxfp4 v2 launch: variant must be in [0, 2], got ", variant);
-    return variant <= 1 ? 16 : 8;
+static int mxfp4_v2_tn(int64_t variant) {
+    TORCH_CHECK(variant >= 0 && variant <= 5,
+        "mxfp4 v2 launch: variant must be in [0, 5], got ", variant);
+    return variant <= 1 ? 16 : (variant == 4 ? 4 : 8);
 }
 
 static void check_mxfp4_v2_tile(int variant, int prob_n) {
@@ -1729,7 +1734,7 @@ static void check_mxfp4_v2_tile(int variant, int prob_n) {
         " (variant ", variant, ")");
 }
 
-template <int TM, int TN>
+template <int TM, int TN, bool SMALL_SMEM = (TN == 4)>
 static void launch_mxfp4_v2_s1(
     torch::Tensor& A,
     torch::Tensor& gate_B_ptrs, torch::Tensor& up_B_ptrs,
@@ -1738,15 +1743,15 @@ static void launch_mxfp4_v2_s1(
     torch::Tensor& expert_starts, torch::Tensor& expert_counts,
     int num_experts, int prob_n, int prob_k)
 {
-    constexpr int stages = marlin_v2::pick_stages<TM, TN, true>();
+    constexpr int stages = marlin_v2::pick_stages<TM, TN, true, SMALL_SMEM>();
     constexpr int smem_bytes = marlin_v2::smem_bytes<TM, TN, true>(stages);
-    cudaFuncSetAttribute((void*)marlin_v2::GroupedS1<TM, TN, stages>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
+    C10_CUDA_CHECK(cudaFuncSetAttribute((void*)marlin_v2::GroupedS1<TM, TN, stages, SMALL_SMEM>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes));
 
     auto stream = at::cuda::getCurrentCUDAStream();
     const int total_ctas = num_experts * (prob_n / (16 * TN));
-    marlin_v2::GroupedS1<TM, TN, stages>
-        <<<total_ctas, marlin_v2::THREADS, smem_bytes, stream>>>(
+    marlin_v2::GroupedS1<TM, TN, stages, SMALL_SMEM>
+        <<<total_ctas, marlin_v2::threads<TN>, smem_bytes, stream>>>(
         reinterpret_cast<const int4*>(A.data_ptr()),
         reinterpret_cast<const int4* const*>(gate_B_ptrs.data_ptr()),
         reinterpret_cast<const int4* const*>(up_B_ptrs.data_ptr()),
@@ -1759,29 +1764,35 @@ static void launch_mxfp4_v2_s1(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-template <int TM, int TN>
+template <int TM, int TN, bool SPLIT, bool PERSISTENT, bool SMALL_SMEM = (TN == 4)>
 static void launch_mxfp4_v2(
     torch::Tensor& A, torch::Tensor& B_ptrs, torch::Tensor& C_ptrs,
     torch::Tensor& scales_ptrs,
     torch::Tensor& expert_starts, torch::Tensor& expert_counts,
-    int num_experts, int prob_n, int prob_k, int num_matrices)
+    int num_experts, int prob_n, int prob_k, int num_matrices,
+    int split_k, float* partials, const int* active_experts, const int* active_count,
+    int4* output_base)
 {
-    constexpr int stages = marlin_v2::pick_stages<TM, TN, false>();
+    constexpr int stages = marlin_v2::pick_stages<TM, TN, false, SMALL_SMEM>();
     constexpr int smem_bytes = marlin_v2::smem_bytes<TM, TN, false>(stages);
-    cudaFuncSetAttribute((void*)marlin_v2::Grouped<TM, TN, stages>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes);
+    C10_CUDA_CHECK(cudaFuncSetAttribute((void*)marlin_v2::Grouped<TM, TN, stages, SPLIT, PERSISTENT, SMALL_SMEM>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, smem_bytes));
 
     auto stream = at::cuda::getCurrentCUDAStream();
-    const int total_ctas = num_matrices * (prob_n / (16 * TN));
-    marlin_v2::Grouped<TM, TN, stages>
-        <<<total_ctas, marlin_v2::THREADS, smem_bytes, stream>>>(
+    const int64_t total_ctas = int64_t(num_matrices) * (prob_n / (16 * TN)) * split_k;
+    TORCH_CHECK(total_ctas <= INT32_MAX, "Marlin grid too large");
+    constexpr int grid_limit = (SMALL_SMEM ? 4 : 2) * 132;
+    const int grid = PERSISTENT ? std::min<int64_t>(grid_limit, total_ctas) : total_ctas;
+    marlin_v2::Grouped<TM, TN, stages, SPLIT, PERSISTENT, SMALL_SMEM>
+        <<<grid, marlin_v2::threads<TN>, smem_bytes, stream>>>(
         reinterpret_cast<const int4*>(A.data_ptr()),
         reinterpret_cast<const int4* const*>(B_ptrs.data_ptr()),
-        reinterpret_cast<int4* const*>(C_ptrs.data_ptr()),
+        output_base ? nullptr : reinterpret_cast<int4* const*>(C_ptrs.data_ptr()),
         reinterpret_cast<const int4* const*>(scales_ptrs.data_ptr()),
         expert_starts.data_ptr<int>(),
         expert_counts.data_ptr<int>(),
-        num_experts, prob_n, prob_k);
+        num_experts, prob_n, prob_k, split_k, partials, A.size(0), active_experts, active_count,
+        output_base);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -1807,9 +1818,25 @@ void grouped_marlin_gemm_m16_s1_mxfp4_situ_v2(
     switch (variant) {
         case 0: launch_mxfp4_v2_s1<1, 16>(MXFP4_V2_S1_ARGS); break;
         case 1: launch_mxfp4_v2_s1<2, 16>(MXFP4_V2_S1_ARGS); break;
-        default: launch_mxfp4_v2_s1<2, 8>(MXFP4_V2_S1_ARGS); break;
+        case 2: launch_mxfp4_v2_s1<2, 8>(MXFP4_V2_S1_ARGS); break;
+        case 3: launch_mxfp4_v2_s1<1, 8>(MXFP4_V2_S1_ARGS); break;
+        case 5: launch_mxfp4_v2_s1<1, 8, true>(MXFP4_V2_S1_ARGS); break;
+        default: launch_mxfp4_v2_s1<1, 4>(MXFP4_V2_S1_ARGS); break;
     }
 #undef MXFP4_V2_S1_ARGS
+}
+
+std::tuple<torch::Tensor, torch::Tensor> marlin_v2_compact_active_experts(torch::Tensor counts) {
+    TORCH_CHECK(counts.is_cuda() && counts.scalar_type() == at::kInt &&
+                counts.dim() == 1 && counts.is_contiguous() && counts.numel() <= INT32_MAX,
+                "expected contiguous CUDA int32 expert counts [E]");
+    const c10::cuda::CUDAGuard guard(counts.device());
+    auto ids = torch::empty_like(counts);
+    auto count = torch::empty({1}, counts.options());
+    marlin_v2::marlin_v2_compact_active_experts<<<1, 32, 0, at::cuda::getCurrentCUDAStream()>>>(
+        counts.data_ptr<int>(), ids.data_ptr<int>(), count.data_ptr<int>(), counts.numel());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return std::make_tuple(ids, count);
 }
 
 void grouped_marlin_gemm_m16_mxfp4_v2(
@@ -1818,31 +1845,93 @@ void grouped_marlin_gemm_m16_mxfp4_v2(
     torch::Tensor expert_starts, torch::Tensor expert_counts,
     int num_experts, int prob_n, int prob_k,
     torch::Tensor workspace, int num_matrices, int n_tiles,
-    int max_m_tiles, int variant)
+    int max_m_tiles, int variant, int split_k = 1,
+    std::optional<torch::Tensor> partials = std::nullopt,
+    std::optional<torch::Tensor> active_experts = std::nullopt,
+    std::optional<torch::Tensor> active_count = std::nullopt,
+    std::optional<torch::Tensor> output = std::nullopt)
 {
     check_mxfp4_common(A, expert_starts, expert_counts,
                        num_experts, prob_n, prob_k, n_tiles, max_m_tiles);
+    const c10::cuda::CUDAGuard guard(A.device());
+    TORCH_CHECK(prob_n > 0 && split_k >= 1 && split_k <= prob_k / 128,
+                "invalid N or split_k for Marlin v2");
+    TORCH_CHECK(!(output && partials), "output and partials are mutually exclusive");
+    TORCH_CHECK(partials.has_value() == (split_k > 1),
+                "provide partials exactly when split_k > 1");
+    int4* output_base = nullptr;
+    if (output) {
+        TORCH_CHECK(num_matrices == num_experts && output->device() == A.device() &&
+                    output->is_contiguous() && output->scalar_type() == at::kBFloat16 &&
+                    output->dim() == 2 && output->size(0) == A.size(0) &&
+                    output->size(1) == prob_n &&
+                    reinterpret_cast<uintptr_t>(output->data_ptr()) % 16 == 0,
+                    "expected one matrix per expert and aligned BF16 output [capacity, N]");
+        output_base = reinterpret_cast<int4*>(output->data_ptr());
+    }
+    TORCH_CHECK(active_experts.has_value() == active_count.has_value(),
+                "provide active_experts and active_count together");
+    if (active_count) {
+        TORCH_CHECK(num_matrices == num_experts && active_experts->numel() == num_experts &&
+                    active_count->numel() == 1, "expected one matrix per expert and active [E], [1]");
+        for (const auto& t : {*active_experts, *active_count})
+            TORCH_CHECK(t.device() == A.device() && t.dim() == 1 && t.is_contiguous() &&
+                        t.scalar_type() == at::kInt, "expected colocated contiguous int32 active vectors");
+    }
+    float* dst = nullptr;
+    if (partials) {
+        TORCH_CHECK(A.size(0) * (prob_k / 8) <= INT32_MAX &&
+                    int64_t(prob_k) * prob_n / 32 <= INT32_MAX,
+                    "Marlin input exceeds int32 vector indexing");
+        TORCH_CHECK(num_matrices == num_experts && A.dim() == 2 &&
+                    A.size(0) > 0 && A.size(0) <= INT32_MAX &&
+                    partials->device() == A.device() && partials->is_contiguous() &&
+                    partials->scalar_type() == at::kFloat && partials->dim() == 3 &&
+                    partials->size(0) == split_k && partials->size(1) == A.size(0) &&
+                    partials->size(2) == prob_n && partials->storage_offset() % 2 == 0,
+                    "expected one matrix per expert and aligned FP32 [split_k, capacity, N]");
+        for (const auto& t : {B_ptrs, scales_ptrs, expert_starts, expert_counts})
+            TORCH_CHECK(t.device() == A.device() && t.is_contiguous() && t.dim() == 1,
+                        "expected colocated contiguous Marlin metadata vectors");
+        dst = partials->data_ptr<float>();
+    }
     TORCH_CHECK(num_matrices >= num_experts,
         "mxfp4 launch: num_matrices=", num_matrices, " < num_experts=",
         num_experts);
     check_mxfp4_ptr_array(B_ptrs, "B_ptrs", num_matrices);
-    check_mxfp4_ptr_array(C_ptrs, "C_ptrs", num_matrices);
+    if (!partials && !output) check_mxfp4_ptr_array(C_ptrs, "C_ptrs", num_matrices);
     check_mxfp4_ptr_array(scales_ptrs, "scales_ptrs", num_matrices);
     check_mxfp4_v2_tile(variant, prob_n);
 #define MXFP4_V2_ARGS A, B_ptrs, C_ptrs, scales_ptrs, expert_starts, \
-    expert_counts, num_experts, prob_n, prob_k, num_matrices
-    switch (variant) {
-        case 0: launch_mxfp4_v2<1, 16>(MXFP4_V2_ARGS); break;
-        case 1: launch_mxfp4_v2<2, 16>(MXFP4_V2_ARGS); break;
-        default: launch_mxfp4_v2<2, 8>(MXFP4_V2_ARGS); break;
-    }
+    expert_counts, num_experts, prob_n, prob_k, num_matrices, split_k, dst, \
+    ids, count, output_base
+    const int* ids = active_experts ? active_experts->data_ptr<int>() : nullptr;
+    const int* count = active_count ? active_count->data_ptr<int>() : nullptr;
+    auto dispatch = [&](auto split, auto persistent) {
+        constexpr bool S = decltype(split)::value;
+        constexpr bool P = decltype(persistent)::value;
+        switch (variant) {
+            case 0: launch_mxfp4_v2<1, 16, S, P>(MXFP4_V2_ARGS); break;
+            case 1: launch_mxfp4_v2<2, 16, S, P>(MXFP4_V2_ARGS); break;
+            case 2: launch_mxfp4_v2<2, 8, S, P>(MXFP4_V2_ARGS); break;
+            case 3: launch_mxfp4_v2<1, 8, S, P>(MXFP4_V2_ARGS); break;
+            case 5: launch_mxfp4_v2<1, 8, S, P, true>(MXFP4_V2_ARGS); break;
+            default: launch_mxfp4_v2<1, 4, S, P>(MXFP4_V2_ARGS); break;
+        }
+    };
+    auto launch = [&](auto persistent) {
+        if (partials) dispatch(std::true_type{}, persistent);
+        else dispatch(std::false_type{}, persistent);
+    };
+    if (active_count) launch(std::true_type{});
+    else launch(std::false_type{});
 #undef MXFP4_V2_ARGS
 }
 
-template <int TM, int TN>
+template <int TM, int TN, bool SMALL_SMEM = (TN == 4)>
 static std::tuple<int64_t, int64_t> mxfp4_v2_cfg(bool fused) {
-    constexpr int s1_stages = marlin_v2::pick_stages<TM, TN, true>();
-    constexpr int gr_stages = marlin_v2::pick_stages<TM, TN, false>();
+    constexpr int s1_stages = marlin_v2::pick_stages<TM, TN, true, SMALL_SMEM>();
+    constexpr int gr_stages = marlin_v2::pick_stages<TM, TN, false, SMALL_SMEM>();
     if (fused) {
         return std::make_tuple(static_cast<int64_t>(s1_stages),
             static_cast<int64_t>(marlin_v2::smem_bytes<TM, TN, true>(s1_stages)));
@@ -1855,12 +1944,46 @@ static std::tuple<int64_t, int64_t> mxfp4_v2_cfg(bool fused) {
 // parity ladder report the layout the launcher actually uses.
 std::tuple<int64_t, int64_t> marlin_mxfp4_v2_launch_config(int64_t variant, bool fused)
 {
-    mxfp4_v2_tn(static_cast<int>(variant));
+    mxfp4_v2_tn(variant);
     switch (variant) {
         case 0: return mxfp4_v2_cfg<1, 16>(fused);
         case 1: return mxfp4_v2_cfg<2, 16>(fused);
-        default: return mxfp4_v2_cfg<2, 8>(fused);
+        case 2: return mxfp4_v2_cfg<2, 8>(fused);
+        case 3: return mxfp4_v2_cfg<1, 8>(fused);
+        case 5: return mxfp4_v2_cfg<1, 8, true>(fused);
+        default: return mxfp4_v2_cfg<1, 4>(fused);
     }
+}
+
+template <bool SWIGLU>
+static void marlin_v2_reduce(torch::Tensor p, torch::Tensor live, torch::Tensor out,
+                             torch::Tensor slots = {}, torch::Tensor routes = {}, bool round_fp8 = false) {
+    TORCH_CHECK(p.is_cuda() && p.scalar_type() == at::kFloat && p.is_contiguous() &&
+                p.dim() == 3 && p.size(0) > 1 && p.size(0) <= INT32_MAX &&
+                p.size(1) > 0 && p.size(2) > 0 && p.size(2) <= INT32_MAX - 255 &&
+                (!SWIGLU || p.size(2) % 2 == 0), "invalid FP32 split partials");
+    const int width = SWIGLU ? p.size(2) / 2 : p.size(2);
+    TORCH_CHECK(!round_fp8 || (SWIGLU && width % 32 == 0), "FP8 requires group-32 width");
+    const int64_t grid = p.size(1) * div_ceil(width, 256);
+    TORCH_CHECK(grid <= INT32_MAX && live.device() == p.device() &&
+                live.scalar_type() == at::kInt && live.numel() == 1 &&
+                out.device() == p.device() && out.scalar_type() == at::kBFloat16 &&
+                out.is_contiguous() && out.dim() == 2 && out.size(0) == p.size(1) &&
+                out.size(1) == width, "invalid live count or BF16 reduction output");
+    if constexpr (SWIGLU) {
+        TORCH_CHECK(slots.device() == p.device() && slots.is_contiguous() &&
+                    slots.scalar_type() == at::kLong && slots.dim() == 1 &&
+                    slots.numel() == p.size(1) && routes.device() == p.device() &&
+                    routes.scalar_type() == at::kFloat && routes.is_contiguous() &&
+                    routes.dim() == 2 && routes.numel() == p.size(1),
+                    "expected int64 slots and FP32 [tokens, top_k] weights");
+    }
+    const c10::cuda::CUDAGuard guard(p.device());
+    marlin_v2::reduce_splits<SWIGLU><<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+        p.data_ptr<float>(), reinterpret_cast<scalar_t*>(out.data_ptr()), live.data_ptr<int>(),
+        SWIGLU ? slots.data_ptr<int64_t>() : nullptr,
+        SWIGLU ? routes.data_ptr<float>() : nullptr, p.size(0), p.size(1), p.size(2), round_fp8);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 // ----------------------------------------------------------------------------
@@ -2101,7 +2224,91 @@ void silu_mul_dual_stride(
 // PyBind11 module
 // ============================================================================
 
+namespace dsv41 {
+using at::Tensor;
+
+static void check_tensor(const Tensor& t, const Tensor& ref, at::ScalarType dtype,
+                         at::IntArrayRef shape, const char* name) {
+    TORCH_CHECK(t.is_cuda() && t.device() == ref.device() && t.is_contiguous() &&
+                t.scalar_type() == dtype && t.sizes().equals(shape),
+                "expected contiguous colocated CUDA ", name, " of type ", dtype,
+                " and shape ", shape);
+}
+
+static const uint8_t* payload(const Tensor& q, const Tensor& ref, at::IntArrayRef shape) {
+    check_tensor(q, ref, q.scalar_type() == at::kFloat8_e4m3fn ?
+                 at::kFloat8_e4m3fn : at::kByte, shape, "payload");
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(q.data_ptr()) % 16 == 0,
+                "GEMV payload must be 16-byte aligned");
+    return static_cast<const uint8_t*>(q.data_ptr());
+}
+
+static const uint8_t* scales(const Tensor& s, const Tensor& ref, at::IntArrayRef shape) {
+    check_tensor(s, ref, s.scalar_type() == at::kByte ? at::kByte :
+                 at::ScalarType::Float8_e8m0fnu, shape, "UE8M0 scales");
+    return static_cast<const uint8_t*>(s.data_ptr());
+}
+
+static void check_matrix(const Tensor& a) {
+    TORCH_CHECK(a.is_cuda() && a.dim() == 2 && a.size(0) <= INT32_MAX &&
+                a.size(1) > 0 && a.size(1) <= INT32_MAX && a.size(1) % 32 == 0,
+                "expected CUDA [M,K] with positive K divisible by 32");
+}
+
+static Tensor dsv41_sm90_mxfp8_gemv(Tensor a_q, Tensor a_s, Tensor w, Tensor w_s,
+                                    std::optional<Tensor> output) {
+    check_matrix(a_q);
+    check_matrix(w);
+    TORCH_CHECK(w.size(0) > 0 && w.size(0) % 32 == 0, "N must be a positive multiple of 32");
+    const int m = a_q.size(0), n = w.size(0), k = a_q.size(1);
+    auto a = payload(a_q, a_q, {m, k});
+    auto sa = scales(a_s, a_q, {m, k / 32});
+    auto b = payload(w, a_q, {n, k});
+    auto sb = scales(w_s, a_q, {n / 32, k / 32});
+    const c10::cuda::CUDAGuard guard(a_q.device());
+    auto out = output ? *output : at::empty({m, n}, a_q.options().dtype(at::kBFloat16));
+    if (output) check_tensor(out, a_q, at::kBFloat16, {m, n}, "output");
+    if (!m) return out;
+    if (output) {
+        const auto dst = reinterpret_cast<uintptr_t>(out.data_ptr());
+        for (const auto* input : {&a_q, &a_s, &w, &w_s}) {
+            const auto src = reinterpret_cast<uintptr_t>(input->data_ptr());
+            TORCH_CHECK(dst + out.nbytes() <= src || src + input->nbytes() <= dst,
+                        "GEMV output overlaps an input");
+        }
+    }
+    auto run = [&](auto tile, auto width) {
+        constexpr int rows = decltype(tile)::value;
+        constexpr int lanes = decltype(width)::value;
+        dim3 grid(n / (128 / lanes), std::min(65535, 1 + (m - 1) / rows));
+        dsv41_mxfp8_gemv_kernel<rows, lanes><<<grid, 128, 0, at::cuda::getCurrentCUDAStream()>>>(
+            a, sa, b, sb, static_cast<nv_bfloat16*>(out.data_ptr()), m, n, k);
+    };
+    auto launch = [&](auto tile) {
+        if (k / 32 <= 16) run(tile, std::integral_constant<int, 16>{});
+        else run(tile, std::integral_constant<int, 32>{});
+    };
+    if (m == 1) launch(std::integral_constant<int, 1>{});
+    else if (m <= 8) launch(std::integral_constant<int, 4>{});
+    else launch(std::integral_constant<int, 8>{});
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+
+}  // namespace dsv41
+
+#include "dsv41_sm90_router.cuh"
+#include "dsv41_sm90_hc.cuh"
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("dsv41_sm90_router_linear", &dsv41_sm90_router_linear);
+    m.def("dsv41_sm90_router_select", &dsv41_sm90_router_select);
+    m.def("dsv41_sm90_hc_post_pre_rms_mixes", &dsv41_sm90_hc_post_pre_rms_mixes);
+    m.def("dsv41_sm90_hc_mixes", &dsv41_sm90_hc_mixes);
+    m.def("dsv41_sm90_hc_sinkhorn_rms", &dsv41_sm90_hc_sinkhorn_rms);
+    m.def("dsv41_sm90_mxfp8_gemv", &dsv41::dsv41_sm90_mxfp8_gemv,
+          pybind11::arg("a_q"), pybind11::arg("a_s"), pybind11::arg("w"), pybind11::arg("w_s"),
+          pybind11::arg("out") = pybind11::none());
     m.def("grouped_marlin_gemm", &grouped_marlin_gemm, "Marlin M8 grouped GEMM");
     m.def("grouped_marlin_gemm_m16", &grouped_marlin_gemm_m16, "Marlin M16 grouped GEMM with CTA M-tiling");
     m.def("grouped_marlin_gemm_m16_s1", &grouped_marlin_gemm_m16_s1, "Marlin M16 fused S1 (gate+up+SiLU)");
@@ -2110,7 +2317,23 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("grouped_marlin_gemm_m16_s1_mxfp4_situ", &grouped_marlin_gemm_m16_s1_mxfp4_situ,
           "Marlin M16 fused S1, MXFP4 (E2M1) weights + SiTU epilogue — Kimi-K3");
     m.def("grouped_marlin_gemm_m16_mxfp4_v2", &grouped_marlin_gemm_m16_mxfp4_v2,
-          "Marlin grouped GEMM v2, MXFP4 (E2M1) weights, per-CTA expert row walk");
+          pybind11::arg("A"), pybind11::arg("B_ptrs"), pybind11::arg("C_ptrs"),
+          pybind11::arg("scales_ptrs"), pybind11::arg("expert_starts"),
+          pybind11::arg("expert_counts"), pybind11::arg("num_experts"),
+          pybind11::arg("prob_n"), pybind11::arg("prob_k"), pybind11::arg("workspace"),
+          pybind11::arg("num_matrices"), pybind11::arg("n_tiles"),
+          pybind11::arg("max_m_tiles"), pybind11::arg("variant"),
+          pybind11::arg("split_k") = 1, pybind11::arg("partials") = pybind11::none(),
+          pybind11::arg("active_experts") = pybind11::none(),
+          pybind11::arg("active_count") = pybind11::none(),
+          pybind11::arg("output") = pybind11::none());
+    m.def("marlin_v2_compact_active_experts", &marlin_v2_compact_active_experts);
+    m.def("marlin_v2_splitk_reduce_bf16", [](torch::Tensor p, torch::Tensor live, torch::Tensor out) {
+        marlin_v2_reduce<false>(p, live, out);
+    });
+    m.def("marlin_v2_splitk_reduce_swiglu_clamp", &marlin_v2_reduce<true>,
+          pybind11::arg("partials"), pybind11::arg("total_live"), pybind11::arg("out"),
+          pybind11::arg("slots"), pybind11::arg("routes"), pybind11::arg("round_fp8") = false);
     m.def("grouped_marlin_gemm_m16_s1_mxfp4_situ_v2", &grouped_marlin_gemm_m16_s1_mxfp4_situ_v2,
           "Marlin fused S1 v2, MXFP4 (E2M1) weights + SiTU, per-CTA expert row walk");
     m.def("marlin_mxfp4_v2_launch_config", &marlin_mxfp4_v2_launch_config,
