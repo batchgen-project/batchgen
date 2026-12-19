@@ -5,6 +5,7 @@ import torch
 from batchgen_kernels.ue8m0 import decode_ue8m0
 
 from .engram import DeepSeekV41EngramTokenizerMap, EngramLayout, NgramHashState
+from .serving_kv import tail_page_for_length
 from .serving_mxfp8 import mxfp8_linear
 
 MODULE_CONTRACT = {
@@ -19,6 +20,7 @@ MODULE_CONTRACT = {
     ),
     "allowed_collaborators": (
         "batchgen.models.deepseek.deepseekv41_flash.engram",
+        "batchgen.models.deepseek.deepseekv41_flash.serving_kv",
         "batchgen.models.deepseek.deepseekv41_flash.serving_mxfp8",
         "batchgen.models.deepseek.deepseekv41_flash.tokenizer",
         "batchgen_kernels.triton.dsv41_engram",
@@ -48,16 +50,44 @@ def build_hash_state(c, device):
     return NgramHashState(mapping, layout, 1, 1).to(device)
 
 
+def _packed_ngrams(batch, current, n):
+    """Build causal windows without padding the chunk to the longest row."""
+    prior = batch.prior_history
+    if any(parent >= 0 for parent in batch.parents):
+        # A shared segment ends at a full page, so its last three IDs
+        # are in the segment itself, regardless of its own ancestry.
+        parents = torch.tensor(batch.parents, device=current.device)
+        ends = batch.cu_seqlens_q[parents + 1]
+        indices = ends[:, None] + torch.arange(1 - n, 0, device=current.device)
+        prior = torch.where((parents >= 0)[:, None], current[indices.clamp_min(0)], prior)
+        batch.prior_history = prior
+    rows = batch.row_of_tok.long()
+    begin = batch.cu_seqlens_q[rows]
+    lanes = torch.arange(len(current), device=current.device) - begin
+    offsets = lanes[:, None] + torch.arange(1 - n, 1, device=current.device)
+    tokens = torch.where(
+        offsets < 0,
+        prior[rows[:, None], (offsets + n - 1).clamp_max(n - 2)],
+        current[(begin[:, None] + offsets).clamp_min(0)],
+    )
+    batch.history = tokens[:, 1:].contiguous()
+    return tokens.flip(-1).unsqueeze(0)
+
+
 def hash_interval(state, batch, ids, image_mask):
     """Stage compressed IDs with the interval, including DEAD at image boundaries."""
     current = state.token_map.index_select(0, ids.reshape(-1)).view_as(ids)
     if image_mask is not None:
         current = current.masked_fill(image_mask, state.DEAD)
-    previous = batch.pages.history.index_select(0, batch.heads)
-    previous = previous.masked_fill(batch.starts[:, None] == 0, state.DEAD)
-    batch.history = torch.cat((previous, current), 1)
     n = state.layout.max_ngram_size
-    tokens = batch.history.unfold(1, n, 1).flip(-1)
+    if batch.varlen_prefill:
+        tokens = _packed_ngrams(batch, current.flatten(), n)
+    else:
+        pages = tail_page_for_length(batch.table, batch.starts, batch.pages.page_size)
+        previous = batch.pages.history.index_select(0, pages.clamp_min(0))
+        previous = previous.masked_fill(pages[:, None] < 0, state.DEAD)
+        batch.history = torch.cat((previous, current), 1)
+        tokens = batch.history.unfold(1, n, 1).flip(-1)
     blocked = (tokens == state.DEAD).cumsum(-1) > 0
     products = tokens.masked_fill(blocked, state.pad_id).unsqueeze(2) * state.multipliers
     rolling, hashes = products[..., 0], []
