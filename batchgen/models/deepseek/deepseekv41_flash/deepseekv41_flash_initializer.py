@@ -1,8 +1,15 @@
 """Resolve the V4.1-Flash worker layout and its weight and KV geometry."""
 
+from functools import lru_cache
+from math import prod
+
 import torch
 
-from batchgen.config.config import EngineConfig, ModelConfig
+from batchgen.config.config import (
+    EngineConfig,
+    ModelConfig,
+    prefill_token_cap_for_mode,
+)
 from batchgen.hardware.machine_family import (
     MachineFamily,
     classify_machine_family,
@@ -51,6 +58,108 @@ def _module_shapes():
         if spec.codec != "wo_a_scale":
             groups.setdefault(spec.group, {})[key] = list(shapes[key])
     return groups
+
+
+@lru_cache(maxsize=1)
+def _streamed_layer_bytes() -> int:
+    """Union of _LayerCopies names per parity slot, after publication."""
+    shapes = checkpoint_shapes()
+    slots = ({}, {})
+    for key, shape in shapes.items():
+        if not key.startswith("layers."):
+            continue
+        _, layer, name = key.split(".", 2)
+        if not name.startswith(("attn.", "ffn.")) or name == "attn.wo_a.scale":
+            continue
+        if name in ("attn.attn_sink", "ffn.gate.bias", "ffn.gate.bias_vl"):
+            size = 4
+        elif name == "attn.wo_a.weight":
+            size = 2  # Published BF16, its scale was consumed by the loader.
+        elif name.endswith(".scale") or key.removesuffix("weight") + "scale" in shapes:
+            size = 1  # Includes already packed FP4 pairs.
+        else:
+            size = 2
+        slot = slots[int(layer) % 2]
+        if slot.setdefault(name, (shape, size)) != (shape, size):
+            raise ValueError(f"incompatible V4.1 streamed slot for {key}")
+    return sum(prod(shape) * size for slot in slots for shape, size in slot.values())
+
+
+def deepseek_v41_flash_prefill_prefix_pool_workspace_bytes(
+    rich: DeepSeekV41FlashConfig, max_chunk_tokens: int
+) -> int:
+    """DP8 per-rank tensor reservation, excluding the separately budgeted K pool.
+
+    T counts packed queries. CSA2 visits one sequence at a time. Prefix pages
+    are read in place from host. Each nonempty segment may have its own final
+    partial page, so T independent one-token segments attain T side pages.
+    This is a tensor layout identity, not a CUDA allocator peak measurement.
+    """
+    t, width = max_chunk_tokens, rich.serving_max_length
+    if any(type(n) is not int or n < 1 for n in (t, width)):
+        raise ValueError(f"invalid V4.1 prefill dimensions: {t=}, {width=}")
+    bf, fp, i64 = 2, 4, 8
+    h, d, hc = rich.hidden_size, rich.head_dim, rich.hc_mult
+    profile = DEEPSEEK_V41_FLASH_PROFILE
+    side_page = (
+        profile.page_size * (profile.compressed_bytes_per_token + profile.indexer_bytes_per_token)
+        + rich.engram_max_ngram_size * i64  # length and token history
+        + sum(2 * d * fp for i in rich.kv_source_layer_ids if rich.compress_ratios[i] == 2)
+    )
+    side = (t + 1) * side_page  # one scratch page for masked writes
+    # HC residual, normalized input, output, pre/post and combination matrices.
+    packed = t * ((hc + 2) * h * bf + (2 + hc) * hc * fp)
+    block = rich.candidate_block_size
+    candidates = min(rich.candidate_topk_blocks, (width + block - 1) // block)
+    k = min(rich.index_topk, width)
+    selection = t * (candidates + k) * i64
+
+    # serving_csa2._index caps score elements and tiles the key axis.
+    n = min(t, width)
+    queries = min(n, max(1, min(128, (1 << 22) // width)))
+    keys = min(width, 4096)
+    heads = rich.index_n_heads
+    indexer = (
+        n * heads * (rich.index_head_dim + 1) * bf
+        + keys * rich.index_head_dim * bf
+        + queries * (3 * heads * keys * bf + 2 * width * bf)
+    )
+    # Q, KV, qa, normalized qr, quantized qr and the packed window survive
+    # through selection and sparse attention. Dense projections use 1x32 MX.
+    def mx(dim):
+        return dim + dim // 32
+
+    q = rich.num_attention_heads * d
+    projected = n * (
+        (2 * rich.q_lora_rank + q + d) * bf + mx(rich.q_lora_rank) + profile.k_head_dim
+    )
+    tile = min(n, 128)
+    window = tile * rich.sliding_window * (d * bf + i64 + 1)
+    # _unpack_e2m1 retains codes, a boolean mask, magnitude, values,
+    # negated values and the FP32 where result while unpacking the extras.
+    unpack = tile * k * (2 * (d // 2 + d // 16) + d * (2 + 4 * fp))
+    gathered = tile * (rich.sliding_window + k) * (d * bf + i64 + 1)
+    out = rich.o_groups * rich.o_lora_rank
+    output_projection = n * ((2 * q + out) * bf + mx(out))
+    attention = projected + max(
+        indexer, n * q * bf + window + max(unpack, gathered), output_projection
+    )
+
+    # serving_moe.PREFILL_MOE_CHUNK_ROWS and serving_fp4_moe._route_layout.
+    # Use the larger of the two supported grouped down-projection layouts.
+    rows = min(t, 16384)
+    routes = rows * rich.num_experts_per_tok
+    experts, inner = rich.n_routed_experts, rich.moe_intermediate_size
+    capacity = (routes + 3 * min(experts, routes)) // 4 * 4
+    scales = (capacity + 127 * experts) // 128 * 128
+    marlin = (routes * (3 * inner + h) + rows * h) * bf
+    # Native MX holds both the GEMM result and its padded copy for shared rows.
+    native = (
+        (capacity * (2 * inner + 2 * h) + rows * h) * bf
+        + capacity * inner + scales * (inner // 32)
+    )
+    moe = rows * h * bf + routes * (i64 + fp) + max(marlin, native)
+    return _streamed_layer_bytes() + side + packed + selection + max(attention, moe)
 
 
 class DeepSeekV41FlashInitializer:
@@ -158,6 +267,12 @@ class DeepSeekV41FlashInitializer:
             raise ValueError(
                 f"deepseek_v41 exceeds max_position_embeddings={rich.max_position_embeddings}"
             )
+        batching = engine.Module_Batching_Config
+        batching.prefill_prefix_pool_workspace_bytes = (
+            deepseek_v41_flash_prefill_prefix_pool_workspace_bytes(
+                rich, prefill_token_cap_for_mode(batching, basic.prefill_moe_mode)
+            )
+        )
         kv.slot_byte_size = profile.bytes_per_sequence(kv.reserved_length)
         kv.storage_byte_size = self.host_kv_cache_byte_size
         kv.num_host_slots = kv.storage_byte_size // kv.slot_byte_size

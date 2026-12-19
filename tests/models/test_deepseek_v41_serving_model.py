@@ -16,6 +16,7 @@ from batchgen.models.deepseek.deepseekv41_flash import (
     BackboneConfig,
     DeepSeekV41CSA2Attention,
     DeepSeekV41EngramTokenizerMap,
+    DeepSeekV41FlashForCausalLM,
     DeepSeekV41MultiPoolKVState,
     EngramLayout,
     NgramHashState,
@@ -34,6 +35,7 @@ from batchgen.models.deepseek.deepseekv41_flash.serving_engram import (
     hash_interval,
 )
 from batchgen.models.deepseek.deepseekv41_flash.serving_kv import (
+    HostPages,
     PagedKV,
     SidePages,
 )
@@ -114,10 +116,10 @@ def _small():
 
 
 def _host(c, p=4, count=12):
-    return SimpleNamespace(
-        count=count, page_size=p, scratch=count, view=Mock(),
-        mapped=SidePages.empty(c, p, count + 1, CPU),
-    )
+    host = HostPages.__new__(HostPages)
+    host.count, host.page_size, host.scratch, host.view = count, p, count, Mock()
+    host.mapped = SidePages.empty(c, p, count + 1, CPU)
+    return host
 
 
 def _primary(c, p=4, count=12):
@@ -505,7 +507,8 @@ def test_cuda_paged_csa2_replay_crosses_page_and_window_boundaries():
     assert torch.equal(pages.compressed[1], eager[0].compressed[1])
     assert torch.equal(pages.indexer[1], eager[0].indexer[1])
     assert torch.equal(pages.tails[1], eager[0].tails[1])
-    assert host.mapped.lengths[1] == pages.lengths[2] == 131
+    assert host.mapped.lengths[remote[0]].tolist() == [64, 128, 131]
+    assert pages.lengths[table[0]].tolist() == [64, 128, 131]
 
 
 @torch.no_grad()
@@ -558,10 +561,13 @@ def test_paged_csa2_prefill_odd_pair_page_crossing_and_partial_verify(monkeypatc
         with pytest.raises(RuntimeError, match="resolved"):
             batch.abort()
         length = start + accepted
-        assert host.mapped.lengths[4] == length
+        last = (length - 1) // 4
         if fresh:
             local.restore(torch.tensor([1]), torch.tensor([length]))
-        assert local.pages.lengths[2] == length
+        for j in range(last + 1):
+            end = min(length, (j + 1) * 4)
+            assert host.mapped.lengths[remote[0, j]] == end
+            assert local.pages.lengths[table[0, j]] == end
         for i in c.kv_source_layer_ids:
             r = c.compress_ratios[i]
             for group in range(length // r):
@@ -577,8 +583,8 @@ def test_paged_csa2_prefill_odd_pair_page_crossing_and_partial_verify(monkeypatc
             if r == 2 and length % 2:
                 tail = ref.tails[i]
                 expected = torch.stack((tail.kv_state[0, 0], tail.score_state[0, 0]))
-                assert torch.equal(local.pages.tails[i][2], expected)
-                assert torch.equal(host.mapped.tails[i][4], expected)
+                assert torch.equal(local.pages.tails[i][table[0, last]], expected)
+                assert torch.equal(host.mapped.tails[i][remote[0, last]], expected)
 
 
 def test_candidate_block_reuse_reserves_most_recent_and_masks_future():
@@ -612,18 +618,106 @@ def test_paged_engram_hash_history_respects_dead_images_and_rejected_tokens():
         actual = hash_interval(state, batch, ids[:, sl], mask[:, sl])
         expected = state(ids[:, sl], start, ~mask[:, sl])
         assert torch.equal(actual, expected[0])
+        for i, pool in batch.pages.tails.items():
+            batch.tails[i] = pool.new_zeros(1, n, *pool.shape[1:])
         batch.commit(torch.tensor([accepted]))
         end = start + accepted
         state.rollback(end)
-        assert torch.equal(host.mapped.history[2], state.cache[0, end - 3:end])
+        page = table[0, (end - 1) // 4]
+        assert torch.equal(host.mapped.history[page], state.cache[0, end - 3:end])
+
+
+def test_packed_engram_chains_local_and_restored_prefix_history():
+    c = _small()
+    layout = EngramLayout.build((1, 4), 4, 2, 32, 17)
+    mapping = DeepSeekV41EngramTokenizerMap(torch.arange(64), 64, 2)
+    state = NgramHashState(mapping, layout, 1, 16)
+    host = _host(c)
+    table = torch.tensor([[0, 1, -1], [0, 1, 2], [0, 1, 3], [0, 4, -1]])
+    pages = SidePages.empty(c, 4, 6, CPU)
+    prefix = torch.tensor([1, 7, 8, 2])
+    pages.lengths[0] = len(prefix)
+    pages.history[0] = prefix[-3:]
+    counts = [4, 1, 3, 2]
+    batch = serving_csa2.CSA2Batch.packed(
+        c, [4, 8, 8, 4], counts, table, pages, [], table, host, Mock(), parents=[-1, 0, 0, -1],
+    )
+    ids = torch.arange(10, 20)
+    mask = ids == 12
+    actual = hash_interval(state, batch, ids, mask)
+    expected = []
+    for i, row in enumerate(ids.split(counts)):
+        full = torch.cat((prefix, ids[:4], row)) if i in (1, 2) else torch.cat((prefix, row))
+        expected.append(state(full[None], 0, full[None] != 12)[0, -len(row):])
+    assert torch.equal(actual, torch.cat(expected))
+    assert batch.prior_history.tolist() == [[7, 8, 2], [11, -1, 13], [11, -1, 13], [7, 8, 2]]
+
+
+@torch.no_grad()
+def test_packed_varlen_network_matches_independent_engram_rows(monkeypatch):
+    torch.manual_seed(211)
+    layout = EngramLayout.build((1, 4), 4, 2, 32, 17)
+    mapping = DeepSeekV41EngramTokenizerMap(torch.arange(64), 64, 2)
+    c = replace(
+        _small(), engram_layer_ids=layout.layer_ids, engram_num_embeddings=layout.num_embeddings,
+        engram_head_dim=32, engram_n_heads=2, engram_vocab_size=17, engram_compressed_vocab_size=64,
+    )
+    oracle = DeepSeekV41FlashForCausalLM(c, token_map=mapping)
+    m = _runtime(c, "prefill")
+    m.embed_tokens, m.norm, m.lm_head = oracle.embed, oracle.norm.weight, oracle.head
+    m.hash_state = NgramHashState(mapping, layout, 1, 1)
+    monkeypatch.setattr(serving_hc, "hc_pre", serving_hc.reference_hc_pre)
+    monkeypatch.setattr(serving_hc, "hc_post", serving_hc.reference_hc_post)
+    monkeypatch.setattr(serving_hc, "hc_mixes", serving_hc.reference_hc_mixes)
+    monkeypatch.setattr(serving_csa2, "mxfp8_linear", reference_mxfp8_linear)
+    m.layers = nn.ModuleList()
+    for i, ref in enumerate(oracle.layers):
+        block = serving_model._Block(_small(), i, ref.state_dict(), CPU, None)
+        block.attn.register_forward_pre_hook(
+            lambda module, args, kwargs, layer=ref: (args, {"weights": layer.attn.state_dict()}),
+            with_kwargs=True,
+        )
+        block.ffn = ref.ffn
+        if ref.engram is not None:
+            block.engram_index = ref.engram_index
+            block.engram = ref.engram
+            block.engram.register_forward_pre_hook(
+                lambda module, args: (args[0], args[1], ~args[2]) if args[0].ndim == 3 else None
+            )
+        m.layers.append(block)
+    counts = [5, 11, 7]
+    ids = torch.randint(0, 64, (sum(counts),))
+    table = torch.tensor([[1, 3, -1], [6, 0, 2], [4, 5, -1]])
+    window = [torch.zeros(7 * 4, 33, dtype=torch.uint8) for _ in m.layers]
+    batch = serving_csa2.CSA2Batch.packed(
+        c, [0] * 3, counts, table, SidePages.empty(c, 4, 8, CPU), window, table, m.host, Mock()
+    )
+    expected = [oracle(row[None]) for row in ids.split(counts)]
+    logits, taps = m._network(ids, [batch], tail_rows=torch.tensor([4, 15, 22]))
+    torch.testing.assert_close(logits, torch.cat([r.logits[:, -1] for r in expected]), atol=1e-5, rtol=0)
+    for i in c.dspark_target_layer_ids:
+        target = torch.cat([r.hidden_taps[i][0] for r in expected])
+        torch.testing.assert_close(taps[i], target, atol=0, rtol=0)
 
 
 def _stub_network(m, ids, batches, *, tail_rows=None, **kw):
     cursor = 0
     for batch in batches:
-        n = len(batch.starts) * batch.width
-        values = ids[cursor:cursor + n].view(len(batch.starts), batch.width, 1)
-        raw = values.byte().expand(-1, -1, 33).contiguous()
+        n = len(ids) if batch.varlen_prefill else len(batch.starts) * batch.width
+        shape = (n, 1) if batch.varlen_prefill else (len(batch.starts), batch.width, 1)
+        values = ids[cursor:cursor + n].view(shape)
+        raw = values.byte().expand(*shape[:-1], 33).contiguous()
+        if batch.varlen_prefill:
+            for target, pools, dim in (
+                (batch.compressed, batch.pages.compressed, 2),
+                (batch.keys, batch.pages.indexer, 2),
+                (batch.tails, batch.pages.tails, 1),
+            ):
+                for layer, pool in pools.items():
+                    target[layer] = pool.new_zeros(1, n, *pool.shape[dim:])
+        else:
+            for layer, pool in batch.pages.tails.items():
+                batch.tails[layer] = pool.new_zeros(*shape[:-1], *pool.shape[1:])
         for i in range(m.config.num_hidden_layers):
             if batch.offload is not None:
                 batch.offload(i, raw + i)
@@ -663,14 +757,16 @@ def test_packed_and_padded_prefill_host_offload_and_last_rows(monkeypatch):
     calls = m.host.view.async_offload_layer_kv_range_to_host.call_args_list
     assert len(calls) == 12
     for i, call in enumerate(calls):
-        row = int(i >= 6)
+        layer, row = divmod(i, 2)
         data = call.kwargs
+        assert data["layer_idx"] == layer
+        assert data["raw_start_positions"] == [0]
         assert data["sequence_ids"] == [ps.cur_batch[row]]
         assert data["token_counts"] == [ps.prepack_seq_lengths[row]]
         assert data["v_tensor"] is None
         raw = data["k_tensor"].view(torch.uint8)
         assert raw.shape == (1, ps.prepack_seq_lengths[row], 1, 33)
-        assert torch.equal(raw[0, :, 0, 0], ids.split([3, 2])[row] + i % 6)
+        assert torch.equal(raw[0, :, 0, 0], ids.split([3, 2])[row] + layer)
     assert m.run_prefill_model_pass(ids, None) is None
     padded = torch.tensor([[11, 7, 3], [22, 13, 0]])
     out = m(padded, attention_mask=padded != 0)
@@ -889,7 +985,7 @@ def test_dspark_verified_prefix_transaction_and_abort(monkeypatch):
     payload = capture.call_args_list[0].args[1].view(torch.uint8)
     assert payload.shape == (2, 6, 1, 33)
     assert not payload[0, 5:].any() and not payload[1].any()
-    assert m.host.mapped.lengths[[4, 8]].tolist() == [5, 0]
+    assert m.host.mapped.lengths[[4, 3, 8]].tolist() == [4, 5, 0]
     assert m.primary.data[0][2, :, 0, 0].tolist() == [4, 5, 6, 7]
     assert m.primary.data[0][0, :, 0, 0].tolist() == [8, 0, 0, 0]
     assert not m.primary.data[0][7].any()
@@ -995,7 +1091,10 @@ def test_dspark_executor_proposes_verifies_and_retires_only_accepted_rows(monkey
     assert verify.hidden_taps.capture_spec == m.capture_spec
     executor._on_commit(view, accepted, verify)
     assert m._pending is None
-    assert torch.equal(m.host.mapped.lengths[[4, 8]], state.cache_seqlens + accepted.counts)
+    ends = state.cache_seqlens + accepted.counts
+    for row, end in zip(([4, 3], [8, 7]), ends.tolist(), strict=True):
+        for j in range((end + 3) // 4):
+            assert m.host.mapped.lengths[row[j]] == min(end, (j + 1) * 4)
     append.assert_not_called()
     counts = tuple(accepted.counts.tolist())
     offload.retire(plan, SimpleNamespace(retired_token_counts=counts))

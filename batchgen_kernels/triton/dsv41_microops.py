@@ -770,7 +770,8 @@ def dsv41_side_kv_commit_all_kernel(
 @triton.jit
 def dsv41_side_meta_commit_all_kernel(
     TailPtrs, Tail, History, Src, Lengths, Table, Starts, Counts,
-    sb, ss, sn, hs, hw, Q: tl.constexpr, H: tl.constexpr, BLOCK: tl.constexpr,
+    sb, sc, ss, sn, hs, hw, PAGE: tl.constexpr, COLS: tl.constexpr,
+    Q: tl.constexpr, H: tl.constexpr, BLOCK: tl.constexpr,
     TAIL_FLOATS: tl.constexpr, TAIL_PAD: tl.constexpr,
 ):
     b = tl.program_id(0).to(tl.int64)
@@ -778,14 +779,23 @@ def dsv41_side_meta_commit_all_kernel(
     n = tl.load(Counts + b * sn).to(tl.int64)
     if n <= 0:
         return
-    head = tl.load(Table + b * sb).to(tl.int64)
-    invalid = (head < 0) | (head >= hs)
+    start = tl.load(Starts + b * ss).to(tl.int64)
+    end = start + n
+    # Decode verification spans at most two pages. Compute the physical
+    # destinations in registers so replay can use a different accepted count.
+    col = start // PAGE + tl.program_id(2)
+    if col * PAGE >= end:
+        return
+    page = tl.load(Table + b * sb + col * sc, (start >= 0) & (col < COLS), -1).to(tl.int64)
+    invalid = (page < 0) | (page >= hs) | (n > PAGE)
     if Tail is not None:
         invalid = invalid | (n > Q)
     if invalid:
         tl.inline_asm_elementwise("trap; mov.u32 $0, $1;", constraints="=r,r",
                                   args=[layer], dtype=tl.int32, is_pure=False, pack=1)
         return
+    length = tl.minimum((col + 1) * PAGE, end)
+    accepted = length - start
     if layer == 0:
         if Src is not None:
             if n + H > hw:
@@ -793,16 +803,16 @@ def dsv41_side_meta_commit_all_kernel(
                                           args=[layer], dtype=tl.int32, is_pure=False, pack=1)
                 return
             j = tl.arange(0, BLOCK)
-            data = tl.load(Src + b * hw + n + j, j < H, 0)
-            tl.store(History + head * H + j, data, j < H)
-        tl.store(Lengths + head, tl.load(Starts + b * ss) + n)
+            data = tl.load(Src + b * hw + accepted + j, j < H, 0)
+            tl.store(History + page * H + j, data, j < H)
+        tl.store(Lengths + page, length)
     else:
         if Tail is not None:
             dst = tl.load(TailPtrs + (layer - 1)).to(tl.pointer_type(tl.float32))
-            row = ((layer - 1) * tl.num_programs(0).to(tl.int64) + b) * Q + n - 1
+            row = ((layer - 1) * tl.num_programs(0).to(tl.int64) + b) * Q + accepted - 1
             i = tl.arange(0, TAIL_PAD)
-            tail = tl.load(Tail + row * TAIL_FLOATS + i, i < TAIL_FLOATS, 0)
-            tl.store(dst + head * TAIL_FLOATS + i, tail, i < TAIL_FLOATS)
+            tail = tl.load(Tail + row * TAIL_FLOATS + i, (i < TAIL_FLOATS) & (length % 2 == 1), 0)
+            tl.store(dst + page * TAIL_FLOATS + i, tail, i < TAIL_FLOATS)
 
 
 def _side_args(device, b, table, starts, counts, *buffers):
@@ -844,9 +854,11 @@ def dsv41_side_kv_commit_all(
 
 
 def dsv41_side_meta_commit_all(
-    tail_dst_ptrs, tail_src, history_dst, history_src, lengths_dst, table, starts, counts,
+    tail_dst_ptrs, tail_src, history_dst, history_src, lengths_dst, table, starts, counts, page_size=64,
 ):
-    """Commit metadata at each first page. History needs max(counts) + H columns."""
+    """Snapshot each touched decode page. History needs max(counts) + H columns."""
+    if type(page_size) is not int or page_size <= 0 or page_size % 2:
+        raise ValueError("expected positive even page_size")
     _v4_tensor(lengths_dst, "lengths_dst", 1, (torch.int64,))
     device = lengths_dst.device
     b = len(starts)
@@ -869,13 +881,14 @@ def dsv41_side_meta_commit_all(
         h, hw = history_dst.size(1), history_src.size(1)
         if len(history_dst) != len(lengths_dst) or len(history_src) != b or hw < h:
             raise ValueError("invalid history geometry")
-    sb, _, _ = _side_args(device, b, table, starts, counts, tail_dst_ptrs, tail_src,
+    sb, sc, cols = _side_args(device, b, table, starts, counts, tail_dst_ptrs, tail_src,
                           history_dst, history_src, lengths_dst)
     if b:
         with torch.cuda.device(device):
-            dsv41_side_meta_commit_all_kernel[(b, layers + 1)](
+            dsv41_side_meta_commit_all_kernel[(b, layers + 1, 2)](
                 tail_dst_ptrs, tail_src, history_dst, history_src, lengths_dst, table,
-                starts, counts, sb, starts.stride(0), counts.stride(0), len(lengths_dst), hw,
+                starts, counts, sb, sc, starts.stride(0), counts.stride(0), len(lengths_dst), hw,
+                page_size, cols,
                 q, h, triton.next_power_of_2(max(1, h)),
                 tail_floats, triton.next_power_of_2(tail_floats),
             )
