@@ -128,7 +128,7 @@ The reference column reports the recorded configuration rather than claiming a g
 
 ## Supported models and hardware
 
-The [support matrix](docs/support-matrix.md) separates a registered model path from a documented deployment and from a workload with repeatable performance evidence. In short, current deployment guides cover HY4-A49B, HY4-Flash, DeepSeek-R1, Kimi-K3, Kimi-K3.1-Pro, GPT-OSS-120B, GLM-5.1, GLM-5.2, and GLM-5.3; recent benchmark evidence also covers Kimi-K2.5. Experimental paths include MiniMax-M2.5, Kimi-Linear, and related MoE variants. H20 and H200 are the primary validated accelerators; exact model/hardware topology matters.
+The [support matrix](docs/support-matrix.md) separates a registered model path from a documented deployment and from a workload with repeatable performance evidence. The [GPU architecture and capability matrix](docs/support-matrix.md#gpu-architecture-sm--capability-matrix) lists the runtime contracts for each model on SM90/SM90a, SM100, SM103, and SM120. Current deployment guides cover HY4-A49B, HY4-Flash, DeepSeek-R1, Kimi-K3, Kimi-K3.1-Pro, GPT-OSS-120B, GLM-5.1, GLM-5.2, and GLM-5.3; recent benchmark evidence also covers Kimi-K2.5. Experimental paths include MiniMax-M2.5, Kimi-Linear, and related MoE variants. H20 and H200 are the primary validated accelerators; exact model/hardware topology matters.
 
 Current H200 deployment guides and benchmark evidence also cover `deepseek-ai/DeepSeek-V4.1-Flash-1214`.
 
@@ -184,7 +184,7 @@ See the [batch API guide](docs/batch-api-guide.md) for JSONL input, polling, ret
 
 ## Documentation
 
-- [Support matrix](docs/support-matrix.md) — models, hardware, maturity, and evidence level
+- [Support matrix](docs/support-matrix.md) — models, GPU architecture (SM) coverage, maturity, and evidence level
 - [DeepSeek-V4.1-Flash-1214 (`deepseek-ai/DeepSeek-V4.1-Flash-1214`) on H200](docs/deploy-deepseek-v4.1-flash-h200.md) — direct HF loading, Hopper DeepGEMM prefill, prefix caching, ViT multimodal, and native DSpark
 - [DeepSeek-V4.1-Flash-1214 (`deepseek-ai/DeepSeek-V4.1-Flash-1214`) on Blackwell SM120](docs/deploy-deepseek-v4.1-flash-sm120.md) — native SM120 MXFP8/MXFP4 CuTe-DSL MoE, PCIe IPC TP=8 decode, ViT multimodal, and native DSpark
 - [HY4-A49B (`tencent/Hy4` & `tencent/Hy4-FP8`) on H20](docs/deploy-hy4-h20.md)
