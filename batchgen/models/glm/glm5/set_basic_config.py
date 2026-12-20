@@ -94,11 +94,23 @@ def set_basic_config(engine_config: EngineConfig, input_arguments):
 
     if not input_arguments.get('gpu_arch', None):
         raise ValueError("GPU architecture must be specified")
-    if input_arguments.gpu_arch.lower() not in ['hopper', 'ampere', 'blackwell']:
-        raise ValueError("Currently gpu_arch must be 'hopper', 'ampere', or 'blackwell'")
-    engine_config.Basic_Config.gpu_arch = input_arguments.gpu_arch.lower()
+    arch = input_arguments.gpu_arch.lower()
+    if arch not in ("hopper", "ampere", "blackwell", "sm120"):
+        raise ValueError(f"Unsupported GLM GPU architecture: {arch}")
+    # The shared detector labels both SM10x and SM120 as Blackwell.
+    if arch in ("blackwell", "sm120") and torch.cuda.is_available():
+        capability = torch.cuda.get_device_capability(engine_config.Basic_Config.device_torch)
+        if capability == (12, 0):
+            arch = "sm120"
+        elif arch == "sm120" or capability[0] == 12:
+            raise ValueError(f"Expected SM120, got compute capability {capability}")
+    if arch == "sm120" and (
+        engine_config.Basic_Config.kv_dtype != "bfloat16"
+        or engine_config.Basic_Config.attention_dtype != "bfloat16"
+    ):
+        raise ValueError("SM120 GLM requires BF16 attention and BF16 MLA KV")
+    engine_config.Basic_Config.gpu_arch = arch
 
-    # EP offloading
     if input_arguments.get('enable_ep_with_offloading', False):
         engine_config.EP_Config.enable_offloading = True
         engine_config.EP_Config.offloading_ratio = input_arguments.get('ep_offloading_ratio', 0.0)

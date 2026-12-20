@@ -33,6 +33,7 @@ from batchgen.eventlog import process as eventlog_process
 from batchgen.models.wrappers.expert import skip_idle_streamed_experts
 
 from .decode_utils import clamp_token_indices_to_seqlens
+from .fp8_backend import is_sm120, sm120_linear, sm120_mlp
 from .spec_seam import Glm5VerifyContext, validate_capture_layers
 from .layer_body import Glm5LayerBodyOps, run_glm5_layer_body
 # GLM-5 uses BatchGen's internal config (a plain BaseModelConfig dataclass), not
@@ -136,6 +137,13 @@ def _glm5_prefill_grouped_gemm_backend() -> str:
     from . import jit_coverage  # noqa: F401 - registers the family's slots
 
     value = _glm5_moe_debug_dict().get("prefill_grouped_gemm")
+    if is_sm120():
+        if value is not None and value != "sm120":
+            raise ValueError("SM120 requires the sm120 grouped prefill backend")
+        if _glm5_moe_debug_dict().get("prefill_s1_act_quant") is not None:
+            raise ValueError("SM120 grouped MoE owns activation quantization")
+        check_slot_backend("glm5", "prefill_grouped_gemm", "sm120")
+        return "sm120"
     if value is None:
         return default_backend("glm5", "prefill_grouped_gemm")
     if not isinstance(value, str):
@@ -143,6 +151,9 @@ def _glm5_prefill_grouped_gemm_backend() -> str:
     mode = value.strip().lower()
     # The registry is the only allowlist: an unvalidated or uncovered backend
     # is refused with a named error, never read as a default.
+
+    if mode == "sm120":
+        raise ValueError("The sm120 grouped backend requires compute capability (12, 0)")
     check_slot_backend("glm5", "prefill_grouped_gemm", mode)
     return mode
 
@@ -533,8 +544,11 @@ class Glm5Indexer(nn.Module):
                        head_dim=128 (single MQA head)
         """
         if hasattr(self, 'wk_scale'):
-            from batchgen.ops.attention.mla.fa3_backend import w8a16_gemm
-            k = w8a16_gemm(self.wk.weight.data, self.wk_scale, hidden_states)
+            if is_sm120(hidden_states.device):
+                k = sm120_linear(hidden_states, self.wk.weight, self.wk_scale)
+            else:
+                from batchgen.ops.attention.mla.fa3_backend import w8a16_gemm
+                k = w8a16_gemm(self.wk.weight.data, self.wk_scale, hidden_states)
         else:
             k = self.wk(hidden_states)   # [batch, seq_len, head_dim=128]
         k = self.k_norm(k)
@@ -578,8 +592,11 @@ class Glm5Indexer(nn.Module):
 
         # Q from shared q_a intermediate: [batch, 1, q_lora_rank] -> [batch, n_heads, head_dim]
         if hasattr(self, 'wq_b_scale'):
-            from batchgen.ops.attention.mla.fa3_backend import w8a16_gemm
-            q = w8a16_gemm(self.wq_b.weight.data, self.wq_b_scale, q_a)
+            if is_sm120(q_a.device):
+                q = sm120_linear(q_a, self.wq_b.weight, self.wq_b_scale)
+            else:
+                from batchgen.ops.attention.mla.fa3_backend import w8a16_gemm
+                q = w8a16_gemm(self.wq_b.weight.data, self.wq_b_scale, q_a)
         else:
             q = self.wq_b(q_a)  # [batch, 1, n_heads * head_dim]
         q = q.view(batch_size, self.index_n_heads, self.index_head_dim)
@@ -670,8 +687,11 @@ class Glm5Indexer(nn.Module):
 
         # Q from shared q_a intermediate (same as score_and_select).
         if hasattr(self, 'wq_b_scale'):
-            from batchgen.ops.attention.mla.fa3_backend import w8a16_gemm
-            q = w8a16_gemm(self.wq_b.weight.data, self.wq_b_scale, q_a)
+            if is_sm120(q_a.device):
+                q = sm120_linear(q_a, self.wq_b.weight, self.wq_b_scale)
+            else:
+                from batchgen.ops.attention.mla.fa3_backend import w8a16_gemm
+                q = w8a16_gemm(self.wq_b.weight.data, self.wq_b_scale, q_a)
         else:
             q = self.wq_b(q_a)
         q = q.view(batch_size, self.index_n_heads, self.index_head_dim)
@@ -790,6 +810,8 @@ class Glm5Indexer(nn.Module):
         # GLM-5.3 cannot reach this branch: their cache is page-split, and a
         # mis-sized cache is named by `cache_is_page_split` rather than
         # falling through.
+        if is_sm120(q_a.device):
+            raise ValueError("SM120 paged MQA requires the page-split FP8 index cache")
         from batchgen_kernels.attention.dsa import fused_dense_paged_gather
 
         num_k_heads = indexer_blocked_k.shape[2]
@@ -869,9 +891,10 @@ class Glm5Indexer(nn.Module):
         from batchgen_kernels.attention.dsa.indexer_k_quant import (
             cache_applies_hadamard,
         )
-        from batchgen_kernels.attention.dsa.paged_mqa_scorer import (
-            paged_mqa_score_and_topk,
-        )
+        if is_sm120(q_a.device):
+            from .fp8_backend import sm120_paged_score_and_topk as paged_mqa_score_and_topk
+        else:
+            from batchgen_kernels.attention.dsa.paged_mqa_scorer import paged_mqa_score_and_topk
 
         from batchgen_kernels.attention.dsa.indexer_projection import project as cuda_wq_b_proj
 
@@ -1099,6 +1122,12 @@ class Glm5Expert(nn.Module):
         and shared experts. w8a16_gemm quantizes BF16 activations to FP8,
         then runs fp8_gemm_nt against FP8 weights with block-wise scales.
         """
+        if is_sm120(x.device):
+            return sm120_mlp(
+                x, self.gate_proj.weight, scale["gate_proj.weight_scale_inv"],
+                self.up_proj.weight, scale["up_proj.weight_scale_inv"],
+                self.down_proj.weight, scale["down_proj.weight_scale_inv"],
+            )
         from batchgen.ops.attention.mla.fa3_backend import (
             w8a16_gemm,
             w8a16_gemm_act_quant,
@@ -1403,6 +1432,8 @@ class Glm5MoE3DBuffers:
     def _alloc_row_buffers(self):
         """(Re)allocate everything indexed by the compact row space."""
         cap, H, N_inter, device = self.capacity, self.H, self.N_inter, self.device
+        if is_sm120(device):
+            cap = 0
         self.dispatched_x = torch.zeros(cap, H, dtype=torch.bfloat16, device=device)
         self.intermediate = torch.empty(cap, N_inter, dtype=torch.bfloat16, device=device)
         self.expert_out = torch.zeros(cap, H, dtype=torch.bfloat16, device=device)
@@ -1474,6 +1505,9 @@ class Glm5PrefillMoEBuffers:
         # Sized for the strictest backend row alignment (the m-grouped
         # contiguous GEMM needs 128-row group segments; the CuTe ptrs arm's
         # 64-aligned layout always fits inside it).
+        if is_sm120(device):
+            # The SM120 kernel owns dispatch, quantization and reduction.
+            return
         self.capacity = _glm5_ragged_row_capacity(
             self.token_window, self.topk, self.num_experts, row_align=128
         )
@@ -1716,6 +1750,9 @@ class Glm5MoE(nn.Module):
         # glm5_initializer. Read only by the decode MoE graph segment
         # (moe_cuda_graph_segments.py); the eager path is unaffected.
         self.glm5_deepep_ll = bool(getattr(config, "enable_deepep", False))
+        self._sm120 = is_sm120(self.device)
+        if self._sm120 and (self.glm5_deepep_ll or self.use_wgmma_fp8):
+            raise ValueError("SM120 grouped FP8 MoE requires world EP without DeepEP or WGMMA")
 
         self.gate = Glm5MoEGate(config)
         self.experts = [_Glm5ExpertPlaceholder() for _ in range(self.total_experts)]
@@ -1737,12 +1774,14 @@ class Glm5MoE(nn.Module):
         device: torch.device,
     ) -> None:
         """Allocate and compile the fixed-window grouped prefill workspace."""
-        if _glm5_prefill_grouped_gemm_backend() == "deepgemm":
+        backend = _glm5_prefill_grouped_gemm_backend()
+        if backend == "deepgemm":
             from batchgen.ops.moe.grouped_fp8_deepgemm_moe import deepgemm_m_alignment
             deepgemm_m_alignment()
-        else:
+        elif backend == "cute_ptrs":
             require_grouped_fp8_blockwise_ptr_kernels()
-        _glm5_require_ragged_kernels()
+        if backend != "sm120":
+            _glm5_require_ragged_kernels()
         cls._prefill_buf = Glm5PrefillMoEBuffers(
             num_experts=config.n_routed_experts,
             token_window=_GLM5_PREFILL_GROUPED_TOKEN_WINDOW,
@@ -1998,6 +2037,8 @@ class Glm5MoE(nn.Module):
                 self.enable_ep_offloading,
             ):
                 self._fp8_blockwise_ready = False
+                if getattr(self, "_sm120", False):
+                    return
                 if not Glm5MoE._warned_partial_3d_disabled:
                     logging.warning(
                         "[Glm5MoE] 3D FP8 MoE disabled: persistent experts "
@@ -2071,7 +2112,9 @@ class Glm5MoE(nn.Module):
         # configuration (the ragged/prefill S1) is given the per-expert pointer
         # form instead, and anything else that reaches for a contiguous stack
         # fails loudly here rather than reading at the wrong stride.
-        self.fp8_gate_up_fused = bool(getattr(self, "glm5_deepep_ll", False))
+        self.fp8_gate_up_fused = bool(
+            getattr(self, "glm5_deepep_ll", False) or getattr(self, "_sm120", False)
+        )
         if self.fp8_gate_up_fused and k_blocks_pad4 != k_blocks:
             raise RuntimeError(
                 f"GLM-5 layer {self.layer_idx}: the fused gate/up layout feeds "
@@ -2386,7 +2429,11 @@ class Glm5MoE(nn.Module):
 
         # 3+4) Expert compute
         all_persistent = (self.num_persistent_local_experts == self.experts_per_rank)
-        if all_persistent and not self.enable_ep_offloading:
+        if getattr(self, "_sm120", False):
+            from .moe_backend import sm120_decode_moe
+
+            global_results = sm120_decode_moe(self, global_x, topk_weight, topk_idx)
+        elif all_persistent and not self.enable_ep_offloading:
             with (dt.timed("wgmma_pipeline", 0) if dt else _nullctx()):
                 global_results = self.expert_compute_persistent(
                     global_x, topk_idx, topk_weight)
@@ -2442,7 +2489,7 @@ class Glm5MoE(nn.Module):
         buf.ensure_resident()
         buf.resize_if_needed(num_global)
 
-        if not getattr(Glm5MoE, '_warned_k25_path', False):
+        if not getattr(self, "_sm120", False) and not getattr(Glm5MoE, '_warned_k25_path', False):
             Glm5MoE._warned_k25_path = True
             eventlog_process.emit_or_defer_startup_log(
                 lambda: logging.info(
@@ -2491,35 +2538,40 @@ class Glm5MoE(nn.Module):
                 topk_weight,
             )
 
-        # 3) Compact ragged dispatch
-        # No memset: the grouped GEMM rewrites per-expert TMA descriptors with
-        # extent = seqlens[e] (rows past the count are hardware-zero-filled on
-        # load and the Y store is extent-clipped), and act_quant_ragged skips
-        # every row that is not a live token.
-        expert_counts, cu_seqlens, topk_pos = _glm5_dispatch_scatter_ragged(
-            all_tokens, topk_idx.to(torch.int32),
-            buf.dispatched_x,
-            self.routed_expert_start_idx, self.experts_per_rank,
-            buf.expert_counts, buf.expert_counters,
-            buf.cu_seqlens,
-            buf.topk_pos[:num_global * topk],
-            row_align=buf.row_align,
-        )
+        if getattr(self, "_sm120", False):
+            from .moe_backend import sm120_decode_moe
 
-        # 4) FP8 blockwise GEMM on the compact buffer
-        self._fp8_blockwise_gemm_3d(
-            buf, expert_counts, cu_seqlens, num_global=num_global, topk=topk,
-        )
+            global_results = sm120_decode_moe(self, all_tokens, topk_weight, topk_idx)
+        else:
+            # 3) Compact ragged dispatch
+            # No memset: the grouped GEMM rewrites per-expert TMA descriptors with
+            # extent = seqlens[e] (rows past the count are hardware-zero-filled on
+            # load and the Y store is extent-clipped), and act_quant_ragged skips
+            # every row that is not a live token.
+            expert_counts, cu_seqlens, topk_pos = _glm5_dispatch_scatter_ragged(
+                all_tokens, topk_idx.to(torch.int32),
+                buf.dispatched_x,
+                self.routed_expert_start_idx, self.experts_per_rank,
+                buf.expert_counts, buf.expert_counters,
+                buf.cu_seqlens,
+                buf.topk_pos[:num_global * topk],
+                row_align=buf.row_align,
+            )
 
-        # 5) Weighted scatter reduce
-        # reduce_weighted_scatter writes every output element unconditionally
-        # (skips only pos<0 INPUT rows) — no pre-zero needed.
-        result_buf = buf.result_buffer[:num_global]
-        global_results = reduce_weighted_scatter(
-            buf.expert_out, topk_pos, topk_weight,
-            num_global, hidden_size, topk,
-            output=result_buf,
-        )
+            # 4) FP8 blockwise GEMM on the compact buffer
+            self._fp8_blockwise_gemm_3d(
+                buf, expert_counts, cu_seqlens, num_global=num_global, topk=topk,
+            )
+
+            # 5) Weighted scatter reduce
+            # reduce_weighted_scatter writes every output element unconditionally
+            # (skips only pos<0 INPUT rows) — no pre-zero needed.
+            result_buf = buf.result_buffer[:num_global]
+            global_results = reduce_weighted_scatter(
+                buf.expert_out, topk_pos, topk_weight,
+                num_global, hidden_size, topk,
+                output=result_buf,
+            )
         local_results = buf.padded[:ntp]
 
         # 6) ReduceScatter across EP ranks
@@ -2976,7 +3028,12 @@ class Glm5MoE(nn.Module):
         output = torch.empty_like(hidden_flat)
 
         backend = _glm5_prefill_grouped_gemm_backend()
-        act_backend = _glm5_prefill_s1_act_quant_backend(backend)
+        if backend == "sm120":
+            from .moe_backend import sm120_grouped_moe, sm120_pack_experts
+
+            experts = sm120_pack_experts(*self._prefill_expert_weight_views)
+        else:
+            act_backend = _glm5_prefill_s1_act_quant_backend(backend)
         if backend == "deepgemm":
             from batchgen.ops.moe.grouped_fp8_deepgemm_moe import (
                 build_grouped_layout,
@@ -3057,6 +3114,11 @@ class Glm5MoE(nn.Module):
                 buf.token_window,
             )
         ):
+            if backend == "sm120":
+                output[start:end] = sm120_grouped_moe(
+                    hidden_flat[start:end], topk_weights, topk_indices_i32, experts,
+                )
+                continue
             window_tokens = end - start
             counts, cu_seqlens, topk_pos = _glm5_dispatch_scatter_ragged(
                 hidden_flat[start:end],
@@ -3218,11 +3280,11 @@ class Glm5MoE(nn.Module):
             cls._prefill_grouped_logged = True
             logging.info(
                 "[GLM5_GROUPED_PREFILL] active: E=%d window=%d chunks=%d "
-                "router=fp32_windowed pointer_table=device grouped_s1+s3 "
-                "ordered_bf16_reduce",
+                "router=fp32_windowed backend=%s",
                 buf.num_experts,
                 buf.token_window,
                 (num_tokens + buf.token_window - 1) // buf.token_window,
+                backend,
             )
         return output.view(*orig_shape)
 
@@ -3244,6 +3306,8 @@ class Glm5MoE(nn.Module):
             and _os_moe.environ.get("BATCHGEN_GLM5_MOE_FP32_ACCUM", "0") != "1"
         ):
             return self._forward_prefill_grouped(hidden_states)
+        if getattr(self, "_sm120", False):
+            raise RuntimeError("SM120 requires streamed grouped FP8 prefill")
         _moe_fp32 = _os_moe.environ.get("BATCHGEN_GLM5_MOE_FP32_ACCUM", "0") == "1"
         orig_shape = hidden_states.shape
         hidden_flat = hidden_states.view(-1, hidden_states.shape[-1])
@@ -3392,6 +3456,11 @@ class Glm5MLP(nn.Module):
         return output
 
     def _forward_slice(self, x: torch.Tensor) -> torch.Tensor:
+        if is_sm120(x.device):
+            return sm120_mlp(
+                x, self.gate_proj.weight, self.gate_scale, self.up_proj.weight, self.up_scale,
+                self.down_proj.weight, self.down_scale,
+            )
         if hasattr(self, 'gate_scale'):
             from batchgen.ops.attention.mla.fa3_backend import (
                 w8a16_gemm,
@@ -3609,6 +3678,10 @@ class Glm5Model(nn.Module):
             inputs_embeds = self.embed_tokens(input_ids)
 
         hidden_states = inputs_embeds
+        if hidden_states.is_cuda and is_sm120(hidden_states.device):
+            from batchgen.models.attention_plans import prepare_mla_prefill
+
+            prepare_mla_prefill(self, device=hidden_states.device, dtype=hidden_states.dtype)
 
         for idx, layer in enumerate(self.layers):
             past_kv = past_key_values[idx] if past_key_values is not None else None

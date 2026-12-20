@@ -213,7 +213,8 @@ def test_indexer_score_weights_match_deepgemm_contract(monkeypatch):
     k_scale = torch.tensor([[1.25], [1.5]], dtype=torch.float32)
     quant_calls = []
 
-    def fake_act_quant(value):
+    def fake_act_quant(value, *, use_ue8m0=False):
+        assert not use_ue8m0
         quant_calls.append(value)
         if value.shape == (2, 4):
             return value, k_scale
@@ -422,7 +423,7 @@ def test_glm52_short_prefill_keeps_dense_fa3_route(monkeypatch):
         )
         indexer = None
 
-        def prefill_attn_w8a16_prepacked(self, hidden_states_2d, *_args):
+        def prefill_attn_w8a16_prepacked(self, hidden_states_2d, *_args, sequence_lengths=None):
             dense_calls.append(tuple(hidden_states_2d.shape))
             return torch.zeros_like(hidden_states_2d), torch.zeros(3, 576)
 

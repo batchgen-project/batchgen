@@ -22,6 +22,7 @@ import torch
 import triton
 import triton.language as tl
 
+from batchgen.models.glm.glm5.fp8_backend import is_sm120, require_sm120_kernel, sm120_linear, sm120_sparse_mla
 from batchgen.models.glm.glm5.releases import SPARSE_PREFILL_MODEL_TYPES
 
 _VALIDATED_RUNTIME_DEVICES: set[int] = set()
@@ -262,9 +263,13 @@ def _fp8_linear_from_quantized(
     weight_data_fp8: torch.Tensor,
     weight_scale_inv_fp32: torch.Tensor,
     x_fp8: torch.Tensor,
-    x_scale: torch.Tensor,
+    x_scale: torch.Tensor | None,
 ) -> torch.Tensor:
-    """DeepGEMM linear using a caller-owned activation quantization."""
+    """SM120 owns activation quantization. Other backends reuse caller scales."""
+    if is_sm120(x_fp8.device):
+        if x_scale is not None:
+            raise ValueError("SM120 linear requires unquantized BF16 activations")
+        return sm120_linear(x_fp8, weight_data_fp8, weight_scale_inv_fp32)
 
     import deep_gemm
 
@@ -372,13 +377,14 @@ def select_packed_glm52_topk(
     itself, and the same keys also land in the index-K cache decode reads.
     """
 
-    import deep_gemm
+    if is_sm120(hidden_states.device):
+        from batchgen.ops.quantization.act_quant import act_quant
+    else:
+        import deep_gemm
+        from batchgen.ops.attention.mla.fa3_backend import act_quant
 
-    from batchgen.ops.attention.mla.fa3_backend import act_quant
-    from batchgen_kernels.attention.dsa.fast_topk_cuda import fast_topk_2048_out
-
-    if not hasattr(deep_gemm, "fp8_mqa_logits"):
-        raise RuntimeError("GLM-5.2 sparse prefill requires deep_gemm.fp8_mqa_logits")
+        if not hasattr(deep_gemm, "fp8_mqa_logits"):
+            raise RuntimeError("GLM-5.2 sparse prefill requires deep_gemm.fp8_mqa_logits")
     if not hasattr(indexer, "wq_b_scale"):
         raise RuntimeError("GLM-5.2 sparse prefill requires indexer.wq_b FP8 scales")
     if indexer.index_topk != 2048:
@@ -425,7 +431,7 @@ def select_packed_glm52_topk(
             indexer.wq_b.weight.data,
             indexer.wq_b_scale,
             q_a_fp8[start:end],
-            q_a_scale[start:end],
+            None if q_a_scale is None else q_a_scale[start:end],
         ).view(end - start, indexer.index_n_heads, indexer.index_head_dim)
         q = _fused_rope_hadamard_q(
             q,
@@ -473,23 +479,31 @@ def _score_packed_indexer_topk_chunk(
 ) -> torch.Tensor:
     """Score one packed query chunk and emit packed-global top-k indices."""
 
-    import deep_gemm
-
     from batchgen_kernels.attention.dsa.fast_topk_cuda import fast_topk_2048_out
 
     score_width = ((max_seqlen + 255) // 256) * 256
-    logits = deep_gemm.fp8_mqa_logits(
-        q_fp8,
-        k_fp8_with_scale,
-        score_weights,
-        causal_starts,
-        causal_ends,
-        max_seqlen_k=score_width,
-        clean_logits=False,
-    )
-    if not logits.is_contiguous():
+    if is_sm120(q_fp8.device):
+        sm120_causal_mqa_logits = require_sm120_kernel("sm120_causal_mqa_logits")
+
+        logits = sm120_causal_mqa_logits(
+            q_fp8, k_fp8_with_scale, score_weights, causal_starts, causal_ends,
+            max_seqlen_k=score_width, clean_logits=False,
+        )
+    else:
+        import deep_gemm
+
+        logits = deep_gemm.fp8_mqa_logits(
+            q_fp8,
+            k_fp8_with_scale,
+            score_weights,
+            causal_starts,
+            causal_ends,
+            max_seqlen_k=score_width,
+            clean_logits=False,
+        )
+    if logits.shape != (q_fp8.shape[0], score_width) or not logits.is_contiguous():
         raise RuntimeError(
-            "DeepGEMM compressed indexer logits must be contiguous when "
+            "Compressed indexer logits must be contiguous and match the chunk when "
             f"score_width={score_width}, got stride={tuple(logits.stride())}"
         )
     fast_topk_2048_out(logits, causal_lengths, output)
@@ -541,23 +555,27 @@ def validate_glm52_sparse_prefill_runtime() -> None:
     if device_index in _VALIDATED_RUNTIME_DEVICES:
         return
 
-    try:
-        import deep_gemm
-    except ImportError as exc:
-        raise RuntimeError(
-            "GLM-5.2 sparse prefill requires the pinned DeepGEMM runtime"
-        ) from exc
-    if not hasattr(deep_gemm, "fp8_mqa_logits"):
-        raise RuntimeError("GLM-5.2 sparse prefill requires deep_gemm.fp8_mqa_logits")
-    try:
-        from flash_mla import flash_mla_sparse_fwd
-    except (ImportError, AttributeError) as exc:
-        raise RuntimeError(
-            "GLM-5.2 sparse prefill requires FlashMLA "
-            "flash_mla_sparse_fwd from the pinned dependency"
-        ) from exc
-    if not callable(flash_mla_sparse_fwd):
-        raise RuntimeError("flash_mla.flash_mla_sparse_fwd is not callable")
+    sm120 = is_sm120(torch.device("cuda", device_index))
+    if sm120:
+        sm120_causal_mqa_logits = require_sm120_kernel("sm120_causal_mqa_logits")
+    else:
+        try:
+            import deep_gemm
+        except ImportError as exc:
+            raise RuntimeError(
+                "GLM-5.2 sparse prefill requires the pinned DeepGEMM runtime"
+            ) from exc
+        if not hasattr(deep_gemm, "fp8_mqa_logits"):
+            raise RuntimeError("GLM-5.2 sparse prefill requires deep_gemm.fp8_mqa_logits")
+        try:
+            from flash_mla import flash_mla_sparse_fwd
+        except (ImportError, AttributeError) as exc:
+            raise RuntimeError(
+                "GLM-5.2 sparse prefill requires FlashMLA "
+                "flash_mla_sparse_fwd from the pinned dependency"
+            ) from exc
+        if not callable(flash_mla_sparse_fwd):
+            raise RuntimeError("flash_mla.flash_mla_sparse_fwd is not callable")
     try:
         from batchgen.ops.attention.hadamard_transform import fused_rope_hadamard
         from batchgen_kernels.attention.dsa.fast_topk_cuda import _get_module
@@ -690,18 +708,24 @@ def validate_glm52_sparse_prefill_runtime() -> None:
     weights = torch.zeros(1, 32, dtype=torch.float32, device=device)
     starts = torch.zeros(1, dtype=torch.int32, device=device)
     ends = torch.ones(1, dtype=torch.int32, device=device)
-    logits = deep_gemm.fp8_mqa_logits(
-        q_index,
-        (k_index, k_scale),
-        weights,
-        starts,
-        ends,
-        max_seqlen_k=256,
-        clean_logits=False,
-    )
+    if sm120:
+        logits = sm120_causal_mqa_logits(
+            q_index, (k_index, k_scale), weights, starts, ends,
+            max_seqlen_k=256, clean_logits=False,
+        )
+    else:
+        logits = deep_gemm.fp8_mqa_logits(
+            q_index,
+            (k_index, k_scale),
+            weights,
+            starts,
+            ends,
+            max_seqlen_k=256,
+            clean_logits=False,
+        )
     if logits.shape != (1, 256) or not logits.is_contiguous():
         raise RuntimeError(
-            "deep_gemm.fp8_mqa_logits returned incompatible compressed logits "
+            "FP8 MQA returned incompatible compressed logits "
             f"shape/stride {tuple(logits.shape)}/{tuple(logits.stride())}"
         )
 
@@ -709,7 +733,10 @@ def validate_glm52_sparse_prefill_runtime() -> None:
     kv = torch.zeros(32, 1, 576, dtype=torch.bfloat16, device=device)
     indices = torch.full((1, 1, 2048), -1, dtype=torch.int32, device=device)
     indices[0, 0, 0] = 0
-    from batchgen.ops.attention.mla.sparse_dispatch import sparse_mla_prefill
+    if sm120:
+        sparse_mla_prefill = sm120_sparse_mla
+    else:
+        from batchgen.ops.attention.mla.sparse_dispatch import sparse_mla_prefill
     output = sparse_mla_prefill(
         q[:, None, :, 512:], q[:, None, :, :512], kv.view(-1, 576),
         indices[:, 0], torch.ones(1, dtype=torch.int32, device=device), 256**-0.5,
@@ -753,9 +780,13 @@ def glm52_sparse_prefill_prepacked(
     cache decode reads back.
     """
 
-    from batchgen.ops.attention.mla.sparse_dispatch import sparse_mla_prefill
+    sm120 = is_sm120(hidden_states.device)
+    if sm120:
+        sparse_mla_prefill = sm120_sparse_mla
+    else:
+        from batchgen.ops.attention.mla.sparse_dispatch import sparse_mla_prefill
 
-    from batchgen.ops.attention.mla.fa3_backend import act_quant, w8a16_gemm
+        from batchgen.ops.attention.mla.fa3_backend import act_quant, w8a16_gemm
     from batchgen.ops.attention.mla.rotary_embedding import (
         rotary_pos_emb_interleaved_native,
     )
@@ -778,7 +809,7 @@ def glm52_sparse_prefill_prepacked(
         return timer.timed(name, attn.layer_idx)
 
     with timed("attn_input_quant"):
-        hidden_fp8, hidden_scale = act_quant(hidden_states)
+        hidden_fp8, hidden_scale = (hidden_states, None) if sm120 else act_quant(hidden_states)
     with timed("attn_q_a"):
         q_a = _fp8_linear_from_quantized(
             attn.q_a_proj.weight.data,
@@ -790,7 +821,7 @@ def glm52_sparse_prefill_prepacked(
         q_a_normed = attn.q_a_layernorm(q_a)
     del q_a
     with timed("attn_q_a_quant"):
-        q_a_fp8, q_a_scale = act_quant(q_a_normed)
+        q_a_fp8, q_a_scale = (q_a_normed, None) if sm120 else act_quant(q_a_normed)
     del q_a_normed
     with timed("attn_kv_a"):
         compressed_kv = _fp8_linear_from_quantized(
@@ -895,7 +926,7 @@ def glm52_sparse_prefill_prepacked(
                 attn.q_b_proj.weight.data,
                 weight_scale["q_b_proj.weight_scale_inv"],
                 q_a_fp8[start:end],
-                q_a_scale[start:end],
+                None if q_a_scale is None else q_a_scale[start:end],
             ).view(end - start, attn.num_heads, attn.q_head_dim)
         q_nope, q_pe = torch.split(
             q,
@@ -929,14 +960,12 @@ def glm52_sparse_prefill_prepacked(
                 out_absorb,
             ).transpose(0, 1)
         with timed("attn_o"):
-            attn_output[start:end] = w8a16_gemm(
-                attn.o_proj.weight.data,
-                weight_scale["o_proj.weight_scale_inv"],
-                attn_heads.reshape(
-                    end - start,
-                    attn.num_heads * attn.v_head_dim,
-                ).contiguous(),
+            heads = attn_heads.reshape(end - start, attn.num_heads * attn.v_head_dim).contiguous()
+            weight, scale = attn.o_proj.weight.data, weight_scale["o_proj.weight_scale_inv"]
+            attn_output[start:end] = (
+                sm120_linear(heads, weight, scale) if sm120 else w8a16_gemm(weight, scale, heads)
             )
+            del heads
         del q, q_nope, q_pe, q_latent, attn_latent, attn_heads
     del q_a_fp8, q_a_scale, q_absorb, out_absorb, kv_sparse
 
