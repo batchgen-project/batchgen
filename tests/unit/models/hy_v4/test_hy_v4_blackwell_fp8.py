@@ -95,33 +95,13 @@ def test_graph_scratch_layout_and_masked_guard_on_ue8m0(monkeypatch):
         fp8_moe._use_masked_path(32, fake_masked_scratch, device=torch.device("cpu"))
 
 
-def test_native_linear_accepts_sm100_and_sm103_and_sets_ue8m0_flag(monkeypatch):
-    seen = []
-
-    class FakeDeepGemm:
-        @staticmethod
-        def fp8_gemm_nt(acts, rhs, out, *, disable_ue8m0_cast):
-            seen.append(disable_ue8m0_cast)
-
-    monkeypatch.setattr(
-        fp8_moe,
-        "require_kernels",
-        lambda: (FakeDeepGemm, lambda x, **kw: (x, None), None),
+def test_native_linear_rejects_non_cuda_or_unsupported_capability(monkeypatch):
+    proj = SimpleNamespace(
+        weight=torch.zeros((128, 128), dtype=torch.float8_e4m3fn),
+        weight_scale_inv=torch.ones((1, 1), dtype=torch.float32),
     )
-
-    class FakeTensor(torch.Tensor):
-        pass
-
-    for cap, expected_disable in (((9, 0), True), ((10, 0), False), ((10, 3), False)):
-        seen.clear()
-        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: cap)
-        monkeypatch.setattr(fp8_moe, "uses_ue8m0", lambda _dev: cap[0] == 10)
-        x = torch.zeros((4, 128), dtype=torch.bfloat16)
-        # Simulate CUDA check via a thin wrapper class exposing .is_cuda=True
-        proj = SimpleNamespace(
-            weight=torch.zeros((128, 128), dtype=torch.float8_e4m3fn),
-            weight_scale_inv=torch.ones((1, 1), dtype=torch.float32),
-        )
-        # Verify non-CUDA still fails loud before calling deep_gemm
+    x = torch.zeros((4, 128), dtype=torch.bfloat16)
+    for cap in ((8, 0), (9, 0), (10, 0), (10, 3)):
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None, cap=cap: cap)
         with pytest.raises(RuntimeError, match="requires SM90, SM100, or SM103"):
             native_linear(x, proj)
