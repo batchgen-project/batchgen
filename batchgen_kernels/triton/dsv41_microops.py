@@ -554,6 +554,78 @@ def _decode_ue8m0_u8(raw):
 
 
 @triton.jit
+def _indexer_fp8(x):
+    scale = tl.div_rn(tl.maximum(tl.max(tl.abs(x), 0), 1e-6), 448.)
+    return tl.clamp(tl.div_rn(x, scale), -448., 448.).to(tl.float8e4nv), scale
+
+
+@triton.jit(do_not_specialize=["pages", "cols", "Table"])
+def dsv41_unpack_indexer_68b_to_fp8_kernel(Pool, Table, K, SF, pages, cols, SLOTS: tl.constexpr):
+    row = tl.program_id(0)
+    col = row // SLOTS
+    page = tl.load(Table + col, col < cols, -1)
+    valid = (page >= 0) & (page < pages)
+    base = Pool + (page.to(tl.int64) * SLOTS + row % SLOTS) * 68
+    i = tl.arange(0, 128)
+    # Low nibble first, one UE8M0 scale per 16 packed bytes.
+    packed = tl.load(base + i // 2, valid, 0).to(tl.int32)
+    code = (packed >> ((i % 2) * 4)) & 15
+    m = code & 7
+    normal = ((m + 252) << 22).to(tl.float32, bitcast=True)
+    mag = tl.where(m < 2, m.to(tl.float32) * 0.5, normal)
+    exp = tl.load(base + 64 + i // 32, valid, 127)
+    x = tl.where(code < 8, mag, -mag) * _decode_ue8m0_u8(exp)
+    x = tl.where(tl.abs(x) < float("inf"), x, 0.)
+    fp8, scale = _indexer_fp8(x)
+    tl.store(K + row * 128 + i, fp8)
+    tl.store(SF + row, tl.where(valid, scale, 1e-6))
+
+
+def dsv41_unpack_indexer_68b_to_fp8(pool, table_row, k_len, ratio):
+    """Decode a single paged indexer prefix without staging dense BF16 keys."""
+    if ratio not in (1, 2) or k_len < 0 or not pool.is_cuda or not pool.is_contiguous():
+        raise ValueError("expected contiguous CUDA indexer pages and ratio 1 or 2")
+    slots = 64 // ratio
+    _check(pool, "pool", pool.device, (len(pool), slots, 68), (torch.uint8,))
+    _check(table_row, "table_row", pool.device, (table_row.numel(),), (torch.int32,))
+    keys = pool.new_empty((k_len, 128), dtype=torch.float8_e4m3fn)
+    sf = pool.new_empty((k_len,), dtype=torch.float32)
+    if k_len:
+        with torch.cuda.device(pool.device):
+            dsv41_unpack_indexer_68b_to_fp8_kernel[(k_len,)](
+                pool, table_row.contiguous(), keys, sf, len(pool), len(table_row), slots,
+                num_warps=1,
+            )
+    return keys, sf
+
+
+@triton.jit
+def dsv41_quantize_indexer_q_fp8_kernel(Q, Coeff, Q8, W):
+    row = tl.program_id(0)
+    i = row * 128 + tl.arange(0, 128)
+    x = tl.load(Q + i).to(tl.float32)
+    fp8, scale = _indexer_fp8(x)
+    tl.store(Q8 + i, fp8)
+    tl.store(W + row, tl.load(Coeff + row).to(tl.float32) * scale)
+
+
+def dsv41_quantize_indexer_q_fp8(q, coeff):
+    """Fold each positive query scale into its head weight across ReLU."""
+    if not q.is_cuda:
+        raise ValueError("expected CUDA query")
+    _check(q, "q", q.device, (len(q), 32, 128), (torch.bfloat16,))
+    _check(coeff, "coeff", q.device, (len(q), 32), (torch.bfloat16, torch.float32))
+    q8 = q.new_empty(q.shape, dtype=torch.float8_e4m3fn)
+    w = q.new_empty(coeff.shape, dtype=torch.float32)
+    if len(q):
+        with torch.cuda.device(q.device):
+            dsv41_quantize_indexer_q_fp8_kernel[(coeff.numel(),)](
+                q.contiguous(), coeff.contiguous(), q8, w, num_warps=1,
+            )
+    return q8, w
+
+
+@triton.jit
 def _v4_load(Src, row, KIND: tl.constexpr):
     i = tl.arange(0, 512)
     if KIND == "bf16":

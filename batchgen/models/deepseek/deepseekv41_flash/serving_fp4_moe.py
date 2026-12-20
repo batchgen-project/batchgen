@@ -26,6 +26,8 @@ MODULE_CONTRACT = {
     "owned_mutable_state": (
         "DeepSeekV41FP4MoEBackend._gate_up",
         "DeepSeekV41FP4MoEBackend._down",
+        "DeepSeekV41FP4MoEBackend._raw_prefill",
+        "DeepSeekV41FP4MoEBackend._fp8_prefill",
         "DeepSeekV41FP4MoEBackend._humming",
         "DeepSeekV41FP4MoEBackend._humming_tune_max",
         "_HUMMING_TUNED_KEYS",
@@ -139,6 +141,49 @@ def reference_eager_fp4_moe(
 
 
 _HUMMING_TUNED_KEYS = set()
+
+
+def _sm90_deepgemm_grouped_fp8():
+    try:
+        import deep_gemm
+    except (ImportError, OSError, RuntimeError):
+        return None
+    op = getattr(deep_gemm, "m_grouped_fp8_gemm_nt_contiguous", None)
+    return op if callable(op) else None
+
+
+@torch.no_grad()
+def prewarm_sm90_prefill_deepgemm(device):
+    """Warm both N/K pairs. Builds specializing group count may still JIT at G=384."""
+    if torch.cuda.get_device_capability(device)[0] != 9:
+        return
+    gemm = _sm90_deepgemm_grouped_fp8()
+    if gemm is None:
+        return
+    from batchgen_kernels.triton.dsv41_mxfp8 import (
+        dsv41_moe_gather_quant_fp8_1x128,
+        dsv41_moe_swiglu_clamp_quant_fp8_1x128,
+        dsv41_mxfp4_to_fp8_1x128,
+    )
+
+    def projection(a, n, k):
+        w = torch.zeros((1, n, k // 2), device=device, dtype=torch.uint8)
+        s = w.new_full((1, n, k // 32), 127)
+        b = dsv41_mxfp4_to_fp8_1x128(w, s)
+        y = w.new_empty((128, n), dtype=torch.bfloat16)
+        gemm(a, b, y, indices, recipe=(1, 1, 128))
+        return y
+
+    with torch.cuda.device(device):
+        indices = torch.zeros(128, device=device, dtype=torch.int32)
+        indices[120:] = -1
+        rows = torch.arange(120, device=device)
+        x = torch.zeros((20, 5120), device=device, dtype=torch.bfloat16)
+        routes = torch.ones(128, device=device, dtype=torch.float32)
+        a = dsv41_moe_gather_quant_fp8_1x128(x, rows, routes[:120], 128, 5120, 6)
+        pair = projection(a, 4608, 5120)
+        act = dsv41_moe_swiglu_clamp_quant_fp8_1x128(pair, indices, grouped_weights=routes)
+        projection(act, 5120, 2304)
 
 
 def _sm90_humming_ops():
@@ -365,6 +410,8 @@ class DeepSeekV41FP4MoEBackend:
     supports_out = True
     supports_shared_out = True
     supports_shared_ready = True
+    _raw_prefill = None
+    _fp8_prefill = None
     _humming = None
     _humming_tune_max = 128
 
@@ -449,6 +496,12 @@ class DeepSeekV41FP4MoEBackend:
             )
             self._humming = None
             self._humming_tune_max = 128
+            self._raw_prefill = self._fp8_prefill = None
+            if (major == 9 and owned and not prepare_humming and self.experts == 384
+                    and _sm90_deepgemm_grouped_fp8() is not None):
+                self._raw_prefill = gate_up, gate_scale, down, down_scale
+                self._gate_up = self._down = None
+                return
             if self._humming_ops is not None:
                 # Owned Marlin packing overwrites both checkpoint projections.
                 self._prepare_sm90_humming(gate_up, gate_scale, down, down_scale)
@@ -459,8 +512,15 @@ class DeepSeekV41FP4MoEBackend:
                 down, down_scale, owned, swap_halves=False
             )
 
+    def release_prefill_cache(self):
+        """Release transient FP8 prefill weights after a streamed layer finishes."""
+        self._fp8_prefill = None
+
     def restore_layout(self):
         """Repack fresh DMA bytes without replacing graph-captured pointers."""
+        if self._raw_prefill is not None:
+            self._fp8_prefill = self._gate_up = self._down = None
+            return
         with torch.cuda.device(self.device):
             if self._sm120:
                 _pack_sm120_projection(
@@ -661,6 +721,53 @@ class DeepSeekV41FP4MoEBackend:
             return marlin_v2_splitk_reduce_bf16(partials, ptr[-1])
         return marlin_v2_splitk_reduce_swiglu_clamp(partials, ptr[-1], rows, routes, round_fp8=True)
 
+    def _forward_sm90_deepgemm(self, x, ids, weights, *, return_lanes=False,
+                               shared=None, shared_ready=None, out=None):
+        from batchgen_kernels.triton.dsv41_mxfp8 import (
+            dsv41_moe_gather_quant_fp8_1x128,
+            dsv41_moe_reduce,
+            dsv41_moe_swiglu_clamp_quant_fp8_1x128,
+            dsv41_mxfp4_to_fp8_1x128,
+        )
+
+        if self._fp8_prefill is None:
+            w13, s13, w2, s2 = self._raw_prefill
+            self._fp8_prefill = (
+                dsv41_mxfp4_to_fp8_1x128(w13, s13),
+                dsv41_mxfp4_to_fp8_1x128(w2, s2),
+            )
+        b13, b2 = self._fp8_prefill
+        gemm = _sm90_deepgemm_grouped_fp8()
+        ptr, rank, _, pairs, _ = _route_layout(ids, self.experts, False)
+        # Each nonempty segment adds at most 127 rows. Round the upper bound
+        # down to a multiple of 128 to avoid reading the device prefix sum.
+        capacity = (pairs + 127 * min(self.experts, pairs)) // 128 * 128
+        padded = F.pad(((ptr.diff() + 127) // 128 * 128).cumsum(0), (1, 0))
+        flat = ids.flatten()
+        dst = rank + (padded - ptr)[flat]
+        indices = ids.new_full((capacity,), -1, dtype=torch.int32)
+        indices.scatter_(0, dst, flat.int())
+        weights_f32 = weights.float()
+        routes = weights_f32.new_zeros(capacity).scatter_(0, dst, weights_f32.flatten())
+        hidden = x.size(1)
+        a = dsv41_moe_gather_quant_fp8_1x128(x, dst, weights, capacity, hidden, self.top_k)
+        pair = x.new_empty((capacity, b13[0].size(1)))
+        gemm(a, b13, pair, indices, recipe=(1, 1, 128))
+        del a
+        act = dsv41_moe_swiglu_clamp_quant_fp8_1x128(pair, indices, grouped_weights=routes)
+        del pair
+        extra = len(x) if shared is not None and not return_lanes else 0
+        down = x.new_empty((capacity + extra, hidden))
+        gemm(act, b2, down[:capacity], indices, recipe=(1, 1, 128))
+        if return_lanes:
+            return down.index_select(0, dst).view(len(x), self.top_k, hidden)
+        rows = dst.view_as(ids).sort(dim=1).values
+        if shared_ready is not None:
+            torch.cuda.current_stream(x.device).wait_event(shared_ready)
+        if shared is not None:
+            return _reduce_prefill(down, rows, shared, out)
+        return dsv41_moe_reduce(down, rows, padded[-1], out=out)
+
     @torch.no_grad()
     def forward(
         self, x, topk_indices, topk_weights, *, return_lanes=False, premasked=False, out=None,
@@ -684,6 +791,19 @@ class DeepSeekV41FP4MoEBackend:
             if return_lanes:
                 return x.new_empty((0, self.top_k, 5120))
             return torch.empty_like(x) if out is None else out
+        if self._raw_prefill is not None:
+            with torch.cuda.device(x.device):
+                if len(x) >= 256:
+                    return self._forward_sm90_deepgemm(
+                        x, topk_indices, topk_weights, return_lanes=return_lanes,
+                        out=out, shared=shared, shared_ready=shared_ready,
+                    )
+                if self._gate_up is None:
+                    w13, s13, w2, s2 = self._raw_prefill
+                    self._gate_up, self._down = (
+                        self._prepare(w13, s13, owned=False),
+                        self._prepare(w2, s2, owned=False),
+                    )
         if self._humming is not None and not return_lanes and len(x) >= 16:
             with torch.cuda.device(x.device):
                 return self._run_humming(
