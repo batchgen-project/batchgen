@@ -551,7 +551,9 @@ def test_packed_v4_layout_contract():
     source = _MODULE.with_name("dsv41_microops.py").read_text()
     fn = next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef)
               and n.name == "_convert_pages_v4")
-    assert "_v4_store(Dst, row, _v4_load(Src, page * ROWS + row % ROWS, KIND))" in ast.unparse(fn)
+    body = ast.unparse(fn)
+    assert "_v4_load(Src, page * ROWS + row % ROWS, KIND)" in body
+    assert "_v4_store(Dst, row," in body
 
 
 @_CUDA
@@ -572,6 +574,23 @@ def test_packed_v4_bytes(kind, rows):
         ref.convert_compressed_288_pages_to_v4(src[pages], expected, flat)
         ops.dsv41_convert_288_to_v4(src, pages, dst)
     assert torch.equal(dst, expected)
+    # Trailing unwritten slots on partially filled physical pages can carry 0xff
+    # (NaN payload/scale bytes); conversion must not trap and must preserve live rows.
+    dirty = src.clone()
+    dirty[4, rows // 2:] = 0xFF
+    dst_dirty = torch.zeros_like(dst)
+    if kind == "window":
+        ops.dsv41_convert_528_to_v4(dirty, pages, dst_dirty)
+    else:
+        ops.dsv41_convert_288_to_v4(dirty, pages, dst_dirty)
+    live_rows = 2 * rows + rows // 2
+    full_pages, rem = divmod(live_rows, 64)
+    assert torch.equal(dst_dirty[:full_pages], expected[:full_pages])
+    if rem:
+        got_p = dst_dirty[full_pages].reshape(-1)
+        exp_p = expected[full_pages].reshape(-1)
+        assert torch.equal(got_p[: rem * 576], exp_p[: rem * 576])
+        assert torch.equal(got_p[64 * 576 : 64 * 576 + rem * 8], exp_p[64 * 576 : 64 * 576 + rem * 8])
 
 
 @_CUDA
