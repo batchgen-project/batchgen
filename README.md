@@ -27,6 +27,9 @@
 <!-- news-rewrite-ack 2026/12: refresh HY4-A49B 4-suite BCT, MMLU-Pro, and Clause C4 results to main + PR #957 (a31743634) after merging Wave 4-5b decode optimizations -->
 <!-- news-rewrite-ack 2026/12: tighten README News entries to 2-3 lines max with doc links per revised News template -->
 <!-- news-rewrite-ack 2026/12: add tencent/Hy4-FP8 block-FP8 Hopper support to the 2026/12 HY4-A49B News entry -->
+- **2026/12 — DeepSeek-V4.1-Flash (`deepseek-ai/DeepSeek-V4.1-Flash-1214`) on 8× H200 and 8× RTX PRO 5000 (SM120).**
+  Adds direct native HF MXFP8/MXFP4 loading, CSA2 FP8 KV cache, image multimodal inputs, and native DSpark speculative decoding.
+  See the [H200 guide](docs/deploy-deepseek-v4.1-h200.md), [SM120 guide](docs/deploy-deepseek-v4.1-sm120.md), and [support matrix](docs/support-matrix.md).
 - **2026/12 — [HY4-Flash (`tencent/Hy4-flash` & `tencent/Hy4-flash-FP8`)](docs/articles/2026-12-hy4-flash.md) on 1×8 H20.**
   Adds single-node Hopper BF16 and block-FP8 serving with unified DP=8/EP=8 execution, prefix caching, and decode CUDA graphs.
   See the [release article](docs/articles/2026-12-hy4-flash.md), [deployment guide](docs/deploy-hy4-flash-h20.md), and [`benchmarks/`](benchmarks/).
@@ -121,7 +124,7 @@ The reference column reports the recorded configuration rather than claiming a g
 
 ## Supported models and hardware
 
-The [support matrix](docs/support-matrix.md) separates a registered model path from a documented deployment and from a workload with repeatable performance evidence. In short, current deployment guides cover HY4-A49B, HY4-Flash, DeepSeek-R1, Kimi-K3, Kimi-K3.1-Pro, GPT-OSS-120B, GLM-5.1, GLM-5.2, and GLM-5.3; recent benchmark evidence also covers Kimi-K2.5. Experimental paths include MiniMax-M2.5, Kimi-Linear, and related MoE variants. H20 and H200 are the primary validated accelerators; exact model/hardware topology matters.
+The [support matrix](docs/support-matrix.md) separates a registered model path from a documented deployment and from a workload with repeatable performance evidence. In short, current deployment guides cover DeepSeek-V4.1-Flash, HY4-A49B, HY4-Flash, DeepSeek-R1, Kimi-K3, Kimi-K3.1-Pro, GPT-OSS-120B, GLM-5.1, GLM-5.2, and GLM-5.3; recent benchmark evidence also covers Kimi-K2.5. Experimental paths include MiniMax-M2.5, Kimi-Linear, and related MoE variants. H20, H200, and RTX PRO 5000 (SM120) are the documented accelerators; exact model/hardware topology matters.
 
 ## Quick start
 
@@ -143,6 +146,8 @@ For a manual or component-by-component setup, see [INSTALL.md](docs/INSTALL.md).
 
 Choose the guide that matches your model and topology:
 
+- [DeepSeek-V4.1-Flash on H200](docs/deploy-deepseek-v4.1-h200.md)
+- [DeepSeek-V4.1-Flash on RTX PRO 5000 (SM120)](docs/deploy-deepseek-v4.1-sm120.md)
 - [HY4-A49B (`tencent/Hy4` & `tencent/Hy4-FP8`) on H20](docs/deploy-hy4-h20.md)
 - [HY4-Flash (`tencent/Hy4-flash` & `tencent/Hy4-flash-FP8`) on H20](docs/deploy-hy4-flash-h20.md)
 - [GLM-5.2-FP8 on H200](docs/deploy-glm-5.2-h200.md)
@@ -174,6 +179,7 @@ See the [batch API guide](docs/batch-api-guide.md) for JSONL input, polling, ret
 ## Documentation
 
 - [Support matrix](docs/support-matrix.md) — models, hardware, maturity, and evidence level
+- [DeepSeek-V4.1-Flash on H200](docs/deploy-deepseek-v4.1-h200.md) & [on RTX PRO 5000 (SM120)](docs/deploy-deepseek-v4.1-sm120.md) — direct HF loading, CSA2 FP8 KV math, image multimodal, and native DSpark speculative decoding
 - [HY4-A49B (`tencent/Hy4` & `tencent/Hy4-FP8`) on H20](docs/deploy-hy4-h20.md)
 - [HY4-Flash (`tencent/Hy4-flash` & `tencent/Hy4-flash-FP8`) on H20](docs/deploy-hy4-flash-h20.md)
 - [GLM-5.2-FP8 on H200](docs/deploy-glm-5.2-h200.md) — download, conversion, one-node launch, 1M-context qualification, and memory limits
