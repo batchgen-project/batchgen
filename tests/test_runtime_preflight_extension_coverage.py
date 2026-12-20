@@ -293,7 +293,7 @@ def test_blackwell_imports_selected_extensions(monkeypatch, model_type, capabili
     assert "batchgen_kernels.attention._C_gqa_mha_decode_bf16" not in imported
 
 
-@pytest.mark.parametrize("model_type", ["gpt_oss", "hy_v4_vl", "glm_moe_dsa_5_3"])
+@pytest.mark.parametrize("model_type", ["gpt_oss", "hy_v4_vl", "hy_v4_flash", "glm_moe_dsa_5_3"])
 def test_blackwell_checks_deepgemm(monkeypatch, model_type):
     _run_with_device(monkeypatch, model_type, (10, 3))
     calls = []
