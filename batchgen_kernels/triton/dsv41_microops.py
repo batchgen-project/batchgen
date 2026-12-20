@@ -907,7 +907,13 @@ def _convert_pages_v4(Src, Pages, Dst, COUNT, ROWS: tl.constexpr, KIND: tl.const
     valid = (page >= 0) & (page < COUNT)
     tl.device_assert(valid, "invalid V4 source page")
     if valid:
-        _v4_store(Dst, row, _v4_load(Src, page * ROWS + row % ROWS, KIND))
+        vals = _v4_load(Src, page * ROWS + row % ROWS, KIND)
+        # Bulk page conversion scans full physical pages, including trailing
+        # unwritten slots of partially filled pages whose raw arena bytes may
+        # decode as NaN/Inf. Masking non-finite lanes avoids trapping in
+        # ue8m0_scale; causal attention indices never address unwritten slots.
+        finite = tl.abs(vals.to(tl.float32)) < float("inf")
+        _v4_store(Dst, row, tl.where(finite, vals, 0.).to(tl.bfloat16))
 
 
 def _convert_v4(src, page_ids, dst, width, kind):

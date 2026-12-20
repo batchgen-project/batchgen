@@ -15,7 +15,7 @@ from batchgen.contracts.spec_algorithm import CapturedHiddenStates
 from batchgen.models.wrappers.attention import AttnWrapperBase
 
 from .decode_cuda_graph import decode_widths
-from .serving_csa2 import CSA2Batch
+from .serving_csa2 import CSA2Batch, prewarm_packed_v4
 from .serving_ep8 import prewarm_ep8, rebind_tp_stream, release_ep8
 from .serving_kv import PagedKV, SidePages, tail_page_for_length
 
@@ -309,6 +309,7 @@ class WorkerRuntime:
                         self.pool._restore_v4_fused(
                             zero, zero, columns=warm_cols, compressed=True
                         )
+                    prewarm_packed_v4(self.device, self.config)
                 if torch.cuda.get_device_capability(self.device)[0] == 9:
                     # Tune SM90 Humming W4A8 MoE once before graph capture and readiness.
                     # DraftWeights.experts holds weights. The bound FFNs live on head.mtp.
