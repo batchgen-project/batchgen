@@ -241,3 +241,25 @@ def test_shared_prefix_worker_prefill_and_decode(monkeypatch, split):
     primary.get_page_table_version = lambda: 2
     with pytest.raises(RuntimeError, match="shared writable"):
         model._bind_rows((77, 99), positions + 2)
+
+
+def test_parallel_manager_propagates_deployed_max_model_len():
+    args = SimpleNamespace(
+        gpu_arch="hopper",
+        machine_family=MachineFamily.H200,
+        world_size=8,
+        host_kv_cache_size=1,
+        max_prompt_length=4096,
+        max_decoding_length=4096,
+        enable_prefix_cache=True,
+    )
+    rich, engine, model = init.DeepSeekV41FlashInitializer(args).get_configs()
+    assert rich.serving_max_length == 8192
+    ws_8k = engine.Module_Batching_Config.prefill_prefix_pool_workspace_bytes
+    engine.Basic_Config.max_model_len = 73728
+    DeepSeekV41FlashParallelStrategyManager(
+        rich, engine, model, None, None, 0, 0, 8
+    )
+    assert rich.serving_max_length == 73728
+    assert engine.KV_Storage_Config.reserved_length == 73728
+    assert engine.Module_Batching_Config.prefill_prefix_pool_workspace_bytes > ws_8k

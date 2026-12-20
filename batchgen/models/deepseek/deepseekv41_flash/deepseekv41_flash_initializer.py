@@ -232,6 +232,9 @@ class DeepSeekV41FlashInitializer:
         if not callable(serving_model_factory):
             raise TypeError("V4.1 requires a callable serving_model_factory")
         rich.serving_model_factory = serving_model_factory
+        rich.prefill_prefix_pool_workspace_bytes_fn = (
+            deepseek_v41_flash_prefill_prefix_pool_workspace_bytes
+        )
         self.model_config = ModelConfig()
         for field in (
             *vars(self.model_config),
@@ -262,6 +265,9 @@ class DeepSeekV41FlashInitializer:
         profile = DEEPSEEK_V41_FLASH_PROFILE
         kv = engine.KV_Storage_Config
         kv.reserved_length = prompt + args.max_decoding_length
+        deployed = getattr(args, "max_model_len", None)
+        if type(deployed) is int and deployed > 0:
+            kv.reserved_length = max(kv.reserved_length, deployed)
         rich.serving_max_length = kv.reserved_length
         if kv.reserved_length > rich.max_position_embeddings:
             raise ValueError(
