@@ -34,6 +34,7 @@ MODULE_CONTRACT = {
         "batchgen.prefix_reuse.wave_plan",
         "batchgen.worker.state.query_slots",
         "batchgen.sequence",
+        "batchgen.sequence.multimodal",
         "batchgen.worker.token_logprobs",
     ),
     "reads": (
@@ -91,6 +92,7 @@ import numpy as np
 import torch
 
 from batchgen.sequence import SequenceEntry, SequenceStatus
+from batchgen.sequence.multimodal import digest_bytes, planning_tokens
 
 
 def admitted_prompt_ids(entry: dict) -> torch.Tensor:
@@ -264,8 +266,9 @@ class IntakePolicy:
                 global_idx=global_idx,
                 prompt_length=0,
                 max_decode_length=max_dec,
-                multimodal_inputs=entry.get("multimodal_inputs"),
-                token_types=entry.get("token_types"),
+                multimodal_inputs=entry.pop("multimodal_inputs", None),
+                token_types=entry.pop("token_types", None),
+                media_digest=entry.get("media_digest"),
             )
             new_seq.batch_id = entry.get("batch_id")
             new_seq.priority = entry.get("priority", 0)
@@ -548,7 +551,7 @@ class IntakePolicy:
             fixed.append((int(seq.decode_dp_group), pinned_load(seq)))
 
         prompts = [
-            resolved_tokens(seq, length=seq.prompt_length).tolist()
+            planning_tokens(seq, resolved_tokens(seq, length=seq.prompt_length).tolist())
             for seq in queued
         ]
         packed = iter(pack_groups_for_sharing(
@@ -604,6 +607,8 @@ class IntakePolicy:
             hasher.update(
                 resolved_tokens(seq, length=seq.prompt_length).numpy().tobytes()
             )
+            if identity := digest_bytes(seq):
+                hasher.update(identity)
             hasher.update(int(seq.prompt_length).to_bytes(8, "little"))
         for fixed_rank, load in fixed:
             hasher.update(f"{fixed_rank}:{load:.9e};".encode())
@@ -755,7 +760,7 @@ class IntakePolicy:
                     queued.append(seq)
             seqs = queued
             prompts = [
-                resolved_tokens(seq, length=seq.prompt_length).tolist()
+                planning_tokens(seq, resolved_tokens(seq, length=seq.prompt_length).tolist())
                 for seq in seqs
             ]
             packing = pack_wave_ranks(
@@ -787,7 +792,7 @@ class IntakePolicy:
                         continue
                     loads[seq.assigned_rank] += int(getattr(seq, "prompt_length", 0) or 0)
             ranks = assign_ranks_for_sharing(
-                [resolved_tokens(seq, length=seq.prompt_length).tolist() for seq in seqs],
+                [planning_tokens(seq, resolved_tokens(seq, length=seq.prompt_length).tolist()) for seq in seqs],
                 world_size=resolved_world_size,
                 block_tokens=resolved_page_tokens,
                 initial_loads=loads,

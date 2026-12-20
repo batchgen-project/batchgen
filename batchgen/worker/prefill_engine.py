@@ -60,6 +60,7 @@ MODULE_CONTRACT = {
         "batchgen.worker.state.query_book",
         "batchgen.worker.state.query_slots",
         "batchgen.sequence",
+        "batchgen.sequence.multimodal",
         "batchgen.worker.admission.context",
         "batchgen.worker.admission.decode_entry",
         "batchgen.worker.admission.prefill_selection",
@@ -199,6 +200,7 @@ from batchgen.prefill.prepack import (
     prepack_sequences,
 )
 from batchgen.sequence import SequenceStatus
+from batchgen.sequence.multimodal import digest_bytes, planning_tokens, prefix_namespace
 from batchgen.sequence.lifespan import SeqEvent
 from batchgen.worker.admission.context import (
     DecodePhaseContext,
@@ -653,8 +655,8 @@ def _has_prompt_media(seq):
     )
 
 
-def _prefill_media(sequences, lengths, *, padded_width=None):
-    """Pack complete, prompt-relative media rows in the same order as input_ids."""
+def _prefill_media(sequences, lengths, *, starts=None, padded_width=None):
+    """Pack prompt-relative media spans in the same order as input_ids."""
     if not any(map(_has_prompt_media, sequences)):
         return {}
     samples = []
@@ -662,16 +664,25 @@ def _prefill_media(sequences, lengths, *, padded_width=None):
     types = torch.full(shape, -1, dtype=torch.long, device="cpu")
     offset = 0
     for i, (seq, length) in enumerate(zip(sequences, lengths, strict=True)):
-        samples.append(getattr(seq, "multimodal_inputs", None))
+        sample = getattr(seq, "multimodal_inputs", None)
         if _has_prompt_media(seq):
-            if length != seq.prompt_length:
+            start = 0 if starts is None else starts[i]
+            if starts is None and length != seq.prompt_length:
                 raise ValueError("Multimodal prefill requires complete prompt rows")
+            if start < 0 or start + length > seq.prompt_length:
+                raise ValueError("Multimodal span exceeds prompt bounds")
+            if isinstance(sample, dict) and (start or length != seq.prompt_length):
+                sample = dict(sample, token_start=start)
             source = seq.token_types
             if source is not None:
-                if source.shape != (length,) or source.device.type != "cpu":
+                # Eviction appends generated text to the original media prompt.
+                original = getattr(seq, "original_prompt_length", None) or seq.prompt_length
+                if source.shape != (original,) or source.device.type != "cpu":
                     raise ValueError("Expected one CPU token type per prompt token")
                 row = types[offset:offset + length] if padded_width is None else types[i, :length]
-                row.copy_(source)
+                span = source[start:start + length]
+                row[:len(span)].copy_(span)
+        samples.append(sample)
         offset += length
     return {"multimodal_inputs": samples, "token_types": types}
 
@@ -1418,7 +1429,7 @@ class PrefillEngine:
                     None
                     if index is None
                     else index.resolve(
-                        namespace_digest=digest,
+                        namespace_digest=prefix_namespace(seq, digest),
                         prompt_token_ids=tokens_fn(
                             seq, length=seq.prompt_length
                         ).tolist(),
@@ -1730,7 +1741,13 @@ class PrefillEngine:
             hits = []
         if state_slots >= 0:
             plan_kwargs["max_computed_segments"] = max(0, state_slots - len(prompts))
-        plan = plan_wave_prefix_sharing(prompts, materialized=hits, **plan_kwargs)
+        keys = prompts
+        namespaces = []
+        if any(digest_bytes(seq) is not None for seq in seqs):
+            keys = [planning_tokens(seq, prompt) for seq, prompt in zip(seqs, prompts)]
+            base = prefix_reuse.prefix_cache_runtime_config.namespace_digest
+            namespaces = [prefix_namespace(seq, base) for seq in seqs]
+        plan = plan_wave_prefix_sharing(keys, materialized=hits, **plan_kwargs)
         if plan.declined_materialized:
             logging.warning(
                 "[PREFIX_POOL] Rank %s plans %d of %d materialized prefix(es); "
@@ -1747,7 +1764,7 @@ class PrefillEngine:
                 drops.setdefault(int(index), f"the wave planner declined it ({reason})")
         if level_wise:
             plan = order_chunk_items_by_level(plan)
-        validate_wave_prefix_plan(plan, prompts)
+        validate_wave_prefix_plan(plan, keys)
         self._check_pool_plan_identical(plan, group, attn_group_size=group_size)
         state_slots_needed = (
             len(plan.segments) - len(plan.materialized_segments) + len(prompts)
@@ -1771,6 +1788,7 @@ class PrefillEngine:
         wave = PoolWave(
             plan=plan,
             prompts=prompts,
+            namespaces=namespaces,
             uuids=list(uuids),
             global_ids=[seq.global_idx for seq in seqs],
             page_tokens=page_tokens,
@@ -3488,7 +3506,7 @@ class PrefillEngine:
                     lmhead_fp32=_lmhead_fp32,
                     trace=unpooled_trace,
                     layer_probe=_memprof_probe,
-                    **_prefill_media(batch_sequences, batch_seq_lengths),
+                    **_prefill_media(batch_sequences, batch_seq_lengths, starts=batch_compute_cached),
                     **capture_kwargs,
                 )
                 if _prefill_profile_enabled:
@@ -3647,16 +3665,10 @@ class PrefillEngine:
             if constructed_base is not None:
                 pool_base = constructed_base
         index_of = {uuid: index for index, uuid in enumerate(wave.uuids)}
-        # Shared segments are identified by token IDs alone. Image placeholders
-        # cannot establish that two prompts have identical image embeddings.
         media_rows = {
             index: seq for uuid, index in index_of.items()
             if _has_prompt_media(seq := self._global_batch.get_sequence(uuid))
         }
-        if media_rows and any(
-            index in media_rows for segment in wave.plan.segments for index in segment.members
-        ):
-            raise ValueError("Multimodal prefill cannot share token-only prefix segments")
         order = [index_of[local_to_uuid[local_idx]] for local_idx in batch]
         if sorted(order) != list(range(len(wave.uuids))):
             raise RuntimeError(
@@ -3735,8 +3747,11 @@ class PrefillEngine:
                     capture_kwargs.update(capture_rows=capture_rows, capture_spec_prefill=capture_spec_prefill)
                 if media_rows:
                     capture_kwargs.update(_prefill_media(
-                        [media_rows.get(item.ref) if item.kind == "tail" else None for item in rows.items],
+                        [media_rows.get(item.ref if item.kind == "tail"
+                                        else wave.plan.segments[item.ref].members[0])
+                         for item in rows.items],
                         [item.tokens for item in rows.items],
+                        starts=[item.token_start for item in rows.items],
                     ))
                 logits = self._prefill_model_pass(
                     rows.input_ids,
@@ -4239,8 +4254,8 @@ class PrefillEngine:
                         estimated_values[index] = (
                             estimate_prefix_cached_pages_for_prefill(
                                 coordinator=prefix_cache_coordinator,
-                                namespace_digest=(
-                                    prefix_cache_runtime_config.namespace_digest
+                                namespace_digest=prefix_namespace(
+                                    seq, prefix_cache_runtime_config.namespace_digest
                                 ),
                                 prompt_token_ids=tokens_fn(
                                     seq, length=seq.prompt_length

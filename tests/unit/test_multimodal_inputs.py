@@ -1,6 +1,7 @@
 """Chat request validation and prompt metadata lifetime."""
 
 import asyncio
+import base64
 import multiprocessing
 import pickle
 from types import SimpleNamespace
@@ -17,7 +18,7 @@ from batchgen.server.io_struct import ChatCompletionRequest, ChatMessage
 def test_text_and_multimodal_messages():
     parts = [
         {"type": "text", "text": "Describe this"},
-        {"type": "image_url", "image_url": {"url": "https://example.org/image.png"}},
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,YQ=="}},
     ]
     assert ChatMessage(role="user", content="Hello").content == "Hello"
     assert ChatMessage(role="user", content=parts).content == parts
@@ -40,7 +41,7 @@ def test_sequence_prompt_metadata():
     assert text.multimodal_inputs is None
     assert text.token_types is None
 
-    payload = {"images": [object()]}
+    payload = {"images": [torch.ones(1)]}
     mask = torch.tensor([-1, 0])
     seq = SequenceEntry("image", 1, 2, 1, multimodal_inputs=payload, token_types=mask)
     seq.reset_gpu_allocation()
@@ -49,6 +50,8 @@ def test_sequence_prompt_metadata():
     seq.status_transition(SequenceStatus.IN_PREFILL)
     assert seq.multimodal_inputs is payload
     seq.status_transition(SequenceStatus.PREFILLED)
+    assert seq.multimodal_inputs is payload
+    seq.status_transition(SequenceStatus.COMPLETED)
     assert seq.multimodal_inputs is seq.token_types is None
 
 
@@ -88,8 +91,10 @@ class _StubImageInput:
 
 
 def test_batch_intake_queue_and_dp8_prefill(tmp_path, monkeypatch):
-    from batchgen.server.batch_scheduler import BatchScheduler
-    from batchgen.server.io_struct import BatchEndpoint, BatchRequestItem
+    # Some suites reload io_struct. Build requests with the scheduler's classes.
+    from batchgen.server.batch_scheduler import (
+        BatchEndpoint, BatchRequestItem, BatchScheduler, ChatCompletionRequest,
+    )
     from batchgen.worker.admission.intake import (
         IntakePolicy,
         assign_admitted_sequences_to_ranks,
@@ -99,7 +104,8 @@ def test_batch_intake_queue_and_dp8_prefill(tmp_path, monkeypatch):
     class Tokenizer:
         def prepare_chat_inputs(self, messages, *, add_generation_prompt, **kwargs):
             assert add_generation_prompt
-            value = int(messages[0]["content"][0]["image_url"]["url"])
+            url = messages[0]["content"][0]["image_url"]["url"]
+            value = base64.b64decode(url.split(",")[1])[0]
             patches = torch.full((1, 3, 14, 14), value, dtype=torch.bfloat16)
             image = _StubImageInput(1, patches, 1, 1, torch.arange(4))
             return [7, 9, 9, 9, 9], torch.tensor([-1, 0, 1, 2, 3]), [image]
@@ -115,8 +121,9 @@ def test_batch_intake_queue_and_dp8_prefill(tmp_path, monkeypatch):
         scheduler._wait_and_finalize_batch = AsyncMock()
         requests = []
         for i in range(8):
+            url = "data:image/png;base64," + base64.b64encode(bytes([i])).decode()
             body = ChatCompletionRequest(model="test", max_tokens=9, messages=[
-                {"role": "user", "content": [{"type": "image_url", "image_url": {"url": str(i)}}]}
+                {"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}}]}
             ])
             requests.append(BatchRequestItem.model_construct(
                 custom_id=str(i), method="POST", url=BatchEndpoint.CHAT_COMPLETIONS, body=body,
@@ -186,4 +193,72 @@ def test_batch_intake_queue_and_dp8_prefill(tmp_path, monkeypatch):
         for replica in pool:
             replica.status_transition(SequenceStatus.IN_PREFILL)
             replica.status_transition(SequenceStatus.PREFILLED)
+            assert replica.media_digest is not None
+            replica.status_transition(SequenceStatus.COMPLETED)
             assert replica.token_types is replica.multimodal_inputs is None
+
+
+@pytest.mark.parametrize("part", [
+    {"type": "image", "data": "YQ=="},
+    {"type": "image", "image": "data:image/png;base64,YQ=="},
+    {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,YQ==", "fps": 2}},
+    {"type": "video", "video": b"inline", "max_frames": 3},
+])
+def test_inline_media_parts(part):
+    assert ChatMessage(role="user", content=[part]).content == [part]
+
+
+@pytest.mark.parametrize("part", [
+    {"type": "sound"},
+    {"type": "video", "video": b"inline", "fps": 0},
+    {"type": "image_url", "image_url": {"url": "https://example.org/image.png"}},
+    {"type": "image", "source": {"url": "/local/file"}},
+    {"type": "image", "data": "YQ==", "url": "/local/file"},
+    {"type": "video_url", "video_url": {"url": "http://example.org/video.mp4"}},
+    {"type": "tool_result", "content": [{"type": "video", "video": "local.mp4"}]},
+])
+def test_invalid_content_parts(part):
+    with pytest.raises(ValidationError):
+        ChatMessage(role="user", content=[part])
+
+
+@pytest.mark.parametrize("hook", ["prepare_chat_inputs", "process_multimodal"])
+def test_video_prompt_preparation(hook):
+    from PIL import Image
+
+    from batchgen.sequence.multimodal import media_identity
+    from batchgen.server.batch_scheduler import BatchRequestItem, BatchScheduler, _prompt_fields
+
+    scheduler = object.__new__(BatchScheduler)
+    frames = [Image.new("L", (2, 2), i) for i in range(2)]
+    parts = [{"type": "image", "data": "YQ=="},
+             {"type": "video", "video": frames, "fps": 2, "max_frames": 1}]
+    request = BatchRequestItem(
+        custom_id="media", method="POST", url="/v1/chat/completions",
+        body={"model": "fixture", "messages": [{"role": "user", "content": parts}]},
+    )
+    pixels = torch.ones(2, 3, 2, 2)
+
+    def process(messages, *, add_generation_prompt, **kwargs):
+        video = messages[0]["content"][1]
+        assert add_generation_prompt and len(video["video"]) == 1
+        assert video["video"][0].mode == "RGB"
+        assert video["video_metadata"].total_frames == 2
+        ids, types = torch.tensor([3, 5, 7]), torch.tensor([-1, 0, 1])
+        inputs = dict(pixel_values=pixels, grid_thw=torch.ones(2, 3, dtype=torch.long))
+        if hook == "prepare_chat_inputs":
+            return ids.tolist(), types, inputs
+        return dict(inputs, input_ids=ids, token_types=types)
+
+    tokenizer = SimpleNamespace(**{hook: process})
+    prompt = scheduler._construct_prompt(request, tokenizer)
+    assert prompt.input_ids.tolist() == [3, 5, 7]
+    inputs = prompt.multimodal_inputs
+    assert inputs["media_types"] == [0, 1]
+    assert inputs["video_digests"] == inputs["source_digests"]
+    assert len(inputs["frame_indices"][0]) == len(inputs["timestamps_sec"][0]) == 1
+    assert inputs["sample_fps"][0] > 0
+    assert _prompt_fields(prompt)["media_digest"] == media_identity(inputs, prompt.token_types)
+    pixels = pixels.to("meta")
+    with pytest.raises(ValueError, match="CPU"):
+        scheduler._construct_prompt(request, tokenizer)
