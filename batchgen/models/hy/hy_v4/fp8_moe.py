@@ -5,6 +5,8 @@ from math import prod
 
 import torch
 
+from batchgen_kernels.ue8m0 import ceil_to_ue8m0, uses_ue8m0
+
 BLOCK = 128
 CHUNK = 1024
 MASKED_MAX_TOKENS = 1024
@@ -87,10 +89,67 @@ def workspace_bytes(tokens, experts, topk, hidden, inter):
     return layout_bytes(layout) + quant_bytes(rows, hidden) + quant_bytes(rows, inter)
 
 
-def graph_scratch_layout(config, max_bucket, world, tp):
+def requantize_block_fp8_to_ue8m0(weight, scale_inv, *, block_size=BLOCK):
+    """Rescale 2-D or 3-D block-FP8 E4M3 weights to exact UE8M0 power-of-two scales."""
+    if weight.dtype != FP8:
+        raise ValueError(f"Expected float8_e4m3fn weights, got {weight.dtype}")
+    if scale_inv.dtype not in (BF16, F32):
+        raise ValueError(f"Expected bf16 or fp32 block scales, got {scale_inv.dtype}")
+    if weight.ndim not in (2, 3):
+        raise ValueError(f"Expected 2-D or 3-D FP8 weight tensor, got shape {tuple(weight.shape)}")
+    *prefix, rows, cols = weight.shape
+    expected = (*prefix, (rows + block_size - 1) // block_size, (cols + block_size - 1) // block_size)
+    if tuple(scale_inv.shape) != expected:
+        raise ValueError(f"Invalid FP8 scale shape {tuple(scale_inv.shape)} for weight {tuple(weight.shape)}")
+    weight = weight.contiguous()
+    old_scale = scale_inv.float().contiguous()
+    new_scale = ceil_to_ue8m0(old_scale)
+    values = weight.float()
+    finite = torch.isfinite(values).all()
+    if weight.device.type == "cuda":
+        torch._assert_async(finite, "non-finite HY4 FP8 weight during UE8M0 preparation")
+    elif not bool(finite):
+        raise ValueError("non-finite HY4 FP8 weight during UE8M0 preparation")
+    if rows % block_size == 0 and cols % block_size == 0:
+        rb, cb = rows // block_size, cols // block_size
+        values_b = values.view(*prefix, rb, block_size, cb, block_size)
+        old_b = old_scale.unsqueeze(-2).unsqueeze(-1)
+        new_b = new_scale.unsqueeze(-2).unsqueeze(-1)
+        converted_b = (values_b * (old_b / new_b)).clamp(-448.0, 448.0).to(FP8)
+        converted = torch.where(
+            old_b == new_b,
+            weight.view(*prefix, rb, block_size, cb, block_size),
+            converted_b,
+        ).view_as(weight)
+    else:
+        old = old_scale.repeat_interleave(block_size, -2).repeat_interleave(block_size, -1)[..., :rows, :cols]
+        new = new_scale.repeat_interleave(block_size, -2).repeat_interleave(block_size, -1)[..., :rows, :cols]
+        converted = (values * (old / new)).clamp(-448.0, 448.0).to(FP8)
+        converted = torch.where(old == new, weight, converted)
+    return converted.contiguous(), new_scale.contiguous()
+
+
+def prepare_fp8_linear_ue8m0(projection):
+    """Prepare one HyV4BlockFP8Linear for Blackwell UE8M0 execution without mutating shared buffers."""
+    if not uses_ue8m0(projection.weight.device):
+        return
+    w_new, s_new = requantize_block_fp8_to_ue8m0(projection.weight.data, projection.weight_scale_inv.data)
+    projection.weight.data = w_new
+    projection.weight_scale_inv.data = s_new
+
+
+def _scratch_uses_ue8m0(device=None):
+    if device is not None:
+        return uses_ue8m0(device)
+    if torch.cuda.is_available():
+        return uses_ue8m0(torch.device("cuda", torch.cuda.current_device()))
+    return False
+
+
+def graph_scratch_layout(config, max_bucket, world, tp, *, device=None):
     tokens = max_bucket * (world // tp)
     local_experts = config.n_routed_experts // world
-    if tokens <= MASKED_MAX_TOKENS:
+    if tokens <= MASKED_MAX_TOKENS and not _scratch_uses_ue8m0(device):
         return masked_scratch_layout(
             tokens, local_experts, config.num_experts_per_tok,
             config.hidden_size, config.moe_intermediate_size,
@@ -122,6 +181,7 @@ class ExpertStack:
     def copy_expert(self, slot, tensors):
         gate, up = self.w13_fp8[slot].chunk(2)
         sg, su = self.w13_scale[slot].chunk(2)
+        use_ue8m0 = uses_ue8m0(self.w13_fp8.device)
         for key, weight, scale in (("gate_proj", gate, sg), ("up_proj", up, su),
                                    ("down_proj", self.w2_fp8[slot], self.w2_scale[slot])):
             for suffix, dst in (("weight", weight), ("weight_scale_inv", scale)):
@@ -129,6 +189,10 @@ class ExpertStack:
                 if src.shape != dst.shape or src.dtype != dst.dtype:
                     raise ValueError(f"HY4 FP8 expert {slot} has incompatible {key}.{suffix}")
                 dst.copy_(src, non_blocking=True)
+            if use_ue8m0:
+                w_new, s_new = requantize_block_fp8_to_ue8m0(weight, scale)
+                weight.copy_(w_new)
+                scale.copy_(s_new)
 
 
 _MASKED_SCRATCH_KEYS = frozenset({
@@ -141,11 +205,17 @@ _CONTIG_SCRATCH_KEYS = frozenset({
 })
 
 
-def _use_masked_path(rows, scratch):
+def _use_masked_path(rows, scratch, *, device=None):
     """Decide masked vs contiguous path with pre-allocated scratch as single source of truth."""
+    ue8m0 = device is not None and uses_ue8m0(device)
     if scratch is None:
-        return rows <= MASKED_MAX_TOKENS
+        return (not ue8m0) and rows <= MASKED_MAX_TOKENS
     if _MASKED_SCRATCH_KEYS.issubset(scratch):
+        if ue8m0:
+            raise RuntimeError(
+                "HY4 masked FP8 MoE quant kernels emit FP32 scales and cannot run on UE8M0 devices; "
+                "allocate contiguous scratch via graph_scratch_layout(..., device=device)"
+            )
         return True
     if _CONTIG_SCRATCH_KEYS.issubset(scratch):
         return False
@@ -172,7 +242,7 @@ def grouped_moe(stack, x, weights, ids, *, swiglu_limit, out=None, scratch=None,
         return out
     group_rows = shared_add_rows_per_group or (len(shared_add) if shared_add is not None else 1)
     stride = shared_add_group_stride or group_rows
-    if _use_masked_path(x.shape[0], scratch):
+    if _use_masked_path(x.shape[0], scratch, device=x.device):
         if total_experts is None or int(total_experts) < experts:
             raise ValueError("HY4 masked FP8 MoE requires total_experts >= local experts")
         rows = x.shape[0]
@@ -233,7 +303,11 @@ def grouped_moe(stack, x, weights, ids, *, swiglu_limit, out=None, scratch=None,
         buf = (allocate(layout, x.device) if scratch is None else
                {key: scratch[key].narrow(0, 0, shape[0]) for key, (shape, _) in layout.items()})
         routing.dispatch(x[sl], ids[sl], buf, BLOCK)
-        # SM90 consumes [M, K/128] scales with M-major TMA alignment.
+        if uses_ue8m0(x.device):
+            # Contiguous DeepGEMM skips layout == -1 rows; zero pair so
+            # routing.activate never forwards uninitialized bytes to ue8m0_scale.
+            buf["pair"].zero_()
+        # SM90/SM100 consumes [M, K/128] scales with M-major TMA alignment.
         # Writing this layout during quantization avoids a GEMM-side copy.
         aq = act_quant(buf["input"], block_size=BLOCK, scale_tma_aligned=True)
         gemm = deep_gemm.m_grouped_fp8_gemm_nt_contiguous
@@ -255,8 +329,8 @@ def native_linear(x, projection, out=None):
             or scale.shape != ((n + 127) // 128, (k + 127) // 128)
             or x.dtype != torch.bfloat16 or x.ndim != 2 or x.shape[1] != k):
         raise ValueError("invalid HY4 FP8 projection operands")
-    if not x.is_cuda or torch.cuda.get_device_capability(x.device) != (9, 0):
-        raise RuntimeError("HY4 block-FP8 serving requires SM90")
+    if not x.is_cuda or torch.cuda.get_device_capability(x.device) not in ((9, 0), (10, 0), (10, 3)):
+        raise RuntimeError("HY4 block-FP8 serving requires SM90, SM100, or SM103")
     if out is None:
         out = x.new_empty((x.shape[0], n))
     elif (out.shape != (x.shape[0], n) or out.dtype != BF16 or out.device != x.device
@@ -264,7 +338,10 @@ def native_linear(x, projection, out=None):
         raise ValueError("invalid HY4 FP8 projection output buffer")
     if x.shape[0]:
         deep_gemm, act_quant, _ = require_kernels()
+        use_ue8m0 = uses_ue8m0(x.device)
 
         activations = act_quant(x.contiguous(), block_size=128, scale_tma_aligned=True)
-        deep_gemm.fp8_gemm_nt(activations, (weight, scale), out, disable_ue8m0_cast=True)
+        deep_gemm.fp8_gemm_nt(
+            activations, (weight, scale), out, disable_ue8m0_cast=not use_ue8m0
+        )
     return out

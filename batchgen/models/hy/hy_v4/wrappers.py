@@ -1014,6 +1014,11 @@ class HyV4AttnWrapper(AttnWrapperBase):
                                  f"exactly {sorted(self._streamed_names)}")
             original = {name: self.module.get_parameter(name).data for name in weights}
             self.apply_weights(weights)
+            if self.module_type == "attn_fp8":
+                from .fp8_moe import prepare_fp8_linear_ue8m0
+
+                prepare_fp8_linear_ue8m0(self.module.o_proj)
+                prepare_fp8_linear_ue8m0(self.module.linear_gate)
             return phase_forward(hidden_states, **kwargs)
         finally:
             for name, tensor in original.items():
@@ -1126,9 +1131,17 @@ class HyV4ExpertWrapper(ExpertWrapperBase):
                 weights = self.load_weights(self.module_key)
             try:
                 def project(name, x):
+                    from batchgen_kernels.ue8m0 import uses_ue8m0
+
+                    weight = weights[f"{name}.weight"]
+                    scale = weights[f"{name}.weight_scale_inv"]
+                    if uses_ue8m0(weight.device):
+                        from .fp8_moe import requantize_block_fp8_to_ue8m0
+
+                        weight, scale = requantize_block_fp8_to_ue8m0(weight, scale)
                     return native_linear(x, types.SimpleNamespace(
-                        weight=weights[f"{name}.weight"],
-                        weight_scale_inv=weights[f"{name}.weight_scale_inv"],
+                        weight=weight,
+                        weight_scale_inv=scale,
                     ))
 
                 gate = project("gate_proj", hidden_states)

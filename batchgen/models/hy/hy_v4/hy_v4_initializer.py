@@ -478,8 +478,8 @@ class HyV4Initializer:
                                              load_dfly=self.load_dfly))
             torch.cuda.set_device(self.device)
             if (self.loaded_model_config.quantization == "fp8"
-                    and torch.cuda.get_device_capability() != (9, 0)):
-                raise NotImplementedError("HY4 block-FP8 serving requires SM90")
+                    and torch.cuda.get_device_capability() not in ((9, 0), (10, 0), (10, 3))):
+                raise NotImplementedError("HY4 block-FP8 serving requires SM90, SM100, or SM103")
 
             config = self.engine_config
             basic = config.Basic_Config
