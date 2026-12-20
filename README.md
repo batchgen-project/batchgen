@@ -27,6 +27,9 @@
 <!-- news-rewrite-ack 2026/12: refresh HY4-A49B 4-suite BCT, MMLU-Pro, and Clause C4 results to main + PR #957 (a31743634) after merging Wave 4-5b decode optimizations -->
 <!-- news-rewrite-ack 2026/12: tighten README News entries to 2-3 lines max with doc links per revised News template -->
 <!-- news-rewrite-ack 2026/12: add tencent/Hy4-FP8 block-FP8 Hopper support to the 2026/12 HY4-A49B News entry -->
+- **2026/12 — [DeepSeek-V4.1-Flash (`deepseek-ai/DeepSeek-V4.1-Flash-1214`)](docs/articles/2026-12-deepseek-v4.1-flash.md) on 1×8 H200.**
+  Adds Hopper batched varlen prefill, page-level prefix caching, DeepGEMM MoE/indexer acceleration, ViT multimodal, and native DSpark.
+  See the [release article](docs/articles/2026-12-deepseek-v4.1-flash.md), [H200 deployment guide](docs/deploy-deepseek-v4.1-flash-h200.md), and [`benchmarks/`](benchmarks/).
 - **2026/12 — [HY4-Flash (`tencent/Hy4-flash` & `tencent/Hy4-flash-FP8`)](docs/articles/2026-12-hy4-flash.md) on 1×8 H20.**
   Adds single-node Hopper BF16 and block-FP8 serving with unified DP=8/EP=8 execution, prefix caching, and decode CUDA graphs.
   See the [release article](docs/articles/2026-12-hy4-flash.md), [deployment guide](docs/deploy-hy4-flash-h20.md), and [`benchmarks/`](benchmarks/).
@@ -75,6 +78,7 @@ Full settings and reproduction scripts: [`benchmarks/`](benchmarks/).
 
 | Model and hardware | Workload | BatchGen | Best tuned reference | Faster engine |
 | --- | --- | ---: | ---: | ---: |
+| [DeepSeek-V4.1-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) (MXFP8/MXFP4), 1×8 H200 | LiveCodeBench (`n=1,024`) · Mixed eval (`n=2,048`) · Grouped 64K QA (`n=512`) · Distinct 64K QA (`n=312`) | 240.6 s · 480.6 s · 321.8 s · 501.6 s | SGLang 1.0.0 · TP=8 × EP=8 + `480 GiB` HiCache Host-KV (1:1 parity vs BatchGen `473 GiB`): 453.3 s · 619.0 s · 331.7 s · 530.7 s | **BG 1.88× · 1.29× · 1.03× · 1.06×** *(4/4)* |
 | [HY4-A49B](https://huggingface.co/tencent/Hy4) (BF16 text), 4×8 H20 | LiveCodeBench code/reasoning replay: 1,024 prompts, exact-length replay (`525,883` prompt / `3,622,084` completion tokens) | 947.4 s | vLLM 0.35 · DP=4 × TP=8 × EP=32 tuned Arm A2 (`0` preemptions): 1,764.3 s | **BatchGen 1.86×** |
 | [HY4-A49B](https://huggingface.co/tencent/Hy4) (BF16 text), 4×8 H20 | Mixed eval replay (MMLU-Pro + LongBench): 2,048 prompts (`2,796,546` prompt / `5,324,779` completion tokens) | 1,696.7 s | vLLM 0.35 · DP=4 × TP=8 × EP=32 tuned Arm A2 (`0` preemptions): 3,203.0 s | **BatchGen 1.89×** |
 | [HY4-A49B](https://huggingface.co/tencent/Hy4) (BF16 text), 4×8 H20 | Long-context QA, distinct 64K books: 312 books × 1 Q (`19.99M` prompt / `985.7K` completion tokens) | 5,450.3 s (312/312; `0.0572 rows/s`) | vLLM 0.35 · DP=4 × TP=8 × EP=32 Arm A (Arm A2 not run): 263/312 at 10,800.8 s timeout (`0.0244 rows/s`) | **BatchGen 2.35×** *(rate)* |
@@ -94,7 +98,7 @@ tool, and the row documents exactly where that crossover sits. BatchGen's
 advantage concentrates where reuse cannot help — long distinct contexts and
 long forced decodes under heavy oversubscription.
 
-The 2026/12 HY4 rows use the `v1.1.3` release-candidate engine builds (`HY4-A49B` BF16: `a31743634`, `main` + PR `#957`; `HY4-A49B-FP8`: `dcbd5edd`, PR `#965` `3f7067c7b` + PR `#967` `9275eb2fd`; `HY4-Flash` FP8/BF16: PR `#965` `3f7067c7b` + PR `#966` `303c5dad1`; see the [HY4-A49B release article](docs/articles/2026-12-hy4-a49b.md), [HY4-Flash release article](docs/articles/2026-12-hy4-flash.md), [HY4-A49B deployment guide](docs/deploy-hy4-h20.md), and [HY4-Flash deployment guide](docs/deploy-hy4-flash-h20.md)). The 2026/11 GLM-5.3 and Kimi-K3
+The 2026/12 DeepSeek-V4.1-Flash row uses the Wave-2 Hopper build (`be3c515eb`, `--enable-prefix-cache`, `0` post-readiness compiles/captures; see the [DeepSeek-V4.1-Flash release article](docs/articles/2026-12-deepseek-v4.1-flash.md) and [H200 deployment guide](docs/deploy-deepseek-v4.1-flash-h200.md)). The 2026/12 HY4 rows use the `v1.1.3` release-candidate engine builds (`HY4-A49B` BF16: `a31743634`, `main` + PR `#957`; `HY4-A49B-FP8`: `dcbd5edd`, PR `#965` `3f7067c7b` + PR `#967` `9275eb2fd`; `HY4-Flash` FP8/BF16: PR `#965` `3f7067c7b` + PR `#966` `303c5dad1`; see the [HY4-A49B release article](docs/articles/2026-12-hy4-a49b.md), [HY4-Flash release article](docs/articles/2026-12-hy4-flash.md), [HY4-A49B deployment guide](docs/deploy-hy4-h20.md), and [HY4-Flash deployment guide](docs/deploy-hy4-flash-h20.md)). The 2026/11 GLM-5.3 and Kimi-K3
 rows use the v1.1.1 engine and their linked deployment guides (v1.1.1 is v1.1.0
 plus the scheduler fix
 [#588](https://github.com/batchgen-project/batchgen/pull/588) that the
@@ -121,7 +125,7 @@ The reference column reports the recorded configuration rather than claiming a g
 
 ## Supported models and hardware
 
-The [support matrix](docs/support-matrix.md) separates a registered model path from a documented deployment and from a workload with repeatable performance evidence. In short, current deployment guides cover HY4-A49B, HY4-Flash, DeepSeek-R1, Kimi-K3, Kimi-K3.1-Pro, GPT-OSS-120B, GLM-5.1, GLM-5.2, and GLM-5.3; recent benchmark evidence also covers Kimi-K2.5. Experimental paths include MiniMax-M2.5, Kimi-Linear, and related MoE variants. H20 and H200 are the primary validated accelerators; exact model/hardware topology matters.
+The [support matrix](docs/support-matrix.md) separates a registered model path from a documented deployment and from a workload with repeatable performance evidence. In short, current deployment guides cover DeepSeek-V4.1-Flash, HY4-A49B, HY4-Flash, DeepSeek-R1, Kimi-K3, Kimi-K3.1-Pro, GPT-OSS-120B, GLM-5.1, GLM-5.2, and GLM-5.3; recent benchmark evidence also covers Kimi-K2.5. Experimental paths include MiniMax-M2.5, Kimi-Linear, and related MoE variants. H20 and H200 are the primary validated accelerators; exact model/hardware topology matters.
 
 ## Quick start
 
@@ -143,6 +147,7 @@ For a manual or component-by-component setup, see [INSTALL.md](docs/INSTALL.md).
 
 Choose the guide that matches your model and topology:
 
+- [DeepSeek-V4.1-Flash (`deepseek-ai/DeepSeek-V4.1-Flash-1214`) on H200](docs/deploy-deepseek-v4.1-flash-h200.md)
 - [HY4-A49B (`tencent/Hy4` & `tencent/Hy4-FP8`) on H20](docs/deploy-hy4-h20.md)
 - [HY4-Flash (`tencent/Hy4-flash` & `tencent/Hy4-flash-FP8`) on H20](docs/deploy-hy4-flash-h20.md)
 - [GLM-5.2-FP8 on H200](docs/deploy-glm-5.2-h200.md)
@@ -174,6 +179,7 @@ See the [batch API guide](docs/batch-api-guide.md) for JSONL input, polling, ret
 ## Documentation
 
 - [Support matrix](docs/support-matrix.md) — models, hardware, maturity, and evidence level
+- [DeepSeek-V4.1-Flash (`deepseek-ai/DeepSeek-V4.1-Flash-1214`) on H200](docs/deploy-deepseek-v4.1-flash-h200.md) — direct HF loading, Hopper DeepGEMM prefill, prefix caching, ViT multimodal, and native DSpark
 - [HY4-A49B (`tencent/Hy4` & `tencent/Hy4-FP8`) on H20](docs/deploy-hy4-h20.md)
 - [HY4-Flash (`tencent/Hy4-flash` & `tencent/Hy4-flash-FP8`) on H20](docs/deploy-hy4-flash-h20.md)
 - [GLM-5.2-FP8 on H200](docs/deploy-glm-5.2-h200.md) — download, conversion, one-node launch, 1M-context qualification, and memory limits
