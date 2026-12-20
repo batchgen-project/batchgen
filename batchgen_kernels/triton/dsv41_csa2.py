@@ -378,7 +378,7 @@ _score_key = triton.jit(_score_key)
 
 
 def _live_topk(Scores, Starts, Widths, Positions, Out, Q: tl.constexpr,
-               R: tl.constexpr, WIDTH: tl.constexpr, K: tl.constexpr, TILE: tl.constexpr,
+               R: tl.constexpr, WIDTH, K: tl.constexpr, TILE: tl.constexpr,
                CHRONOLOGICAL: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     b = row // Q
@@ -437,7 +437,7 @@ def _live_topk(Scores, Starts, Widths, Positions, Out, Q: tl.constexpr,
         equal += tl.sum(eq.to(tl.int32), 0)
 
 
-dsv41_live_topk_kernel = triton.jit(_live_topk)
+dsv41_live_topk_kernel = triton.jit(do_not_specialize=["WIDTH"])(_live_topk)
 
 
 def dsv41_live_topk(scores, starts, widths, positions, ratio, k=512, *, chronological=False):

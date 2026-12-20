@@ -100,6 +100,9 @@ def test_jit_signatures_and_bodies():
         "dsv41_window_commit_all_kernel": "WIDTH",
         "dsv41_quantize_fp4_pack_kernel": "D GROUP",
         "_decode_ue8m0_u8": "",
+        "_indexer_fp8": "",
+        "dsv41_unpack_indexer_68b_to_fp8_kernel": "SLOTS",
+        "dsv41_quantize_indexer_q_fp8_kernel": "",
         "_v4_load": "KIND",
         "_v4_store": "",
         "_v4_row": "NCOLS RATIO",
@@ -115,7 +118,10 @@ def test_jit_signatures_and_bodies():
     assert {f.name for f in funcs.values() if f.decorator_list} == constants.keys()
     for name, suffix in constants.items():
         fn = funcs[name]
-        assert [ast.unparse(d) for d in fn.decorator_list] == ["triton.jit"]
+        decorator = "triton.jit"
+        if name == "dsv41_unpack_indexer_68b_to_fp8_kernel":
+            decorator += "(do_not_specialize=['pages', 'cols', 'Table'])"
+        assert [ast.unparse(d) for d in fn.decorator_list] == [decorator]
         args = fn.args
         assert not (args.vararg or args.kwarg or args.kwonlyargs or args.posonlyargs)
         defaults = {

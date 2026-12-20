@@ -57,6 +57,137 @@ def test_contract_and_imports():
         assert ("hp" + "c") not in path.read_text().lower()
 
 
+def test_sm90_mqa_probe(monkeypatch):
+    from batchgen.models.deepseek.deepseekv41_flash import serving_csa2 as ref
+
+    gemm = SimpleNamespace(fp8_mqa_logits=MagicMock())
+    monkeypatch.setitem(sys.modules, "deep_gemm", gemm)
+    assert ref._sm90_deepgemm_mqa_logits(torch.device("cpu")) is None
+    device = torch.device("cuda")
+    with patch.object(torch.cuda, "get_device_capability", return_value=(10, 0)):
+        assert ref._sm90_deepgemm_mqa_logits(device) is None
+    with patch.object(torch.cuda, "get_device_capability", return_value=(9, 0)):
+        assert ref._sm90_deepgemm_mqa_logits(device) is gemm.fp8_mqa_logits
+        del gemm.fp8_mqa_logits
+        assert ref._sm90_deepgemm_mqa_logits(device) is None
+
+
+def test_packed_index_prewarm():
+    from batchgen.models.deepseek.deepseekv41_flash import serving_csa2 as ref
+
+    kernels, mqa = MagicMock(), MagicMock()
+    kernels.dsv41_quantize_indexer_q_fp8.side_effect = lambda q, w: (q.to(torch.float8_e4m3fn), w.float())
+    kernels.dsv41_unpack_indexer_68b_to_fp8.side_effect = lambda p, t, n, r: (
+        torch.empty(n, 128, dtype=torch.float8_e4m3fn), torch.ones(n),
+    )
+    with patch.object(ref, "_index_tile") as tile:
+        ref._prewarm_packed_index(torch.device("cpu"), SimpleNamespace(index_topk=512), mqa, kernels)
+    assert {call.args[3] for call in tile.call_args_list} == {1, 2}
+    assert {call.args[3] for call in kernels.dsv41_unpack_indexer_68b_to_fp8.call_args_list} == {1, 2}
+    assert mqa.call_count == 2
+    for call in mqa.call_args_list:
+        q, (k, sf), weights, ks, ke = call.args
+        assert q.shape == (32, 32, 128) and k.shape == (256, 128)
+        assert sf.shape == (256,) and weights.shape == (32, 32)
+        assert ks.shape == ke.shape == (32,) and ks.eq(0).all() and ke.eq(256).all()
+        assert call.kwargs == {"clean_logits": False, "max_seqlen_k": 256}
+
+
+def test_packed_wo_a_chunks():
+    from batchgen.models.deepseek.deepseekv41_flash import serving_csa2 as ref
+
+    rounded = torch.randn(1, 16387, 2, 8, dtype=torch.bfloat16)
+    wo = torch.randn(2, 4, 8, dtype=rounded.dtype)
+    expected = torch.einsum("bsgd,grd->bsgr", rounded, wo).flatten(2)
+    with patch.object(torch, "bmm", wraps=torch.bmm) as bmm:
+        actual = ref._packed_wo_a(rounded, wo)
+    assert [call.args[0].size(1) for call in bmm.call_args_list] == [16384, 3]
+    torch.testing.assert_close(actual, expected)
+
+
+def _index_batch(counts, starts, table, pool, source):
+    device = table.device
+    config = SimpleNamespace(index_topk=512, candidate_block_size=8,
+                             candidate_source_layer_id=20, candidate_topk_blocks=2048)
+    positions = torch.cat([torch.arange(s, s + n, dtype=torch.int32, device=device)
+                           for n, s in zip(counts, starts, strict=True)])
+    rows = torch.cat([positions.new_full((n,), i) for i, n in enumerate(counts)])
+    return SimpleNamespace(config=config, source=source, pages=SimpleNamespace(indexer={source: pool}),
+                           counts_list=counts, starts_list=starts, table=table, positions=positions,
+                           row_of_tok=rows, context=max(s + n for s, n in zip(starts, counts, strict=True)),
+                           candidates=None, _packed_idx_fp8=None)
+
+
+def test_packed_index_mixed_rows_and_candidates(monkeypatch):
+    from batchgen.models.deepseek.deepseekv41_flash import serving_csa2 as ref
+
+    table = torch.zeros(2, 33, dtype=torch.int32)
+    batch = _index_batch([2, 256], [0, 1795], table, torch.empty(1, 64, 68), 20)
+    q = torch.zeros(258, 32, 128, dtype=torch.bfloat16)
+    coeff = torch.ones(258, 32)
+    ops, micro = MagicMock(), MagicMock()
+    micro.dsv41_unpack_indexer_68b_to_fp8.return_value = (torch.empty(2051, 128), torch.ones(2051))
+    micro.dsv41_quantize_indexer_q_fp8.side_effect = lambda q, w: (q, w)
+
+    def short(q, w, rows, positions, *args, **kwargs):
+        assert len(q) == len(w) == 2
+        assert rows.eq(0).all() and positions.tolist() == [0, 1]
+        ids = rows.new_full((2, 512), -1)
+        ids[:, 0] = 0
+        if kwargs["return_candidate_blocks"]:
+            return ids, rows.new_full((2, 2048), -1)
+        return ids
+
+    def score(q, kv, weights, ks, ke, *, clean_logits, max_seqlen_k):
+        assert not clean_logits and max_seqlen_k == 2051 and not ks.any()
+        assert len(q) == len(weights) == 256
+        torch.testing.assert_close(ke, batch.positions[2:] + 1)
+        # Future slots and alignment padding contain large positive garbage.
+        return torch.arange(2064, dtype=torch.float32).repeat(len(q), 1)
+
+    def live(scores, starts, widths, pos, ids, n, ratio, stride, *args, **kwargs):
+        assert stride == scores.size(1) and ratio == 1
+        ids.copy_(pos[:, None] - torch.arange(512))
+
+    def select(scores, out):
+        newest = batch.positions[2:] // 8
+        blocks = torch.arange(257)[None, :]
+        assert scores.shape == (256, 257)
+        assert torch.equal(scores.isposinf(), blocks == newest[:, None])
+        assert torch.equal(scores.isneginf(), blocks > newest[:, None])
+        out[:, :257] = torch.where(blocks <= newest[:, None], blocks, -1)
+
+    ops.dsv41_varlen_fp4_indexer_topk.side_effect = short
+    ops.dsv41_live_topk_kernel.__getitem__.return_value.side_effect = live
+    ops._select_varlen.side_effect = select
+    monkeypatch.setitem(sys.modules, "batchgen_kernels.triton.dsv41_microops", micro)
+    monkeypatch.setitem(sys.modules, "batchgen_kernels.triton.dsv41_csa2", ops)
+    monkeypatch.setattr(ref, "_sm90_deepgemm_mqa_logits", lambda device: score)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", True)
+    monkeypatch.setattr(torch.cuda, "device", MagicMock())
+    ref._packed_index(q, coeff, batch, 20, 1)
+    assert batch.indices[:2, 0].eq(0).all()
+    assert batch.indices[2].tolist() == list(range(1284, 1796))
+    assert batch.candidates[2, 224:226].tolist() == [224, -1]
+    assert batch.candidates[-1, 256:258].tolist() == [256, -1]
+    assert set(batch._packed_idx_fp8) == {(20, 1, 1)}
+
+    batch.candidates[2:].fill_(-1)
+    batch.candidates[2:, :5] = torch.tensor([224, 3, 224, 257, 3])
+    ref._packed_index(q, coeff, batch, 24, 1)
+    assert batch.indices[2, :12].tolist() == [*range(24, 32), *range(1792, 1796)]
+    assert batch.indices[2, 12:].eq(-1).all()
+    assert batch.indices[-1, :16].tolist() == [*range(24, 32), *range(1792, 1800)]
+    assert batch.indices[-1, 16:].eq(-1).all()
+    micro.dsv41_unpack_indexer_68b_to_fp8.assert_called_once()
+    batch.source = 28
+    batch.pages.indexer[28] = batch.pages.indexer[20].clone()
+    ref._packed_index(q, coeff, batch, 28, 1)
+    assert set(batch._packed_idx_fp8) == {(28, 1, 1)}
+    assert micro.dsv41_unpack_indexer_68b_to_fp8.call_count == 2
+    assert ops.dsv41_varlen_fp4_indexer_topk.call_count == 3
+
+
 def test_varlen_compact_gate():
     fn = next(n for n in ast.parse(_MODULE.read_text()).body
               if isinstance(n, ast.FunctionDef) and n.name == "_varlen_index")
@@ -146,6 +277,81 @@ def _packed(kind, *shape):
     kv = (ref.QuantizedKV.window(x) if kind == "window"
           else ref.QuantizedKV.fp4(x, compressed=kind == "compressed"))
     return ref.pack(kv)
+
+
+@_CUDA
+@pytest.mark.parametrize("ratio", [1, 2])
+def test_unpack_indexer_fp8(ratio):
+    from batchgen.models.deepseek.deepseekv41_flash import serving_csa2 as ref
+    from batchgen_kernels.triton.dsv41_microops import (
+        dsv41_unpack_indexer_68b_to_fp8,
+    )
+
+    slots = 64 // ratio
+    pool = _packed("index", 3, slots)
+    pool[0, 0].zero_()
+    pool[2, 0].fill_(255)
+    table = torch.tensor([1, 0, -1, 3, 2], device="cuda", dtype=torch.int32)
+    k_len = 5 * slots - 3
+    keys, scales = dsv41_unpack_indexer_68b_to_fp8(pool, table, k_len, ratio)
+    assert keys.dtype == torch.float8_e4m3fn and keys.shape == (k_len, 128)
+    assert scales.dtype == torch.float32 and scales.shape == (k_len,)
+    assert keys.float().isfinite().all() and scales.isfinite().all()
+    logical = ref.unpack(pool.flip(0)[1:].flatten(0, 1), 128, "index").float()
+    sf = logical.abs().amax(1).clamp_min(1e-6) / 448
+    expected = (logical / sf[:, None]).clamp(-448, 448).to(keys.dtype)
+    torch.testing.assert_close(scales[:2 * slots], sf, atol=0, rtol=1e-6)
+    torch.testing.assert_close(keys[:2 * slots].float(), expected.float())
+    assert keys[2 * slots:4 * slots].float().eq(0).all()
+    assert scales[2 * slots:4 * slots].eq(1e-6).all()
+
+
+@_CUDA
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_quantize_indexer_q_fp8(dtype):
+    from batchgen_kernels.triton.dsv41_microops import (
+        dsv41_quantize_indexer_q_fp8,
+    )
+
+    torch.manual_seed(41)
+    q, coeff = _rand(35, 32, 128), _rand(35, 32).to(dtype)
+    q[0, 0].zero_()
+    fp8, weights = dsv41_quantize_indexer_q_fp8(q, coeff)
+    assert fp8.dtype == torch.float8_e4m3fn
+    sf = q.float().abs().amax(-1).clamp_min(1e-6) / 448
+    expected = (q.float() / sf[..., None]).clamp(-448, 448).to(fp8.dtype)
+    torch.testing.assert_close(fp8.float(), expected.float())
+    torch.testing.assert_close(weights, coeff.float() * sf, atol=0, rtol=1e-6)
+
+
+@_CUDA
+@pytest.mark.parametrize("ratio", [1, 2])
+def test_packed_index_deepgemm_parity(kernels, ratio, monkeypatch):
+    from batchgen.models.deepseek.deepseekv41_flash import serving_csa2 as ref
+
+    mqa = ref._sm90_deepgemm_mqa_logits(torch.device("cuda"))
+    if mqa is None:
+        pytest.skip("requires SM90 DeepGEMM MQA")
+    torch.manual_seed(41)
+    context = 2048 * ratio
+    table = torch.randperm(context // 64, device="cuda").int()[None]
+    pool = _packed("index", table.numel(), 64 // ratio)
+    batch = _index_batch([256], [context - 256], table, pool, 2)
+    q, coeff = _rand(256, 32, 128), _rand(256, 32).float()
+    expected = kernels.dsv41_varlen_fp4_indexer_topk(
+        q, coeff, batch.row_of_tok, batch.positions, table, pool, ratio, context,
+    )
+    spy = MagicMock(wraps=mqa)
+    monkeypatch.setattr(ref, "_sm90_deepgemm_mqa_logits", lambda device: spy)
+    ref._packed_index(q, coeff, batch, 2, ratio)
+    spy.assert_called_once()
+    ids = batch.indices
+    assert (ids >= 0).all() and (ids[:, 1:] > ids[:, :-1]).all()
+    assert (ids[:, -1] < (batch.positions + 1) // ratio).all()
+    # Quantization can move keys near the top-k boundary. Compare membership.
+    membership = q.new_zeros((256, context // ratio), dtype=torch.bool)
+    membership.scatter_(1, expected.long(), True)
+    assert membership.gather(1, ids.long()).float().mean() > 0.95
 
 
 def _case(b, n, ctx, ratio, *, index=True, attention=True):
