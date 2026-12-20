@@ -55,7 +55,7 @@ def test_single_node_layout(tp, mode):
 
 @pytest.mark.parametrize("key,value", [("world_size", 3), ("nnodes", 2), ("prefill_attention_tp", 3),
                                         ("decode_attention_tp", 16), ("decode_moe_ep", 4),
-                                        ("prefill_moe_mode", "auto"), ("gpu_arch", "blackwell")])
+                                        ("prefill_moe_mode", "auto"), ("gpu_arch", "ampere")])
 def test_layout_refusal(key, value):
     with pytest.raises(Exception, match=key):
         plan_layout(SimpleNamespace(**{"world_size": 8, key: value}))

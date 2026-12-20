@@ -36,8 +36,9 @@ def _ihc_post_and_pre(sub_out, carrier, prev_gate, hc, norm, use_fused):
 
 def forward_packed(model, input_ids, positions, slots, block_table, kv_slots, *,
                    predecessors, external, kv_stores, index_rows, embeddings, moe_weights,
-                   decode, dense_cu_seqlens=None, max_fresh_length=None, logit_rows=None, offload=None,
-                   layer_probe=None, dense_dsa_cached=None, kv_staging=None, stage_kv_slots=None):
+                   decode, dense_cu_seqlens=None, max_fresh_length=None, dense_flashinfer_plan=None,
+                   logit_rows=None, offload=None, layer_probe=None, dense_dsa_cached=None,
+                   kv_staging=None, stage_kv_slots=None):
     """moe_weights(layer) is a context manager leasing the expert shard for this phase."""
     carrier = model.model.embed_tokens(input_ids)[:, None].expand(-1, 4, -1).contiguous()
     live_mask = positions >= 0 if decode else None
@@ -80,6 +81,7 @@ def forward_packed(model, input_ids, positions, slots, block_table, kv_slots, *,
         out = attention(layer.self_attn, x, positions, slots, block_table,
                         kv_slots, kv_stores[i], decode=decode, index_rows=index_rows.get(i),
                         dense_cu_seqlens=dense_cu_seqlens, max_fresh_length=max_fresh_length,
+                        dense_flashinfer_plan=dense_flashinfer_plan,
                         rotary_pair=rotary_dsa if is_dsa else rotary_swa,
                         swa_cached=None if is_dsa else swa_cached,
                         dense_dsa_cached=dense_dsa_cached if is_dsa else None,
@@ -190,7 +192,8 @@ class PagedFlashBatch:
                 pool.data[page, 8192:8192+4*n].copy_(dst[8192:8192+4*n])
 
     def prefill(self, phase, plan, input_ids, block_table, kv_slots, *, rows_per_rank,
-                logit_rows=None, dense_cu_seqlens=None, max_fresh_length=None, offload=None, layer_probe=None):
+                logit_rows=None, dense_cu_seqlens=None, max_fresh_length=None,
+                dense_flashinfer_plan=None, offload=None, layer_probe=None):
         if phase.layout.phase != "prefill":
             raise ValueError("Packed prefill requires a prefill phase")
         rows = {i: plan.bind(pool) for i, pool in self.pools.items()}
@@ -198,7 +201,8 @@ class PagedFlashBatch:
                              predecessors=plan.predecessors(input_ids, self.history), external=plan.external,
                              kv_stores=self.kv_stores, index_rows=rows, kv_slots=kv_slots,
                              block_table=block_table, rows_per_rank=rows_per_rank, logit_rows=logit_rows,
-                             dense_cu_seqlens=dense_cu_seqlens, max_fresh_length=max_fresh_length, offload=offload,
+                             dense_cu_seqlens=dense_cu_seqlens, max_fresh_length=max_fresh_length,
+                             dense_flashinfer_plan=dense_flashinfer_plan, offload=offload,
                              layer_probe=layer_probe)
 
     def decode(self, phase, *, input_ids, positions, slots, block_table, group_table, kv_slots, regime,

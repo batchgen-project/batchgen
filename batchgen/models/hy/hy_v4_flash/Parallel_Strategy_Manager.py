@@ -16,11 +16,13 @@ from ..hy_v4.hy_v4_parameter_server import _true_module_shapes
 from ..hy_v4.model import HyV4RotaryEmbedding
 from ..hy_v4.serving_attn import bind_absorbed_kv_weights
 from ..hy_v4.tp_weight_sharding import shard_hy4_attn_tensor
+from batchgen_kernels.ue8m0 import uses_ue8m0
+
 from .decode_cuda_graph import FlashDecodeGraphs
 from .engram import hash_parameters
 from .hy_v4_flash_publication import text_schema
 from .model import HyV4FlashForCausalLM
-from .serving_attn import BlockFP8Linear
+from .serving_attn import BlockFP8Linear, requantize_block_fp8_to_ue8m0
 from .serving_engram import MappedEmbedding, stack_carrier_weights
 from .weights import _module_name
 from .wrappers import forward_packed
@@ -115,6 +117,10 @@ class FlashPhase:
                 self.embeddings[i] = (self.embeddings[i], gamma, torch.cat([p.weight for p in projections]),
                                       bias, stack_carrier_weights(eng), first, tp_group)
 
+        if not self.streamed and resident_experts is None and uses_ue8m0(self.device):
+            for layer_experts in self.experts.values():
+                self._prepare_fp8_experts_ue8m0(layer_experts)
+
         if self.streamed:
             self._copy_stream = torch.cuda.Stream(device=self.device)
             self._buffers = []
@@ -159,6 +165,16 @@ class FlashPhase:
                 self._buffers[b][name].copy_(tensor, non_blocking=True)
             self._ready[b].record(self._copy_stream)
 
+    @staticmethod
+    def _prepare_fp8_experts_ue8m0(tensors):
+        for base in ("gate_up_proj", "down_proj"):
+            scale_key = f"{base}_scale_inv"
+            if (base in tensors and scale_key in tensors
+                    and tensors[base].dtype == torch.float8_e4m3fn):
+                tensors[base], tensors[scale_key] = requantize_block_fp8_to_ue8m0(
+                    tensors[base], tensors[scale_key]
+                )
+
     def _expert(self, name, tensor):
         return tensor.to(device=self.device, dtype=torch.float32 if name.endswith("_scale_inv") else tensor.dtype,
                          non_blocking=True)
@@ -178,6 +194,8 @@ class FlashPhase:
                 torch.cuda.current_stream(self.device).wait_event(self._ready[i % 2])
                 tensors = {k: v.float() if k.endswith("_scale_inv") else v
                            for k, v in self._buffers[i % 2].items()}
+                if uses_ue8m0(self.device):
+                    self._prepare_fp8_experts_ue8m0(tensors)
             try:
                 yield dict(ep_group=self.ep_group, tp_group=self.tp_group, tp_size=tp, tp_rank=self.rank % tp,
                        expert_start=self.expert_start, rows_per_rank=rows_per_rank,

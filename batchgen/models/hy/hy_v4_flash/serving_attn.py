@@ -2,6 +2,8 @@
 import torch
 from torch import nn
 
+from batchgen_kernels.ue8m0 import ceil_to_ue8m0, uses_ue8m0
+
 from ..hy_v4.serving_attn import (
     absorb_q, finish_absorbed_with_sink, prefill_dense_varlen_mla, project_mla_2d,
 )
@@ -11,15 +13,65 @@ from .serving_swa import swa_rows
 _PREFILL_ATTN_TILE_ROWS = 32768
 
 
+def requantize_block_fp8_to_ue8m0(weight, scale_inv, *, block_size=128):
+    """Rescale 2-D or 3-D block-FP8 E4M3 weights to exact UE8M0 power-of-two scales.
+
+    Weights whose scales are already UE8M0 retain their exact bytes. Runs
+    without host/device synchronization on CUDA.
+    """
+    if weight.dtype != torch.float8_e4m3fn:
+        raise ValueError(f"Expected float8_e4m3fn weights, got {weight.dtype}")
+    if scale_inv.dtype not in (torch.bfloat16, torch.float32):
+        raise ValueError(f"Expected bf16 or fp32 block scales, got {scale_inv.dtype}")
+    if weight.ndim not in (2, 3):
+        raise ValueError(f"Expected 2-D or 3-D FP8 weight tensor, got shape {tuple(weight.shape)}")
+    *prefix, rows, cols = weight.shape
+    expected_scale_shape = (*prefix, (rows + block_size - 1) // block_size, (cols + block_size - 1) // block_size)
+    if tuple(scale_inv.shape) != expected_scale_shape:
+        raise ValueError(
+            f"Invalid FP8 scale shape {tuple(scale_inv.shape)} for weight {tuple(weight.shape)}"
+        )
+    weight = weight.contiguous()
+    old_scale = scale_inv.float().contiguous()
+    new_scale = ceil_to_ue8m0(old_scale)
+    values = weight.float()
+    finite = torch.isfinite(values).all()
+    if weight.device.type == "cuda":
+        torch._assert_async(finite, "non-finite FP8 weight during UE8M0 preparation")
+    elif not bool(finite):
+        raise ValueError("non-finite FP8 weight during UE8M0 preparation")
+    if rows % block_size == 0 and cols % block_size == 0:
+        rb, cb = rows // block_size, cols // block_size
+        values_b = values.view(*prefix, rb, block_size, cb, block_size)
+        old_b = old_scale.unsqueeze(-2).unsqueeze(-1)
+        new_b = new_scale.unsqueeze(-2).unsqueeze(-1)
+        converted_b = (values_b * (old_b / new_b)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        converted = torch.where(
+            old_b == new_b,
+            weight.view(*prefix, rb, block_size, cb, block_size),
+            converted_b,
+        ).view_as(weight)
+    else:
+        old = old_scale.repeat_interleave(block_size, -2).repeat_interleave(block_size, -1)[..., :rows, :cols]
+        new = new_scale.repeat_interleave(block_size, -2).repeat_interleave(block_size, -1)[..., :rows, :cols]
+        converted = (values * (old / new)).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        converted = torch.where(old == new, weight, converted)
+    return converted.contiguous(), new_scale.contiguous()
+
+
 class BlockFP8Linear(nn.Module):
     def __init__(self, weight, scale_inv):
         super().__init__()
-        if (weight.dtype != torch.float8_e4m3fn or scale_inv.dtype != torch.bfloat16
+        if (weight.dtype != torch.float8_e4m3fn or scale_inv.dtype not in (torch.bfloat16, torch.float32)
                 or scale_inv.shape != tuple((d + 127) // 128 for d in weight.shape)
                 or weight.ndim != 2):
             raise ValueError("Invalid released 128x128 block-FP8 projection")
-        self.register_buffer("weight", weight.contiguous())
-        self.register_buffer("scale_inv", scale_inv.float().contiguous())
+        weight_c = weight.contiguous()
+        scale_f32 = scale_inv.float().contiguous()
+        if uses_ue8m0(weight_c.device):
+            weight_c, scale_f32 = requantize_block_fp8_to_ue8m0(weight_c, scale_f32)
+        self.register_buffer("weight", weight_c)
+        self.register_buffer("scale_inv", scale_f32)
 
     def forward(self, x):
         from batchgen.ops.quantization.act_quant import act_quant
@@ -32,8 +84,8 @@ class BlockFP8Linear(nn.Module):
 
 def attention(module, hidden, positions, slots, block_table, kv_slots, kv_store, *,
               decode, index_rows=None, dense_cu_seqlens=None, max_fresh_length=None,
-              rotary_pair=None, swa_cached=None, dense_dsa_cached=None,
-              kv_staging_row=None, stage_kv_slots=None):
+              dense_flashinfer_plan=None, rotary_pair=None, swa_cached=None,
+              dense_dsa_cached=None, kv_staging_row=None, stage_kv_slots=None):
     """index_rows updates the compressed group state and returns logical indices."""
     cos, sin = module.rotary_emb(positions) if rotary_pair is None else rotary_pair
     qc, nope, rope, new_kv = project_mla_2d(module, hidden, cos, sin)
@@ -63,7 +115,7 @@ def attention(module, hidden, positions, slots, block_table, kv_slots, kv_store,
             raise ValueError("Dense prefill needs fresh sequences within the exact causal window")
         del qc
         out = prefill_dense_varlen_mla(module, hidden, nope, rope, new_kv, dense_cu_seqlens,
-                                      max_fresh_length)
+                                      max_fresh_length, flashinfer_plan=dense_flashinfer_plan)
     else:
         del qc, new_kv
         if dsa:
