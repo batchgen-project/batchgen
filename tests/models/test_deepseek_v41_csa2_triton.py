@@ -1,6 +1,7 @@
 """CPU source contracts and CUDA parity for standalone paged CSA2."""
 
 import ast
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -18,6 +19,8 @@ MODULE_CONTRACT = {
         "batchgen.models.deepseek.deepseekv41_flash.serving_fp4_moe",
         "batchgen.models.deepseek.deepseekv41_flash.wrappers",
         "batchgen_kernels.triton.dsv41_csa2",
+        "batchgen_kernels.triton.dsv41_microops",
+        "batchgen.models.deepseek.deepseekv41_flash.serving_kv",
     ),
 }
 
@@ -52,6 +55,15 @@ def test_contract_and_imports():
             }
     for path in (_MODULE, Path(__file__)):
         assert ("hp" + "c") not in path.read_text().lower()
+
+
+def test_varlen_compact_gate():
+    fn = next(n for n in ast.parse(_MODULE.read_text()).body
+              if isinstance(n, ast.FunctionDef) and n.name == "_varlen_index")
+    gate = next(n.value for n in fn.body if isinstance(n, ast.Assign)
+                and ast.unparse(n.targets[0]) == "compact")
+    expected = ast.parse("topk is not None and 0 < c <= 128 and c * 8 < width", mode="eval")
+    assert ast.dump(gate) == ast.dump(expected.body)
 
 
 def test_jit_signatures_and_bodies():
@@ -432,7 +444,7 @@ def test_varlen_index_and_candidates(kernels, ratio):
     # missing pages, partial tiles, and the maximum compact candidate count.
     table[:, 1] = -1
     q.zero_()
-    blocks = torch.arange(2047, -1, -1, device="cuda").repeat(len(rows), 1)
+    blocks = torch.arange(127, -1, -1, device="cuda").repeat(len(rows), 1)
     blocks[:, 0] = 0
     dense = torch.nn.functional.pad(blocks, (0, 1), value=-1)
     for size in (1, 17, 512):
@@ -442,6 +454,124 @@ def test_varlen_index_and_candidates(kernels, ratio):
                 return_candidate_blocks=True,
             )
         torch.testing.assert_close(select(blocks), select(dense))
+
+
+@pytest.mark.parametrize("ratio", (1, 2))
+def test_packed_v4_dispatch(monkeypatch, ratio):
+    from batchgen.models.deepseek.deepseekv41_flash import serving_csa2 as ref
+
+    class Query(torch.Tensor):
+        is_cuda = True
+
+    table = torch.tensor([[4, 1, -1], [1, 3, 5]], dtype=torch.int32)
+    pages, compact = ref._compact_pages(table, 5)
+    assert pages.tolist() == [1, 3, 4]
+    assert compact.tolist() == [[2, 0, -1], [0, 1, -1]]
+    batch = SimpleNamespace(
+        table=table, source=2, config=SimpleNamespace(head_dim=512, sliding_window=128),
+        row_of_tok=torch.tensor([1, 0, 1]), positions=torch.tensor([0, 63, 65]),
+        token_pages=torch.tensor([1, 4, 3]), indices=torch.zeros(3, 8, dtype=torch.int32),
+        primary=[torch.zeros(5, 64, 528, dtype=torch.uint8)],
+        pages=SimpleNamespace(page_size=64, compressed={2: torch.empty(5, 64 // ratio, 288)}),
+    )
+    q = torch.zeros(3, 64, 512, dtype=torch.bfloat16).as_subclass(Query)
+    current = torch.ones(3, 528, dtype=torch.uint8)
+    sink = torch.zeros(64)
+    micro, fallback = MagicMock(), MagicMock()
+    monkeypatch.setitem(sys.modules, "batchgen_kernels.triton", SimpleNamespace(dsv41_microops=micro))
+    monkeypatch.setitem(sys.modules, "batchgen_kernels.triton.dsv41_csa2", fallback)
+    micro.dsv41_varlen_v4_window_indices.return_value = torch.zeros(3, 128, dtype=torch.int32)
+    micro.dsv41_varlen_v4_extra_indices.return_value = batch.indices
+    flash = MagicMock(return_value=(q[None], None))
+    meta = MagicMock()
+    with patch.object(ref, "_sm90_flash_mla_ops", return_value=(flash, meta)) as probe:
+        for _ in range(2):
+            assert ref._packed_attend(q, current, batch, 0, ratio, sink).shape == q.shape
+        assert meta.call_count == micro.dsv41_convert_288_to_v4.call_count == 1
+        assert micro.dsv41_convert_528_to_v4.call_count == 2
+        assert batch.primary[0][batch.token_pages, batch.positions % 64].eq(1).all()
+        args, kw = flash.call_args
+        assert args[0].shape == (1, 3, 64, 512) and args[1].shape == (3, 64, 1, 584)
+        assert kw["extra_k_cache"].shape == ((3 + ratio - 1) // ratio, 64, 1, 584)
+        assert kw["indices"].shape == (1, 3, 128)
+        assert kw["extra_indices_in_kvcache"].shape == (1, 3, 8)
+        ref._packed_attend(q, current, batch, 0, 0, sink)
+        assert flash.call_args.kwargs["extra_k_cache"] is None
+        assert flash.call_args.kwargs["extra_indices_in_kvcache"] is None
+        probe.return_value = None
+        ref._packed_attend(q, current, batch, 0, ratio, sink)
+        probe.reset_mock()
+        ref._packed_attend(q[:, :8], current, batch, 0, ratio, sink[:8])
+        probe.assert_not_called()
+        assert fallback.dsv41_varlen_csa2_attend.call_count == 2
+
+        probe.return_value = (flash, meta)
+        batch.table = torch.full_like(table, -1)
+        batch._packed_v4 = None
+        fallback.dsv41_varlen_csa2_attend.reset_mock()
+        with patch.object(ref, "_compact_pages", wraps=ref._compact_pages) as compact_pages:
+            for _ in range(2):
+                ref._packed_attend(q, current, batch, 0, ratio, sink)
+                assert batch._packed_v4 is False
+            compact_pages.assert_called_once()
+        assert fallback.dsv41_varlen_csa2_attend.call_count == 2
+
+
+@pytest.mark.parametrize("ratio", (1, 2))
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=_CUDA)])
+def test_packed_v4_indices(ratio, device):
+    table = torch.tensor([[2, 0, -1], [0, 1, -1]], dtype=torch.int32, device=device)
+    rows = table.new_tensor([1, 0, 1, 0])
+    pos = table.new_tensor([0, 63, 65, 130])
+    ids = table.new_tensor([[-1, 0, 63 // ratio, 64 // ratio, 128 // ratio]]).repeat(4, 1)
+
+    def lookup(last, step):
+        page = table[rows[:, None].long(), last.clamp_min(0) // 64]
+        flat = (page * 64 + last % 64) // step
+        return flat.masked_fill((last < 0) | (last > pos[:, None]) | (page < 0), -1)
+
+    win = lookup(pos[:, None] + torch.arange(-3, 1, device=device), 1)
+    ext = lookup((ids + 1) * ratio - 1, ratio)
+    assert win.tolist() == [[-1, -1, -1, 0], [188, 189, 190, 191],
+                            [62, 63, 64, 65], [63, -1, -1, -1]]
+    assert ext.tolist() == [
+        [-1, 0 if ratio == 1 else -1, -1, -1, -1],
+        [-1, 128 // ratio, 191 // ratio, -1, -1],
+        [-1, 0, 63 // ratio, 64 // ratio, -1],
+        [-1, 128 // ratio, 191 // ratio, 0, -1],
+    ]
+    if device == "cuda":
+        from batchgen_kernels.triton import dsv41_microops as ops
+
+        assert torch.equal(ops.dsv41_varlen_v4_window_indices(rows, pos, table, 4), win)
+        assert torch.equal(ops.dsv41_varlen_v4_extra_indices(rows, pos, table, ids, ratio), ext)
+
+
+def test_packed_v4_layout_contract():
+    source = _MODULE.with_name("dsv41_microops.py").read_text()
+    fn = next(n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef)
+              and n.name == "_convert_pages_v4")
+    assert "_v4_store(Dst, row, _v4_load(Src, page * ROWS + row % ROWS, KIND))" in ast.unparse(fn)
+
+
+@_CUDA
+@pytest.mark.parametrize("kind,rows", [("window", 64), ("compressed", 32), ("compressed", 64)])
+def test_packed_v4_bytes(kind, rows):
+    from batchgen.models.deepseek.deepseekv41_flash import serving_kv as ref
+    from batchgen_kernels.triton import dsv41_microops as ops
+
+    src = _packed(kind, 5, rows)
+    pages = torch.tensor([1, 3, 4], device="cuda", dtype=torch.int32)
+    dst = src.new_zeros(((3 * rows + 63) // 64, 64, 1, 584))
+    expected = torch.zeros_like(dst)
+    flat = torch.arange(3 * rows, device="cuda")
+    if kind == "window":
+        ref.convert_window_528_pages_to_v4(src[pages], expected, flat)
+        ops.dsv41_convert_528_to_v4(src, pages, dst)
+    else:
+        ref.convert_compressed_288_pages_to_v4(src[pages], expected, flat)
+        ops.dsv41_convert_288_to_v4(src, pages, dst)
+    assert torch.equal(dst, expected)
 
 
 @_CUDA
