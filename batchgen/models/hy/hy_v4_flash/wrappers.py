@@ -64,6 +64,7 @@ def _scatter_visual(vision, embeds, ids, token_types, bounds, payloads):
         raise ValueError("Multimodal prefill requires the BF16 vision tower and embeddings")
     if token_types is None or token_types.shape != ids.shape:
         raise ValueError("Expected aligned visual token types")
+    token_types = token_types.to(ids.device)
     expected = torch.full_like(token_types, -1)
     for lo, hi, payload in zip(bounds, bounds[1:], payloads):
         if payload is None:

@@ -279,6 +279,39 @@ def test_partial_video_scatter():
     assert embeds.flatten().tolist() == [0, 10, 11, 12, 13, 14]
 
 
+def test_scatter_visual_aligns_token_types_device(monkeypatch):
+    # Prefill engine supplies CPU token_types while input_ids reside on device;
+    # _scatter_visual must move token_types to ids.device before comparing.
+    moved: list[torch.device] = []
+    orig_to = torch.Tensor.to
+
+    def spy_to(self, *args, **kwargs):
+        if self.dtype == torch.int64 and self.shape == (6,) and self.tolist() == [-1, 0, 0, 0, 0, 0]:
+            moved.append(args[0] if args else kwargs.get("device"))
+        return orig_to(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "to", spy_to)
+    pixels = torch.arange(64, dtype=BF)[:, None]
+    payload = dict(
+        grid_thw=torch.tensor([[4, 4, 4]]),
+        pixel_values=pixels,
+        image_token_indices=torch.arange(1, 25),
+        token_start=11,
+    )
+    embeds = torch.zeros(6, 1, dtype=BF)
+    ids = torch.tensor([7] + [120124] * 5)
+    types = torch.tensor([-1] + [0] * 5, dtype=torch.int64)
+    _scatter_visual(
+        lambda patches, grid: torch.arange(6, 18, dtype=BF)[:, None],
+        embeds,
+        ids,
+        types,
+        [0, 1, 6],
+        [None, payload],
+    )
+    assert ids.device in moved
+
+
 @torch.no_grad()
 def test_video_tower():
     config = HyV4FlashVisionConfig()
