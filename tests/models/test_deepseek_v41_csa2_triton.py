@@ -61,6 +61,7 @@ def test_jit_signatures_and_bodies():
     constants = {
         "_rows": "Q PAGES PAGE R SIZE ROWS",
         "_fp4": "",
+        "_load_fp4_indexer_68b": "BLOCK_K",
         "_kv": "OFFSET COMPRESSED",
         "_update": "COMPRESSED",
         _NAMES[0] + "_kernel": "Q PAGES PAGE R ROWS MAX_K C BLOCK_K BLOCK_SIZE",
@@ -568,3 +569,48 @@ def test_streamed_moe_shared_before_rounding():
     out = torch.empty_like(shared)
     actual = _reduce_prefill(down, rows, shared, out)
     torch.testing.assert_close(actual, down[2:4])
+
+
+@_CUDA
+def test_paged_indexer_73k_and_candidate_blocks_aligned():
+    """Verify paged decode indexer supports >16K context and aligned candidate-block loads."""
+    from batchgen_kernels.triton.dsv41_csa2 import (
+        dsv41_live_topk,
+        dsv41_paged_fp4_indexer_scores,
+    )
+
+    device = torch.device("cuda")
+    b, n, max_k = 2, 1, 73728
+    pages = max_k // 64
+    num_pool_pages = 32
+    q = torch.randn(b, n, 32, 128, device=device, dtype=torch.bfloat16)
+    coeff = torch.ones(b, n, 32, device=device, dtype=torch.float32)
+    pool = torch.randint(0, 256, (num_pool_pages * 64, 68), device=device, dtype=torch.uint8)
+    pool[:, 64:] = 127
+    delta = torch.zeros(b, n, 68, device=device, dtype=torch.uint8)
+    delta[..., 64:] = 127
+    table = torch.arange(pages, device=device, dtype=torch.int32).remainder(num_pool_pages)
+    table = table.unsqueeze(0).expand(b, -1).contiguous()
+    starts = torch.tensor([65536, 1024], device=device, dtype=torch.int64)
+    widths = torch.tensor([1, 1], device=device, dtype=torch.int64)
+    positions = starts[:, None]
+
+    # Full 73K scoring + live topk.
+    scores = dsv41_paged_fp4_indexer_scores(
+        q, coeff, pool, delta, table, starts, widths, positions, max_k, ratio=1
+    )
+    assert scores.shape == (b, n, max_k)
+    topk = dsv41_live_topk(scores, starts, widths, positions, ratio=1, k=512, chronological=True)
+    assert topk.shape == (b, n, 512)
+    assert int(topk[0, 0, -1]) >= 0
+
+    # Filtered 2048 candidate blocks (exercises k = block * 8 + lane % 8 on 68B rows).
+    cands = torch.arange(2048, device=device, dtype=torch.int64).view(1, 1, 2048).expand(b, n, -1).contiguous()
+    filtered = dsv41_paged_fp4_indexer_scores(
+        q, coeff, pool, delta, table, starts, widths, positions, max_k, ratio=1,
+        candidate_blocks=cands,
+    )
+    assert filtered.shape == (b, n, max_k)
+    torch.cuda.synchronize()
+    assert torch.isfinite(filtered[0, 0, :16384]).all()
+    assert (filtered[0, 0, 16384:] == -torch.inf).all()

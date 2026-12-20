@@ -593,7 +593,7 @@ def _paged_tiles(batch):
 
 def _paged_supported(x, batch):
     return (
-        x.is_cuda and 1 <= batch.width <= 6 and batch.context <= 16384
+        x.is_cuda and 1 <= batch.width <= 6 and batch.context <= 131072
         and batch.pages.page_size == 64
     )
 
