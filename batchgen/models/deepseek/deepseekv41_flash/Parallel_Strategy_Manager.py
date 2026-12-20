@@ -34,6 +34,7 @@ MODULE_CONTRACT = {
         "DeepSeekV41FlashParallelStrategyManager.model",
     ),
     "allowed_collaborators": (
+        "batchgen.config.config",
         "batchgen.hardware.machine_family",
         "batchgen.contracts.parallel_declaration",
         "batchgen.contracts.phase_lifecycle",
@@ -221,6 +222,29 @@ class DeepSeekV41FlashParallelStrategyManager:
         self.attn_tp_size = self.server_layout.decode.attention.group_size
         self.attn_tp_group = None
         self._group_rows = None
+        deployed = getattr(basic, "max_model_len", None)
+        if type(deployed) is int and deployed > 0:
+            if deployed > loaded_model_config.max_position_embeddings:
+                raise ValueError(
+                    f"deepseek_v41 exceeds max_position_embeddings="
+                    f"{loaded_model_config.max_position_embeddings}"
+                )
+            if deployed != getattr(loaded_model_config, "serving_max_length", None):
+                loaded_model_config.serving_max_length = deployed
+                engine_config.KV_Storage_Config.reserved_length = deployed
+                ws_fn = getattr(
+                    loaded_model_config, "prefill_prefix_pool_workspace_bytes_fn", None
+                )
+                if callable(ws_fn):
+                    from batchgen.config.config import (
+                        prefill_token_cap_for_mode,
+                    )
+
+                    batching = engine_config.Module_Batching_Config
+                    batching.prefill_prefix_pool_workspace_bytes = ws_fn(
+                        loaded_model_config,
+                        prefill_token_cap_for_mode(batching, basic.prefill_moe_mode),
+                    )
         self.config = loaded_model_config
         self.device = basic.device_torch
         self.rank = global_rank
