@@ -121,7 +121,8 @@ def test_rank_weights():
                 assert name not in other
 
 
-def test_resident_shard_packing(monkeypatch):
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3), (12, 0)])
+def test_resident_shard_packing(monkeypatch, capability):
     monkeypatch.setattr(wrappers, "_expert_views", lambda *args: ((), {}))
     owner = wrappers.ResidentExperts.__new__(wrappers.ResidentExperts)
     owner.device, owner.arena, owner.backends = "cpu", Mock(), []
@@ -133,7 +134,7 @@ def test_resident_shard_packing(monkeypatch):
     assert resident["shared_experts.w13.weight"].shape == (576, 5120)
     assert resident["shared_experts.w13.scale"].shape == (18, 160)
     resident["wo_b.scale"] = torch.zeros(160, 32, dtype=torch.uint8)
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (12, 0))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
     packed = wrappers._pack_dense_scales(resident, "cuda")
     assert packed["shared_experts.w13.scale"].shape == (5 * 40 * 512,)
     assert packed["wo_b.scale"].shape == (40 * 8 * 512,)

@@ -833,7 +833,7 @@ class ServingCSA2Attention(nn.Module):
             need_qr = i in c.index_source_layer_ids
             quantized = dsv41_rms_norm_quant_fp8(
                 qa, weights["q_norm.weight"], c.rms_norm_eps,
-                mn_fp32=_use_mn_fp32(qa, major), swizzle=major == 12, return_norm=need_qr,
+                mn_fp32=_use_mn_fp32(qa, major), swizzle=major >= 10, return_norm=need_qr,
             )
             if need_qr:
                 qr, aq, a_scale = quantized

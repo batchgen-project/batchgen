@@ -80,13 +80,18 @@ def _prepare_pcie(comm, group, rows, hidden, graph_widths):
     comm._v41_tp8 = ("pcie_ipc", ws)
 
 
+_NVLINK_SYMM_MEM_CAPABILITIES = ((9, 0), (10, 0), (10, 3))
+
+
 def prewarm_ep8(comm, device, rows, hidden, top_k, *, tp_size=1, graph_widths=None,
                 vocab_size=129280):
     """Reserve symmetric buffers shared by graph, verify and draft forwards."""
     if comm is None or not comm.available or comm.world_size != 8:
         raise RuntimeError("V4.1 EP8 requires the worker's eight-rank communicator")
     capability = torch.cuda.get_device_capability(device)
-    if capability != (9, 0) and not (tp_size == 8 and capability == (12, 0)):
+    if capability not in _NVLINK_SYMM_MEM_CAPABILITIES and not (
+        tp_size == 8 and capability == (12, 0)
+    ):
         return None
     if hasattr(comm, "_v41_ep8") or hasattr(comm, "_v41_tp8"):
         raise RuntimeError("V4.1 EP8 workspace already allocated")
@@ -259,7 +264,7 @@ def routed_ep8(x, ids, scales, backend, comm):
     if comm is None or not comm.available or comm.world_size != 8:
         raise RuntimeError("V4.1 EP8 requires the worker's eight-rank communicator")
     workspace = None
-    if torch.cuda.get_device_capability(x.device) == (9, 0):
+    if torch.cuda.get_device_capability(x.device) in _NVLINK_SYMM_MEM_CAPABILITIES:
         workspace = getattr(comm, "_v41_ep8", None)
         if workspace is None or rows * 8 > len(workspace[1]):
             raise RuntimeError("V4.1 EP8 exceeds prewarmed symmetric memory")
