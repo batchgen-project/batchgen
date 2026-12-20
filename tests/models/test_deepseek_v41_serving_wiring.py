@@ -173,24 +173,22 @@ def test_fail_closed():
 
 
 @pytest.mark.parametrize(
-    "capability, modules",
+    "capability, modules, hopper_extensions",
     [
-        ((9, 0), ("libucx",)),
-        ((10, 0), ("flashinfer", "libucx")),
-        ((12, 0), ("flashinfer", "libucx")),
+        ((9, 0), ("libucx",), ("batchgen_kernels.moe._C_marlin_grouped_gemm",)),
+        ((10, 0), ("flashinfer", "libucx"), ()),
+        ((10, 3), ("flashinfer", "libucx"), ()),
+        ((12, 0), ("flashinfer", "libucx"), ()),
     ],
 )
-def test_dependencies(capability, modules):
+def test_dependencies(capability, modules, hopper_extensions):
     contract = runtime_preflight._contract_for_capability(
         "deepseek_v41", capability
     )
     assert contract.modules == modules
-    assert contract.extensions == ("batchgen_kernels.moe._C_marlin_grouped_gemm",)
-    assert not (
-        contract.hopper_extensions
-        or contract.deepgemm_symbols
-        or contract.require_deepgemm
-    )
+    assert contract.extensions == ()
+    assert contract.hopper_extensions == hopper_extensions
+    assert not (contract.deepgemm_symbols or contract.require_deepgemm)
 
 
 @pytest.fixture

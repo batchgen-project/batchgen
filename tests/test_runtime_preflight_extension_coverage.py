@@ -281,10 +281,6 @@ def test_non_hopper_device_skips_only_hopper_extensions(monkeypatch):
 @pytest.mark.parametrize("capability", [(10, 0), (10, 3)])
 @pytest.mark.parametrize("model_type", sorted(preflight._BLACKWELL_CONTRACTS))
 def test_blackwell_imports_selected_extensions(monkeypatch, model_type, capability):
-    if model_type == "deepseek_v41" and capability == (10, 3):
-        with pytest.raises(preflight.RuntimePreflightError, match="unsupported capability"):
-            _run_with_device(monkeypatch, model_type, capability)
-        return
     imported = _run_with_device(monkeypatch, model_type, capability)
     contract = preflight._contract_for_capability(model_type, capability)
     assert set(contract.modules) <= set(imported)

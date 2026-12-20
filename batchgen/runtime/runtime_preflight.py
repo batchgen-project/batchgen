@@ -298,16 +298,17 @@ _CONTRACTS: dict[str, RuntimeContract] = {
         hopper_extensions=_ext("attention._C_fused_q_split"),
     ),
     "deepseek_v41": RuntimeContract(
-        capabilities=((9, 0), (10, 0), (12, 0)),
+        capabilities=((9, 0), (10, 0), (10, 3), (12, 0)),
         modules=("libucx",),
-        extensions=_ext("moe._C_marlin_grouped_gemm"),
+        extensions=(),
+        hopper_extensions=_ext("moe._C_marlin_grouped_gemm"),
         blackwell=RuntimeContract(
             modules=("flashinfer", "libucx"),
-            extensions=_ext("moe._C_marlin_grouped_gemm"),
+            extensions=(),
         ),
         sm120=RuntimeContract(
             modules=("flashinfer", "libucx"),
-            extensions=_ext("moe._C_marlin_grouped_gemm"),
+            extensions=(),
         ),
     ),
     "deepseek_v4": RuntimeContract(
