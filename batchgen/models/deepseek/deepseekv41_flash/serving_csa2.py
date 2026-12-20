@@ -49,6 +49,7 @@ MODULE_CONTRACT = {
         "CSA2Batch._v4_win_idx",
         "CSA2Batch._v4_ext_idx",
         "CSA2Batch._packed_v4",
+        "CSA2Batch._packed_idx_fp8",
         "CSA2Batch._v4_win_write_rows",
         "sink._dsv41_v4_sink",
         "CSA2Batch.candidates",
@@ -63,6 +64,7 @@ MODULE_CONTRACT = {
         "batchgen_kernels.triton.dsv41_microops",
         "batchgen_kernels.triton.dsv41_mxfp8",
         "batchgen_kernels.ue8m0",
+        "deep_gemm",
     ),
 }
 
@@ -261,6 +263,7 @@ class CSA2Batch:
         self.v4_compressed = getattr(self.pages, "v4_compressed", None)
         self.v4_meta_cache = getattr(self.pages, "v4_meta_cache", None)
         self._packed_v4 = None
+        self._packed_idx_fp8 = None
         # Sparse V4 decode metadata, shared by all layers that can reuse it.
         self.v4_q_buf = None if self.prefill else getattr(self.pages, "v4_q_buf", None)
         self._v4_win_idx = self._v4_ext_idx = self._v4_win_write_rows = None
@@ -618,6 +621,93 @@ def _paged_prefix(pool, table, length):
     return pool.index_select(0, pages).flatten(0, 1)[:length]
 
 
+def _sm90_deepgemm_mqa_logits(device):
+    if device.type != "cuda" or torch.cuda.get_device_capability(device)[0] != 9:
+        return None
+    try:
+        from deep_gemm import fp8_mqa_logits
+    except (ImportError, OSError):
+        return None
+    return fp8_mqa_logits if callable(fp8_mqa_logits) else None
+
+
+_INDEX_TILE = 2048
+
+
+def _index_tile(logits, positions, ke, ratio, k_len, ids, blocks, candidates):
+    from batchgen_kernels.triton.dsv41_csa2 import (
+        _select_varlen,
+        dsv41_live_topk_kernel,
+    )
+
+    scores = logits[:, :k_len]
+    if blocks is not None:
+        blocks = blocks.sort(dim=1).values
+        blocks[:, 1:].masked_fill_(blocks[:, 1:] == blocks[:, :-1], -1)
+        lanes = torch.arange(8, device=blocks.device)
+        keys = (blocks.long().unsqueeze(-1) * 8 + lanes).flatten(1)
+        valid = (keys >= 0) & (keys < ke[:, None])
+        filtered = scores.gather(1, keys.clamp(0, k_len - 1)).masked_fill_(~valid, -torch.inf)
+        k = min(ids.size(1), filtered.size(1))
+        values, slots = filtered.topk(k, dim=1, sorted=False)
+        if k < ids.size(1):
+            ids.fill_(-1)
+        ids[:, :k].copy_(keys.gather(1, slots))
+        if k < ids.size(1):
+            padded = values.new_full(ids.shape, -torch.inf)
+            padded[:, :k].copy_(values)
+            values = padded
+    else:
+        # One synthetic sequence. Q is an upper bound so tail tiles reuse the JIT.
+        # WIDTH is unspecialized so any contiguous row stride avoids extra copies/JITs.
+        if not logits.is_contiguous():
+            logits = scores.contiguous()
+        starts = positions.new_zeros(1)
+        widths = positions.new_full((1,), k_len * ratio)
+        dsv41_live_topk_kernel[(len(ids),)](
+            logits, starts, widths, positions, ids, _INDEX_TILE, ratio,
+            logits.size(1), ids.size(1), 512, True, num_warps=4,
+        )
+        values = scores.gather(1, ids.clamp_min(0).long())
+    ids.masked_fill_((ids < 0) | (values == -torch.inf), k_len)
+    ordered = ids.sort(dim=1).values
+    ids.copy_(ordered.masked_fill_(ordered == k_len, -1))
+    if candidates is not None:
+        # clean_logits=False leaves the invisible suffix uninitialized.
+        scores.masked_fill_(torch.arange(k_len, device=ke.device)[None] >= ke[:, None], -torch.inf)
+        if k_len % 8:
+            scores = F.pad(scores, (0, -k_len % 8), value=-torch.inf)
+        pooled = scores.view(len(ids), -1, 8).amax(-1)
+        last = ((ke.long() - 1) // 8).clamp_min(0)[:, None]
+        value = pooled.gather(1, last)
+        pooled.scatter_(1, last, value.masked_fill(value > -torch.inf, torch.inf))
+        _select_varlen(pooled, candidates)
+
+
+def _index_long_row(mqa, q, coeff, batch, pool, ratio, row, sl, k_len, filtered, source):
+    from batchgen_kernels.triton.dsv41_microops import (
+        dsv41_quantize_indexer_q_fp8,
+        dsv41_unpack_indexer_68b_to_fp8,
+    )
+
+    cache = batch._packed_idx_fp8
+    key = (batch.source, ratio, row)
+    if key not in cache:
+        cache[key] = dsv41_unpack_indexer_68b_to_fp8(pool, batch.table[row], k_len, ratio)
+    q8, weights = dsv41_quantize_indexer_q_fp8(q[sl], coeff[sl])
+    for start in range(0, len(q8), _INDEX_TILE):
+        end = min(start + _INDEX_TILE, len(q8))
+        tile = slice(sl.start + start, sl.start + end)
+        positions = batch.positions[tile]
+        ke = ((positions + 1) // ratio).clamp(0, k_len).int()
+        logits = mqa(q8[start:end], cache[key], weights[start:end], torch.zeros_like(ke), ke,
+                     clean_logits=False, max_seqlen_k=k_len)
+        _index_tile(logits, positions, ke, ratio, k_len, batch.indices[tile],
+                    batch.candidates[tile] if filtered else None,
+                    batch.candidates[tile] if source else None)
+        del logits
+
+
 def _packed_index(q, coeff, batch, layer, ratio):
     c = batch.config
     pool = batch.pages.indexer[batch.source]
@@ -630,12 +720,45 @@ def _packed_index(q, coeff, batch, layer, ratio):
         filtered = 0 <= c.candidate_source_layer_id < layer
         if filtered and batch.candidates is None:
             raise RuntimeError("missing CSA2 candidate source")
-        result = dsv41_varlen_fp4_indexer_topk(
-            q.contiguous(), coeff.contiguous(), batch.row_of_tok, batch.positions,
-            batch.table, pool, ratio, batch.context, topk=c.index_topk,
-            candidate_blocks=batch.candidates if filtered else None,
-            return_candidate_blocks=source,
-        )
+
+        def triton_rows(sel):
+            return dsv41_varlen_fp4_indexer_topk(
+                q[sel].contiguous(), coeff[sel].contiguous(), batch.row_of_tok[sel],
+                batch.positions[sel], batch.table, pool, ratio, batch.context, topk=c.index_topk,
+                candidate_blocks=batch.candidates[sel] if filtered else None,
+                return_candidate_blocks=source,
+            )
+
+        mqa = _sm90_deepgemm_mqa_logits(q.device)
+        cache = batch._packed_idx_fp8
+        if cache and next(iter(cache))[0] != batch.source:
+            cache.clear()
+        long_rows, short = [], []
+        if mqa is not None:
+            for row, sl, end in _packed_rows(batch):
+                if sl.stop - sl.start >= 256 and end // ratio >= 2048:
+                    long_rows.append((row, sl, end // ratio))
+                else:
+                    short.append(sl)
+        if long_rows:
+            batch.indices = q.new_empty((len(q), c.index_topk), dtype=torch.int32)
+            if source:
+                batch.candidates = q.new_full((len(q), 2048), -1, dtype=torch.int32)
+            if cache is None:
+                batch._packed_idx_fp8 = {}
+            with torch.cuda.device(q.device):
+                for row, sl, k_len in long_rows:
+                    _index_long_row(mqa, q, coeff, batch, pool, ratio, row, sl, k_len,
+                                    filtered, source)
+            if short:
+                sel = torch.cat([torch.arange(s.start, s.stop, device=q.device) for s in short])
+                result = triton_rows(sel)
+                if source:
+                    batch.indices[sel], batch.candidates[sel] = result
+                else:
+                    batch.indices[sel] = result
+            return
+        result = triton_rows(slice(None))
         if source:
             batch.indices, batch.candidates = result
         else:
@@ -895,11 +1018,42 @@ class _PackedV4:
     source: tuple | None = None
 
 
+def _prewarm_packed_index(device, config, mqa, kernels):
+    q = torch.zeros((32, 32, 128), dtype=torch.bfloat16, device=device)
+    for dtype in (torch.bfloat16, torch.float32):
+        coeff = torch.zeros((32, 32), dtype=dtype, device=device)
+        q8, weights = kernels.dsv41_quantize_indexer_q_fp8(q, coeff)
+    ks = torch.zeros(32, dtype=torch.int32, device=device)
+    ke = torch.full_like(ks, 256)
+    table = ks.new_zeros(17)
+    ids = ks.new_empty((1, config.index_topk))
+    for ratio in (1, 2):
+        pool = torch.zeros((16, 64 // ratio, 68), dtype=torch.uint8, device=device)
+        for offset, length in enumerate((256, 511)):
+            kv = kernels.dsv41_unpack_indexer_68b_to_fp8(pool, table[offset:], length, ratio)
+            if length == 256:
+                mqa(q8, kv, weights, ks, ke, clean_logits=False, max_seqlen_k=256)
+        # Warm both aligned and unaligned slices of the packed positions vector.
+        logits = weights.new_zeros((1, _INDEX_TILE))
+        for offset in (0, 1):
+            _index_tile(logits, ks[offset:offset + 1], ke[:1], ratio, _INDEX_TILE, ids, None, None)
+
+
 def prewarm_packed_v4(device, config) -> None:
     """Precompile SM90 packed-prefill V4 conversion and index Triton kernels."""
-    if device.type != "cuda" or _sm90_flash_mla_ops(device) is None:
+    if device.type != "cuda":
+        return
+    mqa = _sm90_deepgemm_mqa_logits(device)
+    flash = _sm90_flash_mla_ops(device)
+    if mqa is None and flash is None:
         return
     from batchgen_kernels.triton import dsv41_microops as kernels
+
+    if mqa is not None:
+        with torch.cuda.device(device):
+            _prewarm_packed_index(device, config, mqa, kernels)
+    if flash is None:
+        return
 
     page_ids_dtypes = (torch.int32, torch.int64)
     for count in (1, 2, 16):
@@ -1099,6 +1253,19 @@ def _attend(q, current, batch, layer, ratio, sink, *, q_padded=None):
     return torch.cat(outputs, 1)
 
 
+def _packed_wo_a(rounded, wo):
+    groups, rank, _ = wo.shape
+    tokens = rounded.size(1)
+    result = rounded.new_empty((1, tokens, groups * rank))
+    grouped = rounded.view(tokens, groups, -1)
+    for start in range(0, tokens, 16384):
+        chunk = grouped[start:start + 16384]
+        projected = torch.bmm(chunk.transpose(0, 1), wo.transpose(1, 2)).transpose(0, 1)
+        result[0, start:start + len(chunk)].view(len(chunk), groups, rank).copy_(projected)
+        del projected
+    return result
+
+
 class ServingCSA2Attention(nn.Module):
     """Attention over rank-local heads with replicated KV. KV/index/candidate sources are distinct."""
 
@@ -1158,9 +1325,11 @@ class ServingCSA2Attention(nn.Module):
                 window_out=dst, **_rope_params(c, bool(ratio)),
             )
         else:
+            # Each CTA owns a whole (token, head) and loads each pair before writing.
+            inplace = batch.varlen_prefill and pad is None and q.is_cuda
             q = rotary(
                 q, positions, c, compressed=bool(ratio), pad_heads=pad,
-                out=q_out, zero_pad=q_out is None,
+                out=q if inplace else q_out, zero_pad=not inplace and q_out is None,
             )
             if v4_decode and kv.is_cuda:
                 from batchgen_kernels.triton.dsv41_microops import (
@@ -1194,6 +1363,7 @@ class ServingCSA2Attention(nn.Module):
             _index(x, qr, batch, weights, i, ratio)
         if batch.varlen_prefill:
             out = _packed_attend(q[0], current[0], batch, i, ratio, weights["attn_sink"])[None]
+            del q
         else:
             out = _attend(q, current, batch, i, ratio, weights["attn_sink"])
         if batch.offload is not None:
@@ -1208,6 +1378,7 @@ class ServingCSA2Attention(nn.Module):
             rounded = dsv41_rotary_inv_round_fp8(
                 out, positions, compressed=bool(ratio), **_rope_params(c, bool(ratio))
             )
+            del out
         else:
             out = rotary(out, positions, c, compressed=bool(ratio), inverse=True)
             grouped = out.reshape(*x.shape[:2], self.local_o_groups, -1)
@@ -1222,6 +1393,9 @@ class ServingCSA2Attention(nn.Module):
         wo = weights["wo_a.weight"].view(self.local_o_groups, c.o_lora_rank, -1)
         if self.local_o_groups == 1:
             out_flat = F.linear(rounded.view(*x.shape[:2], -1), wo[0])
+        elif batch.varlen_prefill and rounded.size(1) > 16384:
+            out_flat = _packed_wo_a(rounded, wo)
+            del rounded
         elif x.is_cuda and x.size(0) * x.size(1) == 1:
             # Avoid einsum's extra transpose/copy launch on single-token decode.
             grouped = rounded.view(self.local_o_groups, 1, -1)

@@ -17,6 +17,7 @@ from batchgen.models.wrappers.attention import AttnWrapperBase
 from .decode_cuda_graph import decode_widths
 from .serving_csa2 import CSA2Batch, prewarm_packed_v4
 from .serving_ep8 import prewarm_ep8, rebind_tp_stream, release_ep8
+from .serving_fp4_moe import prewarm_sm90_prefill_deepgemm
 from .serving_kv import PagedKV, SidePages, tail_page_for_length
 
 MODULE_CONTRACT = {
@@ -43,6 +44,7 @@ MODULE_CONTRACT = {
         "batchgen.models.deepseek.deepseekv41_flash.decode_cuda_graph",
         "batchgen.models.deepseek.deepseekv41_flash.serving_csa2",
         "batchgen.models.deepseek.deepseekv41_flash.serving_ep8",
+        "batchgen.models.deepseek.deepseekv41_flash.serving_fp4_moe",
         "batchgen.models.deepseek.deepseekv41_flash.serving_kv",
     ),
 }
@@ -311,6 +313,7 @@ class WorkerRuntime:
                         )
                     prewarm_packed_v4(self.device, self.config)
                 if torch.cuda.get_device_capability(self.device)[0] == 9:
+                    prewarm_sm90_prefill_deepgemm(self.device)
                     # Tune SM90 Humming W4A8 MoE once before graph capture and readiness.
                     # DraftWeights.experts holds weights. The bound FFNs live on head.mtp.
                     head = getattr(self.draft, "head", None)
