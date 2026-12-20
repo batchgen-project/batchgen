@@ -613,7 +613,7 @@ def _varlen_index(q, weights, row_of_tok, positions, page_table, indexer, ratio,
     if not q.is_cuda:
         raise ValueError("expected CUDA tensors")
     width = max_context // ratio
-    compact = topk is not None and 0 < c <= 2048 and c * 8 < width
+    compact = topk is not None and 0 < c <= 128 and c * 8 < width
     stride = c * 8 if compact else width
     tiles = triton.cdiv(width if candidate_blocks is None else c * 8, 64)
     # Only the dense scores API retains all T rows. Reuse a single scratch

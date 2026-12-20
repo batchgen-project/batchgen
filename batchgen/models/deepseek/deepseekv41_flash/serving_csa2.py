@@ -15,6 +15,7 @@ from .csa2 import rotary as reference_rotary
 from .serving_ep8 import all_reduce_tp, tp_ar_buffer
 from .serving_kv import (
     SidePages,
+    _sm90_flash_mla_ops,
     convert_compressed_288_pages_to_v4,
     convert_window_528_pages_to_v4,
     quantize_bf16_to_v4_parts,
@@ -47,6 +48,7 @@ MODULE_CONTRACT = {
         "CSA2Batch.v4_q_buf",
         "CSA2Batch._v4_win_idx",
         "CSA2Batch._v4_ext_idx",
+        "CSA2Batch._packed_v4",
         "CSA2Batch._v4_win_write_rows",
         "sink._dsv41_v4_sink",
         "CSA2Batch.candidates",
@@ -258,6 +260,7 @@ class CSA2Batch:
         self.v4_window = None if self.prefill else getattr(self.pages, "v4_window", None)
         self.v4_compressed = getattr(self.pages, "v4_compressed", None)
         self.v4_meta_cache = getattr(self.pages, "v4_meta_cache", None)
+        self._packed_v4 = None
         # Sparse V4 decode metadata, shared by all layers that can reuse it.
         self.v4_q_buf = None if self.prefill else getattr(self.pages, "v4_q_buf", None)
         self._v4_win_idx = self._v4_ext_idx = self._v4_win_write_rows = None
@@ -873,6 +876,102 @@ def _attend_v4(q, batch, layer, ratio, sink, *, q_padded=None):
     return out[:, :, :heads, :]
 
 
+def _compact_pages(table, count):
+    # Include the sentinel even in full tables so the first sorted ID is
+    # always invalid. Only unique needs to resolve a dynamic output size.
+    flat = F.pad(table.flatten(), (0, 1), value=-1)
+    flat.masked_fill_((flat < 0) | (flat >= count), -1)
+    pages, inverse = torch.unique(flat, sorted=True, return_inverse=True)
+    return pages[1:], inverse[:-1].view_as(table).int().sub_(1)
+
+
+@dataclass
+class _PackedV4:
+    pages: torch.Tensor
+    table: torch.Tensor
+    window: torch.Tensor
+    metadata: dict
+    compressed: torch.Tensor | None = None
+    source: tuple | None = None
+
+
+def _packed_attend_v4(q, batch, window, pool, ratio, sink, ops):
+    from batchgen_kernels.triton import dsv41_microops as kernels
+
+    flash, metadata = ops
+    ids = batch.indices if ratio else None
+    k = ids.size(-1) if ids is not None else 0
+    width = batch.config.sliding_window
+    if (q.ndim != 3 or q.size(-1) != 512 or q.dtype != torch.bfloat16
+            or sink.shape != (64,) or not 1 <= width <= 128
+            or (ids is not None and (ids.shape != (len(q), k) or k > 512))):
+        raise ValueError("invalid packed V4 attention geometry")
+    state = getattr(batch, "_packed_v4", None)
+    if state is False:
+        return None
+    if state is None:
+        # Skip oversized sparse tables before allocating the sort workspace.
+        if batch.table.numel() > 4_000_000:
+            batch._packed_v4 = False
+            return None
+        pages, table = _compact_pages(batch.table, len(window))
+        # Bound both pools even for many one-token sequences with private pages.
+        if not len(pages) or 2 * len(pages) * 64 * 584 + table.nbytes + pages.nbytes >= 250_000_000:
+            batch._packed_v4 = False
+            return None
+        win = window.new_empty((len(pages), 64, 1, 584))
+        state = batch._packed_v4 = _PackedV4(pages, table, win, {})
+    kernels.dsv41_convert_528_to_v4(window, state.pages, state.window)
+    if k:
+        if pool.size(1) != 64 // ratio:
+            raise ValueError("incompatible compressed page pool")
+        key = (batch.source, ratio)
+        # _publish_source advances monotonically. Only its latest pool is live.
+        if state.source != key:
+            # The side pool may only cover the live prefix of the K arena.
+            if len(pool) < len(window):
+                torch._assert_async(state.pages[-1] < len(pool), "missing compressed page")
+            n = (len(state.pages) + ratio - 1) // ratio
+            if state.compressed is None or len(state.compressed) != n:
+                state.compressed = None
+                state.compressed = window.new_empty((n, 64, 1, 584))
+            kernels.dsv41_convert_288_to_v4(pool, state.pages, state.compressed)
+            state.source = key
+
+    # A single FlashMLA output is the result itself. For longer chunks also
+    # budget the temporary tile output needed to assemble the final tensor.
+    tile = 16384
+    result = None
+    if len(q) > tile:
+        used = state.table.nbytes + state.pages.nbytes + state.window.nbytes
+        if state.compressed is not None:
+            used += state.compressed.nbytes
+        tile = min(tile, (290_000_000 - used) // (64 * 512 * 2 + 4 * (width + k + 64)))
+        result = torch.empty_like(q)
+    for start in range(0, len(q), tile):
+        sl = slice(start, start + tile)
+        args = batch.row_of_tok[sl], batch.positions[sl], state.table
+        win_idx = kernels.dsv41_varlen_v4_window_indices(*args, width)
+        ext_idx = kernels.dsv41_varlen_v4_extra_indices(*args, ids[sl], ratio) if k else None
+        key = (len(win_idx), bool(k), k)
+        if key not in state.metadata:
+            state.metadata[key] = metadata()
+        out, lse = flash(
+            q[sl].unsqueeze(0), state.window, None, None,
+            head_dim_v=512, tile_scheduler_metadata=state.metadata[key], num_splits=None,
+            softmax_scale=512**-0.5, is_fp8_kvcache=True, use_legacy=True,
+            attn_sink=_v4_sink(sink), indices=win_idx.unsqueeze(0), topk_length=None,
+            extra_k_cache=state.compressed if k else None,
+            extra_indices_in_kvcache=ext_idx.unsqueeze(0) if k else None,
+            extra_topk_length=None,
+        )
+        if result is None:
+            return out[0]
+        result[sl].copy_(out[0])
+        del out, lse, win_idx, ext_idx
+    return result
+
+
 def _packed_attend(q, current, batch, layer, ratio, sink):
     c, p = batch.config, batch.pages.page_size
     window = batch.primary[layer].view(-1, p, current.size(-1))
@@ -880,6 +979,12 @@ def _packed_attend(q, current, batch, layer, ratio, sink):
     window.flatten(0, 1).index_copy_(0, rows, current)
     pool = batch.pages.compressed[batch.source] if ratio else None
     if q.is_cuda:
+        if q.size(1) == 64 and c.head_dim == 512 and p == 64 and ratio in (0, 1, 2):
+            ops = _sm90_flash_mla_ops(q.device)
+            if ops is not None:
+                out = _packed_attend_v4(q, batch, window, pool, ratio, sink, ops)
+                if out is not None:
+                    return out
         from batchgen_kernels.triton.dsv41_csa2 import dsv41_varlen_csa2_attend
 
         return dsv41_varlen_csa2_attend(

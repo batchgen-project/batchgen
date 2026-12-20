@@ -900,6 +900,91 @@ def _v4_tensor(t, name, ndim, types, device=None):
         raise ValueError(f"expected {ndim}D CUDA {name} with dtype in {types} on {device or 'CUDA'}")
 
 
+@triton.jit
+def _convert_pages_v4(Src, Pages, Dst, COUNT, ROWS: tl.constexpr, KIND: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    page = tl.load(Pages + row // ROWS).to(tl.int64)
+    valid = (page >= 0) & (page < COUNT)
+    tl.device_assert(valid, "invalid V4 source page")
+    if valid:
+        _v4_store(Dst, row, _v4_load(Src, page * ROWS + row % ROWS, KIND))
+
+
+def _convert_v4(src, page_ids, dst, width, kind):
+    _v4_tensor(src, "src", 3, (torch.uint8,))
+    _v4_tensor(page_ids, "page_ids", 1, _V4_INT, src.device)
+    rows = src.size(1)
+    if src.size(2) != width or rows not in ((64,) if width == 528 else (32, 64)):
+        raise ValueError("invalid V4 source page geometry")
+    count = len(page_ids) * rows
+    pages = (count + 63) // 64
+    shape = (pages, 64, 1, 584) if dst.ndim == 4 else (pages, 64, 584)
+    _check(dst, "dst", src.device, shape, (torch.uint8,))
+    if not all(x.is_contiguous() for x in (src, page_ids, dst)):
+        raise ValueError("V4 conversion requires contiguous pages and IDs")
+    if count:
+        with torch.cuda.device(src.device):
+            _convert_pages_v4[(count,)](src, page_ids, dst, len(src), rows, kind)
+
+
+def dsv41_convert_528_to_v4(src_pages, page_ids, dst_v4):
+    """Gather valid physical pages and requantize directly into full V4 pages."""
+    _convert_v4(src_pages, page_ids, dst_v4, 528, "window")
+
+
+def dsv41_convert_288_to_v4(src_pages, page_ids, dst_v4):
+    """Pack consecutive compressed rows, rounding the final V4 page up to 64."""
+    _convert_v4(src_pages, page_ids, dst_v4, 288, "compressed")
+
+
+@triton.jit
+def _varlen_v4_indices_kernel(Rows, Positions, Table, Ids, Out, N, Cols,
+                              WIDTH: tl.constexpr, RATIO: tl.constexpr, BLOCK: tl.constexpr):
+    t = tl.program_id(0).to(tl.int64)
+    row = tl.load(Rows + t).to(tl.int64)
+    end = tl.load(Positions + t).to(tl.int64)
+    lane = tl.arange(0, BLOCK)
+    offset = t * WIDTH + lane
+    if Ids is None:
+        last = end + 1 - WIDTH + lane
+    else:
+        idx = tl.load(Ids + offset, lane < WIDTH, -1).to(tl.int64)
+        last = (idx + 1) * RATIO - 1
+    col = last // 64
+    valid = (row >= 0) & (row < N) & (last >= 0) & (last <= end) & (col < Cols)
+    page = tl.load(Table + row * Cols + col, valid, -1)
+    flat = page * (64 // RATIO) + (last % 64) // RATIO
+    tl.store(Out + offset, tl.where(page >= 0, flat, -1), lane < WIDTH)
+
+
+def _varlen_v4_indices(rows, positions, table, ids, width, ratio):
+    _v4_tensor(rows, "rows", 1, _V4_INT)
+    _check(positions, "positions", rows.device, rows.shape, _V4_INT)
+    _v4_tensor(table, "compact_table", 2, (torch.int32,), rows.device)
+    if ratio not in (1, 2) or width < 1 or not table.numel():
+        raise ValueError("invalid packed V4 index geometry")
+    if ids is not None:
+        _check(ids, "ids", rows.device, (len(rows), width), _V4_INT)
+    if any(x is not None and not x.is_contiguous() for x in (rows, positions, table, ids)):
+        raise ValueError("expected contiguous packed V4 metadata")
+    out = rows.new_empty((len(rows), width), dtype=torch.int32)
+    if len(rows):
+        with torch.cuda.device(rows.device):
+            _varlen_v4_indices_kernel[(len(rows),)](
+                rows, positions, table, ids, out, *table.shape, width, ratio,
+                triton.next_power_of_2(width),
+            )
+    return out
+
+
+def dsv41_varlen_v4_window_indices(row_of_tok, positions, compact_table, window):
+    return _varlen_v4_indices(row_of_tok, positions, compact_table, None, window, 1)
+
+
+def dsv41_varlen_v4_extra_indices(row_of_tok, positions, compact_table, ids, ratio):
+    return _varlen_v4_indices(row_of_tok, positions, compact_table, ids, ids.size(-1), ratio)
+
+
 def _v4_mapping(device, b, table, slots, ratio):
     if type(ratio) is not int or ratio not in (1, 2):
         raise ValueError("expected ratio 1 or 2")

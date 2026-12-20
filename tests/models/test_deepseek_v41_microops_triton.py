@@ -108,6 +108,8 @@ def test_jit_signatures_and_bodies():
         "dsv41_kv_rms_rotary_v4_publish_kernel": "Q NCOLS",
         "dsv41_q_kv_rotary_v4_publish_kernel": "Q H OUT_H ZERO_PAD NCOLS",
         "dsv41_v4_restore_kernel": "KIND",
+        "_convert_pages_v4": "ROWS KIND",
+        "_varlen_v4_indices_kernel": "WIDTH RATIO BLOCK",
         "dsv41_v4_indices_kernel": "NCOLS Q K RATIO WINDOW BLOCK",
     }
     assert {f.name for f in funcs.values() if f.decorator_list} == constants.keys()
