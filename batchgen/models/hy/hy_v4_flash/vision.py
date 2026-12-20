@@ -1,4 +1,4 @@
-"""HY4 Flash image-only BF16 tower. Grid metadata stays on the host."""
+"""HY4 Flash BF16 image and video tower. Grid metadata stays on the host."""
 
 from dataclasses import dataclass, fields
 
@@ -21,6 +21,10 @@ class HyV4FlashVisionConfig:
     out_hidden_size: int = 3072
     min_image_size: int = 512
     max_image_size: int = 2048
+    video_min_image_size: int = 256
+    video_max_image_size: int = 768
+    video_spatial_compression: bool = False
+    video_temporal_compression: bool = False
     img_max_token_num: int = 4096
     rms_norm_eps: float = 1e-5
     rope_2d_theta: float = 10000.0
@@ -44,7 +48,7 @@ class HyV4FlashVisionConfig:
         if missing:
             raise ValueError(f"Missing vision_config fields: {sorted(missing)}")
         cfg = cls(**{key: vision_config[key] for key in required})
-        # HF also carries packing, backend and video-only metadata.
+        # HF also carries packing and backend metadata.
         options = dict(
             model_type="hy_v4_flash",
             anyres_vit_max_image_size=cfg.max_image_size,
@@ -70,10 +74,6 @@ class HyV4FlashVisionConfig:
             "attention_backend",
             "packed_seq_alignment",
             "bias_activation_fusion",
-            "video_max_image_size",
-            "video_min_image_size",
-            "video_spatial_compression",
-            "video_temporal_compression",
         }
         unknown = vision_config.keys() - required - options.keys() - metadata
         if unknown:
@@ -84,8 +84,8 @@ class HyV4FlashVisionConfig:
         return cfg
 
 
-def image_grids(grid_thw, config):
-    """Validate host-side patch counts, accepting either HW or singleton THW."""
+def media_grids(grid_thw, config):
+    """Normalize host-side THW patch counts, including legacy HW images."""
     if isinstance(grid_thw, torch.Tensor):
         if (
             grid_thw.device.type != "cpu"
@@ -93,16 +93,16 @@ def image_grids(grid_thw, config):
             or grid_thw.shape[1] not in (2, 3)
             or grid_thw.dtype not in (torch.int32, torch.int64)
         ):
-            raise ValueError("Expected CPU integer [images, 2 or 3] grid")
+            raise ValueError("Expected CPU integer [media, 2 or 3] grid")
         grid_thw = grid_thw.tolist()
     grids = []
     for row in grid_thw:
         if (
             len(row) not in (2, 3)
             or any(type(v) is not int for v in row)
-            or (len(row) == 3 and row[0] != 1)
+            or (len(row) == 3 and row[0] < 1)
         ):
-            raise ValueError(f"Expected image HW or 1HW, got {row}")
+            raise ValueError(f"Expected image HW or media THW, got {row}")
         h, w = row[-2:]
         if any(
             v <= 0
@@ -111,8 +111,16 @@ def image_grids(grid_thw, config):
             for v in (h, w)
         ):
             raise ValueError(f"Invalid patch grid {row}")
-        grids.append((h, w))
+        grids.append((row[0] if len(row) == 3 else 1, h, w))
     return grids
+
+
+def image_grids(grid_thw, config):
+    """Accept HW and singleton THW for image-only callers."""
+    grids = media_grids(grid_thw, config)
+    if any(t != 1 for t, _, _ in grids):
+        raise ValueError("Expected image HW or 1HW")
+    return [(h, w) for _, h, w in grids]
 
 
 class HyV4FlashVisionEmbeddings(nn.Module):
@@ -272,7 +280,7 @@ class HyV4FlashPerceiveProjector(nn.Module):
 
 
 class HyV4FlashVisionEncoder(nn.Module):
-    """One attention sequence per image. Transformers PR 50903 omits visual
+    """One attention sequence per frame. Transformers PR 50903 omits visual
     rotation despite rope_2d_percent=1. Enable use_2d_rope only for comparison.
     """
 
@@ -309,23 +317,30 @@ class HyV4FlashVisionEncoder(nn.Module):
     def forward(self, pixel_values, grid_thw=None, *, image_grid_hw=None):
         if (grid_thw is None) == (image_grid_hw is None):
             raise ValueError("Supply exactly one of grid_thw or image_grid_hw")
-        grids = image_grids(
-            grid_thw if grid_thw is not None else image_grid_hw, self.config
-        )
-        if not grids:
-            raise ValueError("Expected at least one image")
-        if isinstance(pixel_values, torch.Tensor):
-            if pixel_values.ndim == 2:
-                counts = [h * w for h, w in grids]
-                if sum(counts) != len(pixel_values):
-                    raise ValueError("Packed patch count disagrees with grid")
-                pixel_values = pixel_values.split(counts)
-            elif pixel_values.ndim != 4:
-                raise ValueError("Expected BCHW or packed patches")
-        if len(pixel_values) != len(grids):
-            raise ValueError("Image count disagrees with grid")
+        if grid_thw is not None:
+            media = media_grids(grid_thw, self.config)
+        else:
+            media = [(1, h, w) for h, w in image_grids(image_grid_hw, self.config)]
+        if not media:
+            raise ValueError("Expected at least one frame")
+        packed = isinstance(pixel_values, torch.Tensor) and pixel_values.ndim == 2
+        if packed:
+            if sum(t * h * w for t, h, w in media) != len(pixel_values):
+                raise ValueError("Packed patch count disagrees with grid")
+        elif isinstance(pixel_values, torch.Tensor) and pixel_values.ndim != 4:
+            raise ValueError("Expected BCHW or packed patches")
+        elif len(pixel_values) != sum(t for t, _, _ in media):
+            raise ValueError("Frame count disagrees with grid")
         outputs = []
-        for pixels, (h, w) in zip(pixel_values, grids):
+        offset = 0
+        frames = ((h, w) for t, h, w in media for _ in range(t))
+        for h, w in frames:
+            if packed:
+                pixels = pixel_values[offset : offset + h * w]
+                offset += h * w
+            else:
+                pixels = pixel_values[offset]
+                offset += 1
             x = self.embeddings(pixels, h, w)
             rope = (
                 _rope_2d(self.config, h, w, x.device)

@@ -281,13 +281,29 @@ class HyV4FlashTokenizer(FastTokenizer):
 
     def process_multimodal(self, messages, *, add_generation_prompt=True, **kwargs):
         """Return flat host tensors for the scheduler, preserving template options."""
-        from .processor import HYV4FlashProcessor, message_images
+        from .processor import HYV4FlashProcessor, message_media
 
-        images = list(message_images(messages))
+        media = message_media(messages)
         ids = self.apply_chat_template(
             messages, add_generation_prompt=add_generation_prompt, **kwargs,
         )
-        return HYV4FlashProcessor().serving_inputs(ids, images)
+        return HYV4FlashProcessor().serving_inputs(ids, media)
+
+    def prepare_chat_inputs(self, messages, *, add_generation_prompt=True, **kwargs):
+        """Scheduler entry point for text and multimodal prompts."""
+        if any(
+            part.get("type") in ("image", "image_url", "video", "video_url")
+            for message in messages if isinstance(message.get("content"), list)
+            for part in message["content"]
+        ):
+            inputs = self.process_multimodal(
+                messages, add_generation_prompt=add_generation_prompt, **kwargs,
+            )
+            return inputs.pop("input_ids").tolist(), inputs.pop("token_types"), inputs
+        ids = self.apply_chat_template(
+            messages, tokenize=True, add_generation_prompt=add_generation_prompt, **kwargs,
+        )
+        return ids, None, None
 
     def apply_chat_template(
         self,
