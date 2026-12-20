@@ -60,7 +60,7 @@ class ChatCompletionRequest(BaseModel):
     user: Optional[str] = None
     # GPT-OSS and GLM-5.3 reasoning effort control. GLM-5.3 uses low/high/max;
     # medium remains accepted for GPT-OSS compatibility and is rejected by the
-    # GLM-5.3 scheduler path with a model-specific error.
+    # GLM-5.3 request normalization with a model-specific error.
     reasoning_effort: Optional[Union[
         Literal["low", "medium", "high", "max"],
         Annotated[int, Field(strict=True, ge=1, le=100)],
@@ -134,11 +134,13 @@ class ChatCompletionRequest(BaseModel):
         thinking = self.enable_thinking if self.enable_thinking is not None else self.thinking
         if thinking is not None:
             options.update(enable_thinking=thinking, thinking=thinking)
-        for name in ("tools", "response_format", "clear_thinking", "preserve_thinking"):
+        for name in ("tools", "clear_thinking", "preserve_thinking"):
             value = getattr(self, name)
             if value is not None:
                 options[name] = value
-        # Legacy templates may require the effort in the message alone.
+        # Keep the legacy template-only argument list unchanged.
+        if prepare_inputs and self.response_format is not None:
+            options["response_format"] = self.response_format
         if self.reasoning_effort is not None and (prepare_inputs or uses_effort_template):
             options["reasoning_effort"] = self.reasoning_effort
         return messages, options

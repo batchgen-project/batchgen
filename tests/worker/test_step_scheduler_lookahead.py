@@ -1,6 +1,7 @@
 """CPU simulations of exact votes, spare-capacity grants and later reclamation."""
 
 from dataclasses import replace
+from random import Random
 
 import pytest
 
@@ -8,7 +9,9 @@ from batchgen.contracts.decode_step import StepActionFlags
 from batchgen.sequence import SequenceBatch, SequenceStatus
 from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
 from batchgen.worker.boundary import BoundaryHandler
-from batchgen.worker.step_control_transport import LocalSingleRankStepControlTransport
+from batchgen.worker.step_control_transport import (
+    LocalSingleRankStepControlTransport,
+)
 from batchgen.worker.step_scheduler import StepScheduler
 from tests.worker.test_stage4_exact_page_admission import request, sequence
 
@@ -148,6 +151,49 @@ def test_held_rows_do_not_double_credit_private_tails():
     assert plan.onhold_uuids == ["donor"]
     assert plan.trim_pages == plan.load_pages == {}
     assert plan.extension_pages == {"a": 1, "b": 1}
+
+
+def test_initial_load_alone_and_malformed_budget():
+    plan = BoundaryHandler.compute_decisions(request({}, free=10, candidates={"new": _load()}))
+    assert plan.load_pages == {"new": 6}
+    assert plan.extension_pages == {}
+    with pytest.raises(ValueError, match="exceeds its token budget"):
+        BoundaryHandler.compute_decisions(request({"bad": _row(budget=65, mapped=3)}, free=10))
+    row = _row()
+    del row["kv_token_budget"]
+    with pytest.raises(KeyError, match="kv_token_budget"):
+        BoundaryHandler.compute_decisions(request({"bad": row}, free=10))
+
+
+def test_lookahead_preserves_exact_hold_and_load_choices_under_pressure():
+    """Compare the same pool with spare tails mapped or returned to the allocator."""
+    rng = Random(19)
+    for _ in range(256):
+        rows, exact = {}, {}
+        free = rng.randrange(4)
+        exact_free = free
+        for i in range(8):
+            pages = rng.randint(2, 6)
+            tail = rng.randint(0, 4) if i < 2 else 0
+            ctx = 64 * pages - int(tail > 0)
+            private = rng.randint(1, pages)
+            done = rng.random() < 0.1
+            rows[str(i)] = _row(ctx, pages + tail, tail=tail,
+                                exclusive_gpu_pages=private + tail, completed=done)
+            exact[str(i)] = _row(ctx, pages, exclusive_gpu_pages=private, completed=done)
+            exact_free += tail
+        loads = {f"new-{i}": _load(ctx=rng.randrange(256)) for i in range(3)}
+        draft = rng.randrange(3)
+        plan = BoundaryHandler.compute_decisions(request(rows, free=free, candidates=loads, draft=draft))
+        baseline = BoundaryHandler.compute_decisions(
+            request(exact, free=exact_free, candidates=loads, draft=draft)
+        )
+        assert plan.onhold_uuids == baseline.onhold_uuids
+        assert plan.new_load_uuids == baseline.new_load_uuids
+        assert plan.decode_uuids_final == baseline.decode_uuids_final
+        released = sum(rows[u]["exclusive_gpu_pages"] for u in plan.completed_uuids + plan.onhold_uuids)
+        charged = sum(plan.extension_pages.values()) + sum(plan.load_pages.values())
+        assert charged + draft * len(plan.load_pages) <= free + released + sum(plan.trim_pages.values())
 
 
 def test_reclaim_excludes_accepted_writes_and_speculative_reserve():

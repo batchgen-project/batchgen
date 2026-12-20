@@ -25,6 +25,7 @@ import logging
 from dataclasses import dataclass
 from typing import Dict, List, Mapping, Optional, Tuple
 
+from batchgen.worker.decode import reduce_decode_capacity_snapshot
 from batchgen.worker.engine.continuous_batching import (
     BoundaryDecisions,
     EvictionStrategy,
@@ -33,7 +34,6 @@ from batchgen.worker.engine.continuous_batching import (
     select_sequences_for_loading,
     validate_boundary_payload_alignment,
 )
-from batchgen.worker.decode import reduce_decode_capacity_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -221,7 +221,9 @@ class BoundaryHandler:
                         f"sequence {uuid} has no decode_dp_group for "
                         f"attn_tp_size={group_size}"
                     )
-                from batchgen.distributed.decode_dp_group import host_kv_owner_rank
+                from batchgen.distributed.decode_dp_group import (
+                    host_kv_owner_rank,
+                )
 
                 return host_kv_owner_rank(group, group_size)
             rank = state.get("assigned_rank")

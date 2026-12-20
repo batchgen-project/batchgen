@@ -193,9 +193,9 @@ MODULE_CONTRACT = {
         "pending_async_task.wait",
         "phase_state.bind_kv_append",
         "phase_state.bind_step",
-        "pointers.aux_k_ptrs",
         "pages_by_uuid.items",
         "pages_by_uuid.values",
+        "pointers.aux_k_ptrs",
         "pointers.aux_page_counts",
         "pointers.aux_v_ptrs",
         "pointers.primary_k_ptrs",
@@ -2305,10 +2305,11 @@ class KVCapacityEngine:
     def _collective_gpu_kv_allocation_preflight(
         self, ctx, required_pages: int, free_pages: int,
         *,
+        invariant_error: Optional[str] = None,
         deadline_check=None,
         shutdown_probe=None,
     ) -> bool:
-        """Require every rank to approve a GPU-KV allocation before mutation."""
+        """MIN vote: all ranks approve (1), refuse (0), or abort together (-1)."""
         from batchgen.worker.bounded_collective import (
             drain_cuda_stream_bounded,
             make_wait_probe,
@@ -2316,8 +2317,12 @@ class KVCapacityEngine:
         probe = make_wait_probe(
             "boundary KV collective_gpu_kv_allocation_preflight", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
         )
-        local_can_allocate = int(required_pages >= 0 and required_pages <= free_pages)
+        if required_pages < 0 or free_pages < 0:
+            invariant_error = f"invalid GPU KV counts: required={required_pages}, free={free_pages}"
+        local_can_allocate = -1 if invariant_error else int(required_pages <= free_pages)
         if ctx.facts.world_size == 1:
+            if invariant_error:
+                raise RuntimeError(f"[SCHED_INVARIANT] {invariant_error}")
             return bool(local_can_allocate)
         if not dist.is_initialized():
             raise RuntimeError(
@@ -2334,7 +2339,11 @@ class KVCapacityEngine:
         else:
             if not bounded_all_reduce(can_allocate, op=dist.ReduceOp.MIN, probe=probe):
                 raise BoundedCollectiveShutdown("cohort shutdown during boundary KV collective")
-        return bool(int(can_allocate.item()))
+        verdict = int(can_allocate.item())
+        if verdict < 0:
+            reason = invariant_error or "a peer reported an invalid GPU KV allocation"
+            raise RuntimeError(f"[SCHED_INVARIANT] {reason}")
+        return bool(verdict)
 
     def _allocate_gpu_kv_for_decode(
         self, ctx,
@@ -2542,9 +2551,14 @@ class KVCapacityEngine:
             return False
     
         for seq, total, pages, lookahead in grants:
-            added = manager.extend_pages_for_sequence(
-                seq.global_idx, total * ctx.facts.page_size
-            )
+            try:
+                added = manager.extend_pages_for_sequence(
+                    seq.global_idx, total * ctx.facts.page_size
+                )
+            except RuntimeError:
+                # The caller coordinates ON_HOLD after an allocator refusal.
+                logging.exception("Rank %s: GPU allocator rejected extension", ctx.facts.rank)
+                return False
             if added != pages:
                 raise RuntimeError(f"GPU allocator added {added} pages, expected {pages}")
             seq.grant_gpu_pages(total, initial=False)

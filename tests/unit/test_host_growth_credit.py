@@ -35,6 +35,7 @@ def _state(*, completed, allocated, owned, growth_pages=0, decoded_length=10,
         "needs_host_growth": growth_pages > 0,
         "host_growth_pages": growth_pages,
         "current_context_length": context_length,
+        "kv_token_budget": max(context_length + 1, 4096),
         "host_token_capacity": allocated * 64,
     }
 

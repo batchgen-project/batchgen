@@ -104,8 +104,8 @@ from typing import Any, Callable, List, Optional
 
 import torch.distributed as dist
 
-from batchgen.sequence.lifespan import SeqEvent
 from batchgen.sequence import SequenceStatus
+from batchgen.sequence.lifespan import SeqEvent
 from batchgen.worker.boundary import (
     BoundaryDecisions,
     BoundaryHandler,
@@ -469,12 +469,18 @@ class BoundaryPlanner:
                     for payload in all_payloads if uuid in payload['seq_state']
                 )
 
-        # Merge candidate state
+        # TP ownership is group membership. Only the scheduling inputs
+        # must agree across replicas, independent of their DP placement.
         global_candidate_info = {}
+        candidate_fields = (
+            'pages_needed', 'current_context_length', 'kv_token_budget',
+            'decode_dp_group', 'decoded_length', 'status',
+        )
         for payload in all_payloads:
             if payload and payload['candidate_state']:
                 for uuid, info in payload['candidate_state'].items():
-                    if global_candidate_info.setdefault(uuid, info) != info:
+                    first = global_candidate_info.setdefault(uuid, info)
+                    if first is not info and any(first[field] != info[field] for field in candidate_fields):
                         raise RuntimeError(
                             f"[SCHED_INVARIANT] load candidate {uuid} diverged across TP ranks"
                         )

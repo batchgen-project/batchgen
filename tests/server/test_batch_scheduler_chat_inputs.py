@@ -97,6 +97,18 @@ def test_schema_key_order_is_part_of_the_rendered_prompt():
     assert [texts for texts, _ in tokenizer.groups] == [["0"], ["1"]]
 
 
+def test_template_only_tokenizer_keeps_its_previous_arguments():
+    class TemplateOnly:
+        def apply_chat_template(self, messages, *, tokenize, add_generation_prompt):
+            assert tokenize and add_generation_prompt
+            return [int(messages[0]["content"])]
+
+    prompts, _, _, rejected = _build(
+        [_request(7, response_format={"type": "text"}, reasoning_effort="low")], TemplateOnly(),
+    )
+    assert not rejected and prompts[0].tolist() == [7]
+
+
 def test_only_bad_chunk_retries_and_rejections_match_single_requests(caplog):
     size = bs._CHAT_BATCH_SIZE
     requests = [

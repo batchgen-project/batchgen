@@ -56,6 +56,7 @@ def _state(*, rank=0, completed=False, decoded=10, extra_gpu=0, gpu_pages=4,
         "needs_host_growth": growth > 0,
         "host_growth_pages": growth,
         "current_context_length": 100,
+        "kv_token_budget": 4096,
         "host_token_capacity": 4096,
     }
 
@@ -69,7 +70,11 @@ def _decide(state, *, gpu_free, host_free=None, candidates=None, evict=False):
     return BoundaryHandler.compute_decisions(BoundaryDecisionRequest(
         decode_uuids=tuple(uuids),
         global_seq_state=state,
-        global_candidate_info=candidates or {},
+        global_candidate_info={
+            u: {"current_context_length": (info["pages_needed"] - 1) * 64,
+                "kv_token_budget": 4096, **info}
+            for u, info in (candidates or {}).items()
+        },
         per_rank_free=(gpu_free,),
         chunk_size=64,
         per_node_host_stats=stats,

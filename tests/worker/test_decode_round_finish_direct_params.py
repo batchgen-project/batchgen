@@ -16,7 +16,11 @@ import pytest
 import torch
 
 from batchgen.sequence import SequenceStatus
-from batchgen.worker import bounded_collective, decode_engine, kv_capacity_engine
+from batchgen.worker import (
+    bounded_collective,
+    decode_engine,
+    kv_capacity_engine,
+)
 from batchgen.worker.admission.context import WaitOutcome
 from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
 from batchgen.worker.bounded_collective import BoundedCollectiveShutdown

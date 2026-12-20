@@ -143,6 +143,7 @@ class KVCapacityExecutorProtocol(KVReleaseProtocol, Protocol):
     def _collective_gpu_kv_allocation_preflight(
         self, ctx, required_pages: int, free_pages: int,
         *,
+        invariant_error: Optional[str] = None,
         deadline_check: Optional[Callable[[str], None]] = None,
         shutdown_probe: Optional[Callable[[], bool]] = None,
     ) -> bool: ...

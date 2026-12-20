@@ -10,10 +10,6 @@ from unittest.mock import Mock
 
 import pytest
 
-from batchgen.worker.engine.composition_root import (
-    create_decode_admission_config,
-    validate_decode_options,
-)
 from batchgen.contracts.decode_step import DecodeAdmissionConfig
 from batchgen.sequence import SequenceBatch, SequenceEntry, SequenceStatus
 from batchgen.worker.admission.context import (
@@ -27,6 +23,10 @@ from batchgen.worker.boundary import (
     BoundarySeqMeta,
 )
 from batchgen.worker.decode import DecodeCapacitySnapshot, DecodeScheduler
+from batchgen.worker.engine.composition_root import (
+    create_decode_admission_config,
+    validate_decode_options,
+)
 from batchgen.worker.kv_capacity_engine import KVCapacityEngine
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -113,6 +113,7 @@ def request(states, *, free=0, candidates=None, draft=0):
 
 def state(*, mapped=12, exclusive=2, need=1, completed=False):
     return dict(assigned_rank=0, decoded_length=1, completed=completed,
+                current_context_length=mapped * 64, kv_token_budget=(mapped + need) * 64,
                 gpu_pages_allocated=mapped, exclusive_gpu_pages=exclusive,
                 additional_pages_needed=need, needs_host_growth=False)
 
@@ -198,9 +199,11 @@ def test_decode_entry_prefix_credit_clamps_partial_tail(ctx_len, req_pages, expe
     assert all(sum(pages for _, pages in runs.get(s.uuid, ())) == expected for s in seqs)
 
 
-def test_boundary_planner_uses_cpu_snapshot_and_global_allocator_ids():
+@pytest.mark.parametrize("peer_growth", [False, True])
+def test_boundary_planner_uses_cpu_snapshot_and_global_allocator_ids(peer_growth):
     seq = sequence(7)
     ctx = context([seq], max_step_tokens=4, crossing_reserve_pages=1)
+    ctx = replace(ctx, facts=replace(ctx.facts, world_size=2))
     manager = Mock(is_initialized=True, config=SimpleNamespace(num_pages=64))
     manager.free_page_count_fast.return_value = 20
     manager.count_exclusive_gpu_pages.return_value = 1
@@ -213,10 +216,17 @@ def test_boundary_planner_uses_cpu_snapshot_and_global_allocator_ids():
     fn.__globals__['_compute_decisions'] = lambda *a: SimpleNamespace(scheduler_error=None, completed_uuids=[], onhold_uuids=[])
     gathered = []
     def gather(out, value):
-        out[:] = [value]
+        if isinstance(value, dict):
+            peer = dict(value['seq_state'][seq.uuid], assigned_rank=1, needs_host_growth=peer_growth)
+            out[:] = [value, dict(value, seq_state={"remote": peer})]
+        else:
+            out[:] = [value, []]
         gathered.append(value)
     fn.__globals__['dist'] = SimpleNamespace(all_gather_object=gather, broadcast_object_list=lambda *a, **kw: None)
-    module.BoundaryPlanner().plan(ctx, lambda s: False, 128, [seq.uuid], manager, SimpleNamespace(), 0, kv_engine=engine)
+    module.BoundaryPlanner().plan(ctx, lambda s: False, 128, [seq.uuid, "remote"], manager, SimpleNamespace(), 0, kv_engine=engine)
+    engine._gather_host_kv_stats_by_node.assert_called_once_with(ctx, None, need_reclaimable=peer_growth)
+    assert not gathered[0]['seq_state'][seq.uuid]['needs_host_growth']
+    assert gathered[0]['seq_state'][seq.uuid]['kv_token_budget'] == seq.kv_token_budget
     assert gathered[0]['seq_state'][seq.uuid]['exclusive_gpu_pages'] == 1
     assert gathered[0]['seq_state'][seq.uuid]['additional_pages_needed'] == 1
     manager.free_page_count_fast.assert_called_once_with()
@@ -231,7 +241,9 @@ def test_draft_page_charge_limits_initial_and_boundary_admission():
     cap = DecodeCapacitySnapshot(8, (8,), (8,), (8,))
     req = module._make_decode_batch_request(ctx, [s.uuid for s in seqs], cap, 128)
     assert len(DecodeScheduler.select_decode_batch(req)) == 2
-    candidates = {s.uuid: dict(pages_needed=1, assigned_rank=0, decoded_length=0) for s in seqs}
+    candidates = {s.uuid: dict(pages_needed=1, assigned_rank=0, decoded_length=0,
+                               current_context_length=1, kv_token_budget=s.kv_token_budget)
+                  for s in seqs}
     assert len(BoundaryHandler.compute_decisions(request({}, free=8, candidates=candidates, draft=2)).new_load_uuids) == 2
 
 
@@ -347,7 +359,9 @@ def test_exact_draft_charge_requires_matching_provider_capability():
 
 @pytest.mark.parametrize('name', ['eagle3', 'dflash', 'mtp', 'dfly'])
 def test_invalid_serving_configuration_fails_before_gpu_initialization(name):
-    from batchgen.worker.engine.composition_root import resolve_serving_spec_settings
+    from batchgen.worker.engine.composition_root import (
+        resolve_serving_spec_settings,
+    )
     with pytest.raises(ValueError):
         resolve_serving_spec_settings(model_name='gpt-oss-120b', algorithm=name,
                                       draft_path=None, num_tokens=3)
@@ -384,7 +398,7 @@ def test_extension_includes_unretired_upper_bound(reserve):
 @pytest.mark.parametrize('options', [dict(speculative_algorithm='invalid'),
     dict(decode_page_crossing_reserve=2), dict(speculative_algorithm='mtp', speculative_num_tokens=0)])
 def test_server_args_validation_rejects_invalid_configuration(tmp_path, monkeypatch, options):
-    from tests.test_server_args import server_args_module, _args
+    from tests.test_server_args import _args, server_args_module
     monkeypatch.setattr(server_args_module, '_ensure_local_port_free', lambda *a: None)
     args = _args(tmp_path, model='tencent/Hy4', nnodes=1, world_size=8,
                  distributed_weight_config=None, **options)
@@ -394,8 +408,10 @@ def test_server_args_validation_rejects_invalid_configuration(tmp_path, monkeypa
 
 @pytest.mark.parametrize('name', ['eagle3', 'dflash', 'mtp', 'dfly'])
 def test_server_args_validation_accepts_declared_names(tmp_path, monkeypatch, name):
-    from tests.test_server_args import server_args_module, _args
-    from tests.integration.test_live_serving_worker_spec_wiring import checkpoint
+    from tests.integration.test_live_serving_worker_spec_wiring import (
+        checkpoint,
+    )
+    from tests.test_server_args import _args, server_args_module
     monkeypatch.setattr(server_args_module, '_ensure_local_port_free', lambda *a: None)
     path = checkpoint(tmp_path, name) if name in ('eagle3', 'dflash') else None
     args = _args(tmp_path, model='GLM-5.3' if name == 'mtp' else 'tencent/Hy4', nnodes=1, world_size=8,
@@ -411,7 +427,9 @@ def test_server_args_validation_accepts_declared_names(tmp_path, monkeypatch, na
 def test_launch_bounds_with_unretired_advance_and_exact_boundary_extension(page_size, width, reserve):
     from batchgen.contracts.decode_step import StepActionFlags
     from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
-    from batchgen.worker.step_control_transport import LocalSingleRankStepControlTransport
+    from batchgen.worker.step_control_transport import (
+        LocalSingleRankStepControlTransport,
+    )
     from batchgen.worker.step_scheduler import StepScheduler
 
     # Enumerate every offset at a crossing and a token-budget tail. Vanilla

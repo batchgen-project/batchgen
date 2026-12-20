@@ -62,7 +62,7 @@ def _launch_runtime(*, aux_failure, registered):
     )
 
 
-def _boundary_call(runtime, monkeypatch, *, upgrade):
+def _boundary_call(runtime, monkeypatch, *, upgrade, extra=0):
     """Run the real facade, executor and engine launch with CPU allocators."""
     monkeypatch.setitem(
         sys.modules, "batchgen.kv_cache.dual_host_kv_coordinator",
@@ -75,13 +75,17 @@ def _boundary_call(runtime, monkeypatch, *, upgrade):
         def free_page_count_fast(self):
             return 8
 
+        def extend_pages_for_sequence(self, gid, tokens):
+            assert (gid, tokens) == (17, (2 + extra) * 64)
+            return extra
+
     monkeypatch.setitem(
         sys.modules, "batchgen.kv_cache.dual_kv_cache_coordinator",
         SimpleNamespace(DualKVCacheCoordinator=DualGPU),
     )
     seqs = {
         "live": SimpleNamespace(global_idx=11),
-        "pending": SimpleNamespace(global_idx=17, kv_token_budget=512,
+        "pending": SimpleNamespace(global_idx=17, kv_token_budget=512, record_gpu_lookahead=Mock(),
                                    get_gpu_pages_for_initial_load=lambda **kwargs: 2),
     }
     ctx = SimpleNamespace(
@@ -98,7 +102,7 @@ def _boundary_call(runtime, monkeypatch, *, upgrade):
     decisions = SimpleNamespace(
         completed_uuids=[], active_uuids=["live"], host_evicted_uuids=[],
         onhold_uuids=[], growth_feasible=False, seqs_needing_extension=[],
-        new_load_uuids=["pending"], load_pages={"pending": 2},
+        new_load_uuids=["pending"], load_pages={"pending": 2 + extra},
         extension_pages={}, trim_pages={},
     )
     engine = runtime.engine
@@ -120,6 +124,16 @@ def _boundary_call(runtime, monkeypatch, *, upgrade):
         async_dma=runtime.channel,
         kv_engine=engine,
     )
+
+
+def test_dual_load_copies_only_mandatory_pages_from_both_host_pools(monkeypatch):
+    runtime = _launch_runtime(aux_failure=False, registered=True)
+    runtime.pointers.primary_page_counts = runtime.pointers.aux_page_counts = torch.tensor([6])
+    _boundary_call(runtime, monkeypatch, upgrade=True, extra=4)
+    assert runtime.pointers.primary_page_counts.tolist() == [2]
+    assert runtime.pointers.aux_page_counts.tolist() == [2]
+    assert runtime.pointers.primary_page_counts.dtype == torch.int32
+    assert runtime.engine._allocate_gpu_pages_with_host_identity.call_args.args[-1] == [2 * 64]
 
 
 @pytest.mark.parametrize("upgrade", [False, True])

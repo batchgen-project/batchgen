@@ -132,8 +132,8 @@ import torch
 import torch.distributed as dist
 
 from batchgen.contracts.decode_step import SequenceLifecycleObserver
-from batchgen.sequence.lifespan import SeqEvent
 from batchgen.sequence import SequenceStatus
+from batchgen.sequence.lifespan import SeqEvent
 from batchgen.worker.admission.plan import (
     StatusEdge,
     Transition,
@@ -497,7 +497,9 @@ class BoundaryExecutor:
                 # is remembered: the decoded suffix lives only in that group's
                 # node's trajectory book, so re-grouping must land on it. No-op
                 # for G==1 (the field is always None on the validated pure-DP path).
-                from batchgen.distributed.decode_dp_group import evict_from_decode_dp_group
+                from batchgen.distributed.decode_dp_group import (
+                    evict_from_decode_dp_group,
+                )
                 evict_from_decode_dp_group(seq)
             # None of the per-sequence steps above reads a status; the rows'
             # EVICTED transition was applied at the single planned point above.
@@ -649,6 +651,10 @@ class BoundaryExecutor:
         # Calculate completed count BEFORE early return to ensure final iteration reports correctly
         timing.total_completed_cumulative = len(ctx.sched.pool.get_sequences_by_status(SequenceStatus.COMPLETED))
 
+        if (set(decisions.new_load_uuids) != decisions.load_pages.keys()
+                or len(decisions.new_load_uuids) != len(decisions.load_pages)
+                or decisions.load_pages.keys() & set(decode_uuids)):
+            raise RuntimeError("[SCHED_INVARIANT] invalid GPU load membership")
         if not decode_uuids and not decisions.new_load_uuids:
             timing.total_ms = (time.perf_counter() - boundary_start) * 1000
             return decode_uuids, batch, None, [], [], [], True, None
@@ -700,6 +706,11 @@ class BoundaryExecutor:
             max_step_tokens=ctx.facts.max_step_tokens,
             crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
         )
+        survivors = set(decode_uuids)
+        if (not survivors.issuperset(decisions.trim_pages)
+                or not survivors.issuperset(decisions.extension_pages)
+                or decisions.trim_pages.keys() & decisions.extension_pages.keys()):
+            raise RuntimeError("[SCHED_INVARIANT] invalid GPU extension or trim membership")
         if decisions.trim_pages:
             trim_ok = True
             try:
@@ -708,7 +719,7 @@ class BoundaryExecutor:
                         continue
                     seq = ctx.sched.pool.get_sequence(uuid)
                     unused = seq.get_reclaimable_gpu_pages(**limits)
-                    if not 0 < count <= unused or uuid in decisions.extension_pages:
+                    if type(count) is not int or not 0 < count <= unused:
                         raise ValueError(f"invalid GPU trim for {uuid}: {count}, unused={unused}")
                     gpu_manager.trim_sequence_pages(seq.global_idx, count)
                     seq.grant_gpu_pages(seq.gpu_pages_allocated - count, initial=False)
@@ -731,51 +742,52 @@ class BoundaryExecutor:
             if u in ctx.sched.seq_table.uuid_to_local
         }
         mandatory_set = set(remaining_needing_ext)
-        if not mandatory_set.issubset(decisions.extension_pages) or not set(
-            decisions.extension_pages
-        ).issubset(decode_uuids):
+        if not mandatory_set.issubset(decisions.extension_pages):
             raise RuntimeError("[SCHED_INVARIANT] invalid GPU extension membership")
         optional_before = {}
         extension_preflight_ok = True
+        extension_error = None
         if decisions.extension_pages:
             try:
+                mandatory_pages = 0
                 for uuid, pages in pages_by_uuid.items():
                     seq = ctx.sched.pool.get_sequence(uuid)
                     mandatory = seq.get_additional_gpu_pages_needed(**limits)
-                    if (mandatory > 0) != (uuid in mandatory_set) or pages < max(1, mandatory):
+                    if (type(pages) is not int or pages < max(1, mandatory)
+                            or (mandatory > 0) != (uuid in mandatory_set)
+                            or (seq.gpu_pages_allocated + pages - 1) * ctx.facts.page_size >= seq.kv_token_budget):
                         raise ValueError(f"invalid GPU extension for {uuid}: {pages}, need {mandatory}")
+                    mandatory_pages += mandatory
                     if not mandatory:
                         optional_before[uuid] = (seq.gpu_pages_allocated, seq.gpu_lookahead_pages)
-                local_extension_pages = sum(pages_by_uuid.values())
+                # Do not spend capacity already promised to selected loads.
+                load_reservation = sum(
+                    pages for uuid, pages in decisions.load_pages.items()
+                    if uuid in ctx.sched.seq_table.uuid_to_local
+                )
+                local_extension_pages = sum(pages_by_uuid.values()) + load_reservation
                 local_extension_free = (
                     gpu_manager.free_page_count_fast()
                     if gpu_manager is not None and gpu_manager.is_initialized else 0
                 )
+                if mandatory_pages <= local_extension_free < local_extension_pages:
+                    raise RuntimeError("capacity changed before granting GPU lookahead or loads")
             except Exception as exc:
                 logging.exception("Rank %s: boundary extension snapshot failed", ctx.facts.rank)
-                kv._collective_gpu_kv_allocation_preflight(ctx, 1, 0, **wait_kwargs)
-                raise RuntimeError(
-                    f"[SCHED_INVARIANT] boundary extension snapshot failed: "
-                    f"{type(exc).__name__}: {exc}"
-                ) from exc
+                extension_error = f"boundary extension snapshot failed: {type(exc).__name__}: {exc}"
+                local_extension_pages = local_extension_free = 0
             extension_preflight_ok = kv._collective_gpu_kv_allocation_preflight(
-                ctx,
-                local_extension_pages, local_extension_free,
-                **wait_kwargs,
+                ctx, local_extension_pages, local_extension_free,
+                invariant_error=extension_error, **wait_kwargs,
             )
 
         local_extension_success = extension_preflight_ok
         if extension_preflight_ok and pages_by_uuid:
             try:
                 local_extension_success = kv._extend_gpu_kv_allocation(ctx, pages_by_uuid)
-            except Exception:
-                # The stats preflight is only advisory if the allocator itself
-                # rejects a request. Convert that local failure into the second
-                # collective so peers can roll back without deadlocking here.
-                logging.exception(
-                    "Rank %s: GPU-KV extension raised after collective preflight",
-                    ctx.facts.rank,
-                )
+            except Exception as exc:
+                logging.exception("Rank %s: invalid GPU-KV extension", ctx.facts.rank)
+                extension_error = f"GPU-KV extension failed: {type(exc).__name__}: {exc}"
                 local_extension_success = False
         if decisions.extension_pages and extension_preflight_ok:
             # An allocator can still reject a request after the stats check. Make
@@ -787,7 +799,7 @@ class BoundaryExecutor:
                 ctx,
                 0 if local_extension_success else 1,
                 1 if local_extension_success else 0,
-                **wait_kwargs,
+                invariant_error=extension_error, **wait_kwargs,
             )
 
         if not local_extension_success:
@@ -939,13 +951,13 @@ class BoundaryExecutor:
 
             if new_load_local:
                 copy_counts = None
+                for seq, mandatory, pages in load_grants:
+                    seq.record_gpu_lookahead(pages - mandatory)
                 if any(pages > mandatory for _, mandatory, pages in load_grants):
                     copy_counts = torch.tensor(
                         [mandatory for _, mandatory, _ in load_grants],
                         dtype=torch.int32, device="cpu",
                     )
-                    for seq, mandatory, pages in load_grants:
-                        seq.record_gpu_lookahead(pages - mandatory)
                 timing.load_alloc_ms = (time.perf_counter() - t0) * 1000
 
                 t_launch = time.perf_counter()
