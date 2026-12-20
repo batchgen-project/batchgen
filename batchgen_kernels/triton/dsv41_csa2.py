@@ -530,8 +530,19 @@ def dsv41_varlen_fp4_indexer_scores_kernel(
         active = k < live
     ptr, valid = _varlen_rows(Pool, Table, row, (k + 1) * R - 1, active,
                               N, PAGES, R, 68, COUNT)
-    raw = tl.load(ptr[:, None] + lane[None, :], valid[:, None], 0)
-    exp = tl.load(ptr[:, None] + 64 + lane[None, :] // 16, valid[:, None], 127)
+    # Indexer rows are 68 bytes (17 x uint32), so odd rows are 4-byte aligned,
+    # never 16-byte aligned. Stride-2 uint32 loads guarantee 32-bit global loads
+    # (never ld.global.v4.b32) even when candidate_blocks makes k = block * 8 + r.
+    p32 = ptr.to(tl.pointer_type(tl.uint32))
+    w_idx = tl.arange(0, 8)
+    w0 = tl.load(p32[:, None] + (2 * w_idx)[None, :], valid[:, None], 0)
+    w1 = tl.load(p32[:, None] + (2 * w_idx + 1)[None, :], valid[:, None], 0)
+    words = tl.interleave(w0, w1)
+    b_shift = (tl.arange(0, 4) * 8).to(tl.uint32)
+    raw = tl.reshape((words[:, :, None] >> b_shift[None, None, :]) & 0xFF, (64, 64)).to(tl.uint8)
+    exp_word = tl.load(p32 + 16, valid, 0x7F7F7F7F)
+    exp_bytes = ((exp_word[:, None] >> b_shift[None, :]) & 0xFF).to(tl.uint8)
+    exp = tl.reshape(tl.broadcast_to(exp_bytes[:, :, None], (64, 4, 16)), (64, 64))
     scale = decode_ue8m0_bytes(exp)
     even = (_fp4(raw & 15) * scale).to(tl.bfloat16)
     odd = (_fp4(raw >> 4) * scale).to(tl.bfloat16)
