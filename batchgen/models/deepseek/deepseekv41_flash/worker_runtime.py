@@ -626,7 +626,10 @@ class WorkerRuntime:
             not counts or len(counts) != len(sids) or sum(counts) != ids.numel()
             or any(n < 1 or n > self.max_length for n in counts)
         ):
-            raise ValueError("V4.1 packed lengths disagree with input IDs")
+            raise ValueError(
+                f"V4.1 packed lengths disagree with input IDs: "
+                f"counts={counts} sids={len(sids)} ids={ids.numel()} max_length={self.max_length}"
+            )
         rows = getattr(ps, "prefill_pool_batch", None)
         p = self.host.page_size
         record = self.config.head_dim + self.config.head_dim // 32
