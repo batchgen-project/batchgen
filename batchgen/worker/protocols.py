@@ -104,6 +104,7 @@ class KVCapacityPlannerProtocol(Protocol):
     def _gather_host_kv_stats_by_node(
         self, ctx, worker_view: Optional[object],
         *,
+        need_reclaimable: bool = True,
         deadline_check: Optional[Callable[[str], None]] = None,
         shutdown_probe: Optional[Callable[[], bool]] = None,
     ) -> List[Dict[str, int]]: ...
@@ -154,7 +155,7 @@ class KVCapacityExecutorProtocol(KVReleaseProtocol, Protocol):
         deadline_check: Optional[Callable[[str], None]] = None,
         shutdown_probe: Optional[Callable[[], bool]] = None,
     ) -> bool: ...
-    def _extend_gpu_kv_allocation(self, ctx, uuids: List[str]) -> bool: ...
+    def _extend_gpu_kv_allocation(self, ctx, pages_by_uuid: Dict[str, int]) -> bool: ...
     def _host_views_by_group(self, ctx) -> dict: ...
     def _launch_dual_host_kv_load(
         self,

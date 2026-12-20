@@ -683,7 +683,7 @@ def test_serving_tokenizer_ids_match_the_tokenizer_assets():
 # The scheduler's prompt seam forwards the request's tools
 # --------------------------------------------------------------------------- #
 
-SEAM_METHODS = ("_construct_prompt", "_inject_reasoning_effort", "_chat_prompt_ids")
+SEAM_METHODS = ("_construct_prompt", "_chat_prompt_ids")
 SEAM_FUNCTIONS = ("completion_prompt_to_text", "prompt_ids_array")
 
 

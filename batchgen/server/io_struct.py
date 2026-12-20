@@ -8,7 +8,7 @@ request/response shapes for batch execution, file management, and worker input.
 from __future__ import annotations
 
 MODULE_CONTRACT = {
-    "purpose": 'Pydantic HTTP request/response schemas and batch object builders for the server API.',
+    "purpose": 'HTTP request/response schemas, chat request normalization and batch object builders.',
     "state_lifetime": 'stateless',
     "owned_mutable_state": (),
     "allowed_collaborators": (),
@@ -72,6 +72,7 @@ class ChatCompletionRequest(BaseModel):
         default=None,
         description="List of tools the model may call (OpenAI function-calling format)",
     )
+    response_format: Optional[Dict[str, Any]] = None
     thinking: Optional[bool] = Field(
         default=None,
         description="Enable/disable thinking mode (None = model default)",
@@ -97,6 +98,50 @@ class ChatCompletionRequest(BaseModel):
         default=False,
         description="If true, EOS and stop tokens do not end generation; max tokens and the context limit still do.",
     )
+
+    def _template_inputs(self, *, prepare_inputs: bool) -> tuple[list[dict], dict]:
+        """Normalize request controls once for both single and batched chat."""
+        uses_effort_template = "glm-5.3" in self.model.lower()
+        if uses_effort_template:
+            if self.enable_thinking is False or self.thinking is False:
+                raise ValueError(
+                    "GLM-5.3 does not support enable_thinking=false; "
+                    "use reasoning_effort=low/high/max with thinking enabled."
+                )
+            if self.reasoning_effort == "medium":
+                raise ValueError(
+                    "GLM-5.3 reasoning_effort must be low, high, or max; "
+                    "medium is unsupported."
+                )
+        messages = [m.model_dump(exclude_none=True) for m in self.messages]
+        if "gpt-oss" in self.model.lower():
+            # Harmony encodes effort in the first system message. Work on
+            # the copied messages so a chunk retry never injects it twice.
+            effort = self.reasoning_effort if self.reasoning_effort is not None else "low"
+            header = f"Reasoning: {effort}"
+            for message in messages:
+                if message["role"] == "system":
+                    content = message.get("content")
+                    prefix = header + "\n"
+                    message["content"] = (
+                        [{"type": "text", "text": prefix}, *content]
+                        if isinstance(content, list) else prefix + (content or "")
+                    )
+                    break
+            else:
+                messages.insert(0, {"role": "system", "content": header})
+        options = {}
+        thinking = self.enable_thinking if self.enable_thinking is not None else self.thinking
+        if thinking is not None:
+            options.update(enable_thinking=thinking, thinking=thinking)
+        for name in ("tools", "response_format", "clear_thinking", "preserve_thinking"):
+            value = getattr(self, name)
+            if value is not None:
+                options[name] = value
+        # Legacy templates may require the effort in the message alone.
+        if self.reasoning_effort is not None and (prepare_inputs or uses_effort_template):
+            options["reasoning_effort"] = self.reasoning_effort
+        return messages, options
 
     @validator("stream")
     def validate_stream(cls, value: Optional[bool]) -> Optional[bool]:

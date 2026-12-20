@@ -16,7 +16,7 @@ import pytest
 import torch
 
 from batchgen.sequence import SequenceStatus
-from batchgen.worker import decode_engine, kv_capacity_engine
+from batchgen.worker import bounded_collective, decode_engine, kv_capacity_engine
 from batchgen.worker.admission.context import WaitOutcome
 from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
 from batchgen.worker.bounded_collective import BoundedCollectiveShutdown
@@ -926,7 +926,9 @@ def test_nccl_kv_stalled_error_sync_event_is_bounded(nccl_kv_wait, phase, shutdo
             case.wait(sync_distributed_errors=True, cohort_shutdown_probe=probe)
         deadline.assert_called_once_with()
     assert len(works) == phase
-    assert case.event.query.call_count == 2 * phase + 1
+    # The abort fires after the first sleep, following the bounded spin.
+    spins = signature(bounded_collective.poll_dist_work_bounded).parameters["spin_iters"].default
+    assert case.event.query.call_count == 2 * phase + spins + 1
     for idx, work in enumerate(works, start=1):
         if stream_ordered:
             work.block_current_stream.assert_called_once_with()
@@ -1276,7 +1278,10 @@ def test_failed_append_drains_stream_and_retains_keepalives(real_kv_wait, with_p
     del source
 
     def ready():
-        gc.collect()
+        # Exercise lifetime at both ends of the wait without a full GC on
+        # every poll in the busy-spin interval.
+        if case.event.query.call_count <= 1 or case.sleep.called:
+            gc.collect()
         assert ref() is not None
         assert case.channel.pending_kv_append_tasks == (task,)
         assert case.channel.pending_kv_append_tensors == (ref(),)
@@ -1293,7 +1298,8 @@ def test_failed_append_drains_stream_and_retains_keepalives(real_kv_wait, with_p
             case.wait(**kwargs)
     task.wait.assert_called_once_with()
     if with_probe:
-        assert case.event.query.call_count == 2
+        spins = signature(bounded_collective.drain_cuda_stream_bounded).parameters["spin_iters"].default
+        assert case.event.query.call_count == spins + 2
         case.event.record.assert_called_once_with(case.cuda.current_stream.return_value)
         case.cuda.current_stream.assert_called_once_with(case.ctx.facts.device)
         case.sleep.assert_called_once_with(0.0005)

@@ -28,6 +28,7 @@ class _FakeSeq:
         self.decode_dp_group = None
         self.status = SequenceStatus.PREFILLED
         self.gpu_pages_allocated = 0
+        self.gpu_lookahead_pages = 0
         self.host_pages_allocated = 2
         self.current_context_length = 64
         self.prompt_length = 64

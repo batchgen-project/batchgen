@@ -1812,6 +1812,23 @@ class GPUPagedKVCacheManager:
 		if sequence_ids:
 			self._clear_active_page_pointer_tables()
 
+	def _check_private_tail(self, sequence_id: int, count: int) -> None:
+		self._ensure_initialized()
+		state = self._get_sequence_state(sequence_id)
+		if type(count) is not int or not 0 < count < state.pages.numel():
+			raise ValueError(f"Invalid GPU tail size {count} for sequence {sequence_id}")
+		for page in state.pages[-count:].tolist():
+			if self._gpu_page_refcounts.get(page) != 1 or page in self._gpu_page_to_shared_key:
+				raise RuntimeError(f"GPU page {page} is not a private lookahead page")
+
+	def trim_sequence_pages(self, sequence_id: int, count: int) -> None:
+		"""Return unused private tail pages after fencing all decode readers."""
+		self._check_private_tail(sequence_id, count)
+		state = self._sequences[sequence_id]
+		self._release_gpu_pages(state.pages[-count:])
+		state.pages = state.pages[:-count]
+		self._clear_active_page_pointer_tables()
+
 	def _release_sequence_prefix_pages(
 		self, sequence_id: int, num_pages: int
 	) -> List[int]:

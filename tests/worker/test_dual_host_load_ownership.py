@@ -81,7 +81,8 @@ def _boundary_call(runtime, monkeypatch, *, upgrade):
     )
     seqs = {
         "live": SimpleNamespace(global_idx=11),
-        "pending": SimpleNamespace(global_idx=17, get_gpu_pages_for_initial_load=lambda **kwargs: 2),
+        "pending": SimpleNamespace(global_idx=17, kv_token_budget=512,
+                                   get_gpu_pages_for_initial_load=lambda **kwargs: 2),
     }
     ctx = SimpleNamespace(
         facts=SimpleNamespace(rank=0, world_size=1, page_size=64,
@@ -97,7 +98,8 @@ def _boundary_call(runtime, monkeypatch, *, upgrade):
     decisions = SimpleNamespace(
         completed_uuids=[], active_uuids=["live"], host_evicted_uuids=[],
         onhold_uuids=[], growth_feasible=False, seqs_needing_extension=[],
-        new_load_uuids=["pending"],
+        new_load_uuids=["pending"], load_pages={"pending": 2},
+        extension_pages={}, trim_pages={},
     )
     engine = runtime.engine
     engine._prepare_dual_kv_load_pointers = Mock(return_value=runtime.pointers)

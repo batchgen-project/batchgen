@@ -11,7 +11,7 @@ All ranks execute their local portion after the caller broadcasts the decision.
 from __future__ import annotations
 
 MODULE_CONTRACT = {
-    "purpose": 'Pure rank-0 page-boundary scheduling decisions (completion, extension, eviction, on-hold, async load planning).',
+    "purpose": 'Plan exact rank-0 admission, eviction and GPU-KV lookahead at decode boundaries.',
     "state_lifetime": 'stateless',
     "owned_mutable_state": (),
     "allowed_collaborators": (
@@ -36,6 +36,8 @@ from batchgen.worker.engine.continuous_batching import (
 from batchgen.worker.decode import reduce_decode_capacity_snapshot
 
 logger = logging.getLogger(__name__)
+
+H_COALESCE_PAGES = 4
 
 # The worker package reaches the scheduler's boundary types through this
 # module only; the gather step (admission/boundary_planner.py) takes the
@@ -91,6 +93,41 @@ class BoundaryDecisionRequest:
     # ``DecodeBatchRequest``.
     max_rank_bsz: int = 0
     draft_kv_pages_per_seq: int = 0
+    page_size: int = 64
+
+
+def _coalesced_pages(
+    rows: List[Tuple[str, dict, int]], spare_pages: int, page_size: int,
+) -> Dict[str, int]:
+    """Largest common horizon affordable after all mandatory allocations.
+
+    Keep half the physical spare capacity for subsequent arrivals. The
+    cushion only limits optional grants, never admission or eviction.
+    """
+    limits = []
+    for uuid, state, mapped in rows:
+        budget = (state['kv_token_budget'] + page_size - 1) // page_size
+        if mapped > budget:
+            raise ValueError(f"GPU reservation for {uuid} exceeds its token budget")
+        next_write = state['current_context_length'] // page_size + 1
+        if min(budget, next_write + H_COALESCE_PAGES) > mapped:
+            limits.append((uuid, next_write, budget, mapped))
+    if not limits or spare_pages == 0:
+        return {}
+    available = spare_pages - spare_pages // 2
+    for horizon in range(H_COALESCE_PAGES, 0, -1):
+        extra = {}
+        remaining = available
+        for uuid, next_write, budget, mapped in limits:
+            pages = min(budget, next_write + horizon) - mapped
+            if pages > remaining:
+                break
+            if pages > 0:
+                extra[uuid] = pages
+                remaining -= pages
+        else:
+            return extra
+    return {}
 
 
 class BoundaryHandler:
@@ -106,6 +143,8 @@ class BoundaryHandler:
         """
         if type(req.draft_kv_pages_per_seq) is not int or req.draft_kv_pages_per_seq < 0:
             raise ValueError("draft_kv_pages_per_seq must be a non-negative integer")
+        if type(req.page_size) is not int or req.page_size <= 0:
+            raise ValueError("page_size must be a positive integer")
         decode_uuids = req.decode_uuids
         global_seq_state = req.global_seq_state
         global_candidate_info = req.global_candidate_info
@@ -265,7 +304,7 @@ class BoundaryHandler:
         per_node_growth_plans = {}
         growth_pages_by_uuid = dict(zip(host_growth_uuids, host_growth_pages_list))
         remaining_growth_by_uuid = dict(growth_pages_by_uuid)
-        if per_node_host_stats:
+        if host_growth_uuids and per_node_host_stats:
             host_stats_by_node = {
                 int(stats.get('node_id', idx)): stats
                 for idx, stats in enumerate(per_node_host_stats)
@@ -312,7 +351,10 @@ class BoundaryHandler:
                 free_pages = int(node_stats.get('num_free_pages', 0) or 0)
                 # Retained prefix pages the node leader can reclaim before
                 # growth (the execution phase releases them on demand).
-                reclaimable_pages = int(node_stats.get('num_reclaimable_pages', 0) or 0)
+                reclaimable_pages = (
+                    int(node_stats.get('num_reclaimable_pages', 0) or 0)
+                    if node_growth_uuids else 0
+                )
                 completed_host_pages = sum(
                     host_owned_pages(uuid) for uuid in node_completed_uuids
                 )
@@ -420,12 +462,21 @@ class BoundaryHandler:
 
         # GPU page extension / on-hold decisions
         seqs_needing_extension = []
-        total_additional_by_rank = [0] * world_size
+        total_additional_by_rank = [0] * num_capacity_groups
+        reclaimable = {}
 
         for uuid in decode_after_eviction:
-            state = global_seq_state.get(uuid)
-            if state and state['additional_pages_needed'] > 0:
-                capacity = capacity_group(state, uuid)
+            state = global_seq_state[uuid]
+            capacity = capacity_group(state, uuid)
+            # Previously granted private tails are available to mandatory
+            # demand. A held row must not give us this credit a second time.
+            tail = state.get('reclaimable_gpu_pages', 0)
+            if tail:
+                if not 0 < tail <= state['exclusive_gpu_pages'] or state['additional_pages_needed']:
+                    raise ValueError(f"invalid reclaimable GPU tail for {uuid}: {tail}")
+                reclaimable[uuid] = tail
+                capacity_free_pages[capacity] += tail
+            if state['additional_pages_needed'] > 0:
                 total_additional_by_rank[capacity] += state['additional_pages_needed']
                 seqs_needing_extension.append(uuid)
 
@@ -435,7 +486,7 @@ class BoundaryHandler:
         )
 
         onhold_uuids = []
-        actual_extension_by_rank = [0] * world_size
+        actual_extension_by_rank = [0] * num_capacity_groups
 
         if all_can_extend:
             actual_extension_by_rank = list(total_additional_by_rank)
@@ -462,7 +513,7 @@ class BoundaryHandler:
                         if freed >= pages_to_free:
                             break
                         onhold_uuids.append(uuid)
-                        credit = state['exclusive_gpu_pages']
+                        credit = state['exclusive_gpu_pages'] - reclaimable.get(uuid, 0)
                         freed += credit
                         # This victim will not write again before being resumed.
                         pages_to_free -= state['additional_pages_needed']
@@ -548,6 +599,7 @@ class BoundaryHandler:
         decode_uuids_final = [u for u in decode_after_eviction if u not in onhold_set]
 
         new_load_uuids = []
+        load_cost = {}
         if global_candidate_info:
             # Compute adjusted free pages after extensions (arithmetic, no collective needed).
             adjusted_per_rank_free = [
@@ -563,7 +615,7 @@ class BoundaryHandler:
                 for uuid in decode_uuids_final:
                     in_decode[capacity_group(global_seq_state.get(uuid, {}), uuid)] += 1
                 seq_slots = [max(0, req.max_rank_bsz - n) for n in in_decode]
-            new_load_uuids, _ = select_sequences_for_loading(
+            new_load_uuids, load_cost = select_sequences_for_loading(
                 candidates={
                     uuid: {**info, "pages_needed": info["pages_needed"] + req.draft_kv_pages_per_seq}
                     for uuid, info in global_candidate_info.items()
@@ -576,6 +628,47 @@ class BoundaryHandler:
                 per_group_seq_slots=seq_slots,
             )
 
+        # Return unused tails only when a real extension or selected load
+        # depends on them. Otherwise coalesce all rows, including new loads,
+        # from the actual physical surplus of the tightest TP replica.
+        extension_pages = {}
+        load_pages = {}
+        trim_pages = {}
+        groups = [[] for _ in range(num_capacity_groups)]
+        for uuid in decode_uuids_final:
+            state = global_seq_state[uuid]
+            needed = state['additional_pages_needed']
+            if needed:
+                extension_pages[uuid] = needed
+            groups[capacity_group(state, uuid)].append(
+                (uuid, state, state['gpu_pages_allocated'] + needed)
+            )
+        for uuid in new_load_uuids:
+            info = global_candidate_info[uuid]
+            load_pages[uuid] = info['pages_needed']
+            groups[capacity_group(info, uuid)].append((uuid, info, load_pages[uuid]))
+        for group, rows in enumerate(groups):
+            spare = (
+                capacity_free_pages[group] - actual_extension_by_rank[group]
+                - load_cost.get(group, 0)
+                - sum(reclaimable.get(uuid, 0) for uuid, _, _ in rows)
+            )
+            if spare < 0:
+                for uuid, _, _ in rows:
+                    take = min(-spare, reclaimable.get(uuid, 0))
+                    if take:
+                        trim_pages[uuid] = take
+                        spare += take
+                    if spare == 0:
+                        break
+                if spare < 0:
+                    raise RuntimeError(f"unfunded GPU page demand in group {group}")
+            for uuid, extra in _coalesced_pages(rows, spare, req.page_size).items():
+                if uuid in load_pages:
+                    load_pages[uuid] += extra
+                else:
+                    extension_pages[uuid] = extension_pages.get(uuid, 0) + extra
+
         return BoundaryDecisions(
             completed_uuids=completed_uuids,
             active_uuids=active_uuids,
@@ -585,6 +678,9 @@ class BoundaryHandler:
             host_evicted_uuids=host_evicted_uuids,
             onhold_uuids=onhold_uuids,
             seqs_needing_extension=seqs_needing_extension,
+            extension_pages=extension_pages,
+            load_pages=load_pages,
+            trim_pages=trim_pages,
             new_load_uuids=new_load_uuids,
             decode_uuids_final=decode_uuids_final,
             scheduler_error=scheduler_error,

@@ -416,6 +416,14 @@ def test_text_template_ids_equal_the_old_worker_encode(model, conversation):
     ids = scheduler._construct_prompt(
         _request(model, {"messages": messages}), scheduler._get_tokenizer(model))
 
+    # The server always supplied the default reasoning level to this
+    # template before handing rendered text to the old worker encoder.
+    if model == "openai/gpt-oss-120b":
+        header = "Reasoning: low"
+        if messages[0]["role"] == "system":
+            header += "\n" + messages[0]["content"]
+            messages = messages[1:]
+        messages = [{"role": "system", "content": header}, *messages]
     template_ids = tokenizer.apply_chat_template(
         messages, tokenize=True, add_generation_prompt=True)
     assert isinstance(template_ids, list)

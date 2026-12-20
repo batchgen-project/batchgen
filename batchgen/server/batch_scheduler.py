@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 MODULE_CONTRACT = {
-    "purpose": 'Server-side batch and turn scheduling loop bridging intake/scheduling pools, storage, and worker manager.',
+    "purpose": 'Schedule batches and turns, including ordered, capability-based prompt preparation.',
     "state_lifetime": 'process',
     "owned_mutable_state": (
         "BatchScheduler._task",
@@ -163,6 +163,9 @@ _PROMPT_BUILD_THREADS = max(1, min(8, os.cpu_count() or 1))
 # A batch is split into this many contiguous chunks per thread, so a slow
 # chunk does not leave the other threads idle while it finishes.
 _PROMPT_BUILD_CHUNKS_PER_THREAD = 4
+# A native batch encoder can parallelize internally. Bound the number of
+# potentially long prompts materialized together in a single invocation.
+_CHAT_BATCH_SIZE = 64
 
 
 def prompt_ids_array(token_ids: Any) -> np.ndarray:
@@ -878,7 +881,7 @@ class BatchScheduler:
         )
 
     def _build_prompt(
-        self, request: BatchRequestItem, tokenizer: Any,
+        self, request: BatchRequestItem, tokenizer: Any, *, prepared_chat=None,
     ) -> Tuple[Optional[np.ndarray | _MultimodalPrompt], Optional[str]]:
         """One request's (prompt ids, None), or (None, reason) if it is rejected.
 
@@ -888,7 +891,7 @@ class BatchScheduler:
         batch path runs it on worker threads.
         """
         try:
-            return self._construct_prompt(request, tokenizer), None
+            return self._construct_prompt(request, tokenizer, prepared_chat=prepared_chat), None
         except ValueError as exc:
             return None, f"{type(exc).__name__}: {exc}"
 
@@ -916,6 +919,13 @@ class BatchScheduler:
             return []
         loop = asyncio.get_running_loop()
         executor = self._prompt_build_executor()
+        prepare_batch = getattr(tokenizer, "prepare_chat_inputs_batch", None)
+        if callable(prepare_batch) and any(
+            isinstance(request.body, ChatCompletionRequest) for request in requests
+        ):
+            return await loop.run_in_executor(
+                executor, self._build_chat_batches, requests, tokenizer, prepare_batch
+            )
         chunks = _PROMPT_BUILD_THREADS * _PROMPT_BUILD_CHUNKS_PER_THREAD
         size = -(-len(requests) // chunks)
 
@@ -927,6 +937,66 @@ class BatchScheduler:
             for i in range(0, len(requests), size)
         ))
         return [result for part in parts for result in part]
+
+    def _build_chat_batches(self, requests: List[BatchRequestItem], tokenizer: Any, prepare_batch):
+        """One (ids, types, inputs) triple per conversation, in input order."""
+        groups = {}
+        results = {}
+
+        def flush(rows, key):
+            # Recreate the JSON options so a tokenizer mutating nested tool
+            # schemas cannot alter the original requests during a retry.
+            kwargs = json.loads(key)
+            try:
+                outputs = prepare_batch(
+                    [messages for _, messages in rows],
+                    add_generation_prompt=True, **kwargs,
+                )
+            except ValueError:
+                # Only the single-request hook can identify which row failed
+                # and attach the usual custom_id and rejection reason.
+                if not callable(getattr(tokenizer, "prepare_chat_inputs", None)):
+                    raise TypeError(
+                        "prepare_chat_inputs_batch requires prepare_chat_inputs for per-request retry"
+                    )
+                logger.warning(
+                    "Batch chat preparation raised ValueError; retrying %d requests individually",
+                    len(rows),
+                )
+                for index, _ in rows:
+                    results[index] = self._build_prompt(requests[index], tokenizer)
+                return
+            if len(outputs) != len(rows):
+                raise RuntimeError(
+                    f"prepare_chat_inputs_batch returned {len(outputs)} results for {len(rows)} prompts"
+                )
+            for (index, messages), output in zip(rows, outputs, strict=True):
+                if not isinstance(output, (tuple, list)) or len(output) != 3:
+                    raise TypeError("Expected a batch chat result of (ids, types, inputs)")
+                results[index] = self._build_prompt(
+                    requests[index], tokenizer, prepared_chat=(messages, output),
+                )
+
+        for index, request in enumerate(requests):
+            body = request.body
+            if not isinstance(body, ChatCompletionRequest):
+                results[index] = self._build_prompt(request, tokenizer)
+                continue
+            try:
+                messages, kwargs = body._template_inputs(prepare_inputs=True)
+            except ValueError as exc:
+                results[index] = None, f"{type(exc).__name__}: {exc}"
+                continue
+            # Tool and schema key order can affect the rendered token stream.
+            key = json.dumps(kwargs, ensure_ascii=False, separators=(",", ":"))
+            rows = groups.setdefault(key, [])
+            rows.append((index, messages))
+            if len(rows) == _CHAT_BATCH_SIZE:
+                flush(rows, key)
+                del groups[key]
+        for key, rows in groups.items():
+            flush(rows, key)
+        return [results[i] for i in range(len(requests))]
 
     def _convert_requests_to_worker_inputs(
         self,
@@ -1021,7 +1091,7 @@ class BatchScheduler:
         return prompts, per_request_max_tokens, sampling_params, rejections
 
     def _construct_prompt(
-        self, request: BatchRequestItem, tokenizer: Any,
+        self, request: BatchRequestItem, tokenizer: Any, *, prepared_chat=None,
     ) -> np.ndarray | _MultimodalPrompt:
         """The prompt token ids for one request; ValueError rejects the request.
 
@@ -1034,49 +1104,17 @@ class BatchScheduler:
         """
         body = request.body
         if isinstance(body, ChatCompletionRequest):
-            model_lower = body.model.lower()
-            if "glm-5.3" in model_lower:
-                if body.enable_thinking is False or body.thinking is False:
-                    raise ValueError(
-                        "GLM-5.3 does not support enable_thinking=false; "
-                        "use reasoning_effort=low/high/max with thinking enabled."
-                    )
-                if body.reasoning_effort == "medium":
-                    raise ValueError(
-                        "GLM-5.3 reasoning_effort must be low, high, or max; "
-                        "medium is unsupported."
-                    )
-            # Inject reasoning_effort into system message for GPT-OSS models
-            messages = self._inject_reasoning_effort(
-                [m.dict(exclude_none=True) for m in body.messages],
-                body.model,
-                body.reasoning_effort,
-            )
-            # Forward extra kwargs (thinking, tools) to chat template.
-            # The GLM-5 / SGLang convention is `enable_thinking`; older
-            # callers may send `thinking`. Prefer `enable_thinking` when
-            # both are set, and forward BOTH names so templates written
-            # against either convention work.
-            template_kwargs = {}
-            thinking_val = (
-                body.enable_thinking
-                if body.enable_thinking is not None
-                else body.thinking
-            )
-            if thinking_val is not None:
-                template_kwargs["enable_thinking"] = thinking_val
-                template_kwargs["thinking"] = thinking_val
-            if body.tools is not None:
-                template_kwargs["tools"] = body.tools
-            if body.reasoning_effort is not None and "glm-5.3" in model_lower:
-                template_kwargs["reasoning_effort"] = body.reasoning_effort
-            if body.clear_thinking is not None:
-                template_kwargs["clear_thinking"] = body.clear_thinking
-            if body.preserve_thinking is not None:
-                template_kwargs["preserve_thinking"] = body.preserve_thinking
+            if prepared_chat is None:
+                messages, template_kwargs = body._template_inputs(
+                    prepare_inputs=callable(getattr(tokenizer, "prepare_chat_inputs", None))
+                )
+                prepared = None
+            else:
+                messages, prepared = prepared_chat
+                template_kwargs = {}
             try:
                 token_ids, types, inputs = self._chat_prompt_ids(
-                    messages, body.model, tokenizer, **template_kwargs
+                    messages, body.model, tokenizer, prepared=prepared, **template_kwargs
                 )
             except Exception as exc:
                 # Attach the custom_id: the request fails with this reason,
@@ -1104,53 +1142,8 @@ class BatchScheduler:
             return prompt_ids_array(token_ids)
         raise ValueError("Unsupported request body type")
 
-    def _inject_reasoning_effort(
-        self,
-        messages: List[dict],
-        model: str,
-        reasoning_effort: Optional[str],
-    ) -> List[dict]:
-        """Inject reasoning_effort into system message for GPT-OSS models.
-
-        GPT-OSS models use the Harmony response format where reasoning effort
-        is specified in the system message as "Reasoning: {low|medium|high}".
-        This follows the OpenAI reference implementation.
-        """
-        # Only apply to GPT-OSS models
-        if "gpt-oss" not in model.lower():
-            return messages
-        # If no reasoning_effort specified, use default (low per OpenAI)
-        if reasoning_effort is None:
-            reasoning_effort = "low"
-
-        # Find system message and prepend reasoning effort
-        modified = []
-        system_found = False
-        for msg in messages:
-            if msg.get("role") == "system" and not system_found:
-                # Prepend reasoning effort to system content
-                original_content = msg.get("content", "")
-                prefix = f"Reasoning: {reasoning_effort}\n"
-                new_content = (
-                    [{"type": "text", "text": prefix}, *original_content]
-                    if isinstance(original_content, list) else prefix + (original_content or "")
-                )
-                modified.append({**msg, "content": new_content})
-                system_found = True
-            else:
-                modified.append(msg)
-
-        # If no system message exists, insert one at the beginning
-        if not system_found:
-            modified.insert(0, {
-                "role": "system",
-                "content": f"Reasoning: {reasoning_effort}",
-            })
-
-        return modified
-
     def _chat_prompt_ids(
-        self, messages: List[dict], model: str, tokenizer: Any, **kwargs,
+        self, messages: List[dict], model: str, tokenizer: Any, *, prepared=None, **kwargs,
     ) -> tuple[Any, Any, Any]:
         """Return token IDs, optional 1-D CPU token types and model-owned media."""
         def has_media_parts(content):
@@ -1162,8 +1155,10 @@ class BatchScheduler:
 
         has_media = any(has_media_parts(message.get("content")) for message in messages)
         prepare = getattr(tokenizer, "prepare_chat_inputs", None)
-        if prepare is not None:
-            ids, types, inputs = prepare(messages, add_generation_prompt=True, **kwargs)
+        if prepared is not None or prepare is not None:
+            if prepared is None:
+                prepared = prepare(messages, add_generation_prompt=True, **kwargs)
+            ids, types, inputs = prepared
             if has_media and inputs is None:
                 raise ValueError(f"Tokenizer for {model} did not prepare multimodal content")
             return ids, types, inputs

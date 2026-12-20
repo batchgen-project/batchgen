@@ -25,8 +25,8 @@
 #include <system_error>
 #include <thread>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
+#include <vector>
 
 namespace batchgen::kv {
 
@@ -1974,10 +1974,11 @@ std::uint64_t HostPrefixCacheCoordinator::SharedState::CountReleasablePages(
     // would over-state the supply wherever two nodes share a physical page,
     // and a budget short by that much turns the reserve-time reclaim
     // deterministically insufficient. So: distinct pages of the unprotected
-    // nodes, minus those a protected node still holds. Process-local sets,
-    // never shared state.
-    std::unordered_set<std::uint32_t> unprotected_pages;
-    std::unordered_set<std::uint32_t> protected_pages;
+    // nodes, minus those a protected node still holds. Page IDs index the
+    // host pool, so the coordinator's handle count is not an ID bound.
+    constexpr std::uint8_t kUnprotected = 1;
+    constexpr std::uint8_t kProtected = 2;
+    std::vector<std::uint8_t> page_flags;
 
     ScopedPthreadMutexLock lock(&header->mutex);
 
@@ -1987,8 +1988,8 @@ std::uint64_t HostPrefixCacheCoordinator::SharedState::CountReleasablePages(
         if (node.state != static_cast<std::uint32_t>(EntryState::kResident)) {
             continue;
         }
-        std::unordered_set<std::uint32_t>& target =
-            NodeIsProtectedLocked(node) ? protected_pages : unprotected_pages;
+        const auto flag =
+            NodeIsProtectedLocked(node) ? kProtected : kUnprotected;
         for (std::uint32_t offset = 0; offset < node.group_entry_count;
              ++offset) {
             const SharedGroupEntry& entry =
@@ -2000,19 +2001,18 @@ std::uint64_t HostPrefixCacheCoordinator::SharedState::CountReleasablePages(
             }
             for (std::uint32_t page_idx = 0; page_idx < entry.page_handle_count;
                  ++page_idx) {
-                target.insert(
-                    page_handles[entry.first_page_handle + page_idx].page_id);
+                const std::size_t page_id =
+                    page_handles[entry.first_page_handle + page_idx].page_id;
+                if (page_id >= page_flags.size()) {
+                    page_flags.resize(page_id + 1);
+                }
+                page_flags[page_id] |= flag;
             }
         }
     }
 
-    std::uint64_t releasable_pages = 0;
-    for (std::uint32_t page_id : unprotected_pages) {
-        if (protected_pages.find(page_id) == protected_pages.end()) {
-            ++releasable_pages;
-        }
-    }
-    return releasable_pages;
+    // A page with both bits set still has at least one protected reference.
+    return std::count(page_flags.begin(), page_flags.end(), kUnprotected);
 }
 
 PrefixEvictionResult

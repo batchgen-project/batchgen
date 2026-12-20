@@ -14,7 +14,7 @@ Out of scope: Applying the resulting plan or submitting model work.
 import logging
 import math
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from fractions import Fraction
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -22,7 +22,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from batchgen.distributed.decode_dp_group import host_kv_owner_rank
 
 MODULE_CONTRACT = {
-    "purpose": "Plan page-boundary loading and eviction and validate rank reports.",
+    "purpose": "Validate rank reports and describe exact boundary releases, extensions and loads.",
     "state_lifetime": "batch",
     "owned_mutable_state": (
         "AdaptiveChunkSizer.current_chunk",
@@ -107,7 +107,7 @@ class BoundaryDecisions:
     growth_feasible: bool                # Whether host growth is feasible
     host_evicted_uuids: List[str]        # Sequences to evict from host KV
     onhold_uuids: List[str]              # Sequences to put ON_HOLD (GPU eviction)
-    seqs_needing_extension: List[str]    # Sequences needing GPU page extension
+    seqs_needing_extension: List[str]    # Mandatory demand before ON_HOLD selection
     new_load_uuids: List[str]            # Sequences to async-load into GPU
     decode_uuids_final: List[str]        # Final decode_uuids after all decisions
     scheduler_error: Optional[str] = None # Fatal scheduler invariant violation, raised after broadcast
@@ -115,6 +115,11 @@ class BoundaryDecisions:
     # evicted releases and the reclaim of retained prefix pages, before growth
     # (None when no node was planned)
     host_planned_free_pages: Optional[Dict[int, int]] = None
+    # Positive GPU page counts. Extensions and trims are deltas on surviving
+    # rows. Loads are totals, excluding any separately charged draft pages.
+    extension_pages: Dict[str, int] = field(default_factory=dict)
+    load_pages: Dict[str, int] = field(default_factory=dict)
+    trim_pages: Dict[str, int] = field(default_factory=dict)
 
 
 def _format_ranked_reports(reports: Dict[str, List[int]], limit: int = 8) -> str:
@@ -227,6 +232,11 @@ def validate_boundary_payload_alignment(
     _TP_CONSISTENCY_FIELDS = (
         "decoded_length",
         "current_context_length",
+        "gpu_pages_allocated",
+        "additional_pages_needed",
+        "reclaimable_gpu_pages",
+        "kv_token_budget",
+        "needs_host_growth",
         "eos_reached",
         "rep_detected",
         "completed",

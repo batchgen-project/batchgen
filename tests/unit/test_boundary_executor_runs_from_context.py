@@ -432,6 +432,7 @@ def test_extension_failure_moves_sequence_on_hold(monkeypatch):
     result, _ = _apply(h, _decisions(
         active_uuids=[UUID_A, UUID_B],
         seqs_needing_extension=[UUID_A],
+        extension_pages={UUID_A: 1},
         decode_uuids_final=[UUID_A, UUID_B],
     ))
 
@@ -521,7 +522,9 @@ def test_page_table_failure_after_launch_preserves_task_and_pointers(monkeypatch
 
     h.gpu.rebuild_page_table = rebuild_until_load_launched
     with pytest.raises(RuntimeError, match="page table restore failed"):
-        _apply(h, _decisions(active_uuids=[UUID_A], new_load_uuids=[UUID_B]))
+        _apply(h, _decisions(
+            active_uuids=[UUID_A], new_load_uuids=[UUID_B], load_pages={UUID_B: 3},
+        ))
     assert h.async_dma.pending_async_load_task is task
     assert h.async_dma.async_load_tensors[:2] == (keys, values)
 

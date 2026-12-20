@@ -412,6 +412,14 @@ class DualKVCacheCoordinator:
 		self.auxiliary.free_pages_for_sequences(sequence_ids)
 		self.assert_mirrored_state("free_pages_for_sequences")
 
+	def trim_sequence_pages(self, sequence_id: int, count: int) -> None:
+		"""Validate both private tails before returning either to its pool."""
+		self._assert_mirrored_sequence_pages(sequence_id, "trim_sequence_pages")
+		self.primary._check_private_tail(sequence_id, count)
+		self.auxiliary._check_private_tail(sequence_id, count)
+		self.primary.trim_sequence_pages(sequence_id, count)
+		self.auxiliary.trim_sequence_pages(sequence_id, count)
+
 	# -- Query (primary only) --
 
 	def free_page_count_fast(self) -> int:
