@@ -57,7 +57,11 @@ def test_registry(name, tmp_path):
 
 @pytest.mark.parametrize(
     "arch, family",
-    [("hopper", MachineFamily.H200), ("blackwell", MachineFamily.PRO5000)],
+    [
+        ("hopper", MachineFamily.H20),
+        ("hopper", MachineFamily.H200),
+        ("blackwell", MachineFamily.PRO5000),
+    ],
 )
 def test_initializer(arch, family):
     from batchgen.models.deepseek.deepseekv41_flash.serving_model import (
@@ -380,7 +384,7 @@ def _v41_manager(family, config=None):
     )
 
 
-@pytest.mark.parametrize("family", ["H200", "PRO5000"])
+@pytest.mark.parametrize("family", ["H20", "H200", "PRO5000"])
 def test_v41_worker_declarations(family):
     from batchgen.contracts.model_hooks import verify_model_hooks
     from batchgen.contracts.parallel_declaration import (
@@ -422,8 +426,8 @@ def test_v41_layout_refusals():
         plan_layout,
     )
 
-    with pytest.raises(UnsupportedLayoutError, match="H20"):
-        plan_layout(SimpleNamespace(world_size=8), MachineFamily.H20)
+    with pytest.raises(UnsupportedLayoutError, match="GB300"):
+        plan_layout(SimpleNamespace(world_size=8), MachineFamily.GB300)
     for options, message in (
         (dict(world_size=4), "world_size"),
         (dict(world_size=8, decode_eplb_mode="replicate"), "decode_eplb"),
