@@ -163,15 +163,15 @@ def prewarm_sm90_prefill_deepgemm(device):
     from batchgen_kernels.triton.dsv41_mxfp8 import (
         dsv41_moe_gather_quant_fp8_1x128,
         dsv41_moe_swiglu_clamp_quant_fp8_1x128,
-        dsv41_mxfp4_to_fp8_1x128,
+        dsv41_mxfp4_to_fp8_128x128,
     )
 
     def projection(a, n, k):
         w = torch.zeros((1, n, k // 2), device=device, dtype=torch.uint8)
         s = w.new_full((1, n, k // 32), 127)
-        b = dsv41_mxfp4_to_fp8_1x128(w, s)
+        b = dsv41_mxfp4_to_fp8_128x128(w, s)
         y = w.new_empty((128, n), dtype=torch.bfloat16)
-        gemm(a, b, y, indices, recipe=(1, 1, 128))
+        gemm(a, b, y, indices, recipe=(1, 128, 128))
         return y
 
     with torch.cuda.device(device):
@@ -727,14 +727,14 @@ class DeepSeekV41FP4MoEBackend:
             dsv41_moe_gather_quant_fp8_1x128,
             dsv41_moe_reduce,
             dsv41_moe_swiglu_clamp_quant_fp8_1x128,
-            dsv41_mxfp4_to_fp8_1x128,
+            dsv41_mxfp4_to_fp8_128x128,
         )
 
         if self._fp8_prefill is None:
             w13, s13, w2, s2 = self._raw_prefill
             self._fp8_prefill = (
-                dsv41_mxfp4_to_fp8_1x128(w13, s13),
-                dsv41_mxfp4_to_fp8_1x128(w2, s2),
+                dsv41_mxfp4_to_fp8_128x128(w13, s13),
+                dsv41_mxfp4_to_fp8_128x128(w2, s2),
             )
         b13, b2 = self._fp8_prefill
         gemm = _sm90_deepgemm_grouped_fp8()
@@ -752,13 +752,13 @@ class DeepSeekV41FP4MoEBackend:
         hidden = x.size(1)
         a = dsv41_moe_gather_quant_fp8_1x128(x, dst, weights, capacity, hidden, self.top_k)
         pair = x.new_empty((capacity, b13[0].size(1)))
-        gemm(a, b13, pair, indices, recipe=(1, 1, 128))
+        gemm(a, b13, pair, indices, recipe=(1, 128, 128))
         del a
         act = dsv41_moe_swiglu_clamp_quant_fp8_1x128(pair, indices, grouped_weights=routes)
         del pair
         extra = len(x) if shared is not None and not return_lanes else 0
         down = x.new_empty((capacity + extra, hidden))
-        gemm(act, b2, down[:capacity], indices, recipe=(1, 1, 128))
+        gemm(act, b2, down[:capacity], indices, recipe=(1, 128, 128))
         if return_lanes:
             return down.index_select(0, dst).view(len(x), self.top_k, hidden)
         rows = dst.view_as(ids).sort(dim=1).values
