@@ -28,7 +28,7 @@ Facts below were read out of the released checkpoint on ``<gpu-host>``
 (``/path/to/models/Kimi-K3``):
 
   * 497,220 index entries, ``metadata.total_size`` 1,560,860,324,864 B, 60
-    distinct name templates (29 module + 19 skeleton + 12 ignored).
+    distinct name templates (29 module + 19 text skeleton + 12 vision).
   * every text tensor is prefixed ``language_model.``; Kimi-Linear-48B has no
     prefix.
   * ``self_attn.g_proj.weight`` appears on BOTH layer kinds (93x): the KDA
@@ -48,12 +48,13 @@ full-attention layers (:data:`K3_MLA_INDEXER_TENSOR_NAMES`).  Measured from the
 two released ``model.safetensors.index.json`` files: 497,340 vs 497,220
 tensors, 120 added and 0 removed or changed, ``metadata.total_size``
 1,561,217,377,280 vs 1,560,860,324,864.  Everything else — the KDA layers, the
-MoE, the MXFP4 packing, the skeleton, the vision tower and its ignore pins — is
+MoE, the MXFP4 packing, the skeleton and the vision tower — is
 byte-identical, so the two identities share this map and are kept apart by
 :data:`K3_MODEL_TYPES` plus the ``dsa_config`` gate in
 :func:`validate_k3_config`.
 
-Scope: PREFILL ONLY.  Vision is explicitly ignorable, not silently dropped.
+With vision_config, the prefill-only tower and projector are required skeleton
+tensors. Text-only configurations retain the historical ignore pins.
 """
 
 import os
@@ -95,29 +96,18 @@ K3_A_LOG_PADDED_LEN = 128
 
 K3_MODULE_TYPES = ("attn", "kda_attn", "shared_expert", "routed_expert")
 
-#: Checkpoint roots deliberately not loaded, with the reason.  Not dropped
-#: silently: :func:`reconcile_k3_checkpoint` counts every one and fails if the
-#: set changes size.
+K3_VISION_TENSOR_COUNT = 168
+K3_VISION_BYTES = 894_717_952
+
+#: Legacy text-only configurations can still reference a full checkpoint.
 K3_IGNORE_RULES = (
-    IgnoreRule(
-        prefix="vision_tower.",
-        reason=(
-            "MoonViT-V2 tower — vision is out of scope for prefill-only K3 "
-            "(PREFILL_PLAN.md §2), 165 tensors. An image token in a request "
-            "must be rejected at admission, not silently dropped."
-        ),
-    ),
-    IgnoreRule(
-        prefix="mm_projector.",
-        reason="Vision->text projector, out of scope with the tower it feeds (3 tensors).",
-    ),
+    IgnoreRule(prefix="vision_tower.", reason="No vision_config for MoonViT-V2."),
+    IgnoreRule(prefix="mm_projector.", reason="No vision_config for PatchMergerV2."),
 )
 
-#: Exact size of the ignored set in the released full-depth checkpoint. Pinned so
-#: a revised vision tower fails loudly instead of quietly changing the shm
-#: reservation.  A depth-truncated variant must pass its own values explicitly.
-K3_IGNORED_TENSOR_COUNT = 168
-K3_IGNORED_BYTES = 894_717_952
+K3_VISION_PREFIXES = tuple(rule.prefix for rule in K3_IGNORE_RULES)
+K3_IGNORED_TENSOR_COUNT = K3_VISION_TENSOR_COUNT
+K3_IGNORED_BYTES = K3_VISION_BYTES
 
 #: ``Parameter_Server.cpp:404-405`` rounds the per-file global offset up to 4 KiB.
 _SHM_ALIGNMENT = 4096
@@ -627,12 +617,26 @@ def build_k3_state_dict_name_map(cfg) -> Tuple[Dict[str, Dict[str, str]],
     return name_map, task
 
 
+def k3_vision_skeleton_declaration(cfg) -> Dict[str, Tuple[List[int], torch.dtype]]:
+    """Derive the raw checkpoint keys and geometry without allocating weights."""
+    vision = getattr(cfg, "vision_config", None)
+    if vision is None:
+        return {}
+    from .vision import KimiK3VisionTower
+
+    weights = KimiK3VisionTower(vision, device="meta").state_dict()
+    total = sum(tensor.nbytes for tensor in weights.values())
+    if len(weights) != K3_VISION_TENSOR_COUNT or total != K3_VISION_BYTES:
+        raise ValueError(f"Unexpected Kimi-K3 vision layout: {len(weights)} tensors, {total} bytes")
+    return {name: (list(tensor.shape), tensor.dtype) for name, tensor in weights.items()}
+
+
 def k3_skeleton_declaration(cfg) -> Dict[str, Tuple[List[int], torch.dtype]]:
     """Explicit skeleton allowlist: ckpt name -> (shape, dtype).
 
     The C++ parameter server keys ``skeleton_state_dict_`` by the CHECKPOINT
-    name, so K3's entries carry the ``language_model.`` prefix while
-    ``model.named_parameters()`` does not.  Use :func:`k3_skeleton_key` to bridge.
+    name. Only text entries carry the ``language_model.`` prefix, translated
+    by :func:`k3_skeleton_key`. Vision names stay at the checkpoint root.
     """
     dims = _k3_dims(cfg)
     shape_of = {
@@ -647,7 +651,7 @@ def k3_skeleton_declaration(cfg) -> Dict[str, Tuple[List[int], torch.dtype]]:
         "ffn_hidden": [dims["ffn"], dims["hidden"]],
         "hidden_ffn": [dims["hidden"], dims["ffn"]],
     }
-    out: Dict[str, Tuple[List[int], torch.dtype]] = {}
+    out = k3_vision_skeleton_declaration(cfg)
 
     def add(param_name: str, shape_key: str, dtype: torch.dtype) -> None:
         out[K3_CKPT_PREFIX + param_name] = (shape_of[shape_key], dtype)
@@ -876,27 +880,26 @@ def k3_reconcile_spec(cfg,
                       ) -> ReconcileSpec:
     """Package K3's declarations for :func:`weight_reconciler.reconcile`.
 
-    ``ignored_*`` default to the released full-depth checkpoint's pinned values.
-    Both are depth-INDEPENDENT (the vision tower has no per-layer tensors), so a
-    depth-truncated stage (K3-24L) passes unchanged **provided it keeps the 168
-    ``vision_tower.*`` / ``mm_projector.*`` tensors** — 894,717,952 B, which is
-    0.06 % of the checkpoint and the reason to keep them rather than plumb an
-    override.  A stage that drops them must pass ``ignored_count=0,
+    With vision_config, every visual tensor is required and none are ignored.
+    Text-only configs default to the released checkpoint's vision pins. The
+    tower is independent of text depth, including for a truncated stage.
+    A text-only stage without these weights must pass ``ignored_count=0,
     ignored_bytes=0`` explicitly (``reconcile_k3_checkpoint`` forwards both), so
     the change is visible in the call site rather than absorbed silently.
     ``ignored_bytes`` is used only in index mode; header mode measures it.
     """
     name_map, _ = build_k3_state_dict_name_map(cfg)
     module_shapes, weight_dtypes, tensor_dtypes = k3_module_shapes(cfg)
+    has_vision = getattr(cfg, "vision_config", None) is not None
     return ReconcileSpec(
         name_map=name_map,
         module_shapes=module_shapes,
         weight_dtypes=weight_dtypes,
         tensor_dtypes=tensor_dtypes,
         skeleton=k3_skeleton_declaration(cfg),
-        ignore_rules=K3_IGNORE_RULES,
-        ignored_count=ignored_count,
-        ignored_bytes=ignored_bytes,
+        ignore_rules=() if has_vision else K3_IGNORE_RULES,
+        ignored_count=0 if has_vision else ignored_count,
+        ignored_bytes=0 if has_vision else ignored_bytes,
         unserved_layers=unserved_layer_range(cfg),
     )
 

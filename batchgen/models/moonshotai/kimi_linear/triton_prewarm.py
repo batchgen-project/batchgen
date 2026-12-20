@@ -43,15 +43,18 @@ Importable without Triton or fla: every GPU dependency is imported lazily.
 
 import logging
 import math
+import os
 import time
+from collections import Counter
 from dataclasses import dataclass
 from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable, List, Optional, Sequence, Tuple
 
 import torch
 
-from batchgen_kernels import triton_prewarm as _core
+from batchgen_kernels import post_readiness, triton_prewarm as _core
 from batchgen_kernels.triton_prewarm import (  # noqa: F401 - re-exported
     COMPILE_SECONDS,
     DISARMED,
@@ -91,8 +94,7 @@ PAGE_TABLE_COLS = (16, 17)
 # page sizes are powers of two from 16 up, so all share this int class.
 DEFAULT_PAGE_SIZE_TOKENS = 64
 
-# Tag of the DeepGEMM late-compile guard's lines (the guard itself is the
-# model-agnostic one in ``glm5.deepgemm_prewarm``).
+# Tag of the DeepGEMM late-compile guard's lines.
 DEEPGEMM_LOG_TAG = "[K3_DEEPGEMM_WARMUP]"
 
 
@@ -849,12 +851,22 @@ def prewarm_k3_triton_kernels(model, config, *, decode_buckets,
 # ============================================================================
 
 
-def _deepgemm_guard():
-    """The model-agnostic DeepGEMM late-compile guard (node-wide kernel
-    cache, one baseline per process), imported on use."""
-    from batchgen.models.glm.glm5 import deepgemm_prewarm
+class LateDeepGemmCompileError(RuntimeError):
+    """A new DeepGEMM kernel appeared after readiness under strict mode."""
 
-    return deepgemm_prewarm
+
+_deepgemm_baseline: Optional[frozenset] = None
+_unarmed_reported: set = set()
+
+
+def _deepgemm_kernel_names() -> frozenset:
+    """Snapshot the node-wide cache by name so an eviction cannot hide a compile."""
+    root = os.environ.get("DG_JIT_CACHE_DIR") or Path.home() / ".deep_gemm"
+    try:
+        with os.scandir(Path(root) / "cache") as entries:
+            return frozenset(e.name for e in entries if e.name.startswith("kernel.") and e.is_dir())
+    except FileNotFoundError:
+        return frozenset()
 
 
 def arm_at_readiness(rank, strict: bool = False) -> None:
@@ -862,15 +874,36 @@ def arm_at_readiness(rank, strict: bool = False) -> None:
     the Triton guard refuses every later ``disarm`` and the DeepGEMM guard
     snapshots the cache's kernel names, so every later compile of either
     backend is reported as late."""
+    global _deepgemm_baseline
     get_recorder()  # bind K3's log tag and batch-debug source first
     _core.arm_at_readiness(strict=strict, rank=rank)
-    _deepgemm_guard().record_baseline(rank, log_tag=DEEPGEMM_LOG_TAG)
+    _deepgemm_baseline = _deepgemm_kernel_names()
+    logger.info("%s rank=%s DeepGEMM guard armed on %d kernel names",
+                DEEPGEMM_LOG_TAG, rank, len(_deepgemm_baseline))
 
 
 def check_late_deepgemm_compiles(rank, where: str):
     """Report the DeepGEMM kernels compiled since readiness (WARNING; raises
     under ``debug_state.k3_triton_strict``). None before readiness."""
-    return _deepgemm_guard().check_late_compiles(
-        rank, where, strict=strict_requested(_batch_debug()),
-        log_tag=DEEPGEMM_LOG_TAG,
+    global _deepgemm_baseline
+    if _deepgemm_baseline is None:
+        if where not in _unarmed_reported:
+            _unarmed_reported.add(where)
+            logger.info("%s rank=%s DeepGEMM late-compile guard not armed at %s",
+                        DEEPGEMM_LOG_TAG, rank, where)
+        return None
+    late = tuple(sorted(_deepgemm_kernel_names() - _deepgemm_baseline))
+    if not late:
+        return ()
+    _deepgemm_baseline = _deepgemm_baseline.union(late)
+    families = Counter(name.split(".")[1] for name in late)
+    message = (
+        f"DeepGEMM compiled {len(late)} kernels after the prewarm (seen at {where}): families "
+        + ", ".join(f"{family} x{count}" for family, count in sorted(families.items()))
+        + "; names " + ", ".join(late)
     )
+    logger.warning("%s rank=%s %s", DEEPGEMM_LOG_TAG, rank, message)
+    post_readiness.record(post_readiness.DEEPGEMM_COMPILE, where, count=len(late))
+    if strict_requested(_batch_debug()):
+        raise LateDeepGemmCompileError(message)
+    return late
