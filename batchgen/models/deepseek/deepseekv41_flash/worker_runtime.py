@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from collections import Counter
+import itertools
+import operator
 from types import SimpleNamespace
 
+import numpy as np
 import torch
 from torch.nn import functional as F
 
@@ -397,25 +399,37 @@ class WorkerRuntime:
             slots = torch.arange(1, len(sids) + 1, device=self.device)
         if sids:
             host = self.host.view.build_page_table(list(sids))
-            leases = Counter(p for row in host for p in row)
-            if (
-                len(host) != len(sids) or any(not len(row) for row in host)
-                or any(p < 0 or p >= self.host.count for p in leases)
-                or any(len(set(row)) != len(row) for row in host)
-            ):
+            lengths = np.fromiter(map(len, host), dtype=np.intp)
+            if len(host) != len(sids) or not lengths.all():
                 raise ValueError("invalid V4.1 host page leases")
+            ends = lengths.cumsum()
+            try:
+                pages = map(operator.index, itertools.chain.from_iterable(host))
+                flat = np.fromiter(pages, dtype=np.intp, count=ends[-1])
+            except (TypeError, OverflowError) as exc:
+                raise ValueError("invalid V4.1 host page leases") from exc
+            if flat.min() < 0 or flat.max() >= self.host.count:
+                raise ValueError("invalid V4.1 host page leases")
+            shared = np.bincount(flat)[flat] > 1
+            cols = pool.table.size(1)
+            rectangular = (lengths == cols).all()
+            has_shared = shared.any()
+            if not rectangular or has_shared:
+                row_ids = np.repeat(np.arange(len(host)), lengths)
+                columns = np.arange(flat.size) - (ends - lengths)[row_ids]
             # Every shared page must end before the first writable byte,
             # including when another row owns it as an ancestor.
-            shared_ends = [
-                max((j + 1 for j, page in enumerate(row) if leases[page] > 1), default=0)
-                * pool.page_size for row in host
-            ]
-            if any(shared_ends):
+            if has_shared:
+                pairs = row_ids[shared] * self.host.count + flat[shared]
+                if np.unique(pairs).size != pairs.size:
+                    raise ValueError("invalid V4.1 host page leases")
+                shared_ends = np.maximum.reduceat(
+                    np.where(shared, columns + 1, 0), ends - lengths
+                ) * pool.page_size
                 torch._assert_async(
                     ((positions < 0) | (positions >= _device_rows(shared_ends, self.device))).all(),
                     "shared writable V4.1 host page",
                 )
-            cols = pool.table.size(1)
             native = self.primary.get_cuda_graph_page_table()
             order = self.primary.page_table_slot_order
             local = native[:len(sids), :cols]
@@ -440,13 +454,13 @@ class WorkerRuntime:
                 )
                 self._remote_cpu = remote
             remote_view = remote[:len(sids)]
-            remote_view.fill_(-1)
-            for i, row in enumerate(host):
-                n_cols = min(len(row), cols)
-                if n_cols:
-                    remote_view[i, :n_cols] = torch.as_tensor(
-                        row[:n_cols], dtype=pool.host_table.dtype, device="cpu"
-                    )
+            target = remote_view.numpy()
+            if rectangular:
+                target[:] = flat.reshape(target.shape)
+            else:
+                target.fill(-1)
+                keep = columns < cols
+                target[row_ids[keep], columns[keep]] = flat[keep]
             # A recycled page may still carry its previous owner's length.
             # Reset only newly leased, uncommitted pages. Retain the state
             # of a frozen row even when its graph slot changes.
