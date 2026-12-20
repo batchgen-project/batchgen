@@ -916,7 +916,7 @@ def _packed_attend_v4(q, batch, window, pool, ratio, sink, ops):
             return None
         pages, table = _compact_pages(batch.table, len(window))
         # Bound both pools even for many one-token sequences with private pages.
-        if not len(pages) or 2 * len(pages) * 64 * 584 + table.nbytes + pages.nbytes >= 250_000_000:
+        if not len(pages) or 2 * len(pages) * 64 * 584 + table.nbytes + pages.nbytes >= 512_000_000:
             batch._packed_v4 = False
             return None
         win = window.new_empty((len(pages), 64, 1, 584))
@@ -938,16 +938,10 @@ def _packed_attend_v4(q, batch, window, pool, ratio, sink, ops):
             kernels.dsv41_convert_288_to_v4(pool, state.pages, state.compressed)
             state.source = key
 
-    # A single FlashMLA output is the result itself. For longer chunks also
-    # budget the temporary tile output needed to assemble the final tensor.
-    tile = 16384
-    result = None
-    if len(q) > tile:
-        used = state.table.nbytes + state.pages.nbytes + state.window.nbytes
-        if state.compressed is not None:
-            used += state.compressed.nbytes
-        tile = min(tile, (290_000_000 - used) // (64 * 512 * 2 + 4 * (width + k + 64)))
-        result = torch.empty_like(q)
+    # Tile FlashMLA queries to 2048 tokens so SM90 stays L2-resident and avoids
+    # multi-GB split-KV temporary workspace growth on long packed chunks.
+    tile = 2048
+    result = torch.empty_like(q) if len(q) > tile else None
     for start in range(0, len(q), tile):
         sl = slice(start, start + tile)
         args = batch.row_of_tok[sl], batch.positions[sl], state.table
