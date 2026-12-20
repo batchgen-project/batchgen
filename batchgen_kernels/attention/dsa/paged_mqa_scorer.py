@@ -1,4 +1,4 @@
-"""Production DSA indexer scorer: ``deep_gemm.fp8_paged_mqa_logits`` + top-k.
+"""DSA indexer scoring with SM120 Triton or SM90/SM100 DeepGEMM, then top-k.
 
 One decode step, one indexer layer, in four launches:
 
@@ -76,7 +76,14 @@ _FAST_TOPK_WIDTH = 2048
 # head_dim), so GLM-5.2's 21 indexer layers share one instantiation per bucket:
 # without this, warming would re-launch the same two kernels 21 times per
 # bucket for no gain.
-_WARMED: set[tuple[int, int, int]] = set()
+_WARMED: set[tuple[torch.device, int, int, int, int, int]] = set()
+
+
+def _uses_triton(device):
+    major, _ = torch.cuda.get_device_capability(device)
+    if major not in (9, 10, 12):
+        raise RuntimeError(f"Unsupported paged MQA CUDA architecture major {major}")
+    return major == 12
 
 
 def _deep_gemm():
@@ -327,6 +334,8 @@ def paged_mqa_logits_schedule_meta(
     back for reuse by the next allocation.
     """
 
+    if _uses_triton(deep_gemm_context_lens.device):
+        return deep_gemm_context_lens.new_empty((0,), dtype=torch.int32)
     deep_gemm = _deep_gemm()
     # UPSTREAM DEFECT -- why the lengths are guarded: sgl deep_gemm
     # 0.1.5.post3, sm90_fp8_mqa_logits.hpp:188 (the sm90 non-varlen paged MQA
@@ -370,6 +379,16 @@ def deep_gemm_paged_mqa_logits(
     the block is freed once the top-k has consumed it, so every indexer layer
     reuses the same block.
     """
+
+    if _uses_triton(q_fp8.device):
+        from batchgen_kernels.triton.sm120_mqa_logits import sm120_paged_mqa_logits
+
+        logits = sm120_paged_mqa_logits(
+            q_fp8, aux_blocked_k, head_gates, deep_gemm_context_lens, block_table,
+            max_context_len=plan.max_context_len,
+        )
+        check_logits_layout(logits, plan)
+        return logits
 
     deep_gemm = _deep_gemm()
     logits = deep_gemm.fp8_paged_mqa_logits(
@@ -735,7 +754,7 @@ def warm_paged_mqa_logits(
     max_seqlen: int,
     page_size: int,
 ) -> None:
-    """Compile both DeepGEMM kernels before a CUDA graph capture can need them.
+    """Compile the selected scoring backend before a CUDA graph capture can need them.
 
     ``fp8_paged_mqa_logits`` and ``get_paged_mqa_logits_metadata`` are JIT
     kernels: the first call for a given template instantiation compiles and
@@ -754,7 +773,8 @@ def warm_paged_mqa_logits(
     batch = int(batch)
     # align(batch, 32) is the metadata kernel's own template parameter, so
     # buckets that round to the same value share one instantiation.
-    key = ((batch + 31) // 32 * 32, int(num_heads), int(index_head_dim))
+    key = (device, (batch + 31) // 32 * 32, int(num_heads), int(index_head_dim),
+           max_pages_per_seq, align_context_len(max_seqlen))
     if key in _WARMED:
         return
     q_fp8 = torch.zeros(
