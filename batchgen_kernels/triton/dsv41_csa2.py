@@ -41,6 +41,27 @@ def _fp4(code):
     return (value.to(tl.int32, bitcast=True) | sign).to(tl.float32, bitcast=True)
 
 
+@triton.jit
+def _load_fp4_indexer_68b(ptr, valid, BLOCK_K: tl.constexpr):
+    # Indexer rows are 68 bytes (17 x uint32), so odd rows are 4-byte aligned,
+    # never 16-byte aligned. Stride-2 uint32 loads guarantee 32-bit global loads
+    # (never ld.global.v4.b32) even when candidate_blocks makes k = block * 8 + r.
+    p32 = ptr.to(tl.pointer_type(tl.uint32))
+    w_idx = tl.arange(0, 8)
+    w0 = tl.load(p32[:, None] + (2 * w_idx)[None, :], valid[:, None], 0)
+    w1 = tl.load(p32[:, None] + (2 * w_idx + 1)[None, :], valid[:, None], 0)
+    words = tl.interleave(w0, w1)
+    b_shift = (tl.arange(0, 4) * 8).to(tl.uint32)
+    raw = tl.reshape((words[:, :, None] >> b_shift[None, None, :]) & 0xFF, (BLOCK_K, 64)).to(tl.uint8)
+    exp_word = tl.load(p32 + 16, valid, 0x7F7F7F7F)
+    exp_bytes = ((exp_word[:, None] >> b_shift[None, :]) & 0xFF).to(tl.uint8)
+    exp = tl.reshape(tl.broadcast_to(exp_bytes[:, :, None], (BLOCK_K, 4, 16)), (BLOCK_K, 64))
+    scale = decode_ue8m0_bytes(exp)
+    even = (_fp4(raw & 15) * scale).to(tl.bfloat16)
+    odd = (_fp4(raw >> 4) * scale).to(tl.bfloat16)
+    return even, odd
+
+
 # Each 64-key CTA reuses Q across eight 8-key candidate blocks.
 @triton.jit
 def dsv41_paged_fp4_indexer_scores_kernel(
@@ -75,12 +96,8 @@ def dsv41_paged_fp4_indexer_scores_kernel(
 
     ptr, valid = _rows(Pool, Delta, Table, b, (k + 1) * R - 1, start, width,
                        active, Q, PAGES, PAGE, R, 68, ROWS)
+    even, odd = _load_fp4_indexer_68b(ptr, valid, BLOCK_K)
     pair = tl.arange(0, 64)
-    raw = tl.load(ptr[:, None] + pair[None, :], valid[:, None], 0)
-    exp = tl.load(ptr[:, None] + 64 + pair[None, :] // 16, valid[:, None], 127)
-    scale = decode_ue8m0_bytes(exp)
-    even = (_fp4(raw & 15) * scale).to(tl.bfloat16)
-    odd = (_fp4(raw >> 4) * scale).to(tl.bfloat16)
     h = tl.arange(0, 32)
     qp = Query + (t * 32 + h[:, None]) * 128 + 2 * pair[None, :]
     dots = tl.dot(tl.load(qp), tl.trans(even), out_dtype=tl.float32)
@@ -268,7 +285,7 @@ def _scores(q, coeff, indexer_pool, delta_keys, table, starts, widths, positions
     if block_k not in (32, 64):
         raise ValueError("expected block_k=32 or 64")
     b, n = _metadata(q, 32, 128, table, starts, widths, positions, page_size)
-    if ratio not in (1, 2) or not 0 <= max_k <= 16384 // ratio or candidate_block_size != 8:
+    if ratio not in (1, 2) or not 0 <= max_k <= 131072 // ratio or candidate_block_size != 8:
         raise ValueError("invalid ratio, max_k or candidate_block_size")
     _check(coeff, "coeff", q.device, (b, n, 32), _REAL)
     _check(delta_keys, "delta_keys", q.device, (b, n, 68), (torch.uint8,))
@@ -347,7 +364,7 @@ _score_key = triton.jit(_score_key)
 def _live_topk(Scores, Starts, Widths, Positions, Out, Q: tl.constexpr,
                R: tl.constexpr, WIDTH: tl.constexpr, K: tl.constexpr, TILE: tl.constexpr,
                CHRONOLOGICAL: tl.constexpr):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     b = row // Q
     start = tl.load(Starts + b).to(tl.int64)
     width = tl.load(Widths + b).to(tl.int64)
@@ -530,22 +547,7 @@ def dsv41_varlen_fp4_indexer_scores_kernel(
         active = k < live
     ptr, valid = _varlen_rows(Pool, Table, row, (k + 1) * R - 1, active,
                               N, PAGES, R, 68, COUNT)
-    # Indexer rows are 68 bytes (17 x uint32), so odd rows are 4-byte aligned,
-    # never 16-byte aligned. Stride-2 uint32 loads guarantee 32-bit global loads
-    # (never ld.global.v4.b32) even when candidate_blocks makes k = block * 8 + r.
-    p32 = ptr.to(tl.pointer_type(tl.uint32))
-    w_idx = tl.arange(0, 8)
-    w0 = tl.load(p32[:, None] + (2 * w_idx)[None, :], valid[:, None], 0)
-    w1 = tl.load(p32[:, None] + (2 * w_idx + 1)[None, :], valid[:, None], 0)
-    words = tl.interleave(w0, w1)
-    b_shift = (tl.arange(0, 4) * 8).to(tl.uint32)
-    raw = tl.reshape((words[:, :, None] >> b_shift[None, None, :]) & 0xFF, (64, 64)).to(tl.uint8)
-    exp_word = tl.load(p32 + 16, valid, 0x7F7F7F7F)
-    exp_bytes = ((exp_word[:, None] >> b_shift[None, :]) & 0xFF).to(tl.uint8)
-    exp = tl.reshape(tl.broadcast_to(exp_bytes[:, :, None], (64, 4, 16)), (64, 64))
-    scale = decode_ue8m0_bytes(exp)
-    even = (_fp4(raw & 15) * scale).to(tl.bfloat16)
-    odd = (_fp4(raw >> 4) * scale).to(tl.bfloat16)
+    even, odd = _load_fp4_indexer_68b(ptr, valid, 64)
     h = tl.arange(0, 32)
     qp = Query + (t * 32 + h[:, None]) * 128 + 2 * lane[None, :]
     dots = tl.dot(tl.load(qp), tl.trans(even), out_dtype=tl.float32)
