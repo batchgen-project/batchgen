@@ -439,6 +439,7 @@ class HyV4Initializer:
         model_config.num_attention_heads = rich.num_attention_heads
         model_config.num_key_value_heads = rich.num_key_value_heads
         model_config.hidden_size = rich.hidden_size
+        model_config.vision_config = rich.vision_config
         model_config.intermediate_size = rich.intermediate_size
         model_config.head_dim = rich.qk_head_dim
         model_config.compressed_kv_dim = rich.compressed_kv_dim

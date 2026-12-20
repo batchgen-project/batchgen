@@ -6,16 +6,12 @@ shared experts) plus ONLY the routed experts owned by that node
 (``n_routed_experts // num_nodes`` per sparse MoE layer), and a ``metadata.tsv``
 describing every tensor of every node in the exact row format read by
 ``Weights_Storage::InitDistributed`` and ``distributed_weight_daemon.cpp``.
-
-On 4x8 H20 BF16, this shrinks per-node host-resident weights from ~1,434 GiB to
-~395 GiB (~48 GiB replicated + ~347 GiB local routed experts), expanding the
-host KV cache ceiling by ~4.6x while keeping zero cross-node weight-transfer
-stalls in ``resident_ep`` mode (C8).
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import os
@@ -29,39 +25,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from batchgen.models.moonshotai.kimi_linear.distributed_weight_store import (
-    DEFAULT_RAIL_DEVICES,
-    DEFAULT_STORE_STAGING_DIR,
-    DISTRIBUTED_NODE_COUNTS,
-    STORE_RESIDENCIES,
-    WEIGHT_TRANSPORTS,
-    read_distributed_metadata,
-    read_distributed_weight_config,
+from batchgen.contracts.server_launch import (
+    DistributedWeightStorePreflightRequest,
 )
-from batchgen.models.moonshotai.kimi_linear.store_builder import (
-    DEFAULT_BASE_PORT,
-    DEFAULT_READ_BUFFER_BYTES,
-    HASH_ALGORITHM,
-    MANIFEST_FILE_NAME,
-    MANIFEST_FORMAT,
-    MANIFEST_FORMAT_VERSION,
-    METADATA_FILE_NAME,
-    REPLICATED_OWNER,
-    SEGMENT_TARGET_BYTES,
-    SKELETON_MODULE_KEY,
-    STORE_BUILDER_VERSION,
-    STORE_FILE_NAME,
-    STORE_PAGE_BYTES,
-    K3StoreBuilderError,
-    Span,
-    _digest,
-    _digest_bytes,
-    _rollup,
-    checkpoint_identity,
-    hash_store_segment,
-    model_config_identity,
-    verify_published_store,
-    verify_store_manifest,
+from batchgen.models.composition import (
+    get_distributed_weight_store_adapter,
+    verify_published_distributed_weight_store,
 )
 
 from .config import load_checkpoint_config
@@ -75,8 +44,8 @@ MODULE_CONTRACT = {
     "owned_mutable_state": [],
     "allowed_collaborators": [
         "batchgen/models/hy/hy_v4/",
-        "batchgen/models/moonshotai/kimi_linear/distributed_weight_store.py",
-        "batchgen/models/moonshotai/kimi_linear/store_builder.py",
+        "batchgen/models/composition.py",
+        "batchgen/contracts/server_launch.py",
     ],
 }
 
@@ -86,6 +55,51 @@ HY4_DEFAULT_SUPERCHUNK = 8
 HY4_DEFAULT_DEPTH = 32
 HY4_DEFAULT_OUTSTANDING = 8
 _EXPERT_TENSOR_ORDER = ("gate_proj.weight", "up_proj.weight", "down_proj.weight")
+
+
+# Writer constants for the server's distributed-store v2 wire format.
+MANIFEST_FORMAT = "batchgen.kimi_k3.distributed_store_manifest"
+MANIFEST_FORMAT_VERSION = 2
+STORE_BUILDER_VERSION = 2
+STORE_PAGE_BYTES = 4096
+SEGMENT_TARGET_BYTES = 1 << 30
+HASH_ALGORITHM = "blake2b-128"
+SKELETON_MODULE_KEY = "__skeleton__"
+REPLICATED_OWNER = -1
+DISTRIBUTED_NODE_COUNTS = (2, 4)
+DEFAULT_BASE_PORT = 26000
+DEFAULT_RAIL_DEVICES = tuple(f"mlx5_bond_{index}:1" for index in range(1, 9))
+DEFAULT_STORE_STAGING_DIR = "/dev/shm/batchgen-weight-stores"
+STORE_RESIDENCIES = ("run", "resident")
+WEIGHT_TRANSPORTS = ("host_rdma", "hierarchical_gdr")
+
+
+class HyV4StoreBuilderError(RuntimeError):
+    """A converted checkpoint cannot be published under the HY4 store layout."""
+
+
+def _digest():
+    return hashlib.blake2b(digest_size=16)
+
+
+def _digest_bytes(data: bytes) -> str:
+    return hashlib.blake2b(data, digest_size=16).hexdigest()
+
+
+def _checkpoint_fingerprint(directory: Path, sidecar_count: int) -> str:
+    """Hash publication-validated sidecars and payload lengths in wire order."""
+    paths = sorted(directory.glob("*.json"))
+    if len(paths) != sidecar_count:
+        raise HyV4StoreBuilderError("Converted checkpoint sidecars disagree with publication")
+    digest = _digest()
+    for path in paths:
+        raw = path.read_bytes()
+        filename = json.loads(raw)["file_name"]
+        size = (directory / filename).stat().st_size
+        digest.update(
+            f"{path.name}\0{_digest_bytes(raw)}\0{filename}\0{size}\n".encode()
+        )
+    return digest.hexdigest()
 
 
 def _round_up(value: int, alignment: int) -> int:
@@ -151,11 +165,11 @@ def build_hy4_store_plan(
     converted_ckpt = Path(converted_ckpt)
     cache_dir = Path(cache_dir)
     if num_nodes not in DISTRIBUTED_NODE_COUNTS:
-        raise K3StoreBuilderError(
+        raise HyV4StoreBuilderError(
             f"num_nodes must be one of {DISTRIBUTED_NODE_COUNTS}; got {num_nodes}"
         )
     if node_rank not in range(num_nodes):
-        raise K3StoreBuilderError(
+        raise HyV4StoreBuilderError(
             f"node_rank must be in [0, {num_nodes}); got {node_rank}"
         )
 
@@ -164,11 +178,11 @@ def build_hy4_store_plan(
     first_moe = int(cfg.first_k_dense_replace)
     n_moe_layers = int(cfg.num_hidden_layers) - first_moe
     if first_moe != 1:
-        raise K3StoreBuilderError(
+        raise HyV4StoreBuilderError(
             f"HY4 distributed store requires first_k_dense_replace=1; got {first_moe}"
         )
     if n_experts <= 0 or n_experts % (num_nodes * HY4_WORKERS_PER_NODE) != 0:
-        raise K3StoreBuilderError(
+        raise HyV4StoreBuilderError(
             f"HY4 n_routed_experts={n_experts} must divide evenly across "
             f"{num_nodes * HY4_WORKERS_PER_NODE} world ranks"
         )
@@ -204,7 +218,7 @@ def build_hy4_store_plan(
             elif record.module_key.startswith("routed_expert_"):
                 coords = _routed_expert_coords(record.module_key)
                 if coords is None:
-                    raise K3StoreBuilderError(
+                    raise HyV4StoreBuilderError(
                         f"unexpected routed expert module key {record.module_key!r}"
                     )
                 routed_items.setdefault(coords, {})[str(record.tensor_key)] = (
@@ -241,7 +255,7 @@ def build_hy4_store_plan(
     if set(routed_items.keys()) != expected_coords:
         missing = sorted(expected_coords - set(routed_items.keys()))
         extra = sorted(set(routed_items.keys()) - expected_coords)
-        raise K3StoreBuilderError(
+        raise HyV4StoreBuilderError(
             f"HY4 routed expert coverage mismatch: missing={missing[:5]}, extra={extra[:5]}"
         )
 
@@ -252,13 +266,13 @@ def build_hy4_store_plan(
     for coords in sorted(expected_coords):
         tensors = routed_items[coords]
         if tuple(sorted(tensors.keys())) != tuple(sorted(tensor_order)):
-            raise K3StoreBuilderError(
+            raise HyV4StoreBuilderError(
                 f"HY4 routed expert {coords} has unexpected tensors {sorted(tensors.keys())}"
             )
         mod_bytes = sum(tensors[k][2] for k in tensor_order)
         module_bytes_set.add(mod_bytes)
     if len(module_bytes_set) != 1:
-        raise K3StoreBuilderError(
+        raise HyV4StoreBuilderError(
             f"HY4 routed expert module_bytes are not uniform: {sorted(module_bytes_set)}"
         )
     module_bytes = next(iter(module_bytes_set))
@@ -267,7 +281,7 @@ def build_hy4_store_plan(
     # because the native Weights_Storage / distributed_weight_daemon mmap reader
     # indexes offsets byte-granularly without O_DIRECT alignment requirements.
     if cfg.quantization == "bf16" and module_bytes % STORE_PAGE_BYTES != 0:
-        raise K3StoreBuilderError(
+        raise HyV4StoreBuilderError(
             f"HY4 routed expert module_bytes={module_bytes} must be a multiple of "
             f"{STORE_PAGE_BYTES}"
         )
@@ -425,17 +439,18 @@ def _copy_segment(
         "offset": segment[0].compact_offset,
         "bytes": sum(rec.byte_size for rec in segment),
         "tensors": len(segment),
-        "digest": _rollup(digests),
+        "digest": _digest_bytes(b"".join(digests)),
     }
 
 
 def _verify_segment(
+    hash_store_segment,
     store_path: Path,
     segment: Sequence[HyV4StoreRecord],
     expected_digest: str,
     read_buffer_bytes: int,
 ) -> None:
-    spans: List[Span] = [
+    spans = [
         (rec.index, rec.compact_offset, rec.byte_size) for rec in segment
     ]
     fd = os.open(store_path, os.O_RDONLY)
@@ -444,7 +459,7 @@ def _verify_segment(
     finally:
         os.close(fd)
     if actual != expected_digest:
-        raise K3StoreBuilderError(
+        raise HyV4StoreBuilderError(
             f"verification digest mismatch for segment at {segment[0].compact_offset}: "
             f"expected {expected_digest}, got {actual}"
         )
@@ -466,7 +481,7 @@ def build_hy4_distributed_store(
     store_residency: Optional[str] = "resident",
     store_staging_dir: Optional[str] = DEFAULT_STORE_STAGING_DIR,
     workers: int = 16,
-    read_buffer_bytes: int = DEFAULT_READ_BUFFER_BYTES,
+    read_buffer_bytes: Optional[int] = None,
     verify: bool = True,
     publication: bool = True,
 ) -> Path:
@@ -480,6 +495,11 @@ def build_hy4_distributed_store(
     if len(node_ips) != num_nodes:
         raise ValueError(f"expected {num_nodes} node_ips, got {len(node_ips)}")
 
+    adapter = get_distributed_weight_store_adapter()
+    if read_buffer_bytes is None:
+        read_buffer_bytes = adapter.default_read_buffer_bytes
+    if read_buffer_bytes <= 0:
+        raise ValueError("read_buffer_bytes must be positive")
     t0 = time.monotonic()
     plan = build_hy4_store_plan(
         converted_ckpt,
@@ -488,18 +508,19 @@ def build_hy4_distributed_store(
         node_rank,
         publication=publication,
     )
-    ckpt_id = checkpoint_identity(converted_ckpt, allow_logical_aliases=True)
-    cfg_id = model_config_identity(cache_dir)
+    fingerprint = _checkpoint_fingerprint(Path(converted_ckpt), plan.sidecar_count)
+    config_path = Path(cache_dir).absolute() / "config.json"
+    cfg_id = {"path": str(config_path), "digest": _digest_bytes(config_path.read_bytes())}
 
     output_dir = Path(output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
-    manifest_final = output_dir / MANIFEST_FILE_NAME
+    manifest_final = output_dir / adapter.manifest_file_name
     if manifest_final.exists():
         manifest_final.unlink()
 
     staging = Path(tempfile.mkdtemp(prefix=".hy4-store-build-", dir=str(output_dir)))
     try:
-        store_tmp = staging / STORE_FILE_NAME
+        store_tmp = staging / adapter.store_file_name
         dst_fd = os.open(store_tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o644)
         try:
             os.ftruncate(dst_fd, plan.store_bytes)
@@ -520,6 +541,7 @@ def build_hy4_distributed_store(
                 futs = [
                     pool.submit(
                         _verify_segment,
+                        adapter.hash_store_segment,
                         store_tmp,
                         seg,
                         entry["digest"],
@@ -531,20 +553,11 @@ def build_hy4_distributed_store(
                     fut.result()
 
         metadata_bytes = render_metadata_tsv(plan)
-        metadata_tmp = staging / METADATA_FILE_NAME
+        metadata_tmp = staging / adapter.metadata_file_name
         metadata_tmp.write_bytes(metadata_bytes)
 
-        # Self-check metadata against engine contract before publish.
-        read_distributed_metadata(
-            metadata_tmp,
-            store_bytes=plan.store_bytes,
-            num_nodes=plan.num_nodes,
-            n_experts=plan.n_experts,
-            module_bytes=plan.module_bytes,
-        )
-
-        store_final = output_dir / STORE_FILE_NAME
-        metadata_final = output_dir / METADATA_FILE_NAME
+        store_final = output_dir / adapter.store_file_name
+        metadata_final = output_dir / adapter.metadata_file_name
         config_final = output_dir / f"node{node_rank}.json"
 
         config: Dict[str, Any] = {
@@ -580,7 +593,7 @@ def build_hy4_distributed_store(
         )
 
         # Validate config schema before publish.
-        read_distributed_weight_config(config_tmp)
+        adapter.read_config(config_tmp)
 
         build_cmd = " ".join(
             shlex.quote(arg)
@@ -618,7 +631,7 @@ def build_hy4_distributed_store(
             "n_experts": plan.n_experts,
             "experts_per_owner": plan.experts_per_owner,
             "store": {
-                "file": STORE_FILE_NAME,
+                "file": adapter.store_file_name,
                 "bytes": plan.store_bytes,
                 "replicated_bytes": plan.replicated_bytes,
                 "module_bytes": plan.module_bytes,
@@ -627,14 +640,14 @@ def build_hy4_distributed_store(
                 "segments": segment_entries,
             },
             "metadata": {
-                "file": METADATA_FILE_NAME,
+                "file": adapter.metadata_file_name,
                 "bytes": len(metadata_bytes),
                 "rows": len(plan.records),
                 "digest": _digest_bytes(metadata_bytes),
             },
             "source": {
-                "converted_ckpt": ckpt_id["converted_ckpt"],
-                "fingerprint": ckpt_id["fingerprint"],
+                "converted_ckpt": os.path.abspath(converted_ckpt),
+                "fingerprint": fingerprint,
                 "sidecars": plan.sidecar_count,
                 "ignored_tensors": 0,
                 "shards": {},
@@ -642,7 +655,11 @@ def build_hy4_distributed_store(
             },
             "build_command": build_cmd,
         }
-        manifest_tmp = staging / MANIFEST_FILE_NAME
+        # Validate staged rows and their segment boundaries before publishing.
+        adapter.manifest_segment_spans(
+            {**config, "metadata_path": str(metadata_tmp)}, manifest
+        )
+        manifest_tmp = staging / adapter.manifest_file_name
         manifest_tmp.write_text(
             json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
@@ -654,18 +671,15 @@ def build_hy4_distributed_store(
         os.replace(manifest_tmp, manifest_final)
 
         # Final end-to-end verification using the server's exact preflight check.
-        verify_store_manifest(
-            read_distributed_weight_config(config_final),
-            config_final,
-            converted_ckpt=converted_ckpt,
-            cache_dir=cache_dir,
-        )
-        verify_published_store(
-            config_final,
-            converted_ckpt=converted_ckpt,
-            cache_dir=cache_dir,
-            node_rank=node_rank,
-            num_nodes=num_nodes,
+        verify_published_distributed_weight_store(
+            DistributedWeightStorePreflightRequest(
+                model_name="tencent/Hy4",
+                config_path=config_final,
+                converted_ckpt=converted_ckpt,
+                cache_dir=cache_dir,
+                node_rank=node_rank,
+                num_nodes=num_nodes,
+            )
         )
         logger.info(
             "HY4 distributed store published for node %d/%d at %s "

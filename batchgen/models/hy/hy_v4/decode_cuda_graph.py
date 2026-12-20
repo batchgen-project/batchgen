@@ -82,6 +82,7 @@ from batchgen.models.hy.hy_v4.model import (
     validate_capture_layers,
 )
 from batchgen.models.hy.hy_v4.moe_tp_reshard import balanced_row_split
+from .multimodal import decode_positions
 from batchgen.models.hy.hy_v4.serving_attn import (
     absorb_q,
     bind_absorbed_kv_weights,
@@ -165,7 +166,8 @@ class _BucketStatics:
 
     bucket: int
     input_ids: torch.Tensor            # [bucket, 1] int64
-    positions: torch.Tensor            # [bucket] int32
+    positions: torch.Tensor            # physical KV offsets
+    rope_positions: torch.Tensor       # image-adjusted table rows
     cache_seqlens: torch.Tensor        # [bucket] int32
     num_valid_tokens: torch.Tensor     # [1] int32
     page_table: torch.Tensor           # [bucket, max_pages] int32
@@ -704,6 +706,7 @@ class HyV4DecodeStepGraph:
             bucket=bucket,
             input_ids=torch.zeros((bucket, 1), dtype=torch.int64, device=self.device),
             positions=torch.zeros((bucket,), dtype=torch.int32, device=self.device),
+            rope_positions=torch.zeros((bucket,), dtype=torch.int32, device=self.device),
             cache_seqlens=torch.ones((bucket,), dtype=torch.int32, device=self.device),
             num_valid_tokens=torch.zeros((1,), dtype=torch.int32, device=self.device),
             page_table=torch.zeros((bucket, self._max_pages), dtype=torch.int32, device=self.device),
@@ -1214,7 +1217,7 @@ class HyV4DecodeStepGraph:
         h0 = torch.where(valid_col, h0, zero_2d)
         x = hc_prepare_input(h0, self.model_config.hc_mult, self.hidden_size)
 
-        pos_long = st.positions.long()
+        pos_long = st.rope_positions.long()
         cos = cos_cache.index_select(0, pos_long)
         sin = sin_cache.index_select(0, pos_long)
 
@@ -1328,6 +1331,7 @@ class HyV4DecodeStepGraph:
                     cos_cache=cos_cache,
                     sin_cache=sin_cache,
                     positions=st.positions,
+                    rope_positions=st.rope_positions,
                     aux_blocked_k=aux_blocked_k,
                     aux_page_table=st.aux_page_table,
                     slot_indices=write_slots,
@@ -1575,6 +1579,7 @@ class HyV4DecodeStepGraph:
         st.input_ids[:rows, 0].copy_(input_ids.reshape(-1))
         st.positions.zero_()
         st.positions[:rows].copy_(positions)
+        st.rope_positions.copy_(st.positions)
         st.cache_seqlens.zero_()
         st.cache_seqlens[:rows].copy_(lengths)
         st.num_valid_tokens.fill_(rows)
@@ -2052,6 +2057,9 @@ class HyV4DecodeStepGraph:
             st.positions[:bsz].copy_(positions[:, 0].to(torch.int32), non_blocking=True)
             if bsz < bucket:
                 st.positions[bsz:].zero_()
+            st.rope_positions[:bsz].copy_(decode_positions(self.model, st.positions[:bsz], seq_ids))
+            if bsz < bucket:
+                st.rope_positions[bsz:].zero_()
             st.cache_seqlens[:bsz].copy_(seqlens.to(torch.int32), non_blocking=True)
             if bsz < bucket:
                 st.cache_seqlens[bsz:].fill_(1)
@@ -2068,6 +2076,7 @@ class HyV4DecodeStepGraph:
             # Empty DP rank: replay dense graph with 0 valid rows to match EP collectives.
             st.input_ids.zero_()
             st.positions.zero_()
+            st.rope_positions.zero_()
             st.cache_seqlens.fill_(1)
             st.num_valid_tokens.zero_()
             if getattr(st, "page_table", None) is not None:
