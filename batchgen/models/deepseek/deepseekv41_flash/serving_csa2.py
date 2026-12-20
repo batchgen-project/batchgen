@@ -895,6 +895,35 @@ class _PackedV4:
     source: tuple | None = None
 
 
+def prewarm_packed_v4(device, config) -> None:
+    """Precompile SM90 packed-prefill V4 conversion and index Triton kernels."""
+    if device.type != "cuda" or _sm90_flash_mla_ops(device) is None:
+        return
+    from batchgen_kernels.triton import dsv41_microops as kernels
+
+    page_ids_dtypes = (torch.int32, torch.int64)
+    for count in (1, 2, 16):
+        win_src = torch.zeros((count, 64, 528), dtype=torch.uint8, device=device)
+        dst_win = torch.empty((1, 64, 1, 584), dtype=torch.uint8, device=device)
+        for dtype in page_ids_dtypes:
+            pids = torch.zeros(1, dtype=dtype, device=device)
+            kernels.dsv41_convert_528_to_v4(win_src, pids, dst_win)
+            for ratio in (1, 2):
+                comp_src = torch.zeros((count, 64 // ratio, 288), dtype=torch.uint8, device=device)
+                kernels.dsv41_convert_288_to_v4(comp_src, pids, dst_win)
+    rows = torch.zeros(1, dtype=torch.int32, device=device)
+    positions = torch.zeros(1, dtype=torch.int32, device=device)
+    width = config.sliding_window
+    topk = config.index_topk
+    ids = torch.zeros((1, topk), dtype=torch.int32, device=device)
+    for n_rows in (1, 2, 16):
+        for n_cols in (1, 2, 16):
+            tbl = torch.zeros((n_rows, n_cols), dtype=torch.int32, device=device)
+            kernels.dsv41_varlen_v4_window_indices(rows, positions, tbl, width)
+            for ratio in (1, 2):
+                kernels.dsv41_varlen_v4_extra_indices(rows, positions, tbl, ids, ratio)
+
+
 def _packed_attend_v4(q, batch, window, pool, ratio, sink, ops):
     from batchgen_kernels.triton import dsv41_microops as kernels
 
