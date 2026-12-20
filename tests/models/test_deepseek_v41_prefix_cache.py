@@ -18,7 +18,7 @@ from batchgen.models.deepseek.deepseekv41_flash.Parallel_Strategy_Manager import
 from batchgen.models.prefix_reuse_profiles import DEFAULT_PREFIX_REUSE_CATALOG
 from batchgen.prefix_reuse.config import require_prefix_cache_model_support
 from batchgen.prefix_reuse.executor import PoolChunkExecutor
-from batchgen.prefix_reuse.pool import PrefillPrefixPool
+from batchgen.prefix_reuse.pool import PrefillPrefixPool, pool_pages_from_budget
 from batchgen.prefix_reuse.wave_plan import PlanItem
 from tests.models import test_deepseek_v41_serving_model as seam
 
@@ -123,9 +123,29 @@ def test_streamed_workspace(configs):
     # At 65 queries the CSA2 tile dominates (projections, output, window,
     # FP4 unpack). Above 16K tokens the chunked MoE peak stays constant.
     attention = 65 * (73_528 + 65_536 + 128 * 1033 + 512 * 9792)
-    assert workspace(rich, 65) == fixed(65) + attention
-    assert workspace(rich, 16_384) == fixed(16_384) + 3_529_988_096
-    assert workspace(rich, 16_385) == fixed(16_385) + 3_529_988_096
+    for tokens, peak in ((65, attention), (16_384, 3_529_988_096), (16_385, 3_529_988_096)):
+        tensors = fixed(tokens) + peak
+        assert workspace(rich, tokens) == (5 * tensors + 3) // 4 + 2 * 2**30
+
+
+@pytest.mark.parametrize(
+    "arch,family,width,free_gib",
+    [
+        ("hopper", MachineFamily.H200, 65_536, 120),
+        ("blackwell", MachineFamily.PRO5000, 8192, 56),
+    ],
+)
+def test_allocator_reserve_leaves_pool_capacity(arch, family, width, free_gib):
+    # Synthetic free-memory snapshots after phase entry, not device measurements.
+    args = SimpleNamespace(
+        gpu_arch=arch, machine_family=family, world_size=8, host_kv_cache_size=8,
+        max_prompt_length=width - 256, max_decoding_length=256, enable_prefix_cache=True,
+    )
+    _, engine, _ = init.DeepSeekV41FlashInitializer(args).get_configs()
+    workspace = engine.Module_Batching_Config.prefill_prefix_pool_workspace_bytes
+    page_bytes = 40 * 64 * 528
+    pages = pool_pages_from_budget(free_gib * 2**30, workspace, page_bytes)
+    assert pages * 64 >= width
 
 
 @pytest.mark.parametrize("split", [False, True])

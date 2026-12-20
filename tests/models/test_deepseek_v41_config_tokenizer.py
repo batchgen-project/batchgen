@@ -501,6 +501,23 @@ def test_grid_and_types():
         assert types.numel() == vision.num_image_tokens(h, w) <= 1024
 
 
+def test_chat_batch_literal_spans(tokenizer):
+    assert tokenizer.prepare_chat_inputs_batch([]) == []
+    rows = [
+        [{"role": "user", "content": text}]
+        for text in ("hello", enc.USER_SP_TOKEN + "中文" + enc.ASSISTANT_SP_TOKEN)
+    ]
+    expected = [
+        (enc.tokenize_prompt(tokenizer.apply_chat_template(row, thinking=True), tokenizer), None, None)
+        for row in rows
+    ]
+    assert tokenizer.prepare_chat_inputs_batch(rows, thinking=True) == expected
+    with pytest.raises(ValueError):
+        tokenizer.prepare_chat_inputs_batch(
+            [[{"role": "user", "content": enc.IMAGE_PLACEHOLDER}]], thinking=True
+        )
+
+
 def test_multimodal_expansion_and_pixels(tokenizer):
     cfg = DeepSeekV41FlashConfig()
     image = Image.new("RGB", (701, 510), (255, 0, 64))
@@ -524,6 +541,10 @@ def test_multimodal_expansion_and_pixels(tokenizer):
         assert torch.equal(actual.types, expected_image.types)
         assert torch.equal(actual.patches, expected_image.patches)
     text = [{"role": "user", "content": "hello"}]
+    first, middle, last = tokenizer.prepare_chat_inputs_batch([text, messages, text])
+    assert first == last == tokenizer.prepare_chat_inputs(text)
+    assert middle[0] == prepared and torch.equal(middle[1], token_types)
+    assert [item.start for item in middle[2]] == [item.start for item in images]
     assert tokenizer.prepare_chat_inputs(text) == (
         tokenizer.apply_chat_template(text, tokenize=True), None, None
     )

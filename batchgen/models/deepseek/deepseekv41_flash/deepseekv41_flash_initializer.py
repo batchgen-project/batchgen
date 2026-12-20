@@ -88,12 +88,12 @@ def _streamed_layer_bytes() -> int:
 def deepseek_v41_flash_prefill_prefix_pool_workspace_bytes(
     rich: DeepSeekV41FlashConfig, max_chunk_tokens: int
 ) -> int:
-    """DP8 per-rank tensor reservation, excluding the separately budgeted K pool.
+    """DP8 per-rank workspace reservation, excluding the separately budgeted K pool.
 
     T counts packed queries. CSA2 visits one sequence at a time. Prefix pages
     are read in place from host. Each nonempty segment may have its own final
     partial page, so T independent one-token segments attain T side pages.
-    This is a tensor layout identity, not a CUDA allocator peak measurement.
+    The tensor layout excludes CUDA caching allocator fragmentation.
     """
     t, width = max_chunk_tokens, rich.serving_max_length
     if any(type(n) is not int or n < 1 for n in (t, width)):
@@ -159,7 +159,13 @@ def deepseek_v41_flash_prefill_prefix_pool_workspace_bytes(
         + capacity * inner + scales * (inner // 32)
     )
     moe = rows * h * bf + routes * (i64 + fp) + max(marlin, native)
-    return _streamed_layer_bytes() + side + packed + selection + max(attention, moe)
+    tensors = _streamed_layer_bytes() + side + packed + selection + max(attention, moe)
+    # Reserve 25% for fragmented CUDA allocator blocks and a fixed 2 GiB
+    # before the pool consumes the remaining free memory. These are policy
+    # allowances, not measured allocator peaks.
+    fragmentation = (tensors + 3) // 4
+    base_slack = 2 * 2**30
+    return tensors + fragmentation + base_slack
 
 
 class DeepSeekV41FlashInitializer:
