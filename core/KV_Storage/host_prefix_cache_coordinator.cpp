@@ -33,7 +33,7 @@ namespace batchgen::kv {
 namespace {
 
 constexpr std::uint64_t kPrefixCacheMagic = 0x484f535450434348ULL;
-constexpr std::uint32_t kPrefixCacheAbiVersion = 4;
+constexpr std::uint32_t kPrefixCacheAbiVersion = 5;
 constexpr std::uint32_t kNodeIndexRebuildMinTombstones = 1024;
 constexpr std::uint32_t kPageRefRebuildMinTombstones = 1024;
 constexpr std::uint32_t kArenaCompactMinDeadGroupEntries = 1024;
@@ -67,6 +67,7 @@ struct SharedHeader {
     std::uint32_t max_group_entries = 0;
     std::uint32_t max_page_handles = 0;
 
+    std::atomic<std::uint32_t> next_node_cursor{0};
     std::atomic<std::uint32_t> next_group_entry{0};
     std::atomic<std::uint32_t> next_page_handle{0};
     std::atomic<std::uint64_t> global_epoch{0};
@@ -530,6 +531,7 @@ void HostPrefixCacheCoordinator::SharedState::ConstructSharedState() {
     header->max_page_ref_slots = MaxPageRefSlots();
     header->max_group_entries = config.max_group_entries;
     header->max_page_handles = config.max_page_handles;
+    header->next_node_cursor.store(0, std::memory_order_relaxed);
     header->next_group_entry.store(0, std::memory_order_relaxed);
     header->next_page_handle.store(0, std::memory_order_relaxed);
     header->global_epoch.store(0, std::memory_order_relaxed);
@@ -1057,11 +1059,17 @@ HostPrefixCacheCoordinator::SharedState::FindNodeLocked(
 }
 
 std::uint32_t HostPrefixCacheCoordinator::SharedState::AllocateNodeLocked() {
-    for (std::uint32_t index = 0; index < config.max_nodes; ++index) {
+    const std::uint32_t start =
+        header->next_node_cursor.load(std::memory_order_relaxed) %
+        config.max_nodes;
+    for (std::uint32_t step = 0; step < config.max_nodes; ++step) {
+        const std::uint32_t index = (start + step) % config.max_nodes;
         SharedPrefixNode& node = nodes[index];
         if (node.state == static_cast<std::uint32_t>(EntryState::kEmpty) ||
             node.state == static_cast<std::uint32_t>(EntryState::kTombstone)) {
             node = SharedPrefixNode();
+            header->next_node_cursor.store((index + 1) % config.max_nodes,
+                                           std::memory_order_relaxed);
             return index;
         }
     }
@@ -1518,15 +1526,26 @@ PrefixCommitResult HostPrefixCacheCoordinator::SharedState::CommitPrefixPages(
         raw_start_token = raw_end_token;
     }
 
-    std::uint32_t free_node_slots = 0;
-    for (std::uint32_t index = 0; index < config.max_nodes; ++index) {
-        const SharedPrefixNode& node = nodes[index];
-        if (node.state == static_cast<std::uint32_t>(EntryState::kEmpty) ||
-            node.state == static_cast<std::uint32_t>(EntryState::kTombstone)) {
-            ++free_node_slots;
+    std::vector<std::uint32_t> free_node_indices;
+    free_node_indices.reserve(new_nodes_needed);
+    if (new_nodes_needed > 0) {
+        const std::uint32_t start =
+            header->next_node_cursor.load(std::memory_order_relaxed) %
+            config.max_nodes;
+        for (std::uint32_t step = 0; step < config.max_nodes; ++step) {
+            const std::uint32_t index = (start + step) % config.max_nodes;
+            const SharedPrefixNode& node = nodes[index];
+            if (node.state == static_cast<std::uint32_t>(EntryState::kEmpty) ||
+                node.state ==
+                    static_cast<std::uint32_t>(EntryState::kTombstone)) {
+                free_node_indices.push_back(index);
+                if (free_node_indices.size() >= new_nodes_needed) {
+                    break;
+                }
+            }
         }
     }
-    if (free_node_slots < new_nodes_needed) {
+    if (free_node_indices.size() < new_nodes_needed) {
         throw std::runtime_error("Host prefix cache node table is full");
     }
     CompactArenasForCapacityLocked(group_entries_needed, page_handles_needed);
@@ -1548,6 +1567,7 @@ PrefixCommitResult HostPrefixCacheCoordinator::SharedState::CommitPrefixPages(
 
     std::vector<std::uint32_t> inserted_node_indices;
     inserted_node_indices.reserve(new_nodes_needed);
+    std::size_t free_node_cursor = 0;
     raw_start_token = 0;
     for (const auto& [raw_end_token, digest] : chain) {
         if (raw_end_token > commit_tokens ||
@@ -1638,8 +1658,11 @@ PrefixCommitResult HostPrefixCacheCoordinator::SharedState::CommitPrefixPages(
             }
         }
 
-        const std::uint32_t node_index = AllocateNodeLocked();
+        const std::uint32_t node_index = free_node_indices[free_node_cursor++];
         SharedPrefixNode& node = nodes[node_index];
+        node = SharedPrefixNode();
+        header->next_node_cursor.store((node_index + 1) % config.max_nodes,
+                                       std::memory_order_relaxed);
         node.state = static_cast<std::uint32_t>(EntryState::kResident);
         node.namespace_digest = namespace_digest;
         node.digest = digest;
