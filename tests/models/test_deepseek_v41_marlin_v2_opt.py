@@ -190,7 +190,7 @@ def fp8_ops(monkeypatch):
     gemm = Mock()
     monkeypatch.setattr(moe, "_sm90_deepgemm_grouped_fp8", lambda: gemm)
     ops = SimpleNamespace(
-        dsv41_mxfp4_to_fp8_1x128=Mock(side_effect=lambda w, s: (w, s)),
+        dsv41_mxfp4_to_fp8_128x128=Mock(side_effect=lambda w, s: (w, s)),
         dsv41_moe_gather_quant_fp8_1x128=Mock(),
         dsv41_moe_swiglu_clamp_quant_fp8_1x128=Mock(),
         dsv41_moe_reduce=Mock(),
@@ -239,10 +239,10 @@ def test_deepgemm_streamed(monkeypatch, fp8_ops):
         layer(x[:1], ids[:1], weights[:1], return_lanes=True)
     assert layer._pack_projection.call_count == 2
     assert all(not c.args[2] for c in layer._pack_projection.call_args_list)
-    ops.dsv41_mxfp4_to_fp8_1x128.assert_not_called()
+    ops.dsv41_mxfp4_to_fp8_128x128.assert_not_called()
     for _ in range(2):
         assert layer(x, ids, weights) is ops.dsv41_moe_reduce.return_value
-    assert ops.dsv41_mxfp4_to_fp8_1x128.call_count == 2
+    assert ops.dsv41_mxfp4_to_fp8_128x128.call_count == 2
     assert all((v == i).all() for i, v in enumerate(raw))
     assert gemm.call_count == 4
     dst = ops.dsv41_moe_gather_quant_fp8_1x128.call_args.args[1]
@@ -254,19 +254,19 @@ def test_deepgemm_streamed(monkeypatch, fp8_ops):
     layer.restore_layout()
     assert layer._gate_up is layer._down is layer._fp8_prefill is None
     layer(x, ids, weights)
-    assert ops.dsv41_mxfp4_to_fp8_1x128.call_count == 4
+    assert ops.dsv41_mxfp4_to_fp8_128x128.call_count == 4
 
 
 def test_deepgemm_prewarm(fp8_ops):
     ops, gemm = fp8_ops
     moe.prewarm_sm90_prefill_deepgemm("meta")
-    assert ops.dsv41_mxfp4_to_fp8_1x128.call_count == 2
+    assert ops.dsv41_mxfp4_to_fp8_128x128.call_count == 2
     ops.dsv41_moe_gather_quant_fp8_1x128.assert_called_once()
     ops.dsv41_moe_swiglu_clamp_quant_fp8_1x128.assert_called_once()
     assert [c.args[1][0].shape for c in gemm.call_args_list] == [
         (1, 4608, 2560), (1, 5120, 1152),
     ]
-    assert all(c.kwargs == {"recipe": (1, 1, 128)} for c in gemm.call_args_list)
+    assert all(c.kwargs == {"recipe": (1, 128, 128)} for c in gemm.call_args_list)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -276,15 +276,15 @@ def test_deepgemm_quant_layout():
     from batchgen_kernels.triton.dsv41_mxfp8 import (
         dsv41_moe_gather_quant_fp8_1x128,
         dsv41_moe_swiglu_clamp_quant_fp8_1x128,
-        dsv41_mxfp4_to_fp8_1x128,
+        dsv41_mxfp4_to_fp8_128x128,
     )
 
     w = torch.full((2, 128, 128), 0xF2, dtype=torch.uint8, device="cuda")
     s = w.new_full((2, 128, 8), 127)
     s[1, :, 4:] = 128
     s[0, :, :4] = 255
-    q, sf = dsv41_mxfp4_to_fp8_1x128(w, s)
-    assert sf.stride() == (256, 1, 128)
+    q, sf = dsv41_mxfp4_to_fp8_128x128(w, s)
+    assert sf.shape == (2, 1, 2) and sf.is_contiguous()
     assert torch.isfinite(sf).all() and not q[0, :, :128].float().any()
     torch.testing.assert_close(sf[1, 0], torch.tensor([6., 12.], device="cuda") / 448)
     assert q[1, 0, :2].float().tolist() == [72., -448.]

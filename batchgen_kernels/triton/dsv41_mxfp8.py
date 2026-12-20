@@ -21,12 +21,7 @@ def _quant_128(x):
 
 
 @triton.jit
-def _mxfp4_to_fp8(W, S, Q, SF, N: tl.constexpr, K: tl.constexpr):
-    # Eight adjacent rows per CTA. Both checkpoint and FP8 offsets exceed 32 bits.
-    row = tl.program_id(0).to(tl.int64) * 8 + tl.arange(0, 8)
-    group = tl.program_id(1)
-    col = group * 128 + tl.arange(0, 128)
-    offset = row[:, None] * K + col[None, :]
+def _decode_mxfp4_tile(W, S, offset, col):
     pair = tl.load(W + offset // 2).to(tl.int32)
     code = (pair >> ((col[None, :] & 1) * 4)) & 15
     mag = code & 7
@@ -35,14 +30,32 @@ def _mxfp4_to_fp8(W, S, Q, SF, N: tl.constexpr, K: tl.constexpr):
     exponent = tl.load(S + offset // 32).to(tl.int32)
     scale = (exponent << 23).to(tl.float32, bitcast=True)
     x = tl.where(code < 8, value, -value) * tl.where(exponent == 255, 0., scale)
-    x = tl.where(tl.abs(x) < float("inf"), x, 0.)
-    q, sf = _quant_128(x)
-    tl.store(Q + offset, q)
-    tl.store(SF + (row // N) * (N * (K // 128)) + group * N + row % N, sf)
+    return tl.where(tl.abs(x) < float("inf"), x, 0.)
 
 
-def dsv41_mxfp4_to_fp8_1x128(weight, scale):
-    """Convert packed E2M1 to dense FP8 with N-major per-row TMA scales."""
+@triton.jit
+def _mxfp4_to_fp8_128x128(W, S, Q, SF, K: tl.constexpr):
+    # One 128x128 weight block per CTA in 16-row L1-resident strips.
+    block = tl.program_id(0).to(tl.int64)
+    group = tl.program_id(1).to(tl.int64)
+    row_base = block * 128
+    col = group * 128 + tl.arange(0, 128)
+    amax = tl.full((), 1e-12, tl.float32)
+    for sub in tl.static_range(8):
+        row = row_base + sub * 16 + tl.arange(0, 16)
+        x = _decode_mxfp4_tile(W, S, row[:, None] * K + col[None, :], col)
+        amax = tl.maximum(amax, tl.max(tl.abs(x)))
+    sf = tl.div_rn(amax, 448.0)
+    tl.store(SF + block * (K // 128) + group, sf)
+    for sub in tl.static_range(8):
+        row = row_base + sub * 16 + tl.arange(0, 16)
+        offset = row[:, None] * K + col[None, :]
+        x = _decode_mxfp4_tile(W, S, offset, col)
+        tl.store(Q + offset, tl.clamp(x / sf, -448.0, 448.0).to(tl.float8e4nv))
+
+
+def dsv41_mxfp4_to_fp8_128x128(weight, scale):
+    """Convert packed E2M1 to dense FP8 with contiguous 128x128 block scales."""
     e, n, half = weight.shape
     k = half * 2
     if (n % 128 or k % 128 or scale.shape != (e, n, k // 32)
@@ -51,10 +64,12 @@ def dsv41_mxfp4_to_fp8_1x128(weight, scale):
             )):
         raise ValueError("expected aligned contiguous MXFP4 weights and UE8M0 bytes")
     q = weight.new_empty((e, n, k), dtype=torch.float8_e4m3fn)
-    sf = weight.new_empty((e, k // 128, n), dtype=torch.float32)
+    sf = weight.new_empty((e, n // 128, k // 128), dtype=torch.float32)
     with torch.cuda.device(weight.device):
-        _mxfp4_to_fp8[(e * n // 8, k // 128)](weight, scale, q, sf, n, k)
-    return q, sf.transpose(1, 2)
+        _mxfp4_to_fp8_128x128[(e * (n // 128), k // 128)](
+            weight, scale, q, sf, k, num_warps=4,
+        )
+    return q, sf
 
 
 @triton.jit
