@@ -228,6 +228,17 @@ _SM103A_EXTENSIONS = (
     )
 )
 
+_SM120_DSA_MODULES = (
+    "batchgen_kernels.triton.sm120_sparse_mla",
+    "batchgen_kernels.triton.sm120_mqa_logits",
+)
+_SM120_FP8_DSA_MODULES = (
+    "flashinfer",
+    "libucx",
+    "batchgen_kernels.triton.sm120_fp8_gemm",
+    "batchgen_kernels.triton.sm120_fp8_moe",
+) + _SM120_DSA_MODULES
+
 # These are exact model-type contracts, not family-wide fallback rules.  A new
 # model type must be added here before it can enter the production server path.
 _CONTRACTS: dict[str, RuntimeContract] = {
@@ -284,6 +295,24 @@ _CONTRACTS: dict[str, RuntimeContract] = {
             deepgemm_symbols=("fp8_paged_mqa_logits", "get_paged_mqa_logits_metadata",
                          "fp8_gemm_nt", "m_grouped_fp8_gemm_nt_contiguous",
                          "get_m_alignment_for_contiguous_layout"),
+        ),
+        capabilities=((9, 0), (10, 0), (10, 3), (12, 0)),
+        sm120=RuntimeContract(
+            modules=_SM120_FP8_DSA_MODULES,
+            extensions=(
+                _BLACKWELL_COMMON_EXTENSIONS + _DSA_PAGE_SPLIT_INDEXER_EXTENSIONS
+                + _ext(
+                    "attention._C_add_rmsnorm_fp8_quant",
+                    "attention._C_fast_hadamard_transform",
+                    "attention._C_fused_rope_hadamard",
+                    "attention._C_fused_q_split",
+                    "moe._C_fp8_blockwise_ops",
+                    "moe._C_routing",
+                    "moe._C_dispatch_scatter_3d",
+                    "common._C_spin_delay",
+                )
+            ),
+            require_deepgemm=False,
         ),
     ),
     "deepseek_v2": RuntimeContract(
@@ -348,6 +377,15 @@ _CONTRACTS: dict[str, RuntimeContract] = {
         extensions=_KDA_EXTENSIONS + _DSA_PAGE_SPLIT_INDEXER_EXTENSIONS,
         hopper_extensions=_KDA_HOPPER_EXTENSIONS,
         require_deepgemm=True,
+        capabilities=((9, 0), (10, 0), (10, 3), (12, 0)),
+        sm120=RuntimeContract(
+            modules=("flashinfer", "libucx") + _SM120_DSA_MODULES,
+            extensions=(
+                _BLACKWELL_COMMON_EXTENSIONS + _ext("conv1d._C_causal_conv1d")
+                + _DSA_PAGE_SPLIT_INDEXER_EXTENSIONS
+            ),
+            require_deepgemm=False,
+        ),
     ),
     "kimi_k25": RuntimeContract(
         modules=("flash_attn", "libucx"),
@@ -380,6 +418,15 @@ _CONTRACTS: dict[str, RuntimeContract] = {
                         + _ext("common._C_mgn_ops", "attention._C_fused_rope_hadamard")),
             require_deepgemm=True,
             deepgemm_symbols=("fp8_paged_mqa_logits", "get_paged_mqa_logits_metadata"),
+        ),
+        capabilities=((9, 0), (10, 0), (10, 3), (12, 0)),
+        sm120=RuntimeContract(
+            modules=_SM120_FP8_DSA_MODULES,
+            extensions=(
+                _BLACKWELL_COMMON_EXTENSIONS + _DSA_PAGE_SPLIT_INDEXER_EXTENSIONS
+                + _ext("common._C_mgn_ops")
+            ),
+            require_deepgemm=False,
         ),
     ),
     # Flash serving uses FA3, DeepGEMM page-split indexer scoring, and fused
