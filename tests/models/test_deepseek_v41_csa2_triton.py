@@ -62,15 +62,16 @@ def test_jit_signatures_and_bodies():
         "_rows": "Q PAGES PAGE R SIZE ROWS",
         "_fp4": "",
         "_load_fp4_indexer_68b": "BLOCK_K",
-        "_kv": "OFFSET COMPRESSED",
+        "_kv": "OFFSET COMPRESSED VECTOR",
         "_update": "COMPRESSED",
         _NAMES[0] + "_kernel": "Q PAGES PAGE R ROWS MAX_K C BLOCK_K BLOCK_SIZE",
         _NAMES[2] + "_kernel": "Q PAGES PAGE R WROWS CROWS WIN K H BLOCK_H BLOCK_N SPLIT_N",
         "dsv41_csa2_reduce_kernel": "H SPLIT_N",
         "_varlen_rows": "N PAGES R SIZE COUNT",
-        "dsv41_varlen_fp4_indexer_scores_kernel": "N PAGES R COUNT WIDTH C",
-        "_varlen_update": "COMPRESSED",
-        "dsv41_varlen_csa2_attend_kernel": "N PAGES R WCOUNT CCOUNT WIN K H",
+        "dsv41_varlen_fp4_indexer_scores_kernel": "N PAGES R COUNT WIDTH C COMPACT",
+        "_varlen_step": "",
+        "_varlen_update": "COMPRESSED VECTOR",
+        "dsv41_varlen_csa2_attend_kernel": "N PAGES R WCOUNT CCOUNT WIN K H BLOCK_H BLOCK_N VECTOR",
     }
     assert {f.name for f in functions.values() if f.decorator_list} == constants.keys()
     for name, suffix in constants.items():
@@ -427,6 +428,21 @@ def test_varlen_index_and_candidates(kernels, ratio):
     selected, _ = ref.rank_keys(masked, live, config, 3, subset, premasked=True)
     torch.testing.assert_close(result, selected.int())
 
+    # Compare compact and dense selection on equal scores, duplicate blocks,
+    # missing pages, partial tiles, and the maximum compact candidate count.
+    table[:, 1] = -1
+    q.zero_()
+    blocks = torch.arange(2047, -1, -1, device="cuda").repeat(len(rows), 1)
+    blocks[:, 0] = 0
+    dense = torch.nn.functional.pad(blocks, (0, 1), value=-1)
+    for size in (1, 17, 512):
+        def select(candidates, k=size):
+            return kernels.dsv41_varlen_fp4_indexer_topk(
+                *args, topk=k, candidate_blocks=candidates, q_tile_size=2,
+                return_candidate_blocks=True,
+            )
+        torch.testing.assert_close(select(blocks), select(dense))
+
 
 @_CUDA
 def test_varlen_large_token_tile_tail(kernels):
@@ -444,8 +460,12 @@ def test_varlen_large_token_tile_tail(kernels):
 
 
 @_CUDA
-@pytest.mark.parametrize("compressed", (False, True))
-def test_varlen_attention(kernels, compressed):
+@pytest.mark.parametrize("ratio", (1, 2))
+@pytest.mark.parametrize("heads,win,k", [
+    (8, 1, 0), (16, 15, 1), (32, 17, 31), (64, 33, 33),
+    (32, 127, 511), (64, 128, 0), (64, 128, 512),
+])
+def test_varlen_attention(kernels, ratio, heads, win, k):
     from batchgen.models.deepseek.deepseekv41_flash import serving_csa2 as ref
 
     torch.manual_seed(41)
@@ -453,21 +473,33 @@ def test_varlen_attention(kernels, compressed):
     pos = torch.tensor([0, 63, 64, 128, 255], device="cuda", dtype=torch.int32)
     table = torch.randperm(8, device="cuda").int().view(2, 4)
     window = _packed("window", 8, 64)
-    q = _rand(len(rows), 64, 512)
-    sink = torch.linspace(-3, 7, 64, device="cuda")
+    q = _rand(len(rows), heads, 512)
+    sink = torch.linspace(-3, 7, heads, device="cuda")
     logical = ref.unpack(window[table.long()].flatten(1, 2), 512, "window")
-    keys = pos[:, None] - torch.arange(127, -1, -1, device="cuda")
+    keys = pos[:, None] - torch.arange(win - 1, -1, -1, device="cuda")
     pool = ids = None
-    if compressed:
-        pool = _packed("compressed", 8, 32)
+    if k:
+        pool = _packed("compressed", 8, 64 // ratio)
         extra = ref.unpack(pool[table.long()].flatten(1, 2), 512, "compressed")
         logical = torch.cat((logical, extra), 1)
-        lane = torch.arange(512, device="cuda", dtype=torch.int32).expand(len(rows), -1)
-        ids = lane.masked_fill((lane >= (pos[:, None] + 1) // 2) | (lane % 5 == 1), -1)
+        lane = torch.arange(k, device="cuda", dtype=torch.int32).expand(len(rows), -1)
+        ids = lane.masked_fill((lane >= (pos[:, None] + 1) // ratio) | (lane % 5 == 1), -1)
         keys = torch.cat((keys, torch.where(ids >= 0, ids + 256, -1)), 1)
-    expected = ref.sparse_attention(q[:, None], logical[rows.long()], sink, keys[:, None])
-    actual = kernels.dsv41_varlen_csa2_attend(q, rows, pos, table, window, pool, ids, sink)
-    torch.testing.assert_close(actual, expected[:, 0], atol=2e-2, rtol=2e-2)
+    expected = ref.sparse_attention(
+        q[:, None].cpu(), logical[rows.long()].cpu(), sink.cpu(), keys[:, None].cpu(),
+    )
+    actual = kernels.dsv41_varlen_csa2_attend(
+        q, rows, pos, table, window, pool, ids, sink, window=win, ratio=ratio,
+    )
+    torch.testing.assert_close(actual.cpu(), expected[:, 0], atol=2e-2, rtol=0)
+    # Reproduce the original scalar-load 16x16 launch on the same device.
+    baseline = torch.empty_like(q)
+    kernels.dsv41_varlen_csa2_attend_kernel[(len(rows), (heads + 15) // 16)](
+        q, rows, pos, table, window, pool, ids, sink, 512 ** -0.5, baseline,
+        *table.shape, ratio, window.size(0), 8 if k else 0, win, k, heads,
+        16, 16, False, num_warps=8, num_stages=1,
+    )
+    assert (actual.float() - baseline.float()).abs().max() < 1e-3
 
 
 @pytest.mark.parametrize("prepared", (False, True))

@@ -875,6 +875,20 @@ def test_shared_expert_cuda_fused_projection(monkeypatch):
     )
 
 
+def test_decode_host_lease_validation(monkeypatch):
+    m, _ = _decoder(monkeypatch)
+    positions = torch.zeros(2, dtype=torch.long)
+    table = m.host.view.build_page_table
+    table.side_effect = None
+    for invalid in ([[4]], [[], [8]], [[4, 4], [8]], [[-1], [8]], [[4], [m.host.count]]):
+        table.return_value = invalid
+        with pytest.raises(ValueError, match="host page leases"):
+            m._bind_rows((77, 99), positions)
+    table.return_value = [[4], [8, 7]]
+    m._bind_rows((77, 99), positions)
+    assert m.pool.host_table[1:3, :2].tolist() == [[4, -1], [8, 7]]
+
+
 def test_decode_page_version_refresh_reuses_slots(monkeypatch):
     m, _ = _decoder(monkeypatch)
     positions = torch.zeros(2, dtype=torch.long)
