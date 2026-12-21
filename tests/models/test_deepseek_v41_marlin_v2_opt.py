@@ -134,6 +134,7 @@ def humming_layer(monkeypatch):
 
 
 def test_humming_owned_order(monkeypatch, humming_layer):
+    monkeypatch.setattr(moe, "_sm90_deepgemm_grouped_fp8", lambda: None)
     events = []
 
     def preprocess(w, s):
@@ -166,6 +167,169 @@ def test_humming_owned_order(monkeypatch, humming_layer):
         )
     assert streamed._humming is None
     assert events == ["marlin", "marlin"]
+
+
+def test_deepgemm_probe(monkeypatch):
+    probe = moe._sm90_deepgemm_grouped_fp8
+    monkeypatch.setitem(sys.modules, "deep_gemm", None)
+    assert probe() is None
+    op = Mock()
+    module = SimpleNamespace(m_grouped_fp8_gemm_nt_contiguous=op)
+    monkeypatch.setitem(sys.modules, "deep_gemm", module)
+    assert probe() is op
+    module.m_grouped_fp8_gemm_nt_contiguous = None
+    assert probe() is None
+
+
+@pytest.fixture
+def fp8_ops(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (9, 0))
+    monkeypatch.setattr(moe, "_fp4_backend", Mock())
+    monkeypatch.setattr(moe, "_sm90_humming_ops", lambda: None)
+    gemm = Mock()
+    monkeypatch.setattr(moe, "_sm90_deepgemm_grouped_fp8", lambda: gemm)
+    ops = SimpleNamespace(
+        dsv41_mxfp4_to_fp8_128x128=Mock(side_effect=lambda w, s: (w, s)),
+        dsv41_moe_gather_quant_fp8_1x128=Mock(),
+        dsv41_moe_swiglu_clamp_quant_fp8_1x128=Mock(),
+        dsv41_moe_reduce=Mock(),
+    )
+    monkeypatch.setitem(sys.modules, "batchgen_kernels.triton.dsv41_mxfp8", ops)
+    return ops, gemm
+
+
+def _bind_mock(monkeypatch, experts=384, owned=True, humming=False):
+    cls = moe.DeepSeekV41FP4MoEBackend
+    layer = cls.__new__(cls)
+    layer._pack_projection = Mock(side_effect=lambda w, s, owned: (w, s))
+    shapes = [(4608, 2560), (4608, 160), (5120, 1152), (5120, 72)]
+    with monkeypatch.context() as patch, torch.device("meta"):
+        patch.setattr(torch.Tensor, "is_cuda", True)
+        patch.setattr(torch.Tensor, "data_ptr", lambda _: 4096)
+        raw = [torch.empty(experts, *s, dtype=torch.uint8) for s in shapes]
+        layer._bind(*raw, owned=owned, prepare_humming=humming)
+    return layer
+
+
+@pytest.mark.parametrize("major,experts,owned,humming", [
+    (10, 384, True, False), (9, 384, False, False),
+    (9, 384, True, True), (9, 48, True, False), (9, 128, True, False),
+])
+def test_deepgemm_exclusions(monkeypatch, fp8_ops, major, experts, owned, humming):
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (major, 0))
+    layer = _bind_mock(monkeypatch, experts, owned, humming)
+    assert layer._raw_prefill is None
+    assert layer._pack_projection.call_count == 2
+
+
+def test_deepgemm_streamed(monkeypatch, fp8_ops):
+    ops, gemm = fp8_ops
+    layer = _bind_mock(monkeypatch)
+    layer._pack_projection.assert_not_called()
+    assert layer._raw_prefill is not None
+    layer.device = torch.device("cpu")
+    raw = tuple(torch.full((1, 2, 1), i, dtype=torch.uint8) for i in range(4))
+    layer._raw_prefill = raw
+    layer._project = Mock(return_value=torch.zeros(6, 5120, dtype=torch.bfloat16))
+    x = torch.zeros(256, 5120, dtype=torch.bfloat16)
+    ids = torch.arange(6).expand(256, 6)
+    weights = torch.rand(256, 6)
+    for _ in range(2):
+        layer(x[:1], ids[:1], weights[:1], return_lanes=True)
+    assert layer._pack_projection.call_count == 2
+    assert all(not c.args[2] for c in layer._pack_projection.call_args_list)
+    ops.dsv41_mxfp4_to_fp8_128x128.assert_not_called()
+    for _ in range(2):
+        assert layer(x, ids, weights) is ops.dsv41_moe_reduce.return_value
+    assert ops.dsv41_mxfp4_to_fp8_128x128.call_count == 2
+    assert all((v == i).all() for i, v in enumerate(raw))
+    assert gemm.call_count == 4
+    dst = ops.dsv41_moe_gather_quant_fp8_1x128.call_args.args[1]
+    indices = gemm.call_args.args[3]
+    assert indices.dtype == torch.int32 and (indices >= 0).sum() == ids.numel()
+    assert torch.equal(indices[dst], ids.flatten())
+    grouped = ops.dsv41_moe_swiglu_clamp_quant_fp8_1x128.call_args.kwargs["grouped_weights"]
+    assert torch.equal(grouped[dst], weights.flatten())
+    layer.restore_layout()
+    assert layer._gate_up is layer._down is layer._fp8_prefill is None
+    layer(x, ids, weights)
+    assert ops.dsv41_mxfp4_to_fp8_128x128.call_count == 4
+
+
+def test_deepgemm_prewarm(fp8_ops):
+    ops, gemm = fp8_ops
+    moe.prewarm_sm90_prefill_deepgemm("meta")
+    assert ops.dsv41_mxfp4_to_fp8_128x128.call_count == 2
+    ops.dsv41_moe_gather_quant_fp8_1x128.assert_called_once()
+    ops.dsv41_moe_swiglu_clamp_quant_fp8_1x128.assert_called_once()
+    assert [c.args[1][0].shape for c in gemm.call_args_list] == [
+        (1, 4608, 2560), (1, 5120, 1152),
+    ]
+    assert all(c.kwargs == {"recipe": (1, 128, 128)} for c in gemm.call_args_list)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_deepgemm_quant_layout():
+    if torch.cuda.get_device_capability()[0] != 9:
+        pytest.skip("requires SM90")
+    from batchgen_kernels.triton.dsv41_mxfp8 import (
+        dsv41_moe_gather_quant_fp8_1x128,
+        dsv41_moe_swiglu_clamp_quant_fp8_1x128,
+        dsv41_mxfp4_to_fp8_128x128,
+    )
+
+    w = torch.full((2, 128, 128), 0xF2, dtype=torch.uint8, device="cuda")
+    s = w.new_full((2, 128, 8), 127)
+    s[1, :, 4:] = 128
+    s[0, :, :4] = 255
+    q, sf = dsv41_mxfp4_to_fp8_128x128(w, s)
+    assert sf.shape == (2, 1, 2) and sf.is_contiguous()
+    assert torch.isfinite(sf).all() and not q[0, :, :128].float().any()
+    torch.testing.assert_close(sf[1, 0], torch.tensor([6., 12.], device="cuda") / 448)
+    assert q[1, 0, :2].float().tolist() == [72., -448.]
+    x = torch.ones((1, 256), device="cuda", dtype=torch.bfloat16)
+    dst = torch.tensor([128], device="cuda")
+    q, sf = dsv41_moe_gather_quant_fp8_1x128(x, dst, x.new_ones(1), 256, 256, 1)
+    assert sf.stride() == (1, 256)
+    assert not sf[:128].any() and not q[:128].float().any()
+    assert (q[128].float() == 448).all()
+    indices = w.new_full((256,), -1, dtype=torch.int32)
+    indices[128] = 1
+    pair = x.new_full((256, 512), float("nan"))
+    pair[128, :256] = 15
+    pair[128, 256:] = -20
+    q, sf = dsv41_moe_swiglu_clamp_quant_fp8_1x128(pair, indices)
+    assert sf.stride() == (1, 256)
+    assert not sf[:128].any() and not q[:128].float().any()
+    torch.testing.assert_close(sf[128], sf.new_full((2,), 100 / 448))
+    assert (q[128].float() == -448).all()
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 9,
+    reason="requires SM90",
+)
+def test_deepgemm_reference():
+    if moe._sm90_deepgemm_grouped_fp8() is None:
+        pytest.skip("DeepGEMM unavailable")
+    rng = torch.Generator().manual_seed(41)
+    w1, w2, w3 = [torch.randint(256, (3, 256, 128), dtype=torch.uint8, generator=rng)
+                  for _ in range(3)]
+    s1, s2, s3 = [torch.randint(121, 125, (3, 256, 8), dtype=torch.uint8, generator=rng)
+                  for _ in range(3)]
+    x = torch.randn(256, 256, generator=rng).bfloat16()
+    ids = torch.rand(256, 3, generator=rng).topk(2).indices
+    weights = torch.rand(256, 2, generator=rng)
+    expected = moe.reference_eager_fp4_moe(x, ids, weights, w1, s1, w2, s2, w3, s3)
+    layer = moe.DeepSeekV41FP4MoEBackend.__new__(moe.DeepSeekV41FP4MoEBackend)
+    layer.experts, layer.top_k = 3, 2
+    raw = (torch.cat((w1, w3), 1), torch.cat((s1, s3), 1), w2, s2)
+    layer._raw_prefill = tuple(t.cuda() for t in raw)
+    actual = layer._forward_sm90_deepgemm(x.cuda(), ids.cuda(), weights.cuda()).cpu()
+    assert all(torch.equal(t.cpu(), orig) for t, orig in zip(layer._raw_prefill, raw))
+    assert F.cosine_similarity(actual.float().flatten(), expected.float().flatten(), dim=0) > .98
+    assert (actual.float() - expected.float()).norm() < .2 * expected.float().norm()
 
 
 def test_humming_restore(humming_layer):
