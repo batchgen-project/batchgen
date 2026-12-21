@@ -1,8 +1,5 @@
 """CPU contracts for the released V4.1 layout, KV pools and shared weight publication."""
 
-import json
-import re
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
