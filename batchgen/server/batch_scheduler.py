@@ -952,13 +952,13 @@ class BatchScheduler:
                     [messages for _, messages in rows],
                     add_generation_prompt=True, **kwargs,
                 )
-            except ValueError:
+            except ValueError as exc:
                 # Only the single-request hook can identify which row failed
                 # and attach the usual custom_id and rejection reason.
                 if not callable(getattr(tokenizer, "prepare_chat_inputs", None)):
                     raise TypeError(
                         "prepare_chat_inputs_batch requires prepare_chat_inputs for per-request retry"
-                    )
+                    ) from exc
                 logger.warning(
                     "Batch chat preparation raised ValueError; retrying %d requests individually",
                     len(rows),
