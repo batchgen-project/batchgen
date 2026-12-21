@@ -1,6 +1,6 @@
 # Deploy DeepSeek-V4.1-Flash (`deepseek-ai/DeepSeek-V4.1-Flash-1214`) on 1×8 H200
 
-`deepseek-ai/DeepSeek-V4.1-Flash-1214` (`deepseek_v41`) is a 40-layer sparse Mixture-of-Experts (MoE) model with 384 routed experts (top-6) plus 1 shared expert per layer (`hidden_size=5120`, `moe_intermediate_size=2304`, `num_attention_heads=64`, `head_dim=512`), 4-channel Hyper-Connections, 2 Engram n-gram embedding layers (`layers.1`, `layers.14`), a 32-layer Vision Transformer (`vision.py`) with a 3×3 aligner for image inputs, Compressed Sparse Attention v2 (CSA2) with FP8 KV cache, and 3 native DSpark multi-token prediction (MTP) layers (`128` routed experts, top-3, `dspark_block_size=5`).
+`deepseek-ai/DeepSeek-V4.1-Flash-1214` (`deepseek_v41`) is a 40-layer sparse Mixture-of-Experts (MoE) model with 384 routed experts (top-6) plus 1 shared expert per layer (`hidden_size=5120`, `moe_intermediate_size=2304`, `num_attention_heads=64`, `head_dim=512`), 4-channel Hyper-Connections, 2 Engram n-gram embedding layers (`layers.1`, `layers.14`), a 32-layer Vision Transformer (`vision.py`) with a 3×3 aligner for image inputs, Compressed Sparse Attention v2 (CSA2) with FP8 KV cache, and 3 native DSpark multi-token prediction draft layers (`128` routed experts, top-3, `dspark_block_size=5`).
 
 On a single 8× H200 node (Hopper `sm90a`), BatchGen loads the native Hugging Face MXFP8/MXFP4 checkpoint directly without offline conversion and serves offline batches with **DP=8 batched varlen prefill** (DeepGEMM grouped FP8 MoE + DeepGEMM `fp8_mqa_logits` sparse indexer + tiled FlashMLA V4), **page-level prefix caching** (`--enable-prefix-cache` with per-page CSA2 side-state and refcounted shared pages), **resident EP=8 decode** (either `--decode-attention-tp 1` for maximum batch throughput or `--decode-attention-tp 8` for minimum single-batch decode step latency), and pre-readiness whole-model decode CUDA graphs (`0` post-readiness compiles or captures).
 
@@ -58,7 +58,7 @@ python -m batchgen.launch_http_server \
 
 ### 4.2 Low-Latency TP=8 Decode & Native DSpark Speculative Decoding
 
-For latency-sensitive single-batch decoding, pass `--decode-attention-tp 8`. To also enable native DSpark speculative decoding (using the 3 bundled MTP layers; do **not** pass `--speculative-draft-model`), add `--speculative-algorithm dspark --speculative-num-tokens 5`:
+For latency-sensitive single-batch decoding, pass `--decode-attention-tp 8`. To also enable native DSpark speculative decoding (using the 3 bundled draft layers; do **not** pass `--speculative-draft-model`), add `--speculative-algorithm dspark --speculative-num-tokens 5`:
 
 ```bash
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True

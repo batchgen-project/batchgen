@@ -1,13 +1,13 @@
 # DeepSeek-V4.1-Flash (`deepseek-ai/DeepSeek-V4.1-Flash-1214`) on 1×8 H200
 
 > **Published:** 2026-12 (BatchGen `v1.1.4` release candidate — 1×8 H200 Hopper serving + RTX PRO 5000 SM120 support)
-> **Model:** [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) (`deepseek_v41`, 40 layers, 384 routed MXFP4 experts top-6 + 1 shared expert, MXFP8 dense projections, CSA2 FP8 KV cache, 4-channel Hyper-Connections, 2 Engram layers, 32-layer ViT, 3 native DSpark MTP layers)
+> **Model:** [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) (`deepseek_v41`, 40 layers, 384 routed MXFP4 experts top-6 + 1 shared expert, MXFP8 dense projections, CSA2 FP8 KV cache, 4-channel Hyper-Connections, 2 Engram layers, 32-layer ViT, 3 native DSpark draft layers)
 > **Hardware:** `1×8 H200` (8 GPUs, 141 GiB HBM each, NVLink; Hopper `sm90a`) and `1×8 RTX PRO 5000` (Blackwell workstation `sm120`)
 > **Key capabilities:** Direct native HF MXFP8/MXFP4 loading without checkpoint conversion, DP=8 batched varlen prefill with Hopper DeepGEMM grouped FP8 MoE (`recipe=(1, 128, 128)`) and DeepGEMM `fp8_mqa_logits` sparse indexer, tiled FlashMLA V4 prefill attention, page-level prefix caching (`--enable-prefix-cache`) with per-page CSA2 side-state and O(1) circular-cursor node allocation, resident EP=8 decode (TP=1 or TP=8 attention), whole-model decode CUDA graphs (`0` post-readiness compiles/captures), 32-layer ViT multimodal inputs, and native DSpark speculative decoding
 
 ## 1. Overview & Architecture Highlights
 
-`deepseek-ai/DeepSeek-V4.1-Flash-1214` (`deepseek_v41`) combines 40 sparse MoE layers (384 routed MXFP4 experts with top-6 routing plus 1 shared expert per layer), MXFP8 dense linear projections with `32×32` UE8M0 block scales, Compressed Sparse Attention v2 (CSA2) with FP8 KV cache and a 68-byte packed sparse indexer, 4-channel Hyper-Connections, 2 Engram n-gram embedding layers (`layers.1`, `layers.14`), a 32-layer Vision Transformer (`vision.py`) with a 3×3 aligner, and 3 native DSpark multi-token prediction (MTP) layers (`128` routed experts, top-3, `dspark_block_size=5`).
+`deepseek-ai/DeepSeek-V4.1-Flash-1214` (`deepseek_v41`) combines 40 sparse MoE layers (384 routed MXFP4 experts with top-6 routing plus 1 shared expert per layer), MXFP8 dense linear projections with `32×32` UE8M0 block scales, Compressed Sparse Attention v2 (CSA2) with FP8 KV cache and a 68-byte packed sparse indexer, 4-channel Hyper-Connections, 2 Engram n-gram embedding layers (`layers.1`, `layers.14`), a 32-layer Vision Transformer (`vision.py`) with a 3×3 aligner, and 3 native DSpark multi-token prediction draft layers (`128` routed experts, top-3, `dspark_block_size=5`).
 
 On a single 8× H200 node, BatchGen serves `DeepSeek-V4.1-Flash-1214` with:
 
