@@ -19,7 +19,7 @@ huggingface-cli download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
     --local-dir /shared/models/DeepSeek-V4.1-Flash-1214
 ```
 
-`DeepSeek-V4.1-Flash-1214` declares `requires_converted_ckpt=False` — do **not** run `batchgen.tools.convert_checkpoint`. At startup, `DeepSeekV41FlashParameterServer` validates `model.safetensors.index.json`, loads the native MXFP8 dense projections, packed MXFP4 routed experts, BF16 embeddings/norms/vision weights, and FP32 router/HC tensors into shared host memory, and publishes them to all 8 workers.
+`DeepSeek-V4.1-Flash-1214` declares `requires_converted_ckpt=False` — do **not** run `batchgen.tools.convert_checkpoint`. At startup, `DeepSeekV41FlashParameterServer` validates `model.safetensors.index.json`, loads the native MXFP8 dense projections, packed MXFP4 routed experts, BF16 embeddings/norms/vision weights, and FP32 router/HC tensors into shared host memory, and publishes them to all 8 workers. (`--converted-ckpt-dir` in the launch commands below is passed only as an empty directory placeholder required by the shared CLI parser and is not read during model loading.)
 
 ## 3. Architecture & Serving Highlights on Hopper (1×8 H200)
 

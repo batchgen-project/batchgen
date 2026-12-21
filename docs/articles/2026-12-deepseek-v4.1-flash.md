@@ -38,7 +38,7 @@ On a single 8× H200 node, BatchGen serves `DeepSeek-V4.1-Flash-1214` with:
 | --- | --- | ---: | ---: | ---: |
 | LiveCodeBench (`n=1,024`) | 1,024 coding/reasoning prompts (`542,575` prompt / `2,587,295` completion tokens) | 453.27 s | **240.55 s** | **1.88× faster** |
 | MMLU-Pro + LongBench (`n=2,048`) | 2,048 mixed eval prompts (`2,798,514` prompt / `2,528,414` completion tokens) | 618.95 s | **480.55 s** | **1.29× faster** |
-| NarrativeQA-64K Grouped (`n=512`) | 64 books × 8 Qs, 64K shared prefix (`32,813,974` prompt / `1,031,028` completion tokens, 87.5% prefix saved) | 331.74 s | **321.77 s** | **1.03× faster** |
+| NarrativeQA-64K Grouped (`n=512`) | 64 books × 8 Qs, 64K shared prefix (`32,813,974` prompt / `1,031,028` completion tokens; `87.5%` theoretical shared-prefix ratio `7/8`) | 331.74 s | **321.77 s** | **1.03× faster** |
 | NarrativeQA-64K Distinct (`n=312`) | 312 distinct 64K books × 1 Q (`19,996,000` prompt / `373,948` completion tokens, 0% sharing) | 530.66 s | **501.58 s** | **1.06× faster** |
 
 All 4 suites completed with `0` failed requests, `0` empty outputs, `0` OOM warnings, and `0` `[POST_READINESS]` events across all 8 ranks. `NarrativeQA-64K Grouped` and `NarrativeQA-64K Distinct` ran in separate clean server lifecycles (`LC1` and `LC2`) to prevent cross-suite prefix caching across their overlapping books.
@@ -54,14 +54,14 @@ All 4 suites completed with `0` failed requests, `0` empty outputs, `0` OOM warn
 | 64 | **15.1** (`gpu_fwd=14.8`) | 22.40 | **1.48× faster** |
 | 128 | **18.9** (`gpu_fwd=18.4`, `6,776 tok/s`) | 34.95 | **1.85× faster** |
 
-*(Also validated on 8× RTX PRO 5000 `sm_120`: BatchGen beats SGLang `1.0.0` at every concurrency point from `1.03×` at `BSZ=1` to `1.57×` at `BSZ=128`.)*
+*(Also validated on 8× RTX PRO 5000 `sm_120` in Wave-1 single-batch decode bring-up: BatchGen beats SGLang `1.0.0` at every concurrency point from `1.03×` at `BSZ=1` to `1.57×` at `BSZ=128`. Standardized 4-suite BCT replays in `v1.1.4` cover 1×8 H200 `sm_90a` only.)*
 
 ### 2.4 Accuracy, Prefix-Cache Parity & Operational Verification
 
 - **MMLU-Pro (`n=128`, `--enable-prefix-cache` ON, `temperature=0.0`, `debug-state == {}`)**: BatchGen **`113/128` (`88.28%`)**, `0` extraction failures, `90.4 s` — `+6.25 pp` vs SGLang `1.0.0` (`105/128 = 82.03%`) and `+1.56 pp` vs prefix-OFF baseline (`111/128 = 86.72%`).
 - **64K Prefix-Cache ON vs OFF Greedy Parity (in-wave + cross-wave Host-KV reload)**: **`6/6` bit-for-bit identical** prompt token counts and full generated outputs across all 6 64K-context rows (`712`, `210`, `1,355`, `98`, `3,192`, and `4,096` generated tokens; `0` diffs).
 - **24-Prompt Shared-Prefix Parity (8.6K prefix)**: `24/24` identical prompt token counts, `12/24` byte-for-byte identical completions, and semantically equivalent answers on the remaining rows under FP8/BF16 GEMM batch-shape rounding.
-- **Multimodal ViT & Native DSpark Speculative Decoding**: 32-layer ViT multimodal smoke `3/3` passed on both H200 (`sm_90a`) and RTX PRO 5000 (`sm_120`); native DSpark (`--speculative-algorithm dspark --speculative-num-tokens 5`) passed text smoke and paired MMLU-Pro (`<= 1.0 pp` vs vanilla) on both architectures.
+- **Multimodal ViT & Native DSpark Speculative Decoding**: 32-layer ViT multimodal smoke (`3/3`, `0` post-readiness events) and native DSpark (`--speculative-algorithm dspark --speculative-num-tokens 5`) text smoke (`2/2`) + paired MMLU-Pro `n=128` (**`115/128 = 89.84%`**, `+1.56 pp` vs vanilla `88.28%`, `0` post-readiness events) passed on 1×8 H200 (`sm_90a`, re-verified on `v1.1.4` `main`) and on 1×8 RTX PRO 5000 (`sm_120`, verified during Wave-1 bring-up).
 - **Live `/v1/workers/restart`**: Verified `generation 1 -> 2` in `197.65 s` (`failed_batches=0`) while retaining the `~478 GiB` memfd parameter store.
 - **Zero post-readiness compilation**: `0` `[POST_READINESS]` non-armed events across all 8 ranks across every lifecycle (`LC1`, `LC2`, prefix-OFF parity, and TP=8 decode C4).
 
