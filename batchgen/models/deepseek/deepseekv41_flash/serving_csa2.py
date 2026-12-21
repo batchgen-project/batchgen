@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 
 import torch
 from torch import nn
 from torch.nn import functional as F
+
+logger = logging.getLogger(__name__)
 
 from batchgen_kernels.ue8m0 import round_fp8_groups
 
@@ -626,7 +629,11 @@ def _sm90_deepgemm_mqa_logits(device):
         return None
     try:
         from deep_gemm import fp8_mqa_logits
-    except (ImportError, OSError):
+    except (ImportError, OSError) as exc:
+        logger.warning(
+            "DeepGEMM fp8_mqa_logits unavailable on SM90 (%s); falling back to Triton varlen indexer.",
+            exc,
+        )
         return None
     return fp8_mqa_logits if callable(fp8_mqa_logits) else None
 

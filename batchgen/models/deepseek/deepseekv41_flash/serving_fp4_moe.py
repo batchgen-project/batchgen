@@ -146,7 +146,11 @@ _HUMMING_TUNED_KEYS = set()
 def _sm90_deepgemm_grouped_fp8():
     try:
         import deep_gemm
-    except (ImportError, OSError, RuntimeError):
+    except (ImportError, OSError, RuntimeError) as exc:
+        logger.warning(
+            "DeepGEMM grouped FP8 MoE unavailable on SM90 (%s); falling back to Marlin prefill MoE.",
+            exc,
+        )
         return None
     op = getattr(deep_gemm, "m_grouped_fp8_gemm_nt_contiguous", None)
     return op if callable(op) else None
