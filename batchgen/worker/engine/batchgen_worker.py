@@ -1296,7 +1296,7 @@ class BatchGenWorker:
     def _bind_dfly_target(self):
         self._spec_settings = self._spec_settings.bind_target(self.loaded_model_config)
         self._initialize_tap_store()
-        self._prefix.tap_store = self.spec_tap_store
+        self._prefix.bind_tap_store(self.spec_tap_store)
 
     def _initialize_tap_store(self):
         from batchgen.worker.spec_tap_store import SpecHiddenTapStore

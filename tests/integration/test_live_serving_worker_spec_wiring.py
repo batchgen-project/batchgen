@@ -35,6 +35,7 @@ from batchgen.models.spec_verify_contexts import (
 from batchgen.worker import decode_engine
 from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
 from batchgen.worker.decode_state import DecodeRuntimeState
+from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker.spec_serving_stepper import (
     AcceptedHostKVAppend,
     SpecServingStepper,
@@ -125,6 +126,7 @@ def startup(monkeypatch, *, algorithm=None, model='gpt-oss-120b', path=None, wor
     names = {n.id for n in ast.walk(method) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
     namespace = {n: Mock(name=n) for n in names if n not in vars(builtins)}
     namespace.update(torch=torch, logging=logging, os=os, time=time,
+                     PrefixReuseState=PrefixReuseState,
                      DualHostKVCoordinator=NS(from_budget=lambda **kw: None),
                      build_host_kv_config=lambda **kw: NS(page_size_tokens=64),
                      get_debug_key_registry=lambda: NS(from_wire=lambda _: NS(to_wire=lambda: {'values': {}})))

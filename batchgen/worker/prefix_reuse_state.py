@@ -132,6 +132,10 @@ class PrefixReuseState:
         self.shared_prefix_admission: bool = True
         self.prefix_rank_cost_profiles = {}
 
+    def bind_tap_store(self, tap_store) -> None:
+        """Attach the worker's tap store once the target model is known."""
+        self.tap_store = tap_store
+
     def next_pool_segment_sid(self) -> int:
         self.pool_sid_counter += 1
         return -(self.rank + 1 + self.world_size * self.pool_sid_counter)
