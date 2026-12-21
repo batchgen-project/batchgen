@@ -67,11 +67,13 @@ All 4 suites completed with `0` failed requests, `0` empty outputs, `0` OOM warn
 
 ## 3. Deployment Guideline
 
-See the complete launch commands, prerequisites, and flag reference in [docs/deploy-deepseek-v4.1-flash-h200.md](../deploy-deepseek-v4.1-flash-h200.md). To reproduce the standardized 4-suite BCT workloads, follow [`benchmarks/README.md`](../../benchmarks/README.md) with `benchmarks/decode_workload.py` and `benchmarks/decode_batch_driver.py`.
+- **1×8 H200 (Hopper `sm90a`)**: See the complete launch commands, prerequisites, and flag reference in [docs/deploy-deepseek-v4.1-flash-h200.md](../deploy-deepseek-v4.1-flash-h200.md). To reproduce the standardized 4-suite BCT workloads, follow [`benchmarks/README.md`](../../benchmarks/README.md) with `benchmarks/decode_workload.py` and `benchmarks/decode_batch_driver.py`.
+- **1×8 Blackwell SM120 (`RTX PRO 5000`, `sm120`)**: See the standalone SM120 deployment guide in [docs/deploy-deepseek-v4.1-flash-sm120.md](../deploy-deepseek-v4.1-flash-sm120.md) for `--gpu-arch blackwell` native FP4/MXFP8 serving, 32-layer ViT multimodal inputs, and native DSpark speculative decoding.
 
 ## 4. Related Documentation
 
 - Support Matrix: [docs/support-matrix.md](../support-matrix.md)
 - DeepSeek-V4.1-Flash-1214 H200 Deployment Guide: [docs/deploy-deepseek-v4.1-flash-h200.md](../deploy-deepseek-v4.1-flash-h200.md)
+- DeepSeek-V4.1-Flash-1214 SM120 Deployment Guide: [docs/deploy-deepseek-v4.1-flash-sm120.md](../deploy-deepseek-v4.1-flash-sm120.md)
 - Benchmarks Guide: [benchmarks/README.md](../../benchmarks/README.md)
 - Server Flags Reference: [docs/server-flags.md](../server-flags.md)

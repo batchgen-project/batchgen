@@ -27,9 +27,10 @@
 <!-- news-rewrite-ack 2026/12: refresh HY4-A49B 4-suite BCT, MMLU-Pro, and Clause C4 results to main + PR #957 (a31743634) after merging Wave 4-5b decode optimizations -->
 <!-- news-rewrite-ack 2026/12: tighten README News entries to 2-3 lines max with doc links per revised News template -->
 <!-- news-rewrite-ack 2026/12: add tencent/Hy4-FP8 block-FP8 Hopper support to the 2026/12 HY4-A49B News entry -->
-- **2026/12 — [DeepSeek-V4.1-Flash-1214 (`deepseek-ai/DeepSeek-V4.1-Flash-1214`)](docs/articles/2026-12-deepseek-v4.1-flash-1214.md) on 1×8 H200.**
-  Adds Hopper batched varlen prefill, page-level prefix caching, DeepGEMM MoE/indexer acceleration, ViT multimodal, and native DSpark.
-  See the [release article](docs/articles/2026-12-deepseek-v4.1-flash-1214.md), [H200 deployment guide](docs/deploy-deepseek-v4.1-flash-h200.md), and [`benchmarks/`](benchmarks/).
+<!-- news-rewrite-ack 2026/12: add SM120 deployment guide link to the 2026/12 DeepSeek-V4.1-Flash-1214 News entry -->
+- **2026/12 — [DeepSeek-V4.1-Flash-1214 (`deepseek-ai/DeepSeek-V4.1-Flash-1214`)](docs/articles/2026-12-deepseek-v4.1-flash-1214.md) on 1×8 H200 & SM120.**
+  Adds Hopper varlen prefill, prefix caching, DeepGEMM MoE/indexer, SM120 native FP4/MXFP8 decode, ViT, and DSpark.
+  See the [release article](docs/articles/2026-12-deepseek-v4.1-flash-1214.md), [H200](docs/deploy-deepseek-v4.1-flash-h200.md) / [SM120](docs/deploy-deepseek-v4.1-flash-sm120.md) guides, and [`benchmarks/`](benchmarks/).
 - **2026/12 — [HY4-Flash (`tencent/Hy4-flash` & `tencent/Hy4-flash-FP8`)](docs/articles/2026-12-hy4-flash.md) on 1×8 H20.**
   Adds single-node Hopper BF16 and block-FP8 serving with unified DP=8/EP=8 execution, prefix caching, and decode CUDA graphs.
   See the [release article](docs/articles/2026-12-hy4-flash.md), [deployment guide](docs/deploy-hy4-flash-h20.md), and [`benchmarks/`](benchmarks/).
@@ -152,6 +153,7 @@ For a manual or component-by-component setup, see [INSTALL.md](docs/INSTALL.md).
 Choose the guide that matches your model and topology:
 
 - [DeepSeek-V4.1-Flash-1214 (`deepseek-ai/DeepSeek-V4.1-Flash-1214`) on H200](docs/deploy-deepseek-v4.1-flash-h200.md)
+- [DeepSeek-V4.1-Flash-1214 (`deepseek-ai/DeepSeek-V4.1-Flash-1214`) on Blackwell SM120](docs/deploy-deepseek-v4.1-flash-sm120.md)
 - [HY4-A49B (`tencent/Hy4` & `tencent/Hy4-FP8`) on H20](docs/deploy-hy4-h20.md)
 - [HY4-Flash (`tencent/Hy4-flash` & `tencent/Hy4-flash-FP8`) on H20](docs/deploy-hy4-flash-h20.md)
 - [GLM-5.2-FP8 on H200](docs/deploy-glm-5.2-h200.md)
@@ -184,6 +186,7 @@ See the [batch API guide](docs/batch-api-guide.md) for JSONL input, polling, ret
 
 - [Support matrix](docs/support-matrix.md) — models, hardware, maturity, and evidence level
 - [DeepSeek-V4.1-Flash-1214 (`deepseek-ai/DeepSeek-V4.1-Flash-1214`) on H200](docs/deploy-deepseek-v4.1-flash-h200.md) — direct HF loading, Hopper DeepGEMM prefill, prefix caching, ViT multimodal, and native DSpark
+- [DeepSeek-V4.1-Flash-1214 (`deepseek-ai/DeepSeek-V4.1-Flash-1214`) on Blackwell SM120](docs/deploy-deepseek-v4.1-flash-sm120.md) — native SM120 MXFP8/MXFP4 CuTe-DSL MoE, PCIe IPC TP=8 decode, ViT multimodal, and native DSpark
 - [HY4-A49B (`tencent/Hy4` & `tencent/Hy4-FP8`) on H20](docs/deploy-hy4-h20.md)
 - [HY4-Flash (`tencent/Hy4-flash` & `tencent/Hy4-flash-FP8`) on H20](docs/deploy-hy4-flash-h20.md)
 - [GLM-5.2-FP8 on H200](docs/deploy-glm-5.2-h200.md) — download, conversion, one-node launch, 1M-context qualification, and memory limits
