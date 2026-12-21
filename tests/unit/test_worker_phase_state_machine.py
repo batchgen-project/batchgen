@@ -281,6 +281,29 @@ def _start(worker):
     )
 
 
+@pytest.mark.parametrize(
+    "streamed_sp8, persistent, expect_reset",
+    [(False, False, True), (True, False, False), (False, True, False)],
+)
+def test_decode_first_startup_sizes_ring_before_phase_enter(streamed_sp8, persistent, expect_reset):
+    events = []
+    worker = _worker(_Manager(events, {}), events)
+    worker.args.persistent_phase_instances = persistent
+    worker._prefill_state.set_streamed_sp8_fingerprint(streamed_sp8, None)
+    key = PhaseKey("decode", "streamed")
+
+    assert worker._transition_phase(key, comm="comm", max_num_seq=16) == (True, False)
+    enter = events.index(("enter", "decode", "comm", 16))
+    assert events.count("reset_decode") == int(expect_reset)
+    if expect_reset:
+        assert events.index("reset_decode") < enter
+    assert "weight_close" not in events
+
+    events.clear()
+    assert worker._transition_phase(key) == (False, False)
+    assert events == []
+
+
 def test_same_key_runs_no_transition_work():
     events = []
     key = PhaseKey("prefill", "streamed")

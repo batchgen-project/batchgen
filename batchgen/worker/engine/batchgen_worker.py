@@ -1872,6 +1872,10 @@ class BatchGenWorker:
         self._require_resumable_instance(desired)
         resumed = desired.phase == "decode" and manager.holds_instance("decode")
         if desired.phase == "decode":
+            # Core init allocates the prefill ring. Decode-first startup has no
+            # prefill exit to resize it before model construction and KV sizing.
+            if live is None and not self._prefill_state.streamed_sp8_h2d_installed and not self._persistent_phase_enabled():
+                self.core_engine.reset_decoding_buffer()
             self.init_nvshmem()
         elif hasattr(manager, "set_comm"):
             manager.set_comm(self._rank_sync_engine.comm)
