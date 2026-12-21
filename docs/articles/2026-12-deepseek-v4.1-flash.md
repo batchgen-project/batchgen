@@ -1,4 +1,4 @@
-# DeepSeek-V4.1-Flash (`deepseek-ai/DeepSeek-V4.1-Flash-1214`) on 1×8 H200
+# DeepSeek-V4.1-Flash-1214 (`deepseek-ai/DeepSeek-V4.1-Flash-1214`) on 1×8 H200
 
 > **Published:** 2026-12 (BatchGen `v1.1.4` release candidate — 1×8 H200 Hopper serving + RTX PRO 5000 SM120 support)
 > **Model:** [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) (`deepseek_v41`, 40 layers, 384 routed MXFP4 experts top-6 + 1 shared expert, MXFP8 dense projections, CSA2 FP8 KV cache, 4-channel Hyper-Connections, 2 Engram layers, 32-layer ViT, 3 native DSpark draft layers)
@@ -72,6 +72,6 @@ See the complete launch commands, prerequisites, and flag reference in [docs/dep
 ## 4. Related Documentation
 
 - Support Matrix: [docs/support-matrix.md](../support-matrix.md)
-- DeepSeek-V4.1-Flash H200 Deployment Guide: [docs/deploy-deepseek-v4.1-flash-h200.md](../deploy-deepseek-v4.1-flash-h200.md)
+- DeepSeek-V4.1-Flash-1214 H200 Deployment Guide: [docs/deploy-deepseek-v4.1-flash-h200.md](../deploy-deepseek-v4.1-flash-h200.md)
 - Benchmarks Guide: [benchmarks/README.md](../../benchmarks/README.md)
 - Server Flags Reference: [docs/server-flags.md](../server-flags.md)

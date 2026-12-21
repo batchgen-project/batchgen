@@ -28,7 +28,7 @@ This page is the README-specific map of current model support. It is deliberatel
 
 ### Known limitations in v1.1.4
 
-- DeepSeek-V4.1-Flash (`deepseek-ai/DeepSeek-V4.1-Flash-1214`) full 4-suite BCT benchmark coverage in `v1.1.4` is **single-node `1×8 H200` (Hopper `sm90a`)** only.
+- DeepSeek-V4.1-Flash-1214 (`deepseek-ai/DeepSeek-V4.1-Flash-1214`) full 4-suite BCT benchmark coverage in `v1.1.4` is **single-node `1×8 H200` (Hopper `sm90a`)** only.
 - Blackwell workstation (`1×8 RTX PRO 5000`, `sm120`) coverage in `v1.1.4` covers Wave-1 single-batch decode latency, 32-layer ViT multimodal smoke, and DSpark speculative decoding; standardized multi-suite BCT replays on `sm120` are out of scope for `v1.1.4`.
 - `--enable-prefix-cache` telemetry on `DeepSeek-V4.1-Flash-1214` currently emits per-request reuse markers rather than aggregate cached-token counts; the `87.5%` figure for `NarrativeQA-64K Grouped` reflects the dataset's `7/8` shared-prefix structure.
 
@@ -57,7 +57,7 @@ For a production rollout, start from the deployment guide, confirm the checkpoin
 
 ## Related guides
 
-- [DeepSeek-V4.1-Flash (`deepseek-ai/DeepSeek-V4.1-Flash-1214`) on H200](deploy-deepseek-v4.1-flash-h200.md)
+- [DeepSeek-V4.1-Flash-1214 (`deepseek-ai/DeepSeek-V4.1-Flash-1214`) on H200](deploy-deepseek-v4.1-flash-h200.md)
 - [HY4-A49B (`tencent/Hy4` & `tencent/Hy4-FP8`) on H20](deploy-hy4-h20.md)
 - [HY4-Flash (`tencent/Hy4-flash` & `tencent/Hy4-flash-FP8`) on H20](deploy-hy4-flash-h20.md)
 - [DeepSeek-R1 on H20](deploy-deepseek-r1-h20.md)
