@@ -27,7 +27,9 @@ import importlib
 import sys
 import time
 import types
+from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -59,18 +61,12 @@ _install_native_loader_stub()
 import batchgen.sequence.lifespan as lifespan  # noqa: E402
 import batchgen.worker.admission.boundary_executor as boundary_executor_module  # noqa: E402
 import batchgen.worker.kv_capacity_engine as kv_capacity_engine_module  # noqa: E402
-from batchgen.worker.engine.continuous_batching import (  # noqa: E402
-    BoundaryDecisions,
-    FastBoundaryTimingStats,
-)
-from batchgen.sequence.lifespan import SeqEvent  # noqa: E402
 from batchgen.sequence import SequenceBatch, SequenceEntry, SequenceStatus  # noqa: E402
-from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel  # noqa: E402
+from batchgen.sequence.lifespan import SeqEvent  # noqa: E402
 from batchgen.worker.admission.boundary_executor import (  # noqa: E402
     BoundaryExecutor,
     CompletionIO,
 )
-from batchgen.worker.gpu_residency import GpuResidencySet  # noqa: E402
 from batchgen.worker.admission.context import (  # noqa: E402
     DecodePhaseContext,
     RankFacts,
@@ -82,6 +78,12 @@ from batchgen.worker.admission.plan import (  # noqa: E402
     TransitionPlan,
     apply_or_raise,
 )
+from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel  # noqa: E402
+from batchgen.worker.engine.continuous_batching import (  # noqa: E402
+    BoundaryDecisions,
+    FastBoundaryTimingStats,
+)
+from batchgen.worker.gpu_residency import GpuResidencySet  # noqa: E402
 from batchgen.worker.rank_context import RankContext  # noqa: E402
 from batchgen.worker.state.sequence_table import SequenceTable  # noqa: E402
 from batchgen.worker.state.trajectory_store import TrajectoryStore  # noqa: E402
@@ -119,6 +121,8 @@ class FakeGpuManager:
         self.freed = []      # one list of global ids per free_pages_for_sequences
         self.rebuilds = []   # one list of global ids per rebuild_page_table
         self.extends = []    # (global_id, total_tokens) per extend_pages_for_sequence
+        self.pages = {GID_A: 2, GID_B: 2}
+        self.trims = []
 
     def free_page_count_fast(self):
         return self.num_free_pages
@@ -128,6 +132,14 @@ class FakeGpuManager:
 
     def free_pages_for_sequences(self, global_ids):
         self.freed.append(list(global_ids))
+        for gid in global_ids:
+            self.num_free_pages += self.pages.pop(gid)
+
+    def allocate_pages_for_sequences(self, global_ids, tokens):
+        for gid, count in zip(global_ids, tokens, strict=True):
+            assert gid not in self.pages
+            self.pages[gid] = count // PAGE
+            self.num_free_pages -= self.pages[gid]
 
     def rebuild_page_table(self, global_ids):
         self.rebuilds.append(list(global_ids))
@@ -136,6 +148,16 @@ class FakeGpuManager:
         self.extends.append((int(global_id), int(total_tokens)))
         if self.extend_raises:
             raise RuntimeError("allocator rejected the extension")
+        added = total_tokens // PAGE - self.pages[global_id]
+        assert 0 < added <= self.num_free_pages
+        self.num_free_pages -= added
+        self.pages[global_id] += added
+        return added
+
+    def trim_sequence_pages(self, global_id, count):
+        self.trims.append((global_id, count))
+        self.pages[global_id] -= count
+        self.num_free_pages += count
 
 
 class FakeHostView:
@@ -419,6 +441,171 @@ def test_onhold_frees_gpu_pages_but_keeps_host_pages(monkeypatch):
 # --------------------------------------------------------------------------- #
 
 
+def test_exact_extension_grants_and_reclaim_before_next_write(monkeypatch):
+    h = _harness(monkeypatch, gpu_free=4)
+    h.seq_b.decoded_length -= 1
+    h.seq_b.current_context_length -= 1
+    rows = [UUID_A, UUID_B]
+    _apply(h, _decisions(
+        active_uuids=rows, decode_uuids_final=rows, seqs_needing_extension=[UUID_A],
+        extension_pages={UUID_A: 2, UUID_B: 2},
+    ))
+    assert h.gpu.extends == [(GID_A, 4 * PAGE), (GID_B, 4 * PAGE)]
+    assert h.gpu.pages == {GID_A: 4, GID_B: 4}
+    assert (h.seq_a.gpu_lookahead_pages, h.seq_b.gpu_lookahead_pages) == (1, 2)
+    for seq in (h.seq_a, h.seq_b):
+        seq.validate_metadata("after lookahead")
+        assert seq.gpu_pages_allocated == 4
+    assert h.gpu.num_free_pages == 0
+
+    # Return B's last two unused pages so that A can keep decoding.
+    _apply(h, _decisions(active_uuids=rows, decode_uuids_final=rows,
+                         trim_pages={UUID_B: 2}))
+    assert h.gpu.trims == [(GID_B, 2)]
+    assert (h.seq_b.gpu_pages_allocated, h.seq_b.gpu_lookahead_pages) == (2, 0)
+    h.seq_b.validate_metadata("after trim")
+    assert h.gpu.num_free_pages == 2
+
+
+def test_optional_grant_is_rolled_back_on_failed_mandatory_extension(monkeypatch):
+    h = _harness(monkeypatch)
+    h.seq_b.current_context_length -= 1
+    h.seq_b.decoded_length -= 1
+    extend = h.gpu.extend_pages_for_sequence
+
+    def fail_second(gid, tokens):
+        if gid == GID_A:
+            raise RuntimeError("allocator rejected the extension")
+        return extend(gid, tokens)
+
+    h.gpu.extend_pages_for_sequence = fail_second
+    result, _ = _apply(h, _decisions(
+        active_uuids=[UUID_B, UUID_A], seqs_needing_extension=[UUID_A],
+        extension_pages={UUID_B: 2, UUID_A: 1},
+    ))
+    assert result[0] == [UUID_B]
+    assert h.gpu.trims == [(GID_B, 2)]
+    assert h.gpu.pages == {GID_B: 2}
+    assert h.seq_a.status == SequenceStatus.ON_HOLD
+    assert h.seq_b.status == SequenceStatus.IN_DECODE
+    assert (h.seq_b.gpu_pages_allocated, h.seq_b.gpu_lookahead_pages) == (2, 0)
+
+
+@pytest.mark.parametrize("pages", [0, -1, True, 1.5, 3])
+def test_invalid_extension_plan_is_fatal_before_allocator_mutation(monkeypatch, pages):
+    h = _harness(monkeypatch)
+    with pytest.raises(RuntimeError, match="invalid GPU extension"):
+        _apply(h, _decisions(
+            active_uuids=[UUID_A, UUID_B], seqs_needing_extension=[UUID_A, UUID_B],
+            extension_pages={UUID_A: 1, UUID_B: pages},
+        ))
+    assert h.gpu.extends == h.gpu.freed == []
+
+
+def test_allocator_count_mismatch_cannot_trigger_recoverable_hold(monkeypatch):
+    h = _harness(monkeypatch)
+    h.gpu.extend_pages_for_sequence = lambda *_args: 0
+    with pytest.raises(RuntimeError, match="allocator added 0 pages, expected 1"):
+        _apply(h, _decisions(
+            active_uuids=[UUID_A, UUID_B], seqs_needing_extension=[UUID_A, UUID_B],
+            extension_pages={UUID_A: 1, UUID_B: 1},
+        ))
+    assert h.gpu.freed == []
+    assert h.seq_a.status == SequenceStatus.IN_DECODE
+
+
+def test_remote_invalid_plan_reaches_every_rank_through_the_preflight(monkeypatch):
+    h = _harness(monkeypatch)
+    ctx = replace(h.ctx, facts=replace(h.ctx.facts, world_size=2))
+    h.dist.is_initialized = lambda: True
+    h.dist.ReduceOp = SimpleNamespace(MIN=object())
+
+    def peer_rejects(vote, op):
+        assert op is h.dist.ReduceOp.MIN and vote.item() == 1
+        vote.fill_(-1)
+
+    h.dist.all_reduce = peer_rejects
+    with pytest.raises(RuntimeError, match="a peer reported"):
+        kv_capacity_engine_module.KVCapacityEngine()._collective_gpu_kv_allocation_preflight(ctx, 1, 1)
+
+
+def test_dual_pool_trim_validates_both_private_tails_before_any_release():
+    from batchgen.kv_cache.dual_kv_cache_coordinator import (
+        DualKVCacheCoordinator,
+    )
+    from batchgen.kv_cache.gpu_paged_kv_manager import (
+        GPUPagedKVCacheManager,
+        _SequenceState,
+        _TensorStack,
+    )
+
+    def pool():
+        obj = object.__new__(GPUPagedKVCacheManager)
+        obj._is_initialized = True
+        obj._free_pages = _TensorStack(3)
+        obj._sequences = {GID_A: _SequenceState(obj._free_pages.pop(3))}
+        obj._gpu_page_refcounts = {2: 2, 1: 1, 0: 1}
+        obj._gpu_page_to_shared_key = {2: 42}
+        obj._cached_decode_write_plan = object()
+        return obj
+
+    dual = object.__new__(DualKVCacheCoordinator)
+    dual.primary, dual.auxiliary = pool(), pool()
+    dual._keyed_pages_assigned = True
+    dual.auxiliary._gpu_page_to_shared_key[1] = 9
+    with pytest.raises(RuntimeError, match="not a private"):
+        dual.trim_sequence_pages(GID_A, 2)
+    del dual.auxiliary._gpu_page_to_shared_key[1]
+    dual.auxiliary._gpu_page_refcounts[1] = 2
+    with pytest.raises(RuntimeError, match="not a private"):
+        dual.trim_sequence_pages(GID_A, 2)
+    for manager in (dual.primary, dual.auxiliary):
+        assert manager._sequences[GID_A].pages.tolist() == [2, 1, 0]
+        assert manager._free_pages.size == 0
+    dual.auxiliary._gpu_page_refcounts[1] = 1
+    dual.trim_sequence_pages(GID_A, 2)
+    for manager in (dual.primary, dual.auxiliary):
+        assert manager._sequences[GID_A].pages.tolist() == [2]
+        assert manager._gpu_page_refcounts == {2: 2}
+        assert manager._gpu_page_to_shared_key == {2: 42}
+        assert manager._free_pages.size == 2
+        assert manager._cached_decode_write_plan is None
+
+
+def test_last_completion_can_fund_a_load_with_private_unwritten_pages(monkeypatch):
+    h = _harness(monkeypatch, gpu_free=0)
+    _apply(h, _decisions(active_uuids=[UUID_A, UUID_B], onhold_uuids=[UUID_B],
+                         decode_uuids_final=[UUID_A]))
+    h.seq_b.host_pages_allocated = h.seq_b.host_owned_pages = 3
+    h.seq_b.host_token_capacity = 3 * PAGE
+    h.gpu.get_padded_3d_page_pointers = lambda: (object(), object())
+    h.view.async_load_layer_paged_kv_to_device = Mock(return_value=object())
+    result, timing = _apply(h, _decisions(
+        completed_uuids=[UUID_A], active_uuids=[],
+        new_load_uuids=[UUID_B], load_pages={UUID_B: 4},
+    ))
+    rows, batch, task, loads, local, gids, empty, tensors = result
+    assert (rows, batch, loads, gids, empty) == ([], [], [UUID_B], [GID_B], False)
+    assert timing.num_loaded == 1
+    assert h.gpu.extends == [(GID_B, 4 * PAGE)]
+    assert h.gpu.pages == {GID_B: 4}
+    assert h.seq_b.gpu_pages_allocated == 0
+    assert h.seq_b.status == SequenceStatus.ON_HOLD
+    assert tensors["active_page_counts"].tolist() == [3]
+    assert tensors["active_page_counts"] is (
+        h.view.async_load_layer_paged_kv_to_device.call_args.kwargs["active_page_counts"]
+    )
+    assert task is h.async_dma.pending_async_load_task
+    resumed = kv_capacity_engine_module.KVCapacityEngine()._finalize_async_load_minimal(
+        h.ctx, task, loads, local, gids, rows, batch, h.gpu, {}, lambda: None,
+    )
+    assert resumed == ([UUID_B], local)
+    assert h.seq_b.status == SequenceStatus.IN_DECODE
+    assert (h.seq_b.gpu_pages_allocated, h.seq_b.gpu_lookahead_pages) == (4, 1)
+    assert UUID_B in h.ctx.gpu_resident
+    h.seq_b.validate_metadata("integrated load")
+
+
 def test_extension_failure_moves_sequence_on_hold(monkeypatch):
     """The allocator rejects after a passing stats preflight.
 
@@ -432,6 +619,7 @@ def test_extension_failure_moves_sequence_on_hold(monkeypatch):
     result, _ = _apply(h, _decisions(
         active_uuids=[UUID_A, UUID_B],
         seqs_needing_extension=[UUID_A],
+        extension_pages={UUID_A: 1},
         decode_uuids_final=[UUID_A, UUID_B],
     ))
 
@@ -521,7 +709,9 @@ def test_page_table_failure_after_launch_preserves_task_and_pointers(monkeypatch
 
     h.gpu.rebuild_page_table = rebuild_until_load_launched
     with pytest.raises(RuntimeError, match="page table restore failed"):
-        _apply(h, _decisions(active_uuids=[UUID_A], new_load_uuids=[UUID_B]))
+        _apply(h, _decisions(
+            active_uuids=[UUID_A], new_load_uuids=[UUID_B], load_pages={UUID_B: 3},
+        ))
     assert h.async_dma.pending_async_load_task is task
     assert h.async_dma.async_load_tensors[:2] == (keys, values)
 
@@ -544,12 +734,12 @@ def test_boundary_requires_kv_before_touching_rank_state():
 
 
 def test_page_boundary_fast_direct_owners_checks_unread_and_advances_boundary_count(monkeypatch):
+    import batchgen.worker.decode_engine as decode_engine_module
     from batchgen.worker.admission.boundary_executor import page_boundary_fast
     from batchgen.worker.decode_state import DecodeRuntimeState
     from batchgen.worker.deferred_readback import DeferredTokenReadbackError
     from batchgen.worker.kv_capacity_state import KVCapacityState
     from batchgen.worker.phase_runtime import PhaseRuntime
-    import batchgen.worker.decode_engine as decode_engine_module
 
     h = _harness(monkeypatch)
     h.gpu.page_table_gpu_table = None

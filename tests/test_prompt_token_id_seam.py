@@ -28,12 +28,12 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from batchgen.worker.state.query_book import QueryBook
 from batchgen.sequence import SequenceBatch
 from batchgen.worker.admission.intake import IntakePolicy
 from batchgen.worker.decode_state import DecodeRuntimeState
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker.rank_context import RankContext
+from batchgen.worker.state.query_book import QueryBook
 from batchgen.worker.state.sequence_table import SequenceTable
 from batchgen.worker.state.trajectory_store import TrajectoryStore
 
@@ -416,6 +416,14 @@ def test_text_template_ids_equal_the_old_worker_encode(model, conversation):
     ids = scheduler._construct_prompt(
         _request(model, {"messages": messages}), scheduler._get_tokenizer(model))
 
+    # The server always supplied the default reasoning level to this
+    # template before handing rendered text to the old worker encoder.
+    if model == "openai/gpt-oss-120b":
+        header = "Reasoning: low"
+        if messages[0]["role"] == "system":
+            header += "\n" + messages[0]["content"]
+            messages = messages[1:]
+        messages = [{"role": "system", "content": header}, *messages]
     template_ids = tokenizer.apply_chat_template(
         messages, tokenize=True, add_generation_prompt=True)
     assert isinstance(template_ids, list)

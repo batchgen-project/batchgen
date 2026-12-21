@@ -88,7 +88,7 @@ class SequenceEntry:
         # trajectory book, so the re-entry must regroup there. None otherwise.
         'evicted_from_dp_group',
         # Exact GPU reservation tracking
-        'gpu_pages_allocated',
+        'gpu_pages_allocated', 'gpu_lookahead_pages',
         # Track whether this sequence has had its initial GPU reservation
         'had_initial_gpu_reservation',
         # Dynamic host KV reservation tracking
@@ -183,6 +183,9 @@ class SequenceEntry:
         # Exact mapped GPU page allocation
         # This is separate from host pages (which always hold full kv_token_budget)
         self.gpu_pages_allocated: int = 0
+        # Private tail reserved at the latest grant (or pending H2D load).
+        # The next write can consume it without another allocator call.
+        self.gpu_lookahead_pages: int = 0
 
         # Track whether this sequence has had its initial large GPU reservation
         # Reset to False when sequence goes ON_HOLD (GPU pages released)
@@ -517,6 +520,23 @@ class SequenceEntry:
         """
         self.had_initial_gpu_reservation = True
 
+    def get_reclaimable_gpu_pages(
+        self, *, max_step_tokens: int, crossing_reserve_pages: int,
+    ) -> int:
+        """Only unused lookahead can yield to another row's mandatory demand."""
+        if not self.gpu_lookahead_pages:
+            return 0
+        required = DecodeAdmissionConfig(
+            self.PAGE_SIZE, max_step_tokens, crossing_reserve_pages
+        ).additional_pages(self.current_context_length, 0, self.kv_token_budget)
+        return min(self.gpu_lookahead_pages, max(0, self.gpu_pages_allocated - required))
+
+    def record_gpu_lookahead(self, pages: int) -> None:
+        """Record a private reservation without making a pending load decode-ready."""
+        if type(pages) is not int or pages < 0:
+            raise ValueError("GPU lookahead must be a non-negative page count")
+        self.gpu_lookahead_pages = pages
+
     def get_gpu_page_headroom(self) -> int:
         """
         Get number of tokens we can decode before hitting GPU page limit.
@@ -555,6 +575,7 @@ class SequenceEntry:
         Also clears the initial-reservation lifecycle marker.
         """
         self.gpu_pages_allocated = 0
+        self.gpu_lookahead_pages = 0
         self.had_initial_gpu_reservation = False
 
     # ============ Resource-Scalar Lifecycle Methods ============
@@ -622,6 +643,7 @@ class SequenceEntry:
         the initial one.
         """
         self.gpu_pages_allocated = 0
+        self.gpu_lookahead_pages = 0
 
     def release_all_kv(self) -> None:
         """Zero every KV page/capacity counter once GPU and host pages are freed.
@@ -631,6 +653,7 @@ class SequenceEntry:
         half-state (KV gone, record kept).
         """
         self.gpu_pages_allocated = 0
+        self.gpu_lookahead_pages = 0
         self.host_pages_allocated = 0
         self.host_owned_pages = 0
         self.host_token_capacity = 0

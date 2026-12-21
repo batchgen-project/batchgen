@@ -16,10 +16,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from batchgen.worker.engine.continuous_batching import (
-    HostKVGrowthEvictionPlan,
-    plan_host_kv_growth_evictions,
-)
 from batchgen.prefix_reuse.commit import (
     aligned_prefix_tokens,
     build_prefix_commit_request,
@@ -31,6 +27,10 @@ from batchgen.worker.boundary import (
     BoundaryDecisionRequest,
     BoundaryHandler,
     BoundarySeqMeta,
+)
+from batchgen.worker.engine.continuous_batching import (
+    HostKVGrowthEvictionPlan,
+    plan_host_kv_growth_evictions,
 )
 from batchgen.worker.prefill import (
     compute_prefill_host_reservation,
@@ -165,6 +165,7 @@ def _row(*, owned, growth, completed=False, decoded_length=10):
         "needs_host_growth": growth > 0,
         "host_growth_pages": growth,
         "current_context_length": 100,
+        "kv_token_budget": 4096,
         "host_token_capacity": max(owned, 1) * PAGE,
     }
 

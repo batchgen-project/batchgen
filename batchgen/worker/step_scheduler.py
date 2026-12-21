@@ -13,12 +13,26 @@ from __future__ import annotations
 
 from dataclasses import replace
 
-from batchgen.contracts.decode_step import DecodeAdmissionConfig, DecodeStepOutcome, StepActionFlags, StepControlVote, DecodeStepExecutor, StepSchedulingPolicy
-from batchgen.worker.async_dma_channel import NativeTaskResult, TaskCompletionEvent
-from batchgen.worker.per_step_overlap_controller import PerStepOverlapController, RowTrackingState, StepControlAbortError
+from batchgen.contracts.decode_step import (
+    DecodeAdmissionConfig,
+    DecodeStepExecutor,
+    DecodeStepOutcome,
+    StepActionFlags,
+    StepControlVote,
+    StepSchedulingPolicy,
+)
+from batchgen.worker.async_dma_channel import (
+    NativeTaskResult,
+    TaskCompletionEvent,
+)
+from batchgen.worker.per_step_overlap_controller import (
+    PerStepOverlapController,
+    RowTrackingState,
+    StepControlAbortError,
+)
 
 MODULE_CONTRACT = {
-    "purpose": "Bind runtime rows to per-step consensus, readback retirement and non-blocking offload fences.",
+    "purpose": "Bind runtime rows to per-step consensus, reclaim-aware admission, readback retirement and offload fences.",
     "state_lifetime": "round",
     "owned_mutable_state": ("StepScheduler.controller", "StepScheduler._next_epoch",
         "StepScheduler._pending_readbacks", "StepScheduler._model_context_length",
@@ -138,6 +152,19 @@ class StepScheduler:
             )
             if self._admission_min_pages is not None:
                 self._admission_min_pages += self.admission.draft_kv_pages_per_seq
+                # A waiting row may take unused private lookahead, even if
+                # physical free capacity alone would suppress the load vote.
+                # Allocations change only at bind, and unused tails can only
+                # shrink between binds. Recheck on the next queue change.
+                if self.controller is not None and self._admission_min_pages > free_pages:
+                    for row in self.controller.rows:
+                        seq = pool.get_sequence_by_global_idx(row.seq_id)
+                        self._admission_min_pages -= seq.get_reclaimable_gpu_pages(
+                            max_step_tokens=self.max_step_tokens,
+                            crossing_reserve_pages=self.admission.crossing_reserve_pages,
+                        )
+                        if self._admission_min_pages <= free_pages:
+                            break
             self._admission_key = key
         return self._admission_min_pages is not None and self._admission_min_pages <= free_pages
 
