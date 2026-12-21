@@ -62,6 +62,7 @@ def build_glm52_pool_prefill(
     slots: torch.Tensor,
     page_tokens: int,
     max_cache_seqlen: int,
+    total_keys: int,
 ) -> Glm52PoolPrefill:
     """Address a pool chunk whose rows hold ancestor pages then their own.
 
@@ -75,7 +76,6 @@ def build_glm52_pool_prefill(
     cache = cache_seqlens.to(torch.int64)
     key_offsets = torch.zeros(rows + 1, dtype=torch.int64, device=device)
     key_offsets[1:] = torch.cumsum(cache, 0)
-    total_keys = int(key_offsets[-1])
     key_rows = torch.repeat_interleave(
         torch.arange(rows, device=device), cache, output_size=total_keys
     )

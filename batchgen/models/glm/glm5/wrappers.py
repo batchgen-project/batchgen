@@ -1126,6 +1126,7 @@ class GLM5AttnWrapper(AttnWrapperBase):
                     slots=pool_batch.slots,
                     page_tokens=AttnWrapperBase.current_phase_state().prefill_pool.page_tokens,
                     max_cache_seqlen=pool_batch.max_cache_seqlen,
+                    total_keys=sum(item.token_end for item in pool_batch.items),
                 )
                 GLM5AttnWrapper._dsa_prefill_pool = pool_ctx
                 starts, ends = pool_ctx.causal_starts, pool_ctx.causal_ends
@@ -1241,9 +1242,14 @@ class GLM5AttnWrapper(AttnWrapperBase):
             # skip the indexer-K compute + offload entirely. GLM-5 layers always
             # have a real indexer so this block always runs there.
             if self.module.indexer is not None:
+                full_lengths = self.phase_state.prepack_full_seq_lengths
                 indexer_kv = self.module.indexer.compute_indexer_kv(
                     hidden_states_2d.unsqueeze(0),
                     positions=self.phase_state.position_ids.to(hidden_states_2d.device),
+                    max_seqlen=(
+                        max(full_lengths) if full_lengths is not None
+                        else self.phase_state.prepack_max_seqlen
+                    ),
                     apply_hadamard=self._indexer_applies_hadamard(),
                 )
                 if indexer_kv is None:

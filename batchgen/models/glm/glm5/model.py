@@ -3660,6 +3660,13 @@ class Glm5Model(nn.Module):
 
         self.norm = Glm5RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
+    def prepare_attention(self, *, device, dtype):
+        """Plan packed MLA once before either entry point runs the layers."""
+        if is_sm120(device):
+            from batchgen.models.attention_plans import prepare_mla_prefill
+
+            prepare_mla_prefill(self, device=device, dtype=dtype)
+
     def forward(
         self,
         input_ids: torch.LongTensor = None,
@@ -3678,10 +3685,7 @@ class Glm5Model(nn.Module):
             inputs_embeds = self.embed_tokens(input_ids)
 
         hidden_states = inputs_embeds
-        if hidden_states.is_cuda and is_sm120(hidden_states.device):
-            from batchgen.models.attention_plans import prepare_mla_prefill
-
-            prepare_mla_prefill(self, device=hidden_states.device, dtype=hidden_states.dtype)
+        self.prepare_attention(device=hidden_states.device, dtype=hidden_states.dtype)
 
         for idx, layer in enumerate(self.layers):
             past_kv = past_key_values[idx] if past_key_values is not None else None
@@ -3714,6 +3718,10 @@ class Glm5ForCausalLM(nn.Module):
         self.mtp_head = Glm5MTPHead(config) if load_mtp_layer else None
         if self.mtp_head is not None:
             self.mtp_head.self_attn.rotary_emb = self.model._shared_rotary_emb
+
+    def prepare_attention(self, input_ids):
+        """The prefill worker embeds tokens and runs decoder layers directly."""
+        self.model.prepare_attention(device=input_ids.device, dtype=self.model.embed_tokens.weight.dtype)
 
     @property
     def weight_layers(self):

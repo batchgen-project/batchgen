@@ -1912,7 +1912,7 @@ def test_glm5_whole_model_segment_composes_decoder_layer_segments():
     assert segment.aux_kv_offload_buffers is None
 
 
-def test_glm5_prefill_indexer_kv_uses_legacy_dynamic_max_seqlen(monkeypatch):
+def test_glm5_prefill_indexer_kv_uses_packed_max_seqlen(monkeypatch):
     ps = AttnWrapperBase.current_phase_state()
     monkeypatch.setattr(ps, "prepack_mode", True)
     monkeypatch.setattr(ps, "position_ids", torch.tensor([[0, 1, 2]], dtype=torch.int64))
@@ -1932,7 +1932,7 @@ def test_glm5_prefill_indexer_kv_uses_legacy_dynamic_max_seqlen(monkeypatch):
         ):
             assert hidden_states.shape == (1, 3, 4)
             assert positions.tolist() == [[0, 1, 2]]
-            assert max_seqlen is None
+            assert max_seqlen == 4096
             seen["apply_hadamard"] = apply_hadamard
             return torch.zeros(1, 3, 1, 128)
 

@@ -378,3 +378,103 @@ def test_grouped_moe_keeps_expert_order_and_disables_clamping(monkeypatch):
     moe.sm120_grouped_moe(x, weights, ids, experts)
     resolve.assert_called_once_with("sm120_grouped_fp8_moe")
     kernel.assert_called_once_with(x, weights, ids, experts, swiglu_limit=None)
+
+
+@pytest.mark.parametrize("longest,pooled", [(2048, False), (2049, False), (3, True)])
+def test_worker_prepares_only_dense_mla_before_layers(sm120, monkeypatch, longest, pooled):
+    from batchgen.models import attention_plans
+    from batchgen.worker.prefill_engine import PrefillEngine
+
+    config = GLM53Config()
+    ps = psm.AttnWrapperBase.current_phase_state()
+    lengths = [2, longest]
+    for key, value in dict(
+        phase="prefill", prepack_mode=True, prepack_seq_lengths=lengths,
+        prepack_max_seqlen=longest, prefill_pool_batch=object() if pooled else None,
+        flashinfer_plans=None,
+    ).items():
+        monkeypatch.setattr(ps, key, value)
+    wrapper = object.__new__(wrappers.GLM5AttnWrapper)
+    wrapper.module = NS(config=config, num_heads=64, qk_nope_head_dim=192,
+                        qk_rope_head_dim=64, v_head_dim=256, softmax_scale=0.0625)
+    plan = object()
+    prepare = Mock(return_value=plan)
+    monkeypatch.setattr(attention_plans.fi, "prepare_ragged", prepare)
+    dense = not pooled and longest <= config.index_topk
+
+    def layer(hidden, **kwargs):
+        assert wrapper._glm52_sparse_prefill_active() is not dense
+        if dense:
+            assert ps.flashinfer_plans == {"dense_mla": plan}
+        else:
+            assert ps.flashinfer_plans is None
+        return (hidden,)
+
+    layer.self_attn = wrapper
+    lm = object.__new__(model.Glm5ForCausalLM)
+    torch.nn.Module.__init__(lm)
+    lm.model = object.__new__(model.Glm5Model)
+    torch.nn.Module.__init__(lm.model)
+    lm.model.config = config
+    lm.model.embed_tokens = torch.nn.Embedding(1, 4, dtype=BF16)
+    lm.model.layers = [layer, layer]
+    ids = torch.zeros(sum(lengths), dtype=torch.long)
+    PrefillEngine._run_prefill_model_pass(
+        NS(_model=lm), ids, None, lmhead_fp32=False, trace=None, layer_probe=None,
+    )
+    if dense:
+        prepare.assert_called_once()
+        assert len(prepare.call_args.args) == 2
+        for cu in prepare.call_args.args:
+            torch.testing.assert_close(cu, torch.tensor([0, 2, 2050], dtype=torch.int32))
+        assert prepare.call_args.kwargs == dict(
+            num_q_heads=64, num_kv_heads=64, head_dim_qk=256, head_dim_vo=256,
+            softmax_scale=0.0625, dtype=BF16, device=ids.device, previous=None,
+        )
+    else:
+        prepare.assert_not_called()
+
+
+def test_pooled_causal_ranges_without_device_scalar_read(sm120, monkeypatch):
+    # The first row continues a two-token prefix, the second starts from zero.
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.Tensor, "__int__", forbidden)
+        patch.setattr(torch.Tensor, "item", forbidden)
+        pool = prefill.build_glm52_pool_prefill(
+            page_table=torch.tensor([[2, 0], [1, 1]], dtype=torch.int32),
+            cache_seqlens=torch.tensor([3, 2], dtype=torch.int32),
+            cu_seqlens_q=torch.tensor([0, 1, 3], dtype=torch.int32),
+            position_ids=torch.tensor([2, 0, 1]), slots=torch.tensor([0, 2, 3]),
+            page_tokens=2, max_cache_seqlen=3, total_keys=5,
+        )
+    assert pool.key_slots.tolist() == [4, 5, 0, 2, 3]
+    assert pool.causal_starts.tolist() == [0, 3, 3]
+    assert pool.causal_ends.tolist() == [3, 4, 5]
+
+
+@pytest.mark.parametrize("full_lengths,expected", [(None, 3), ([7], 7)])
+def test_dense_indexer_uses_host_rope_bound(sm120, monkeypatch, full_lengths, expected):
+    ps = psm.AttnWrapperBase.current_phase_state()
+    for key, value in dict(
+        prepack_mode=True, prepack_seq_lengths=[3], prepack_full_seq_lengths=full_lengths,
+        prepack_max_seqlen=3, prepack_num_sequences=1, prefill_pool_batch=None,
+        position_ids=torch.arange(expected - 3, expected),
+        prepack_cu_seqlens=torch.tensor([0, 3], dtype=torch.int32),
+        host_paged_kv_worker_view_aux=NS(is_page_split=True),
+    ).items():
+        monkeypatch.setattr(ps, key, value)
+    wrapper = object.__new__(wrappers.GLM5AttnWrapper)
+    wrapper.layer_idx = 0
+    wrapper.weight_dequant_scale = {}
+    hidden = torch.zeros(1, 3, 4, dtype=BF16)
+    index_k = Mock(return_value=torch.zeros(1, 3, 1, 128, dtype=BF16))
+    wrapper.module = NS(
+        config=GLM53Config(), indexer=NS(compute_indexer_kv=index_k),
+        prefill_attn_w8a16_prepacked=Mock(return_value=(hidden[0], torch.empty(3, 576))),
+    )
+    wrapper._offload_prepacked_kv = Mock()
+    wrapper._offload_prepacked_indexer_kv = Mock()
+    wrapper._forward_prefill(hidden)
+    assert index_k.call_args.kwargs["max_seqlen"] == expected
+    assert index_k.call_args.kwargs["apply_hadamard"] is False
+    assert wrapper._offload_prepacked_indexer_kv.call_args.args[0].shape == (3, 1, 128)
