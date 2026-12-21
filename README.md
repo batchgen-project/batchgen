@@ -27,9 +27,9 @@
 <!-- news-rewrite-ack 2026/12: refresh HY4-A49B 4-suite BCT, MMLU-Pro, and Clause C4 results to main + PR #957 (a31743634) after merging Wave 4-5b decode optimizations -->
 <!-- news-rewrite-ack 2026/12: tighten README News entries to 2-3 lines max with doc links per revised News template -->
 <!-- news-rewrite-ack 2026/12: add tencent/Hy4-FP8 block-FP8 Hopper support to the 2026/12 HY4-A49B News entry -->
-- **2026/12 — [DeepSeek-V4.1-Flash-1214 (`deepseek-ai/DeepSeek-V4.1-Flash-1214`)](docs/articles/2026-12-deepseek-v4.1-flash.md) on 1×8 H200.**
+- **2026/12 — [DeepSeek-V4.1-Flash-1214 (`deepseek-ai/DeepSeek-V4.1-Flash-1214`)](docs/articles/2026-12-deepseek-v4.1-flash-1214.md) on 1×8 H200.**
   Adds Hopper batched varlen prefill, page-level prefix caching, DeepGEMM MoE/indexer acceleration, ViT multimodal, and native DSpark.
-  See the [release article](docs/articles/2026-12-deepseek-v4.1-flash.md), [H200 deployment guide](docs/deploy-deepseek-v4.1-flash-h200.md), and [`benchmarks/`](benchmarks/).
+  See the [release article](docs/articles/2026-12-deepseek-v4.1-flash-1214.md), [H200 deployment guide](docs/deploy-deepseek-v4.1-flash-h200.md), and [`benchmarks/`](benchmarks/).
 - **2026/12 — [HY4-Flash (`tencent/Hy4-flash` & `tencent/Hy4-flash-FP8`)](docs/articles/2026-12-hy4-flash.md) on 1×8 H20.**
   Adds single-node Hopper BF16 and block-FP8 serving with unified DP=8/EP=8 execution, prefix caching, and decode CUDA graphs.
   See the [release article](docs/articles/2026-12-hy4-flash.md), [deployment guide](docs/deploy-hy4-flash-h20.md), and [`benchmarks/`](benchmarks/).
@@ -98,7 +98,7 @@ tool, and the row documents exactly where that crossover sits. BatchGen's
 advantage concentrates where reuse cannot help — long distinct contexts and
 long forced decodes under heavy oversubscription.
 
-The 2026/12 DeepSeek-V4.1-Flash-1214 row uses the Wave-2 Hopper build (`be3c515eb`, `--enable-prefix-cache`, `0` post-readiness compiles/captures; see the [DeepSeek-V4.1-Flash-1214 release article](docs/articles/2026-12-deepseek-v4.1-flash.md) and [H200 deployment guide](docs/deploy-deepseek-v4.1-flash-h200.md)).
+The 2026/12 DeepSeek-V4.1-Flash-1214 row uses the Wave-2 Hopper build (`be3c515eb`, `--enable-prefix-cache`, `0` post-readiness compiles/captures; see the [DeepSeek-V4.1-Flash-1214 release article](docs/articles/2026-12-deepseek-v4.1-flash-1214.md) and [H200 deployment guide](docs/deploy-deepseek-v4.1-flash-h200.md)).
 
 The 2026/12 HY4 rows use the `v1.1.3` release-candidate engine builds (`HY4-A49B` BF16: `a31743634`, `main` + PR `#957`; `HY4-A49B-FP8`: `dcbd5edd`, PR `#965` `3f7067c7b` + PR `#967` `9275eb2fd`; `HY4-Flash` FP8/BF16: PR `#965` `3f7067c7b` + PR `#966` `303c5dad1`; see the [HY4-A49B release article](docs/articles/2026-12-hy4-a49b.md), [HY4-Flash release article](docs/articles/2026-12-hy4-flash.md), [HY4-A49B deployment guide](docs/deploy-hy4-h20.md), and [HY4-Flash deployment guide](docs/deploy-hy4-flash-h20.md)). The 2026/11 GLM-5.3 and Kimi-K3
 rows use the v1.1.1 engine and their linked deployment guides (v1.1.1 is v1.1.0
