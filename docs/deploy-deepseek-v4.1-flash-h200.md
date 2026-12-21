@@ -93,4 +93,4 @@ Expect `{"status":"healthy"}`.
 
 ## 5. Submit Batch Jobs & Reproduce Benchmarks
 
-Submit OpenAI-compatible Batch API jobs targeting `"model": "deepseek-ai/DeepSeek-V4.1-Flash-1214"` per the [Batch API Guide](batch-api-guide.md). For standardized 4-suite BCT results and reproduction commands, see the [DeepSeek-V4.1-Flash-1214 release article](articles/2026-12-deepseek-v4.1-flash-1214.md) and [`benchmarks/README.md`](../benchmarks/README.md).
+Submit OpenAI-compatible Batch API jobs targeting `"model": "deepseek-ai/DeepSeek-V4.1-Flash-1214"` per the [Batch API Guide](batch-api-guide.md). For standardized 4-suite BCT results and reproduction commands, see the [DeepSeek-V4.1-Flash-1214 release article](articles/2026-12-deepseek-v4.1-flash-1214.md) and [`benchmarks/README.md`](../benchmarks/README.md). For Blackwell SM120 (`1×8 RTX PRO 5000`) serving instructions, see [docs/deploy-deepseek-v4.1-flash-sm120.md](deploy-deepseek-v4.1-flash-sm120.md).
