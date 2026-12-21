@@ -383,6 +383,7 @@ def create_local_parameter_server(
         return DeepSeekV41FlashParameterServer(
             model_name, request.cache_dir, request.converted_ckpt_dir,
             enable_hugetlbfs=request.enable_hugetlbfs, enable_thp=request.enable_thp,
+            allowed_numa_nodes=request.allowed_numa_nodes,
         )
 
     if "deepseek-v4" in model_lower:
