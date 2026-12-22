@@ -2619,9 +2619,14 @@ class BatchGenWorker:
                     self.enable_decode_watchdog()
                     self.feed_decode_watchdog()
                     try:
+                        deadline_check = _decode_engine.make_step_wait_deadline(
+                            deps, self._decode_state.cumulative_decode_iterations,
+                        )
+                        # DecodeRoundDeps owns the model that interval cleanup can retire.
+                        del deps
                         wave_exit = finalize_decode_wave_interval(
                             torch_device=self.torch_device,
-                            deadline_check=_decode_engine.make_step_wait_deadline(deps, self._decode_state.cumulative_decode_iterations),
+                            deadline_check=deadline_check,
                             shutdown_probe=self._rank_sync_engine._cohort_shutdown_requested,
                             rank=self.rank, decode_uuids=decode_uuids, decode_group_idx=self._decode_state.decode_group_idx,
                             global_batch=self.global_batch, admission_queue=self._admission_queue,
@@ -2640,6 +2645,7 @@ class BatchGenWorker:
                         self._decode_state.update_batch_sizing(group_idx=self._decode_state.decode_group_idx + 1)
                         break
                 finally:
+                    deps = None
                     self._exit_decode_phase_context()
 
         generation_time = time.perf_counter() - generation_start_time
@@ -2781,6 +2787,8 @@ class BatchGenWorker:
         from batchgen.worker.engine.composition_root import (
             create_serving_spec_runtime,
         )
+        from batchgen.worker.phase_runtime import PhaseLifecycleObserver
+
         self._spec_runtime = create_serving_spec_runtime(
             settings=self._spec_settings, model=self.model, store=self.spec_tap_store,
             device=self.torch_device, max_cache_tokens=self.model_context_length,
@@ -2788,7 +2796,7 @@ class BatchGenWorker:
         )
         self.draft_allocation_bytes = self._spec_runtime.draft_allocation_bytes
         self.resident_draft_allocation_bytes = self._spec_runtime.resident_draft_allocation_bytes
-        self.decode_lifecycle_observer = self._spec_runtime
+        self.decode_lifecycle_observer = PhaseLifecycleObserver(self._spec_runtime)
 
     def _capture_spec_prefill(self, rows, input_ids):
         from batchgen.worker.engine.composition_root import (
@@ -2975,6 +2983,8 @@ class BatchGenWorker:
             self.parallel_manager.release_class_level_buffers()
         if self._spec_runtime is not None:
             self._spec_runtime.on_sequences_evicted(tuple(self._spec_runtime.sequences))
+            # The wave context can still receive ON_HOLD notifications after cleanup.
+            self.decode_lifecycle_observer.detach()
             self._spec_runtime = None
             self.decode_lifecycle_observer = None
             self.draft_allocation_bytes = 0
