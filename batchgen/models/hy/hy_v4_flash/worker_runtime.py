@@ -109,9 +109,8 @@ class FlashWorkerModel(nn.Module):
             expected = pages * page_tokens * self.kv_width * self.kv_dtype.itemsize
             if stride != expected:
                 raise ValueError(f"Invalid host MLA layer stride {stride}, expected {expected} bytes")
-            basic_cfg = getattr(getattr(self.owner, "engine_config", None), "Basic_Config", None)
             memfd_identity = (
-                getattr(basic_cfg, "flash_host_pages_memfd_identity", None)
+                self.owner.engine_config.Basic_Config.flash_host_pages_memfd_identity
                 or getattr(self.owner.core_engine, "flash_host_pages_memfd_identity", None)
             )
             self.owner.host_pages = FlashHostPages.create(

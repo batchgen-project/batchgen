@@ -245,7 +245,13 @@ def initializer(tmp_path):
     source = Path(__file__).with_name("hf_config_tencent_hy4_flash.json")
     (tmp_path / "config.json").write_bytes(source.read_bytes())
     return HyV4FlashInitializer(
-        SimpleNamespace(world_size=4, decode_moe_ep=4, cache_dir=tmp_path)
+        SimpleNamespace(
+            world_size=4,
+            decode_moe_ep=4,
+            cache_dir=tmp_path,
+            gpu_arch="sm120",
+            enable_cuda_graph=True,
+        )
     )
 
 
