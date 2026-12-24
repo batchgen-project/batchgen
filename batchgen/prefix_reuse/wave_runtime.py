@@ -53,6 +53,7 @@ class PoolWave:
     # set is the production answer: no probe key on any member.
     probe_debug: dict | None = None
     probe_debug_read: bool = False
+    namespaces: list[Sequence[int]] = field(default_factory=list)
     # segment id -> KV group id -> that group's Host pages for the segment
     segment_host_pages: dict[int, dict[int, list[int]]] = field(default_factory=dict)
     # Segments this wave LOADS (M3 Slice 3). Their Host pages are the
@@ -369,9 +370,11 @@ def commit_pool_segments(
     handles: list[int] = []
     try:
         for seg in wave.computed_segments():
-            tokens = wave.prompts[seg.members[0]][:seg.token_end]
+            owner = seg.members[0]
+            namespace = wave.namespaces[owner] if wave.namespaces else namespace_digest
+            tokens = wave.prompts[owner][:seg.token_end]
             request = build_prefix_commit_request(
-                namespace_digest=namespace_digest,
+                namespace_digest=namespace,
                 token_ids=tokens,
                 publish_boundary_tokens=publish_boundary_tokens,
                 pages_by_group=wave.segment_prefix_pages(seg.segment_id),
@@ -398,7 +401,7 @@ def commit_pool_segments(
                     worker_views_by_group=worker_views_by_group,
                     sequence_id=wave.segment_sids[seg.segment_id],
                 )
-                handles.append(_attach_chain(coordinator, namespace_digest, tokens))
+                handles.append(_attach_chain(coordinator, namespace, tokens))
             finally:
                 if commit_handle:
                     coordinator.release_attachment(commit_handle)
@@ -435,7 +438,8 @@ def attach_pool_members(
             if chain:
                 end = wave.chain_tokens(index)
                 handles[index] = _attach_chain(
-                    coordinator, namespace_digest, wave.prompts[index][:end]
+                    coordinator, wave.namespaces[index] if wave.namespaces else namespace_digest,
+                    wave.prompts[index][:end],
                 )
     except Exception:
         for handle in handles.values():

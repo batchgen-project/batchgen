@@ -30,6 +30,7 @@ MODULE_CONTRACT = {
         "PrefixReuseState.prefix_rank_cost_profiles",
     ),
     "allowed_collaborators": (
+        "batchgen.sequence.multimodal",
         "batchgen.prefix_reuse.commit",
         "batchgen.prefix_reuse.config",
         "batchgen.prefix_reuse.eviction",
@@ -47,6 +48,7 @@ from typing import Any, Callable, Collection, Dict, Iterable, Iterator, List, Ma
 
 import numpy as np
 
+from batchgen.sequence.multimodal import planning_tokens, prefix_namespace
 from batchgen.worker.admission.context import DecodePhaseContext
 
 _UNSET: Any = object()
@@ -131,6 +133,10 @@ class PrefixReuseState:
         self.prefix_cache_runtime_config = None
         self.shared_prefix_admission: bool = True
         self.prefix_rank_cost_profiles = {}
+
+    def bind_tap_store(self, tap_store) -> None:
+        """Attach the worker's tap store once the target model is known."""
+        self.tap_store = tap_store
 
     def next_pool_segment_sid(self) -> int:
         self.pool_sid_counter += 1
@@ -249,8 +255,9 @@ class PrefixReuseState:
         prompt_length: int,
         page_size: int,
         tokens_for: Callable[[], Iterable[int]],
+        image_digest: Optional[bytes] = None,
     ) -> Tuple[int, ...]:
-        cached = self.prefix_page_digest_cache.get(global_id)
+        cached = self.prefix_page_digest_cache.get(global_id) if image_digest is None else None
         if cached is not None:
             return cached
         shareable = (int(prompt_length) - 1) // int(page_size)
@@ -259,13 +266,14 @@ class PrefixReuseState:
             return ()
         token_array = np.ascontiguousarray(np.asarray(list(tokens_for()), dtype=np.int64))
         digests = []
-        running = b"\x00" * 16
+        running = image_digest or b"\x00" * 16
         for page in range(shareable):
             block = token_array[page * int(page_size):(page + 1) * int(page_size)]
             running = hashlib.blake2b(running + block.tobytes(), digest_size=16).digest()
             digests.append(int.from_bytes(running[:8], "big", signed=False))
         chain = tuple(digests)
-        self.prefix_page_digest_cache[global_id] = chain
+        if image_digest is None:
+            self.prefix_page_digest_cache[global_id] = chain
         return chain
 
     def prune_prefix_page_digest_cache(
@@ -328,6 +336,7 @@ class PrefixReuseState:
                 global_id=int(sequence_for(uuid).global_idx),
                 prompt_length=int(sequence_for(uuid).prompt_length),
                 page_size=int(sequence_for(uuid).PAGE_SIZE),
+                image_digest=getattr(sequence_for(uuid), "image_digest", None),
                 tokens_for=lambda uuid=uuid: tokens_for(sequence_for(uuid)),
             )
             for uuid in ordered
@@ -372,7 +381,7 @@ class PrefixReuseState:
         ordered = sorted(
             seqs,
             key=lambda seq: (
-                traj_store.tokens(seq, length=seq.prompt_length).tolist(),
+                planning_tokens(seq, traj_store.tokens(seq, length=seq.prompt_length).tolist()),
                 seq.global_idx,
             ),
         )
@@ -575,8 +584,10 @@ class PrefixReuseState:
         prefix_states = {}
         if owned:
             prompt_token_ids = []
+            namespaces = []
             for uuid in owned:
                 seq = global_batch.get_sequence(uuid)
+                namespaces.append(prefix_namespace(seq, resolved_runtime.namespace_digest))
                 prompt_token_ids.append(
                     resolved_tokens(seq, length=seq.prompt_length).tolist()
                 )
@@ -584,10 +595,13 @@ class PrefixReuseState:
                 coordinator=resolved_coordinator,
                 namespace_digest=resolved_runtime.namespace_digest,
                 prompt_token_ids=prompt_token_ids,
+                namespaces=namespaces,
                 page_size_tokens=resolved_runtime.group_specs[0].raw_page_tokens,
                 num_groups=len(resolved_runtime.group_specs),
                 max_cached_tokens=(
-                    [self.tap_store.seed_prefix(uuid, tokens) for uuid, tokens in zip(owned, prompt_token_ids)]
+                    [self.tap_store.seed_prefix(
+                        uuid, tokens, image_digest=getattr(global_batch.get_sequence(uuid), "image_digest", None)
+                    ) for uuid, tokens in zip(owned, prompt_token_ids)]
                     if self.tap_store is not None else None
                 ),
             )
@@ -829,7 +843,7 @@ class PrefixReuseState:
                 raw_page_tokens_by_group=page_tokens_by_group,
             )
             request = build_prefix_commit_request(
-                namespace_digest=resolved_runtime.namespace_digest,
+                namespace_digest=prefix_namespace(seq, resolved_runtime.namespace_digest),
                 token_ids=token_ids,
                 publish_boundary_tokens=resolved_runtime.publish_boundary_tokens,
                 pages_by_group=pages,

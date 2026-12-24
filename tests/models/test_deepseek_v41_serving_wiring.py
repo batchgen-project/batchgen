@@ -59,7 +59,11 @@ def test_registry(name, tmp_path):
 
 @pytest.mark.parametrize(
     "arch, family",
-    [("hopper", MachineFamily.H200), ("blackwell", MachineFamily.PRO5000)],
+    [
+        ("hopper", MachineFamily.H20),
+        ("hopper", MachineFamily.H200),
+        ("blackwell", MachineFamily.PRO5000),
+    ],
 )
 def test_initializer(arch, family):
     from batchgen.models.deepseek.deepseekv41_flash.serving_model import (
@@ -382,7 +386,7 @@ def _v41_manager(family, config=None):
     )
 
 
-@pytest.mark.parametrize("family", ["H200", "PRO5000"])
+@pytest.mark.parametrize("family", ["H20", "H200", "PRO5000"])
 def test_v41_worker_declarations(family):
     from batchgen.contracts.model_hooks import verify_model_hooks
     from batchgen.contracts.parallel_declaration import (
@@ -424,8 +428,8 @@ def test_v41_layout_refusals():
         plan_layout,
     )
 
-    with pytest.raises(UnsupportedLayoutError, match="H20"):
-        plan_layout(SimpleNamespace(world_size=8), MachineFamily.H20)
+    with pytest.raises(UnsupportedLayoutError, match="GB300"):
+        plan_layout(SimpleNamespace(world_size=8), MachineFamily.GB300)
     for options, message in (
         (dict(world_size=4), "world_size"),
         (dict(world_size=8, decode_eplb_mode="replicate"), "decode_eplb"),
@@ -649,3 +653,40 @@ def test_local_config_rejects_unsupported_precision_and_geometry(tmp_path):
     path.write_text(json.dumps(raw))
     with pytest.raises(ValueError, match="quantization_config"):
         load_config(str(tmp_path))
+
+
+def test_sm90_deepgemm_block32_probe_routes_to_triton(monkeypatch, caplog):
+    import sys
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    from batchgen.models.deepseek.deepseekv41_flash import serving_mxfp8 as mx
+
+    probe = Mock(side_effect=RuntimeError("Unknown SF transformation"))
+    monkeypatch.setitem(sys.modules, "deep_gemm", SimpleNamespace(fp8_gemm_nt=probe))
+    monkeypatch.setattr(mx, "_DEEPGEMM_BLOCK32_CACHE", {})
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "device", lambda _: nullcontext())
+    orig_zeros, orig_ones, orig_empty = torch.zeros, torch.ones, torch.empty
+    monkeypatch.setattr(
+        torch,
+        "zeros",
+        lambda shape, *a, device=None, **kw: orig_zeros(shape, *a, device="cpu", **kw),
+    )
+    monkeypatch.setattr(
+        torch,
+        "ones",
+        lambda shape, *a, device=None, **kw: orig_ones(shape, *a, device="cpu", **kw),
+    )
+    monkeypatch.setattr(
+        torch,
+        "empty",
+        lambda shape, *a, device=None, **kw: orig_empty(shape, *a, device="cpu", **kw),
+    )
+    fake_cuda = torch.device("cuda:0")
+    with caplog.at_level("WARNING"):
+        assert mx._deepgemm_nt(fake_cuda) is None
+        assert mx._deepgemm_nt(fake_cuda) is None
+    assert probe.call_count == 1
+    assert "Unknown SF transformation" in caplog.text

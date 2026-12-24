@@ -119,10 +119,19 @@ def parse_cpulist(text: str) -> Tuple[int, ...]:
     return tuple(sorted(ids))
 
 
+_WARNED_UNREADABLE_PATHS: set[str] = set()
+_WARNED_NVML_IMPORT = False
+
+
 def _read_text(path: Union[str, Path]) -> Optional[str]:
     try:
         return Path(path).read_text()
-    except OSError:
+    except OSError as error:
+        key = str(path)
+        if key not in _WARNED_UNREADABLE_PATHS:
+            _WARNED_UNREADABLE_PATHS.add(key)
+            logger.warning("Failed to read NUMA sysfs/procfs path %s: %s", key, error)
+        return None
         return None
 
 
@@ -361,9 +370,17 @@ def sysfs_pci_address(bus_id: str) -> str:
 def _nvml_bus_ids(identifiers: Sequence[str]) -> Optional[Dict[str, str]]:
     """Bus ids through NVML, or ``None`` when ``pynvml`` is unavailable."""
 
+    global _WARNED_NVML_IMPORT
     try:
         import pynvml  # type: ignore[import-not-found]
-    except ImportError:
+    except ImportError as error:
+        if not _WARNED_NVML_IMPORT:
+            _WARNED_NVML_IMPORT = True
+            logger.warning(
+                "pynvml is unavailable (%s); resolving GPU PCIe affinity via nvidia-smi",
+                error,
+            )
+        return None
         return None
     try:
         pynvml.nvmlInit()

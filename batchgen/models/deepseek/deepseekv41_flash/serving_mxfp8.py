@@ -13,7 +13,7 @@ logger = logging.getLogger(__name__)
 MODULE_CONTRACT = {
     "purpose": "Dispatch V4.1 block-32 FP8 projections by CUDA architecture.",
     "state_lifetime": "process",
-    "owned_mutable_state": ("weight_scale._dsv41_fp32",),
+    "owned_mutable_state": ("weight_scale._dsv41_fp32", "_DEEPGEMM_BLOCK32_CACHE"),
     "allowed_collaborators": (
         "batchgen.ops.moe.marlin_grouped_moe",
         "batchgen_kernels.triton.dsv41_mxfp8",
@@ -180,11 +180,46 @@ def _sm90_bf16_gemv(x, weight, weight_scale, *, out=None, limit=None):
     return out
 
 
-def _deepgemm_nt():
+_DEEPGEMM_BLOCK32_CACHE: dict[int, tuple[object, bool]] = {}
+
+
+def _probe_deepgemm_block32(fp8_gemm_nt, device: torch.device | None) -> bool:
+    """Verify the installed deep_gemm supports SM90 block-32 recipe=(1, 32, 32)."""
+    if device is None or device.type != "cuda" or not torch.cuda.is_available():
+        return True
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    cached = _DEEPGEMM_BLOCK32_CACHE.get(dev_idx)
+    if cached is not None and cached[0] is fp8_gemm_nt:
+        return cached[1]
+    if torch.cuda.is_current_stream_capturing():
+        return True
+    with torch.cuda.device(dev_idx):
+        a = torch.zeros((4, 128), device=device, dtype=torch.float8_e4m3fn)
+        a_sf = torch.ones((4, 4), device=device, dtype=torch.float32).t()
+        w = torch.zeros((128, 128), device=device, dtype=torch.float8_e4m3fn)
+        w_sf = torch.ones((4, 4), device=device, dtype=torch.float32)
+        out = torch.empty((4, 128), device=device, dtype=torch.bfloat16)
+        try:
+            fp8_gemm_nt((a, a_sf), (w, w_sf), out, recipe=(1, 32, 32))
+            supported = True
+        except RuntimeError as exc:
+            logger.warning(
+                "deep_gemm fp8_gemm_nt does not support recipe=(1, 32, 32) on SM90; "
+                "routing dense block-32 FP8 projections to Triton dsv41_fp8_block32_gemm: %s",
+                exc,
+            )
+            supported = False
+    _DEEPGEMM_BLOCK32_CACHE[dev_idx] = (fp8_gemm_nt, supported)
+    return supported
+
+
+def _deepgemm_nt(device: torch.device | None = None):
     try:
         from deep_gemm import fp8_gemm_nt
     except (ImportError, OSError) as exc:
         logger.warning("deep_gemm fp8_gemm_nt unavailable on SM90: %s", exc)
+        return None
+    if not _probe_deepgemm_block32(fp8_gemm_nt, device):
         return None
     return fp8_gemm_nt
 
@@ -192,7 +227,7 @@ def _deepgemm_nt():
 def _sm90_gemm(a, a_scale, weight, weight_scale, out=None):
     if not len(a):
         return out if out is not None else a.new_empty((0, len(weight)), dtype=torch.bfloat16)
-    fp8_gemm_nt = _deepgemm_nt()
+    fp8_gemm_nt = _deepgemm_nt(a.device)
     if fp8_gemm_nt is None:
         if a_scale.dtype == torch.float32:
             raise RuntimeError("MN-major FP32 activation scales require DeepGEMM")
@@ -287,7 +322,7 @@ def _use_mn_fp32(x, major, n=0):
     m = prod(x.shape[:-1])
     return (
         major == 9 and m > 0 and not _use_sm90_gemv(major, m, n)
-        and _deepgemm_nt() is not None
+        and _deepgemm_nt(x.device) is not None
     )
 
 

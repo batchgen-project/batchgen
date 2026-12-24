@@ -189,7 +189,7 @@ def get_model_launch_capabilities(model_name: Optional[str]) -> ModelLaunchCapab
             f", got {model_name!r}"
         ),
         requires_o200k_tiktoken=_uses_o200k_tiktoken(model_name),
-        # GPT-OSS still needs hardware qualification. Flash has no EP offload path.
+        # GPT-OSS builds its EP layout before it applies offloading ratio, and hy_v4_flash refuses offloading.
         supports_ep_offloading_in_shared=False,
     )
 

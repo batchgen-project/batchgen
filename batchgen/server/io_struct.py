@@ -34,6 +34,33 @@ class ChatMessage(BaseModel):
     tool_call_id: Optional[str] = None
     tool_calls: Optional[List[Dict[str, Any]]] = None
 
+    @validator("content")
+    def validate_content_parts(cls, content):
+        if not isinstance(content, list):
+            return content
+        has_media = False
+        for part in content:
+            kind = part.get("type")
+            if kind == "text":
+                if not isinstance(part.get("text"), str):
+                    raise ValueError("text part requires a text string")
+            elif kind == "tool_result":
+                has_media = True
+            elif kind == "image_url":
+                image = part.get("image_url")
+                if not isinstance(image, dict) or not isinstance(image.get("url"), str) or not image["url"]:
+                    raise ValueError("image_url part requires a non-empty image_url.url")
+                has_media = True
+            elif kind == "image":
+                if part.get("image") is None:
+                    raise ValueError("image part requires image data")
+                has_media = True
+            else:
+                raise ValueError(f"unsupported chat content part {kind!r}")
+        if has_media:
+            return content
+        return "".join(part["text"] for part in content)
+
 
 class ChatCompletionRequest(BaseModel):
     """Body structure for /v1/chat/completions batch requests."""
