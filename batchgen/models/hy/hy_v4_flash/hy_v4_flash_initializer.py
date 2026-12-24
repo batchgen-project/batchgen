@@ -19,8 +19,10 @@ from .serving_moe import EXPERT_CHUNK_ROWS
 
 
 def plan_layout(args):
-    if getattr(args, "gpu_arch", "hopper") != "hopper":
-        raise UnsupportedLayoutError(f"hy_v4_flash gpu_arch={args.gpu_arch!r}; requires Hopper")
+    gpu_arch = getattr(args, "gpu_arch", None)
+    gpu_arch = "hopper" if gpu_arch is None else gpu_arch
+    if gpu_arch not in ("hopper", "blackwell"):
+        raise UnsupportedLayoutError(f"hy_v4_flash gpu_arch={gpu_arch!r}; requires Hopper or Blackwell")
     world = args.world_size
     if (type(world) is not int or world not in (1, 2, 4, 8) or getattr(args, "nnodes", 1) != 1
             or getattr(args, "distributed_weight_config", None)):
@@ -182,7 +184,8 @@ class HyV4FlashInitializer:
         self.engine_config = EngineConfig()
         basic = self.engine_config.Basic_Config
         basic.server_layout = self.server_layout
-        basic.gpu_arch = "hopper"
+        gpu_arch = getattr(input_arguments, "gpu_arch", None)
+        basic.gpu_arch = "hopper" if gpu_arch is None else gpu_arch
         # Model-owned graphs are the default. The worker applies its explicit
         # --disable-cuda-graphs override before constructing the manager.
         basic.enable_cuda_graphs = True

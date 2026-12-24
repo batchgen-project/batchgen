@@ -1,6 +1,8 @@
-"""Hopper grouped routed expert execution on the local latent-width expert shard."""
+"""Grouped routed expert execution on the local latent-width expert shard."""
 import torch
 import torch.distributed as dist
+
+from batchgen_kernels.ue8m0 import uses_ue8m0
 
 from ..hy_v4.fused_ops import pack_router_tokens, unpack_router_tokens
 from ..hy_v4.moe_tp_reshard import all_gather_rows, scatter_rows
@@ -44,6 +46,18 @@ def _combine_compact(values, positions, weights, out):
     return out
 
 
+def _resolve_masked_gemm(deep_gemm):
+    for name in (
+        "fp8_m_grouped_gemm_nt_masked",
+        "m_grouped_fp8_gemm_nt_masked",
+        "m_grouped_gemm_fp8_fp8_bf16_nt_masked",
+    ):
+        fn = getattr(deep_gemm, name, None)
+        if callable(fn):
+            return fn
+    raise RuntimeError("HY4 Flash masked FP8 MoE requires deep_gemm.fp8_m_grouped_gemm_nt_masked")
+
+
 def _grouped_fp8_masked(x, weights, ids, experts):
     import deep_gemm
     import triton
@@ -53,9 +67,12 @@ def _grouped_fp8_masked(x, weights, ids, experts):
         fp8_masked_route_kernel,
     )
 
-    masked_gemm = getattr(deep_gemm, "fp8_m_grouped_gemm_nt_masked", None)
-    if not callable(masked_gemm):
-        raise RuntimeError("HY4 Flash masked FP8 MoE requires deep_gemm.fp8_m_grouped_gemm_nt_masked")
+    if uses_ue8m0(x.device):
+        raise RuntimeError(
+            "HY4 Flash masked FP8 MoE quant kernels emit FP32 scales and cannot run on UE8M0 devices; "
+            "route Blackwell FP8 MoE through _grouped_fp8_contiguous"
+        )
+    masked_gemm = _resolve_masked_gemm(deep_gemm)
     w13, w2 = experts.gate_up_proj, experts.down_proj
     e_local, h, n = w2.shape
     m, topk = ids.shape
@@ -124,7 +141,7 @@ def _grouped_fp8_contiguous(x, weights, ids, experts):
     w13, w2 = experts.gate_up_proj, experts.down_proj
     align = deepgemm_m_alignment()
     if align != 128:
-        raise ValueError(f"HY4 Flash planned Hopper grouped FP8 M alignment 128, got {align}")
+        raise ValueError(f"HY4 Flash planned grouped FP8 M alignment 128, got {align}")
     e_local, h, n = w2.shape
     m, topk = ids.shape
     slots = ids.numel()
@@ -174,7 +191,7 @@ def _grouped_fp8(x, weights, ids, experts):
     if (w2.dtype != torch.float8_e4m3fn or experts.gate_up_proj_scale_inv.dtype != torch.float32
             or experts.down_proj_scale_inv.dtype != torch.float32):
         raise ValueError("Grouped Flash experts require E4M3 matrices and FP32 runtime scales")
-    if x.is_cuda and len(x) <= MASKED_FP8_MAX_TOKENS:
+    if x.is_cuda and len(x) <= MASKED_FP8_MAX_TOKENS and not uses_ue8m0(x.device):
         return _grouped_fp8_masked(x, weights, ids, experts)
     return _grouped_fp8_contiguous(x, weights, ids, experts)
 

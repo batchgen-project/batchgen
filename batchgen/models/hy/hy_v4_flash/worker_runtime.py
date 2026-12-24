@@ -584,6 +584,22 @@ class FlashWorkerModel(nn.Module):
         offsets = ps.prefill_pool_row_starts if rows is not None else [0]*len(sids)
         leader = self.owner.rank % tp == 0
         dense = rows is None and max(counts) <= self.config.sliding_window
+        dense_flashinfer_plan = None
+        if dense and self.device.type == "cuda":
+            from batchgen.ops.attention.gqa.flashinfer_gqa import is_blackwell, prepare_ragged
+            if is_blackwell():
+                cu_cpu = torch.tensor([0, *counts], dtype=torch.int32).cumsum(0, dtype=torch.int32)
+                attn0 = self.model.layers[0].self_attn
+                dense_flashinfer_plan = prepare_ragged(
+                    cu_cpu, cu_cpu,
+                    num_q_heads=attn0.num_heads,
+                    num_kv_heads=attn0.num_heads,
+                    head_dim_qk=attn0.qk_nope_head_dim + attn0.qk_rope_head_dim,
+                    head_dim_vo=attn0.v_head_dim,
+                    dtype=torch.bfloat16,
+                    device=self.device,
+                    softmax_scale=float(attn0.softmax_scale),
+                )
 
         def offload(layer, cache):
             AttnWrapperBase.retire_pending_prefill_offloads_before_layer(layer)
@@ -599,7 +615,8 @@ class FlashWorkerModel(nn.Module):
         logits = state.prefill(self.phase, plan, input_ids, table, physical, rows_per_rank=ntp,
                                logit_rows=tail_rows, offload=offload if leader else None,
                                dense_cu_seqlens=cu if dense else None,
-                               max_fresh_length=max(counts) if dense else None, layer_probe=layer_probe)
+                               max_fresh_length=max(counts) if dense else None,
+                               dense_flashinfer_plan=dense_flashinfer_plan, layer_probe=layer_probe)
         if self.owner.rank % tp == 0:
             if from_host is None:
                 from_host = list(input_ids.detach().cpu().split(counts))
