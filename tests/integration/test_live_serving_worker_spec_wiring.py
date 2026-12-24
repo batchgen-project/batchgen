@@ -35,6 +35,7 @@ from batchgen.models.spec_verify_contexts import (
 from batchgen.worker import decode_engine
 from batchgen.worker.async_dma_channel import DecodeRoundAsyncChannel
 from batchgen.worker.decode_state import DecodeRuntimeState
+from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker.spec_serving_stepper import (
     AcceptedHostKVAppend,
     SpecServingStepper,
@@ -113,7 +114,7 @@ def startup(monkeypatch, *, algorithm=None, model='gpt-oss-120b', path=None, wor
     """Execute the complete __init__; replace native registrations, not its spec branch."""
     method = next(n for n in WORKER.body if isinstance(n, ast.FunctionDef) and n.name == '__init__')
     args = {n.attr: None for n in ast.walk(method) if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == 'args'}
-    args.update(global_rank=0, local_rank=0, world_size=1, local_world_size=1, device=0,
+    args.update(kv_dtype="bfloat16", global_rank=0, local_rank=0, world_size=1, local_world_size=1, device=0,
                 model_name=model, speculative_algorithm=algorithm, speculative_draft_model=path,
                 speculative_num_tokens=None if algorithm is None else (15 if algorithm == 'dflash' else 1),
                 speculative_kda_checkpoint_budget_bytes=0,
@@ -125,6 +126,7 @@ def startup(monkeypatch, *, algorithm=None, model='gpt-oss-120b', path=None, wor
     names = {n.id for n in ast.walk(method) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
     namespace = {n: Mock(name=n) for n in names if n not in vars(builtins)}
     namespace.update(torch=torch, logging=logging, os=os, time=time,
+                     PrefixReuseState=PrefixReuseState,
                      DualHostKVCoordinator=NS(from_budget=lambda **kw: None),
                      build_host_kv_config=lambda **kw: NS(page_size_tokens=64),
                      get_debug_key_registry=lambda: NS(from_wire=lambda _: NS(to_wire=lambda: {'values': {}})))
@@ -139,6 +141,7 @@ def startup(monkeypatch, *, algorithm=None, model='gpt-oss-120b', path=None, wor
         NS(CrossNodeTransport=lambda: NS(plan=None, stop=lambda: None)),
     )
     worker = NS(_recover_recurrent_record_orphans=lambda: None, _prefill_deployment_config=Mock())
+    worker._initialize_tap_store = lambda: worker_method('_initialize_tap_store')(worker)
     worker_method('__init__', **namespace)(worker, NS(**args))
     return worker
 
@@ -148,6 +151,15 @@ def test_actual_startup_accepts_supported_provider(monkeypatch, tmp_path, name, 
     path = checkpoint(tmp_path, name) if name in ('eagle3', 'dflash') else None
     worker = startup(monkeypatch, algorithm=name, model=model, path=path)
     assert worker._spec_settings.algorithm == name
+    if name == 'dfly':
+        assert worker.spec_tap_store is None
+        from batchgen.models.hy.hy_v4.config import HyV4Config
+        worker.loaded_model_config = HyV4Config(dfly_config=dict(
+            dfly_num_hidden_layers=1, dfly_block_size=7, dfly_target_kv_layers=[70],
+            dfly_target_index_layer=[70]))
+        worker_method('_bind_dfly_target')(worker)
+        assert worker.spec_tap_store.capture_layer_indices == (70,)
+        assert worker._prefix.tap_store is worker.spec_tap_store
     assert worker.spec_tap_store.capture_layer_indices
     assert worker.spec_tap_store.retain_hidden_history == (name != 'dfly')
     assert worker.spec_tap_store.retain_selection_history == (name != 'dfly')

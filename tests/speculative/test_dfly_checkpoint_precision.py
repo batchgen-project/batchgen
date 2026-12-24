@@ -45,7 +45,7 @@ def _contexts(cfg, width):
 
 
 @pytest.mark.parametrize("sink_dtype", [torch.bfloat16, torch.float32])
-def test_real_82_key_shapes_load_and_forward_without_allocating_payloads(sink_dtype):
+def test_real_82_key_shapes_load_and_forward_without_allocating_payloads(sink_dtype, monkeypatch):
     target = HyV4Config.from_hf(json.loads((FIXTURES / "hf_config_tencent_hy4.json").read_text()))
     settings = resolve_serving_spec_settings(
         model_name="tencent/Hy4", algorithm="dfly", draft_path=None, num_tokens=6,
@@ -54,7 +54,9 @@ def test_real_82_key_shapes_load_and_forward_without_allocating_payloads(sink_dt
     shapes = json.loads((FIXTURES / "dfly_tensor_shapes.json").read_text())
     # Fake CPU tensors exercise all module shape/dtype propagation and strict
     # checkpoint loading, with neither GPU work nor multi-GB CPU allocations.
-    with FakeTensorMode():
+    with FakeTensorMode() as mode:
+        # Module.to swaps fake parameters and requires no weak memo references.
+        monkeypatch.setattr(mode.fake_tensor_converter, "set_tensor_memo", lambda t, v: None)
         state = {name: torch.zeros(shape, dtype=sink_dtype if name.endswith(".learnable_sink_param")
                                    else torch.bfloat16) for name, shape in shapes.items()}
         algorithm = HyV4DflyAlgorithm(cfg=cfg)
