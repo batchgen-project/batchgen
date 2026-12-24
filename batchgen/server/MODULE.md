@@ -55,6 +55,15 @@ IDs and token types separately and keeps the other fields, including any
 `mrope_delta`, in `multimodal_inputs`. A missing processor rejects the
 request before it reaches the intake pool.
 
+Chat content can include inline images and videos. The server validates
+sources and replaces each video with an RGB frame list in `video` and a
+`DecodedVideo` in `video_metadata`. The tokenizer's `prepare_chat_inputs`
+or `process_multimodal` expands media before the context check. A video
+processor returns CPU input IDs, aligned int64 token types and a media
+mapping. The scheduler records media order, video digests and sampling
+metadata in that mapping. Admission carries the content digest alongside
+the processor output so prefix reuse can distinguish identical token IDs.
+
 This change does not replace mode-dependent decode padding or the existing
 fraction-based slack with a measured eager transient reservation. That requires
 a startup forward protocol at the per-rank cap for every model, including lazy

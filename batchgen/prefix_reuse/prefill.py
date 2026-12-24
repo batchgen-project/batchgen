@@ -88,6 +88,8 @@ def lookup_prefix_cache_for_prefill(
     attached_tokens: list[int] = []
     compute_cached_tokens: list[int] = []
     try:
+        if namespaces is not None and len(namespaces) != len(prompt_token_ids):
+            raise ValueError("prefix namespaces must match prompt rows")
         if max_cached_tokens is not None and len(max_cached_tokens) != len(prompt_token_ids):
             raise ValueError("prefix artifact limits must match prompt rows")
         for index, prompt in enumerate(prompt_token_ids):
