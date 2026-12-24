@@ -15,7 +15,8 @@ from batchgen.models.hy.hy_v4_flash.Parallel_Strategy_Manager import FlashPhase
 from batchgen.models.hy.hy_v4_flash.expert_storage import WaveTiming, prepare_host_tensor, stream_buffers
 from batchgen.models.hy.hy_v4_flash.worker_runtime import FlashWorkerModel
 from batchgen.models.wrappers.attention import AttnWrapperBase
-from .test_serving_components import release, tiny, worker_manager  # noqa: F401
+
+pytest_plugins = ("tests.unit.models.hy_v4_flash.test_serving_components",)
 
 
 def test_flash_has_no_sibling_imports():
