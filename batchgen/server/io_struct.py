@@ -8,7 +8,7 @@ request/response shapes for batch execution, file management, and worker input.
 from __future__ import annotations
 
 MODULE_CONTRACT = {
-    "purpose": 'Pydantic HTTP request/response schemas and batch object builders for the server API.',
+    "purpose": 'HTTP request/response schemas, chat request normalization and batch object builders.',
     "state_lifetime": 'stateless',
     "owned_mutable_state": (),
     "allowed_collaborators": (),
@@ -33,6 +33,33 @@ class ChatMessage(BaseModel):
     name: Optional[str] = None
     tool_call_id: Optional[str] = None
     tool_calls: Optional[List[Dict[str, Any]]] = None
+
+    @validator("content")
+    def validate_content_parts(cls, content):
+        if not isinstance(content, list):
+            return content
+        has_media = False
+        for part in content:
+            kind = part.get("type")
+            if kind == "text":
+                if not isinstance(part.get("text"), str):
+                    raise ValueError("text part requires a text string")
+            elif kind == "tool_result":
+                has_media = True
+            elif kind == "image_url":
+                image = part.get("image_url")
+                if not isinstance(image, dict) or not isinstance(image.get("url"), str) or not image["url"]:
+                    raise ValueError("image_url part requires a non-empty image_url.url")
+                has_media = True
+            elif kind == "image":
+                if part.get("image") is None:
+                    raise ValueError("image part requires image data")
+                has_media = True
+            else:
+                raise ValueError(f"unsupported chat content part {kind!r}")
+        if has_media:
+            return content
+        return "".join(part["text"] for part in content)
 
 
 class ChatCompletionRequest(BaseModel):
@@ -60,7 +87,7 @@ class ChatCompletionRequest(BaseModel):
     user: Optional[str] = None
     # GPT-OSS and GLM-5.3 reasoning effort control. GLM-5.3 uses low/high/max;
     # medium remains accepted for GPT-OSS compatibility and is rejected by the
-    # GLM-5.3 scheduler path with a model-specific error.
+    # GLM-5.3 request normalization with a model-specific error.
     reasoning_effort: Optional[Union[
         Literal["low", "medium", "high", "max"],
         Annotated[int, Field(strict=True, ge=1, le=100)],
@@ -72,6 +99,7 @@ class ChatCompletionRequest(BaseModel):
         default=None,
         description="List of tools the model may call (OpenAI function-calling format)",
     )
+    response_format: Optional[Dict[str, Any]] = None
     thinking: Optional[bool] = Field(
         default=None,
         description="Enable/disable thinking mode (None = model default)",
@@ -97,6 +125,52 @@ class ChatCompletionRequest(BaseModel):
         default=False,
         description="If true, EOS and stop tokens do not end generation; max tokens and the context limit still do.",
     )
+
+    def _template_inputs(self, *, prepare_inputs: bool) -> tuple[list[dict], dict]:
+        """Normalize request controls once for both single and batched chat."""
+        uses_effort_template = "glm-5.3" in self.model.lower()
+        if uses_effort_template:
+            if self.enable_thinking is False or self.thinking is False:
+                raise ValueError(
+                    "GLM-5.3 does not support enable_thinking=false; "
+                    "use reasoning_effort=low/high/max with thinking enabled."
+                )
+            if self.reasoning_effort == "medium":
+                raise ValueError(
+                    "GLM-5.3 reasoning_effort must be low, high, or max; "
+                    "medium is unsupported."
+                )
+        messages = [m.model_dump(exclude_none=True) for m in self.messages]
+        if "gpt-oss" in self.model.lower():
+            # Harmony encodes effort in the first system message. Work on
+            # the copied messages so a chunk retry never injects it twice.
+            effort = self.reasoning_effort if self.reasoning_effort is not None else "low"
+            header = f"Reasoning: {effort}"
+            for message in messages:
+                if message["role"] == "system":
+                    content = message.get("content")
+                    prefix = header + "\n"
+                    message["content"] = (
+                        [{"type": "text", "text": prefix}, *content]
+                        if isinstance(content, list) else prefix + (content or "")
+                    )
+                    break
+            else:
+                messages.insert(0, {"role": "system", "content": header})
+        options = {}
+        thinking = self.enable_thinking if self.enable_thinking is not None else self.thinking
+        if thinking is not None:
+            options.update(enable_thinking=thinking, thinking=thinking)
+        for name in ("tools", "clear_thinking", "preserve_thinking"):
+            value = getattr(self, name)
+            if value is not None:
+                options[name] = value
+        # Keep the legacy template-only argument list unchanged.
+        if prepare_inputs and self.response_format is not None:
+            options["response_format"] = self.response_format
+        if self.reasoning_effort is not None and (prepare_inputs or uses_effort_template):
+            options["reasoning_effort"] = self.reasoning_effort
+        return messages, options
 
     @validator("stream")
     def validate_stream(cls, value: Optional[bool]) -> Optional[bool]:

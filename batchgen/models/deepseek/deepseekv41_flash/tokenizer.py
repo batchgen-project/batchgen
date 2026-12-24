@@ -49,6 +49,12 @@ class DeepSeekV41Tokenizer(FastTokenizer):
             if not (path / filename).is_file():
                 raise FileNotFoundError(f"Missing DeepSeek-V4.1 tokenizer asset: {path / filename}")
         super().__init__(str(path))
+        # Checkpoint vocabulary is fixed for the lifetime of this adapter.
+        self._plain, self._special_ids = encoding._literal_tokenizer(
+            self.tokenizer,
+            self.tokenizer.get_vocab_size(with_added_tokens=False),
+            len(self.tokenizer.get_added_tokens_decoder()),
+        )
 
     def _setup_special_tokens(self, config: dict) -> None:
         # FastTokenizer otherwise guesses EOS and uses it as padding when absent.
@@ -96,10 +102,64 @@ class DeepSeekV41Tokenizer(FastTokenizer):
         # V4.1 never adds BOS/EOS automatically. Only the template marks
         # control spans. Plain input is always literal, even in batch mode.
         prompt = text if isinstance(text, encoding._Prompt) else encoding._Prompt(text)
-        return encoding.tokenize_prompt(prompt, self)
+        return self._encode_prompts([prompt])[0]
+
+    def _encode_prompts(self, prompts):
+        # Flatten only literal slices. Control IDs are inserted at the original
+        # boundaries, so literal user text can never inject template markers.
+        literals, layouts = [], []
+        for prompt in prompts:
+            layout = []
+            cursor = 0
+            for start, end in prompt.special_spans:
+                if start > cursor:
+                    literals.append(prompt[cursor:start])
+                    layout.append(None)
+                token = prompt[start:end]
+                if token not in self._special_ids:
+                    raise ValueError(f"Tokenizer does not define control token {token!r}")
+                layout.append(self._special_ids[token])
+                cursor = end
+            if cursor < len(prompt):
+                literals.append(prompt[cursor:])
+                layout.append(None)
+            layouts.append(layout)
+        encoded = iter(
+            self._plain.encode_batch(literals, add_special_tokens=False) if literals else ()
+        )
+        rows = []
+        for layout in layouts:
+            ids = []
+            for token in layout:
+                if token is None:
+                    ids.extend(next(encoded).ids)
+                else:
+                    ids.append(token)
+            rows.append(ids)
+        return rows
 
     def prepare_chat_inputs(self, messages, **kwargs):
         """Return prompt IDs, optional CPU token types and prompt-relative images."""
+        return self.prepare_chat_inputs_batch([messages], **kwargs)[0]
+
+    def prepare_chat_inputs_batch(self, messages_batch, **kwargs):
+        """Prepare conversations in input order with one Rayon batch for text."""
+        rows, prompts, indices = [], [], []
+        for messages in messages_batch:
+            prompt, media = self._render_chat(messages, **kwargs)
+            if media["images"]:
+                rows.append(self._prepare_images(prompt, media["images"]))
+            else:
+                indices.append(len(rows))
+                prompts.append(prompt)
+                rows.append(None)
+        for i, ids in zip(indices, self._encode_prompts(prompts)):
+            if self.image_token_id in ids:
+                raise ValueError("Image placeholder without an image")
+            rows[i] = ids, None, None
+        return rows
+
+    def _render_chat(self, messages, **kwargs):
         def validate_parts(content):
             if isinstance(content, list):
                 for part in content:
@@ -111,16 +171,11 @@ class DeepSeekV41Tokenizer(FastTokenizer):
 
         for message in messages:
             validate_parts(message.get("content"))
-        prompt, media = self.apply_chat_template(
+        return self.apply_chat_template(
             messages, tokenize=False, return_multi_modal_data=True, **kwargs
         )
-        images = media["images"]
-        if not images:
-            ids = self.encode(prompt)
-            if self.image_token_id in ids:
-                raise ValueError("Image placeholder without an image")
-            return ids, None, None
 
+    def _prepare_images(self, prompt, images):
         from .image_processor import prepare_vl_inputs
 
         # The checkpoint config exposes both the tower geometry and resize limits.
@@ -166,7 +221,9 @@ class DeepSeekV41Tokenizer(FastTokenizer):
         # FastTokenizer.encode_batch would re-interpret literal control strings.
         if isinstance(texts, str):
             texts = [texts]
-        rows = [self.encode(text) for text in texts]
+        rows = self._encode_prompts(
+            text if isinstance(text, encoding._Prompt) else encoding._Prompt(text) for text in texts
+        )
         if truncation and max_length is not None:
             rows = [row[:max_length] for row in rows]
         masks = [[1] * len(row) for row in rows]

@@ -281,6 +281,33 @@ def test_hopper_device_imports_hopper_extensions(monkeypatch):
     assert "batchgen_kernels.moe._C_mxfp4_dequant_cute" in imported
 
 
+@pytest.mark.parametrize("capability", [(9, 0), (12, 0)])
+def test_hy4_flash_imports_only_the_selected_runtime(monkeypatch, capability):
+    imported = _run_with_device(monkeypatch, "hy_v4_flash", capability)
+    hopper = capability == (9, 0)
+    assert "hy_v4_flash" not in preflight._BLACKWELL_CONTRACTS
+    contract = (preflight._CONTRACTS if hopper else preflight._SM120_CONTRACTS)["hy_v4_flash"]
+    assert set(contract.modules + contract.extensions) <= set(imported)
+    assert ("flash_attn_interface" in imported) == hopper
+    assert ("batchgen_kernels.triton.sm120_fp8_moe" in imported) == (not hopper)
+    assert "flash_mla" not in imported
+
+
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3), (10, 2), (12, 1), (9, 1), (8, 0)])
+def test_hy4_flash_refuses_undeclared_capabilities(monkeypatch, capability):
+    arch = f"sm{capability[0]}{capability[1]}"
+    reason = f"hy_v4_flash.*{arch}.*not yet implemented"
+    with pytest.raises(preflight.RuntimePreflightError, match=reason):
+        preflight._contract_for_capability("hy_v4_flash", capability)
+    with pytest.raises(preflight.RuntimePreflightError, match=reason):
+        _run_with_device(monkeypatch, "hy_v4_flash", capability)
+
+
+def test_hy4_flash_requires_an_actual_device(monkeypatch):
+    with pytest.raises(preflight.RuntimePreflightError, match="hy_v4_flash.*CUDA"):
+        _run_with_device(monkeypatch, "hy_v4_flash", None)
+
+
 def test_non_hopper_device_skips_only_hopper_extensions(monkeypatch):
     imported = _run_with_device(monkeypatch, "gpt_oss", (10, 0))
     assert "batchgen_kernels.moe._C_expert_mxfp4_wgmma" not in imported

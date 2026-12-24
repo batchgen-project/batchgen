@@ -115,6 +115,8 @@ struct HostPagedKVConfig {
     // basic_config.log_level, and the Python builders set it from the
     // process-wide configured level.
     std::string log_level = "info";
+    // Creator-only placement does not affect the shared layout or its hash.
+    std::vector<int> allowed_numa_nodes;
 };
 
 inline std::uint64_t HashCombine(std::uint64_t seed, std::uint64_t value) {

@@ -160,6 +160,26 @@ def page_bytes(c, page_size):
     )
 
 
+def tail_page_for_length(
+    table: torch.Tensor, length: torch.Tensor, page_size: int = 64,
+) -> torch.Tensor:
+    """Return the last committed physical page per row, or -1 for an empty row."""
+    if table.ndim != 2 or length.shape != table.shape[:1] or page_size <= 0:
+        raise ValueError("expected a page table and one length per row")
+    if any(t.dtype not in (torch.int32, torch.int64) for t in (table, length)):
+        raise ValueError("expected integer page IDs and lengths")
+    torch._assert_async(
+        ((length >= 0) & (length <= table.size(1) * page_size)).all(),
+        "V4.1 length outside page table",
+    )
+    if not table.size(1):
+        return torch.full_like(length, -1, dtype=torch.long)
+    col = (length.long() - 1).clamp_min(0) // page_size
+    page = table.gather(1, col[:, None]).flatten().long()
+    torch._assert_async(((length == 0) | (page >= 0)).all(), "missing V4.1 tail page")
+    return page.masked_fill(length == 0, -1)
+
+
 class SidePages:
     """Data and exponent bytes are adjacent inside each token record."""
 
@@ -217,6 +237,135 @@ class SidePages:
             count * page_bytes(c, page_size), dtype=torch.uint8, device=device
         )
         return cls(c, page_size, count, data)
+
+    def read_state(
+        self, table: torch.Tensor, lengths: torch.Tensor, *, limit: int | None = None,
+    ) -> tuple[torch.Tensor, dict[int, torch.Tensor]]:
+        """Gather Engram history and odd compressor tails. Empty rows use DEAD and zero."""
+        pages = tail_page_for_length(table, lengths, self.page_size)
+        torch._assert_async((pages < (self.count if limit is None else limit)).all(), "invalid V4.1 tail page")
+        ids = pages.clamp_min(0)
+        torch._assert_async(
+            ((lengths == 0) | (self.lengths[ids] == lengths)).all(),
+            "missing or stale V4.1 auxiliary host prefix",
+        )
+        history = self.history[ids].masked_fill((lengths == 0)[:, None], -1)
+        tails = {
+            i: pool[ids].masked_fill((lengths % 2 == 0)[:, None, None], 0)
+            for i, pool in self.tails.items()
+        }
+        return history, tails
+
+    def commit_metadata(
+        self, table: torch.Tensor, starts: torch.Tensor, counts: torch.Tensor,
+        history: torch.Tensor | None, tails: dict[int, torch.Tensor] | None, *, scratch: int,
+        interval_width: int | None = None,
+    ) -> None:
+        """Publish CSA2Batch.history (previous IDs + interval) and per-token tails.
+
+        A missing payload leaves that field untouched. Length-only callers
+        supply the interval width explicitly.
+        Each touched page must be privately leased. The caller publishes packed
+        KV and index records separately. Zero accepted tokens only touch scratch.
+        """
+        p = self.page_size
+        width = interval_width
+        if history is not None:
+            h = self.history.size(1)
+            if (history.ndim != 2 or history.dtype not in (torch.int32, torch.int64)
+                    or history.size(0) != len(starts) or history.size(1) < h
+                    or (width is not None and history.size(1) != h + width)):
+                raise ValueError("invalid V4.1 history geometry")
+            width = history.size(1) - h
+        if (width is None or table.ndim != 2 or starts.shape != table.shape[:1] or counts.shape != starts.shape
+                or (tails is not None and tails.keys() != self.tails.keys())
+                or not 0 <= scratch < self.count):
+            raise ValueError("invalid V4.1 commit geometry")
+        if tails is None:
+            tails = {}
+        for i, raw in tails.items():
+            if raw.shape != (len(starts), width, *self.tails[i].shape[1:]) or raw.dtype != torch.float32:
+                raise ValueError("expected FP32 compressor tails per interval token")
+        ends = starts + counts
+        torch._assert_async(
+            ((starts >= 0) & (counts >= 0) & (counts <= width) & (ends <= table.size(1) * p)).all(),
+            "invalid V4.1 commit interval",
+        )
+        if not width or not table.size(1):
+            return
+        # At most ceil((width + p - 1) / p) pages, even for unaligned starts.
+        rows = torch.arange(len(starts), device=starts.device)
+        if history is not None:
+            offsets = torch.arange(h, device=starts.device)
+        pages = min(table.size(1), (width + 2 * p - 2) // p)
+        # Tile long prompts without scanning the full context on decode.
+        for j in range(0, pages, 64):
+            delta = torch.arange(j, min(pages, j + 64), device=starts.device)
+            col = starts[:, None] // p + delta
+            live = (counts[:, None] > 0) & (col * p < ends[:, None])
+            dest = table.gather(1, col.masked_fill(~live, 0).long()).long().masked_fill(~live, scratch)
+            torch._assert_async(
+                (~live | ((dest >= 0) & (dest < self.count) & (dest != scratch))).all(),
+                "missing private V4.1 page",
+            )
+            stop = torch.minimum(ends[:, None], (col + 1) * p).masked_fill(~live, 0)
+            taken = (stop - starts[:, None]).clamp_min(0)
+            dest = dest.flatten()
+            if history is not None:
+                ids = history[rows[:, None, None], taken[..., None] + offsets]
+                ids = ids.long().masked_fill(~live[..., None], -1)
+                self.history.index_copy_(0, dest, ids.flatten(0, 1))
+            for i, raw in tails.items():
+                last = raw[rows[:, None], (taken - 1).clamp_min(0)]
+                values = last.masked_fill((stop % 2 == 0)[..., None, None], 0)
+                self.tails[i].index_copy_(0, dest, values.flatten(0, 1))
+            self.lengths.index_copy_(0, dest, stop.long().flatten())
+
+    def restore_pages(
+        self, host: HostPages, host_table: torch.Tensor, table: torch.Tensor,
+        lengths: torch.Tensor,
+    ) -> torch.Tensor:
+        """Copy committed host pages into private local leases and return their live mask.
+
+        Host IDs may repeat across rows. The last local page is reserved for
+        masked writes. No length readback is needed, including for empty rows.
+        """
+        if (host.page_size != self.page_size or table.shape != host_table.shape
+                or table.ndim != 2 or lengths.shape != table.shape[:1]):
+            raise ValueError("incompatible V4.1 restore geometry")
+        p = self.page_size
+        ends = (torch.arange(table.size(1), device=table.device) + 1) * p
+        live = ends - p < lengths[:, None]
+        torch._assert_async(
+            ((lengths >= 0) & (lengths <= table.size(1) * p)).all(),
+            "V4.1 admission exceeds the host page table",
+        )
+        torch._assert_async(
+            (~live | ((table >= 0) & (table < self.count - 1)
+                      & (host_table >= 0) & (host_table < host.count))).all(),
+            "missing committed V4.1 pages at admission",
+        )
+        src = host.mapped
+        remote = host_table.masked_fill(~live, host.scratch).long()
+        local = table.masked_fill(~live, self.count - 1).long()
+        expected = torch.minimum(ends, lengths[:, None])
+        torch._assert_async(
+            (~live | (src.lengths[remote] == expected)).all(),
+            "missing or stale V4.1 auxiliary host prefix",
+        )
+        # Bound the largest gathered payload independently of context length.
+        for j in range(0, table.size(1), 64):
+            block = slice(j, j + 64)
+            a, b = remote[:, block].flatten(), local[:, block].flatten()
+            for old, new in ((src.compressed, self.compressed), (src.indexer, self.indexer)):
+                for i, pool in new.items():
+                    pool.index_copy_(0, b, old[i].index_select(0, a))
+            stop = expected[:, block].masked_fill(~live[:, block], 0).flatten()
+            self.history.index_copy_(0, b, src.history[a].masked_fill((stop == 0)[:, None], -1))
+            for i, pool in self.tails.items():
+                pool.index_copy_(0, b, src.tails[i][a].masked_fill((stop % 2 == 0)[:, None, None], 0))
+            self.lengths.index_copy_(0, b, stop)
+        return live
 
 
 class _MappedBytes:
@@ -288,6 +437,74 @@ class HostPages:
             except BaseException:
                 runtime.cudaHostUnregister(self.data.data_ptr())
                 raise
+
+    def restore_prefix_side_pages(
+        self, host_table: torch.Tensor, lengths: torch.Tensor,
+    ) -> tuple[torch.Tensor, dict[int, torch.Tensor]]:
+        """Read boundary state for prefill. Compressed and index pages stay mapped."""
+        return self.mapped.read_state(host_table, lengths, limit=self.count)
+
+    def store_prefill_side_pages(
+        self, host_table: torch.Tensor, starts: torch.Tensor, ends: torch.Tensor,
+        history: torch.Tensor, tails: dict[int, torch.Tensor],
+        compressed: dict[int, torch.Tensor], indexer: dict[int, torch.Tensor],
+    ) -> None:
+        """Publish [start, end) from CSA2Batch.history, tails, compressed and keys.
+
+        Inputs have one lane per query token, including incomplete pairs.
+        Only complete groups are scattered. Pages intersecting the interval
+        must be private, including a partially filled first page.
+        """
+        dst, p = self.mapped, self.page_size
+        if (host_table.ndim != 2 or starts.shape != host_table.shape[:1] or ends.shape != starts.shape
+                or history.ndim != 2 or history.size(0) != len(starts)):
+            raise ValueError("invalid V4.1 prefill geometry")
+        if compressed.keys() != dst.compressed.keys() or indexer.keys() != dst.indexer.keys():
+            raise ValueError("missing V4.1 side source")
+        width = history.size(1) - dst.history.size(1)
+        if tails.keys() != dst.tails.keys() or width < 0:
+            raise ValueError("invalid V4.1 prefill metadata")
+        for pools, values in ((dst.compressed, compressed), (dst.indexer, indexer), (dst.tails, tails)):
+            for i, pool in pools.items():
+                shape = pool.shape[1:] if pools is dst.tails else pool.shape[2:]
+                if values[i].shape != (len(starts), width, *shape) or values[i].dtype != pool.dtype:
+                    raise ValueError(f"invalid V4.1 prefill payload for layer {i}")
+        counts = ends - starts
+        torch._assert_async(
+            ((starts >= 0) & (ends <= host_table.size(1) * p)
+             & (counts >= 0) & (counts <= width)).all(),
+            "invalid V4.1 prefill segment",
+        )
+        # A page needed by two rows can only be read, even if just one
+        # of them appends. Check leases before publishing any payload.
+        columns = torch.arange(host_table.size(1), device=starts.device) * p
+        used = columns < ends[:, None]
+        written = used & (columns + p > starts[:, None]) & (counts[:, None] > 0)
+        ids, order = host_table.masked_fill(~used, -1).flatten().sort()
+        writes = written.flatten()[order]
+        torch._assert_async(
+            ((ids[1:] != ids[:-1]) | ~(writes[1:] | writes[:-1])).all(),
+            "shared writable V4.1 prefill page",
+        )
+        lanes = torch.arange(width, device=starts.device)
+        pos = starts[:, None] + lanes
+        live = lanes < counts[:, None]
+        if host_table.size(1) == 0:
+            return
+        pages = host_table.gather(1, (pos // p).masked_fill(~live, 0)).long()
+        torch._assert_async(
+            (~live | ((pages >= 0) & (pages < self.count))).all(), "missing V4.1 prefill page"
+        )
+        for i, pool in dst.compressed.items():
+            slots = pool.size(1)
+            ratio = p // slots
+            valid = live & (pos % ratio == ratio - 1)
+            rows = (pages * slots + pos % p // ratio).masked_fill(~valid, self.scratch * slots)
+            for target, raw in ((pool, compressed[i]), (dst.indexer[i], indexer[i])):
+                target.flatten(0, 1).index_copy_(
+                    0, rows.flatten(), raw.masked_fill(~valid[..., None], 0).flatten(0, 1)
+                )
+        dst.commit_metadata(host_table, starts, counts, history, tails, scratch=self.scratch)
 
     def close(self):
         if self.mapped is None:
@@ -420,62 +637,17 @@ class PagedKV:
             self.table.fill_(-1)
             self.host_table.fill_(-1)
 
-    def restore(self, slots, positions, *, columns=None):
-        """The worker has already loaded the primary window at admission."""
+    def restore(
+        self, slots: torch.Tensor, positions: torch.Tensor, *, columns: int | None = None,
+    ) -> None:
+        """Restore side pages after primary admission. Shared host ancestors are read-only."""
         if not len(slots):
             return
         local = self.table.index_select(0, slots)[:, :columns]
         remote = self.host_table.index_select(0, slots)[:, :columns]
-        torch._assert_async(
-            ((positions >= 0) & (positions <= local.size(1) * self.page_size)).all(),
-            "V4.1 admission exceeds the host page table",
-        )
-        live = (
-            torch.arange(local.size(1), device=local.device) * self.page_size
-            < positions[:, None]
-        )
-        torch._assert_async(
-            (~live | ((local >= 0) & (local < self.num_pages)
-                      & (remote >= 0) & (remote < self.host.count))).all(),
-            "missing committed V4.1 pages at admission",
-        )
-        src = self.host.mapped
-        dst = self.pages
-        # Mask at fixed shape so admission does not need length readback.
-        first = remote[:, 0].clamp_min(0)
-        head = local[:, 0]
-        torch._assert_async(
-            ((head >= 0) & (head < self.num_pages)
-             & (remote[:, 0] >= 0) & (first < self.host.count)).all(),
-            "missing first V4.1 page",
-        )
-        torch._assert_async(
-            ((positions == 0) | (src.lengths[first] == positions)).all(),
-            "missing or stale V4.1 auxiliary host prefix",
-        )
-        for old, new in (
-            (src.compressed, dst.compressed),
-            (src.indexer, dst.indexer),
-        ):
-            for layer, pool in new.items():
-                # Bound temporary storage independently of deployment length.
-                for j in range(0, local.size(1), 64):
-                    block = slice(j, j + 64)
-                    a = remote[:, block].masked_fill(~live[:, block], self.host.scratch)
-                    b = local[:, block].masked_fill(~live[:, block], self.num_pages)
-                    pool.index_copy_(0, b.flatten(), old[layer].index_select(0, a.flatten()))
-        if self.v4_window is not None:
+        live = self.pages.restore_pages(self.host, remote, local, positions)
+        if self.v4_window is not None and local.size(1):
             self._restore_v4(slots, local, positions, live)
-        dst.lengths.index_copy_(0, head, positions.long())
-        dst.history.index_copy_(
-            0, head, torch.where((positions > 0)[:, None], src.history[first], -1)
-        )
-        for i in dst.tails:
-            dst.tails[i].index_copy_(
-                0, head, torch.where(
-                    (positions % 2 == 1)[:, None, None], src.tails[i][first], 0
-                )
-            )
 
     def restore_v4_window(self, slots, positions, *, columns=None):
         """Refresh only the 3-page slot-ring V4 window after a slot move."""

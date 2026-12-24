@@ -52,7 +52,7 @@ MODULE_CONTRACT = {
 }
 
 
-@pytest.mark.parametrize("family", [MachineFamily.H200, MachineFamily.PRO5000])
+@pytest.mark.parametrize("family", [MachineFamily.H20, MachineFamily.H200, MachineFamily.PRO5000])
 def test_tp_layout(family):
     args = SimpleNamespace(world_size=8, decode_attention_tp=8)
     layout = plan_layout(args, family)

@@ -44,6 +44,7 @@ DEEP_GEMM_INVENTORY = register_backend_inventory(BackendInventory(
     non_kernels=("get_num_sms", "set_pdl", "get_pdl",
                  "get_m_alignment_for_contiguous_layout"),
     call_sites={
+        (_GLM5 + "fp8_backend.py", "w8a8_deepgemm", "gemm"): (1, "wrapper"),
         # Prefill attention (dense FA3 path; GLM-5.2/5.3 for prompts up to
         # index_topk), q_a, q_b, kv_a, kv_b, o_proj in call order.
         (_FA3, "mla_prefill_flashattention3_w8a16_deepgemm_prepacked",
@@ -170,7 +171,35 @@ DEEP_GEMM_INVENTORY = register_backend_inventory(BackendInventory(
 ))
 
 
-# Phase 1: the one slot with >=2 validated backends. No speculative entries.
+# SM120 has its own lazy Triton entry points. No DeepGEMM witnesses or
+# schedule metadata are needed to cover these call sites.
+SM120_INVENTORY = register_backend_inventory(BackendInventory(
+    backend="sm120",
+    family="glm5",
+    paths=(_GLM5,),
+    callees=(
+        "sm120_block_fp8_linear", "sm120_grouped_fp8_moe",
+        "sm120_causal_mqa_logits", "sm120_paged_mqa_logits",
+        "sm120_sparse_mla_forward",
+    ),
+    non_kernels=(),
+    call_sites={
+        (_GLM5 + "fp8_backend.py", "sm120_linear", "sm120_block_fp8_linear"):
+            (1, ("linear",)),
+        (_GLM5 + "moe_backend.py", "sm120_grouped_moe", "sm120_grouped_fp8_moe"):
+            (1, ("grouped_moe",)),
+        (_GLM5 + "sparse_prefill.py", "_score_packed_indexer_topk_chunk", "sm120_causal_mqa_logits"):
+            (1, ("mqa_logits",)),
+        (_GLM5 + "sparse_prefill.py", "validate_glm52_sparse_prefill_runtime", "sm120_causal_mqa_logits"):
+            (1, ("mqa_logits",)),
+        (_GLM5 + "fp8_backend.py", "sm120_paged_score_and_topk", "sm120_paged_mqa_logits"):
+            (1, ("paged_mqa",)),
+        (_GLM5 + "fp8_backend.py", "sm120_sparse_mla", "sm120_sparse_mla_forward"):
+            (1, ("sparse_mla",)),
+    },
+))
+
+
 PREFILL_GROUPED_GEMM_SLOT = register_slot(OperatorSlot(
     family="glm5",
     slot="prefill_grouped_gemm",
@@ -178,6 +207,7 @@ PREFILL_GROUPED_GEMM_SLOT = register_slot(OperatorSlot(
         # The adopted m-grouped contiguous DeepGEMM backend; its key space
         # is the contiguous site family of the deep_gemm inventory.
         "deepgemm": ("jit", "deep_gemm"),
+        "sm120": ("jit", "sm120"),
         # The incumbent CuTe pointer kernels: AOT, nothing compiles.
         "cute_ptrs": ("aot",),
     },

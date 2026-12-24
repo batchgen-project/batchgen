@@ -9,7 +9,6 @@ from unittest.mock import Mock, call
 
 import pytest
 
-from batchgen.worker.engine.continuous_batching import FastBoundaryTimingStats
 from batchgen.sequence import SequenceStatus
 from batchgen.worker import decode_engine, kv_capacity_engine
 from batchgen.worker.admission import boundary_executor
@@ -25,6 +24,7 @@ from batchgen.worker.decode_engine import (
 )
 from batchgen.worker.decode_state import DecodeRuntimeState
 from batchgen.worker.deferred_readback import DeferredTokenReadbackError
+from batchgen.worker.engine.continuous_batching import FastBoundaryTimingStats
 from batchgen.worker.indexing import IndexLookupRequest, IndexManager
 from batchgen.worker.state.sequence_table import SequenceTable
 
@@ -278,7 +278,8 @@ def test_worker_tuple_projection_preserves_the_load_bundle_until_finalize(
     decode_uuids, batch, task = ["live"], [1], actions.task
     pending_uuids, pending_local, pending_global = ["pending"], [3], [17]
     pointer_bundle = object()
-    pending_seq = Mock(assigned_rank=0, global_idx=17)
+    pending_seq = Mock(assigned_rank=0, global_idx=17, gpu_lookahead_pages=2)
+    pending_seq.get_gpu_pages_for_initial_load.return_value = 3
     context = SimpleNamespace(
         lifecycle_observer=None,
         facts=SimpleNamespace(rank=0, local_rank=0, attn_tp_size=1, world_size=1, device="cpu", max_step_tokens=1, crossing_reserve_pages=1),
@@ -370,6 +371,8 @@ def test_worker_tuple_projection_preserves_the_load_bundle_until_finalize(
     updated = finalize_async_load_minimal(deps, *outcome[2:6], *outcome[:2], None)
 
     assert updated == (["live", "pending"], [1, 3])
+    pending_seq.grant_gpu_pages.assert_called_once_with(5, initial=True)
+    pending_seq.validate_metadata.assert_called_once()
     assert not channel.has_pending_async_load()
     assert seq_table.row_epoch == before_epoch + 1
 

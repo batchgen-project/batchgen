@@ -120,7 +120,7 @@ def test_restore(ratio):
     local.table[1] = torch.tensor([4, 1, 3, 0, 2, 5])
     local.host_table[1] = torch.arange(6)
     src = local.host.mapped
-    src.lengths[0] = 259
+    src.lengths[:5] = torch.tensor([64, 128, 192, 256, 259])
     x = torch.randn(6, 64, 512, dtype=torch.bfloat16)
     local.window[0].copy_(attn.pack(attn.QuantizedKV.window(x)).flatten(0, 1))
     raw = attn.pack(attn.QuantizedKV.fp4(x[:, ::ratio], compressed=True))
@@ -136,6 +136,104 @@ def test_restore(ratio):
         else:
             assert (parts(local.v4_compressed[0], row // ratio)[0] == 213).all()
     assert (parts(local.v4_window[0], 0)[0] != 213).any() or (parts(local.v4_window[0], 6 * 64)[0] == 213).all()
+
+
+def test_shared_prefix_side_pages():
+    _, local = fixture(sm90=True)
+    host = object.__new__(kv.HostPages)
+    vars(host).update(vars(local.host))
+    local.host = host
+    # Use the released three-ID Engram history in this fixture.
+    config = NS(head_dim=512, index_head_dim=128, engram_max_ngram_size=4,
+                kv_source_layer_ids=(2, 8, 14, 20),
+                compress_ratios=tuple(1 if i == 20 else 2 for i in range(21)))
+    assert kv.page_bytes(config, 64) == 69_280
+    host.mapped = src = kv.SidePages.empty(config, 64, 7, "cpu")
+    local.pages = kv.SidePages.empty(config, 64, 7, "cpu")
+    table = torch.tensor([[4, 0, 5], [4, 0, 2]])
+
+    def publish(mapping, starts, ends, tokens):
+        previous, _ = host.restore_prefix_side_pages(mapping, starts)
+        history = torch.cat((previous, tokens), 1)
+        tails = {i: (tokens.float() + i)[:, :, None, None].expand(-1, -1, 2, 512)
+                 for i in src.tails}
+
+        def payload(pools):
+            return {i: tokens.byte()[..., None].expand(-1, -1, pool.size(-1))
+                    for i, pool in pools.items()}
+
+        host.store_prefill_side_pages(mapping, starts, ends, history, tails,
+                                      payload(src.compressed), payload(src.indexer))
+
+    publish(table[:1], torch.tensor([0]), torch.tensor([128]), torch.arange(128)[None])
+    assert src.lengths[[4, 0]].tolist() == [64, 128]
+    assert src.history[[4, 0]].tolist() == [[61, 62, 63], [125, 126, 127]]
+    fields = [src.lengths, src.history, *src.tails.values(),
+              *src.compressed.values(), *src.indexer.values()]
+    before = [field[[4, 0]].contiguous().view(torch.uint8) for field in fields]
+    starts = torch.tensor([128, 128])
+    ends = torch.tensor([129, 131])
+    previous, tails = host.restore_prefix_side_pages(table, starts)
+    assert previous.tolist() == [[125, 126, 127]] * 2
+    assert all(not tail.any() for tail in tails.values())
+    publish(table, starts, ends, torch.tensor([[17, 88, 88], [21, 22, 23]]))
+    assert kv.tail_page_for_length(table, ends).tolist() == [5, 2]
+    assert src.lengths[[5, 2]].tolist() == ends.tolist()
+    assert src.history[[5, 2]].tolist() == [[126, 127, 17], [21, 22, 23]]
+    assert (src.compressed[2][2, 0] == 22).all()
+    assert (src.indexer[20][5, 0] == 17).all()
+    assert not src.compressed[2][5].any()
+
+    local.host_table[1:3, :3] = table
+    local.table[1:3, :3] = torch.tensor([[1, 3, 0], [4, 2, 5]])
+    local.restore(torch.tensor([1, 2]), ends, columns=3)
+    dst = local.pages
+    mapping = local.table[1:3]
+    assert dst.lengths[mapping[:, :3]].tolist() == [[64, 128, 129], [64, 128, 131]]
+    history, tails = dst.read_state(mapping, ends)
+    assert torch.equal(history, src.history[[5, 2]])
+    for i, tail in tails.items():
+        assert (tail[0] == 17 + i).all() and (tail[1] == 23 + i).all()
+        assert torch.equal(tail, src.tails[i][[5, 2]])
+    assert torch.equal(dst.indexer[20][[3, 2]], src.indexer[20][[0, 0]])
+    assert torch.equal(dst.compressed[2][[0, 5]], src.compressed[2][[5, 2]])
+
+    # One sibling continues an odd tail, the other accepts no tokens.
+    next_ids = torch.tensor([[18], [24]])
+    counts = torch.tensor([1, 0])
+    dst.commit_metadata(mapping, ends, counts, torch.cat((history, next_ids), 1),
+                        {i: tail[:, None] for i, tail in tails.items()}, scratch=6)
+    publish(table, ends, ends + counts, next_ids)
+    assert src.history[[5, 2]].tolist() == [[127, 17, 18], [21, 22, 23]]
+    assert src.lengths[[5, 2]].tolist() == [130, 131]
+    assert torch.equal(dst.history[[0, 5]], src.history[[5, 2]])
+    for i in tails:
+        assert not src.tails[i][5].any() and (src.tails[i][2] == 23 + i).all()
+        assert torch.equal(dst.tails[i][[0, 5]], src.tails[i][[5, 2]])
+    with pytest.raises(RuntimeError, match="shared writable"):
+        publish(table[:1].expand(2, -1), starts, ends, torch.ones(2, 3, dtype=torch.long))
+    for field, snapshot in zip(fields, before, strict=True):
+        assert torch.equal(field[[4, 0]].contiguous().view(torch.uint8), snapshot)
+
+
+def test_empty_and_cross_page_commit():
+    _, local = fixture(sm90=True)
+    pages = local.pages
+    table = torch.tensor([[4, 2], [-1, -1]])
+    empty = torch.zeros(2, dtype=torch.long)
+    assert kv.tail_page_for_length(table, empty).tolist() == [-1, -1]
+    history, tails = pages.read_state(table, empty)
+    assert (history == -1).all() and not tails[0].any()
+    pages.commit_metadata(
+        table, torch.tensor([63, 0]), torch.tensor([2, 0]),
+        torch.tensor([[61, 62, 63, 64], [-1, -1, 0, 0]]),
+        {0: torch.ones(2, 2, 2, 512)}, scratch=6,
+    )
+    assert pages.lengths[[4, 2]].tolist() == [64, 65]
+    assert pages.history[[4, 2]].tolist() == [[62, 63], [63, 64]]
+    assert not pages.tails[0][4].any() and pages.tails[0][2].all()
+    with pytest.raises(RuntimeError, match="stale"):
+        pages.read_state(table, torch.tensor([66, 0]))
 
 
 def batch_for(width):
@@ -599,7 +697,7 @@ def test_cuda_side_commit_all(tails, history, comp_bytes, idx_bytes, head_dim):
             comp_ptrs, comp_src, idx_ptrs, idx_src, ratio_tensor, table, starts, counts, page_size
         )
         ops.dsv41_side_meta_commit_all(
-            tail_ptrs, tail_src, hist, hist_src, lengths, table, starts, counts
+            tail_ptrs, tail_src, hist, hist_src, lengths, table, starts, counts, page_size
         )
 
     commit()
@@ -618,17 +716,20 @@ def test_cuda_side_commit_all(tails, history, comp_bytes, idx_bytes, head_dim):
                 if lane < accepted and offset % ratio == ratio - 1:
                     expected[page, offset // ratio] = src[b, lane]
             assert torch.equal(dst, expected)
+    # Row 0 finishes physical page 4 after one token, then continues on page 2.
     for layer, dst in enumerate(tail):
         expected = torch.full_like(dst, -1)
-        expected[4] = tail_src[layer, 0, accepted - 1]
+        expected[4] = 0
+        expected[2] = tail_src[layer, 0, accepted - 1]
         expected[1] = tail_src[layer, 2, 0]
         assert torch.equal(dst, expected)
     expected_hist = torch.full_like(hist, -1)
     if history:
-        expected_hist[4] = hist_src[0, accepted:accepted + h]
+        expected_hist[4] = hist_src[0, 1:1 + h]
+        expected_hist[2] = hist_src[0, accepted:accepted + h]
         expected_hist[1] = hist_src[2, 1:1 + h]
     assert torch.equal(hist, expected_hist)
-    assert torch.equal(lengths, lengths.new_tensor([-1, 3, -1, -1, 63 + accepted, -1]))
+    assert torch.equal(lengths, lengths.new_tensor([-1, 3, 63 + accepted, -1, page_size, -1]))
 
 
 @_CUDA

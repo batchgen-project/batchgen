@@ -5,11 +5,11 @@ attention + iHC + dense/resident-EP MoE + shared expert] -> hc_head -> norm)
 into one CUDA graph per ``(bucket, regime)`` pair:
 
   - ``dense`` regime (``max_seqlen <= index_topk``): split-KV Triton MLA for
-    small local head counts, otherwise a hoisted FlashMLA schedule, plus FP32
+    small local head counts or SM120, otherwise a shared schedule, plus FP32
     learnable sink + pre-``o_proj`` sigmoid gate; writes new FP8 index keys
-    on the 21 ``full`` layers without running DeepGEMM scoring.
+    on the 21 ``full`` layers without running index scoring.
   - ``sparse`` regime (``max_seqlen > index_topk``): one hoisted
-    ``paged_mqa_step_prologue_out`` per step, DeepGEMM
+    ``paged_mqa_step_prologue_out`` per step,
     ``paged_mqa_score_and_topk_prepared_out`` + ``transform_selected_positions_out``
     on the 21 ``full`` layers only, reused ``(physical, lengths)`` on all 57
     ``shared`` layers into ``sparse_mla_decode``.
@@ -20,7 +20,7 @@ partials join the routed-expert reduction exactly once per TP shard.
 
 Lifecycle:
   - Installed on the kept decode instance by ``HyV4ParallelStrategyManager``.
-  - ``prewarm_decode_graphs`` compiles Triton/DeepGEMM kernels and captures
+  - ``prewarm_decode_graphs`` compiles the selected kernels and captures
     every ``(bucket, regime)`` graph once before server readiness (K1: zero
     post-readiness compiles/captures).
   - Subsequent decode configures verify the reserved KV pool data pointers
@@ -53,11 +53,7 @@ except ImportError as _triton_exc:
     triton = None
     tl = None
 
-from batchgen.ops.attention.mla.paged_decode import (
-    decode_schedule,
-    mla_paged_decode,
-)
-from batchgen.ops.attention.mla.sparse_dispatch import sparse_mla_decode
+from batchgen.ops.attention.mla.paged_decode import decode_schedule
 from batchgen.cuda_graph.graph_manager import (
     BatchSizeBucketing,
     CUDAGraphManager,
@@ -83,7 +79,10 @@ from batchgen.models.hy.hy_v4.model import (
 )
 from batchgen.models.hy.hy_v4.moe_tp_reshard import balanced_row_split
 from batchgen.models.hy.hy_v4.serving_attn import (
+    _is_sm120,
     absorb_q,
+    mla_paged_decode,
+    sparse_mla_decode,
     bind_absorbed_kv_weights,
     bind_packed_qkv_gate_weight,
     finish_absorbed_with_sink,
@@ -95,6 +94,7 @@ from batchgen.models.hy.hy_v4.serving_indexer import (
     ensure_rotary_tables,
     project_index_q_and_gates,
     quantize_index_q_and_fold_gates,
+    require_sm120_paged_scorer,
     write_decode_index_keys_fp8,
 )
 from batchgen.models.wrappers import AttnWrapperBase
@@ -433,7 +433,7 @@ class HyV4DecodeStepGraph:
         self.max_bucket = int(self.bucketing.bucket_sizes[-1])
 
         self._fp8_scratch = None
-        if getattr(model_config, "quantization", "bf16") == "fp8":
+        if getattr(model_config, "quantization", "bf16") == "fp8" and not _is_sm120():
             # Every graph bucket and layer replays sequentially on the MoE stream.
             # Both gather schedules route dp_size * bucket rows.
             layout = graph_scratch_layout(model_config, self.max_bucket, self.world_size, self.tp_size)
@@ -451,7 +451,10 @@ class HyV4DecodeStepGraph:
         self._symm_ar_buf = None
         self._symm_ar_handle = None
         symm_mem = None
-        if self.tp_size > 1 and self.tp_group is not None and self.device.type == "cuda":
+        # Only SM90 uses the multicast protocol. PCIe ranks use NCCL from
+        # the outset, before any peer mapping or symmetric rendezvous.
+        if (self.tp_size > 1 and self.tp_group is not None and self.device.type == "cuda"
+                and _tp_all_ok(torch.cuda.get_device_capability(self.device) == (9, 0))):
             ar_buf = None
             ar_err: Optional[Exception] = None
             try:
@@ -1243,14 +1246,16 @@ class HyV4DecodeStepGraph:
 
         mla_schedule = None
         mqa_schedule_meta = None
+        sm120 = _is_sm120()
         use_triton_mla = (
-            first_attn.num_heads <= 16
+            not sm120
+            and first_attn.num_heads <= 16
             and self.model_config.kv_lora_rank == 512
             and self.model_config.qk_rope_head_dim == 64
             and self.device.type == "cuda"
         )
         from batchgen.ops.attention.gqa.flashinfer_gqa import is_blackwell
-        blackwell_dense = not sparse and not use_triton_mla and is_blackwell()
+        blackwell_dense = not sm120 and not sparse and not use_triton_mla and is_blackwell()
         if blackwell_dense:
             # FlashInfer MLA's CPU schedule embeds exact lengths. Graph replay
             # instead uses the BF16 sparse kernel over the complete dense prefix;
@@ -1261,7 +1266,7 @@ class HyV4DecodeStepGraph:
             )
             st.physical.copy_(rows)
             st.valid_lengths.copy_(lengths)
-        elif not sparse and not use_triton_mla:
+        elif not sm120 and not sparse and not use_triton_mla:
             mla_schedule = decode_schedule(st.cache_seqlens, first_attn.num_heads)
         elif sparse:
             mqa_schedule_meta = paged_mqa_step_prologue_out(
@@ -1502,9 +1507,12 @@ class HyV4DecodeStepGraph:
             self._require_signature(primary_mgr, aux_mgr)
             return True
 
-        from batchgen_kernels.attention.dsa.paged_mqa_scorer import (
-            warm_paged_mqa_logits,
-        )
+        # The SM120 scorer warms Triton through the same public entry point.
+        # Reject older scorer builds before they can import DeepGEMM.
+        if _is_sm120():
+            warm_paged_mqa_logits = require_sm120_paged_scorer(self.device).warm_paged_mqa_logits
+        else:
+            from batchgen_kernels.attention.dsa.paged_mqa_scorer import warm_paged_mqa_logits
 
         start = time.perf_counter()
         self._bind_kv_caches(primary_mgr, aux_mgr)
@@ -1678,7 +1686,7 @@ class HyV4DecodeStepGraph:
             slots = torch.tensor(
                 [int(slot_map[int(s)]) for s in seq_ids],
                 device="cpu",
-                dtype=torch.long,
+                dtype=torch.long, pin_memory=raw_table.device.type == "cuda",
             )
             raw_table = raw_table.index_select(0, slots.to(raw_table.device, non_blocking=True))
         cols = min(int(raw_table.shape[1]), max_cols)

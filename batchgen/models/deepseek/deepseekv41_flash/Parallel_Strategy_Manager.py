@@ -34,6 +34,7 @@ MODULE_CONTRACT = {
         "DeepSeekV41FlashParallelStrategyManager.model",
     ),
     "allowed_collaborators": (
+        "batchgen.config.config",
         "batchgen.hardware.machine_family",
         "batchgen.contracts.parallel_declaration",
         "batchgen.contracts.phase_lifecycle",
@@ -145,7 +146,7 @@ def _rank_weights(config, layout, rank, weights):
 
 
 class DeepSeekV41FlashParallelStrategyManager:
-    SUPPORTED_FAMILIES = (MachineFamily.H200, MachineFamily.PRO5000)
+    SUPPORTED_FAMILIES = (MachineFamily.H20, MachineFamily.H200, MachineFamily.PRO5000)
     SUPPORTED_LAYOUTS = {
         "prefill": (
             LayoutSupport(
@@ -221,6 +222,29 @@ class DeepSeekV41FlashParallelStrategyManager:
         self.attn_tp_size = self.server_layout.decode.attention.group_size
         self.attn_tp_group = None
         self._group_rows = None
+        deployed = getattr(basic, "max_model_len", None)
+        if type(deployed) is int and deployed > 0:
+            if deployed > loaded_model_config.max_position_embeddings:
+                raise ValueError(
+                    f"deepseek_v41 exceeds max_position_embeddings="
+                    f"{loaded_model_config.max_position_embeddings}"
+                )
+            if deployed != getattr(loaded_model_config, "serving_max_length", None):
+                loaded_model_config.serving_max_length = deployed
+                engine_config.KV_Storage_Config.reserved_length = deployed
+                ws_fn = getattr(
+                    loaded_model_config, "prefill_prefix_pool_workspace_bytes_fn", None
+                )
+                if callable(ws_fn):
+                    from batchgen.config.config import (
+                        prefill_token_cap_for_mode,
+                    )
+
+                    batching = engine_config.Module_Batching_Config
+                    batching.prefill_prefix_pool_workspace_bytes = ws_fn(
+                        loaded_model_config,
+                        prefill_token_cap_for_mode(batching, basic.prefill_moe_mode),
+                    )
         self.config = loaded_model_config
         self.device = basic.device_torch
         self.rank = global_rank
@@ -257,6 +281,20 @@ class DeepSeekV41FlashParallelStrategyManager:
 
     def default_prefill_moe_mode(self):
         return self.server_layout.prefill.moe.residency
+
+    def prefill_pool_layout(self):
+        """Pool the packed window rows including their UE8M0 scales."""
+        from batchgen.models.kv_profiles import DEEPSEEK_V41_FLASH_PROFILE
+
+        profile = DEEPSEEK_V41_FLASH_PROFILE
+        layers = self.config.num_hidden_layers
+        return {
+            "num_layers": layers,
+            "num_kv_heads": profile.num_k_heads,
+            "k_head_dim": profile.k_head_dim,
+            "v_head_dim": profile.v_head_dim,
+            "layer_map": tuple(range(layers)),
+        }
 
     def set_prefill_moe_mode(self, mode):
         if mode != self.default_prefill_moe_mode():

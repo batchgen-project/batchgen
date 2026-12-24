@@ -162,10 +162,14 @@ def test_local_dispatch_constructs_the_hy4_parameter_server(name, tmp_path, monk
     manager._load_model_locally(tmp_path, converted)
 
     expected_args = (name, checkpoint, converted, True)
-    expected_kwargs = {"enable_thp": True, "debug_num_layers": None, "load_dfly": False}
+    expected_kwargs = {
+        "enable_thp": True,
+        "allowed_numa_nodes": (),
+        "debug_num_layers": None,
+        "load_dfly": False,
+    }
     if flash:
-        expected_args += (True, None)
-        expected_kwargs = {}
+        expected_kwargs.pop("load_dfly")
     assert calls == [(expected_args, expected_kwargs), "Init", skeleton]
     assert isinstance(manager.parameter_server_instance, HyV4NativeParameterServer)
     assert manager.model_info == {

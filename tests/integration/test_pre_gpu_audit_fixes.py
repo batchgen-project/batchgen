@@ -6,6 +6,8 @@ used for shape and byte accounting, without allocating production-size weights.
 from __future__ import annotations
 
 import ast
+import importlib.util
+import inspect
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -103,14 +105,17 @@ def test_p0_3_p1_6_kda_prepare_and_cached_interface_after_compaction():
     def prepare(ids):
         manager.calls.append(tuple(ids))
         manager.slots = torch.tensor(list(reversed(ids)), dtype=torch.int32)
+        return manager.slots
     manager.prepare_decode_step = prepare
-    manager.get_prepared_state_slots = lambda: manager.slots
     interface = NS(kda_state_manager=manager, checkpoint_budget_bytes=0)
     get_interface = Mock(return_value=interface)
     model = NS(get_spec_target_interface=get_interface, model=NS(layers=[]))
     ctx = ServingVerifyContexts(model=model, model_name='Kimi-K3.1', primary=DevicePool(3),
                                auxiliary=DevicePool(3), capture=Mock(), max_seqlen=131072, interface=get_interface())
+    page_slots = {5: 2, 8: 1, 3: 0}
     for ids in [(5, 8, 3), (3, 5), ()]:
+        for pool in (ctx.primary, ctx.auxiliary):
+            pool.page_table_slot_index_tensor = torch.tensor([page_slots[i] for i in ids], dtype=torch.int32)
         view = NS(plan=NS(batch_key=ids), write_widths=torch.ones(len(ids), dtype=torch.int32))
         result = ctx.metadata(view, torch.zeros(len(ids), 16, dtype=torch.int64))
         assert result['slot_indices'].tolist() == list(reversed(ids))
@@ -255,7 +260,9 @@ def test_p0_9_draft_reservation_is_lazy_and_ragged():
     cache.prepare_rows({1:64,2:128},token_budget=192)
     cache.allocate((1,2),5,8,64,torch.bfloat16,'cpu')
     assert cache.reserved_bytes < 3*2**20
-    assert [r.k.shape[1] for r in cache.slice_rows((1,2))]==[64,128]
+    assert cache._k.shape == cache._v.shape == (5, 192, 8, 64)
+    assert [cache.slice_rows((sid,)).k.shape[1] for sid in (1, 2)] == [64, 128]
+    assert cache.slice_rows((1, 2)).k.shape == (2, 128, 8, 64)
     assert not hasattr(SpecHiddenTapStore((0,)), 'device_rows')
     with pytest.raises(RuntimeError):
         cache.prepare_rows({1:131072},token_budget=131072)
@@ -338,27 +345,41 @@ def test_p1_3_native_cursor_rollback_does_not_rewrite_prefix():
 
 
 def test_p1_4_spec_skips_vanilla_graph_and_rank_hooks():
-    worker=NS(_spec_settings=object(),parallel_manager=Mock(),_rank_sync_engine=Mock())
-    assert worker_method('_startup_decode_graph_capture')(worker,None) is None
-    assert worker_method('_setup_cuda_graphs')(worker,None) is None
+    from batchgen.worker import decode_engine
+
+    worker = Mock(_spec_settings=object(), _phase_runtime=NS(live_phase_key=None))
+    capture = worker_method('_startup_decode_graph_capture')(worker, None)
+    capture()
+    worker._prewarm_startup_spec_graphs.assert_called_once_with(can_suspend=False)
     assert worker_method('_whole_model_decode_graphs_requested')(worker) is False
-    assert worker_method('_sync_decode_moe_rank_counts')(worker,[1,2],reason='decode_step')==2
-    worker._rank_sync_engine._sync_decode_moe_rank_counts.assert_not_called()
-    from batchgen.worker.decode_engine import (
-        prepare_decode_step_kv_and_profiling,
-    )
-    adapter=Mock()
-    prepare_decode_step_kv_and_profiling(rank=0,local_iteration=0,cumulative_decode_iterations=0,batch=[],batch_sequences=[],
-        gpu_manager=None,graph_state=NS(cuda_graph_adapter=adapter),live_max_rank_bsz=0,live_rank_counts=None,
-        whole_model_graph_requested=False,install_decode_kv_append_callbacks=Mock(),nsys_decode_profile_begin_forward=Mock(),speculative=True)
-    adapter.on_decode_step_pre_forward.assert_not_called()
+    assert not worker._graph.mock_calls
+
+    # Exercise the rank decision in the live loop without starting a GPU round.
+    deps = Mock(spec_settings=worker._spec_settings)
+    loop = ast.parse(inspect.getsource(decode_engine.run_decoupled_gpu_decode))
+    decision, = (node for node in ast.walk(loop) if isinstance(node, ast.If)
+                 and ast.unparse(node.test) == 'deps.spec_settings is None')
+    resolve = Mock()
+    scope = dict(deps=deps, batch=[1, 2], resolve_decode_step_rank_batch_size=resolve)
+    exec(compile(ast.Module([decision], []), '<rank decision>', 'exec'), scope)
+    resolve.assert_not_called()
+    assert scope['_max_bs'] == 2 and scope['_all_rank_counts'] is None
+    assert scope['_rank_counts_synced'] is scope['_whole_model_graph_requested'] is False
+
+    decode_engine.prepare_decode_step_kv_and_profiling(
+        deps, local_iteration=0, batch=[], batch_sequences=[], gpu_manager=None,
+        live_max_rank_bsz=0, live_rank_counts=None, whole_model_graph_requested=False)
+    deps.kv_engine.install_decode_kv_append_callbacks.assert_called_once()
+    deps.graph_runtime.cuda_graph_adapter.on_decode_step_pre_forward.assert_not_called()
 
 
 def test_p1_5_boundary_break_precedes_rebind():
-    source=(ROOT/'batchgen/worker/engine/batchgen_worker.py').read_text()
-    loop=source[source.index('\tdef _run_decoupled_gpu_decode'):]
-    decision=loop[loop.index('_control = _decision.control'):]
-    assert decision.index('if _control == _BOUNDARY_BREAK')<decision.index('step_control.bind(')
+    from batchgen.worker.decode_engine import run_decoupled_gpu_decode
+
+    loop = inspect.getsource(run_decoupled_gpu_decode)
+    decision = loop[loop.index('_control = _decision.control'):]
+    guard = decision.index('if _control == _BOUNDARY_BREAK')
+    assert guard < decision.index('break', guard) < decision.index('step_control.bind(')
 
 
 def test_p2_1_empty_topk_is_int64(tmp_path,monkeypatch):
@@ -573,23 +594,47 @@ def test_p0_5_empty_full_target_runs_every_moe_layer(family):
 
 @pytest.mark.parametrize("model", [
     "openai/gpt-oss-120b", "zai-org/GLM-5-FP8", "tencent/Hy4",
-    "moonshotai/Kimi-K3.1-Pro", "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+    "moonshotai/Kimi-K3.1-Pro", "deepseek-ai/DeepSeek-V4.1-Flash-1214", "packed_mla",
 ])
 @pytest.mark.parametrize('private_bytes', [0, 1152, 2048, 10240])
 def test_p0_9_live_pool_planner_charges_draft_and_auxiliary(monkeypatch, model, private_bytes):
     import sys
 
+    from contextlib import nullcontext
+    from dataclasses import replace
+
+    from batchgen.contracts.kv_profile import (
+        HostKVCatalogEntry, HostKVModelProfile, build_kv_catalog, override_kv_catalog_for_test,
+    )
     from batchgen.kv_cache import gpu_paged_kv_manager
     from batchgen.models.kv_profiles import ensure_default_kv_catalog
     from batchgen.worker.kv_capacity_engine import KVCapacityEngine
     from batchgen.worker.kv_capacity_state import KVCapacityState
 
-    catalog = ensure_default_kv_catalog()
-    primary, auxiliary = catalog.resolve_primary(model), catalog.resolve_aux(model)
-    budget = 32 * 2**30
-    page_bytes = primary.bytes_per_page() * primary.num_layers
-    if auxiliary is not None:
-        page_bytes += auxiliary.bytes_per_page() * auxiliary.num_layers
+    # Load the real planner config privately so the CPU stub cannot leak to other tests.
+    monkeypatch.setitem(sys.modules, "batchgen.runtime.native_loader", NS(core_engine=NS()))
+    name = "batchgen.kv_cache.host_kv_mananger_config"
+    spec = importlib.util.spec_from_file_location(name, ROOT / "batchgen/kv_cache/host_kv_mananger_config.py")
+    config = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, config)
+    spec.loader.exec_module(config)
+
+    packed = model == "packed_mla"
+    if packed:
+        mla = HostKVModelProfile(num_layers=42, num_k_heads=1, k_head_dim=576)
+        entry = HostKVCatalogEntry(
+            model, mla, (model,), fp8_ds_mla=replace(mla, k_head_dim=656, kv_dtype="uint8"),
+        )
+        catalog_context = override_kv_catalog_for_test(build_kv_catalog((entry,)))
+        auxiliary = None
+        page_bytes = 42 * 64 * 656
+    else:
+        catalog_context = nullcontext()
+        catalog = ensure_default_kv_catalog()
+        primary, auxiliary = catalog.resolve_primary(model), catalog.resolve_aux(model)
+        page_bytes = primary.bytes_per_page() * primary.num_layers
+        if auxiliary is not None:
+            page_bytes += auxiliary.bytes_per_page() * auxiliary.num_layers
 
     class Pool(NS):
         def initialize(self):
@@ -601,16 +646,20 @@ def test_p0_9_live_pool_planner_charges_draft_and_auxiliary(monkeypatch, model, 
     engine = KVCapacityEngine(KVCapacityState())
     engine._kv_fixed_address_pool_available = lambda **kwargs: False
     engine._calculate_gpu_kv_cache_size = Mock(side_effect=AssertionError("pre-sized budget"))
-    pool = engine._initialize_gpu_kv_manager_fixed_size(
-        rank=1, local_rank=0, huggingface_ckpt_name=model, gpu_kv_cache_size_gb=32,
-        torch_device="cpu", gpu_memory_frac=1.0, draft_bytes_per_token=private_bytes,
-        _with_cuda_graph_page_table_capacity=lambda config: config,
-        _bind_gpu_paged_kv_manager=Mock(),
-    )
+    with catalog_context:
+        pool = engine._initialize_gpu_kv_manager_fixed_size(
+            rank=1, local_rank=0, huggingface_ckpt_name=model, gpu_kv_cache_size_gb=32,
+            kv_dtype="fp8_ds_mla" if packed else "bfloat16",
+            torch_device="cpu", gpu_memory_frac=1.0, draft_bytes_per_token=private_bytes,
+            _with_cuda_graph_page_table_capacity=lambda config: config,
+            _bind_gpu_paged_kv_manager=Mock(),
+        )
+    if auxiliary is not None:
+        assert pool.primary.config.num_pages == pool.auxiliary.config.num_pages
     pages = (pool if auxiliary is None else pool.primary).config.num_pages
+    budget = 32 * 2**30
     assert pages == budget // (page_bytes + private_bytes * 64)
     assert pages * (page_bytes + private_bytes * 64) <= budget
-
 
 
 def test_p1_2_host_count_staging_pins_only_at_setup(monkeypatch):

@@ -321,6 +321,16 @@ class WorkerManager:
         # first cohort whose model keeps recurrent state sizes it, so a
         # stateless model leaves it empty.
         self._kda_record_map_memfd_fd = -1
+        # hy_v4_flash FlashHostPages side-state arena: an anonymous memfd
+        # THIS process owns (created lazily on the first spawn, size zero;
+        # the first hy_v4_flash cohort sizes it), so the arena survives a
+        # worker-pool restart exactly like the host KV pages it indexes.
+        self._flash_host_pages_memfd_fd = -1
+        # Worker island this manager runs (0 = the single whole-node island
+        # every launch uses today) and the NUMA nodes its host allocations
+        # may use, resolved once in the common init (empty until then).
+        self._island_id = 0
+        self._allowed_numa_nodes: Tuple[int, ...] = ()
         self._local_world_size: Optional[int] = None
         self._runtime_dir_created = False
         self._runtime_namespace_owned = False
@@ -592,7 +602,10 @@ class WorkerManager:
 
         Slot 0 is this process, which runs the phases that precede the
         workers; the local ranks follow it, named by their GLOBAL rank so a
-        multi-node log names the same rank the launch does.
+        multi-node log names the same rank the launch does. Workers find
+        their slot with ``startup_phase_slot(island_id, local_rank, ...)``;
+        this manager runs the single island 0, whose ranks take slots
+        ``1 + local_rank``.
         """
         local_world_size = self._local_world_size or 0
         first_global_rank = self.args.node_rank * local_world_size
@@ -747,6 +760,11 @@ class WorkerManager:
         # start-up too, and this node's heartbeat must cover those minutes.
         self._start_restart_follower()
 
+        from batchgen.hardware.numa import resolve_effective_numa_nodes
+
+        self._allowed_numa_nodes = resolve_effective_numa_nodes()
+        logger.info("Server NUMA nodes: %s", self._allowed_numa_nodes or "unrestricted")
+
         if self.args.fast_init:
             _validate_shmem_enabled()
             self._compact_memory()
@@ -774,9 +792,11 @@ class WorkerManager:
                 result = self.allocate_host_kv_cache(
                     self.args.host_kv_cache_size,
                     self.args.model,
+                    kv_dtype=self.args.kv_dtype,
                     primary_shm_name=self.args.runtime_identity.host_kv_shm_name,
                     aux_shm_name=self.args.runtime_identity.host_kv_aux_shm_name,
                     enable_thp=self.args.fast_init,
+                    allowed_numa_nodes=self._allowed_numa_nodes,
                 )
                 _diag("<<< allocate_host_kv_cache")
                 if isinstance(result, tuple):
@@ -945,6 +965,9 @@ class WorkerManager:
                     self.model_info.pop("tensor_meta_shm_name", None)
 
                     self._close_skeleton_memfd()
+                    # Workers are gone, so nothing maps the Flash host-page
+                    # arena any more; this was its last holder.
+                    self._close_flash_host_pages_memfd()
                     self._release_staged_weight_store()
                     runtime_dir = self.args.runtime_identity.runtime_dir
                     # Last holder of this run's liveness lock, and the lock file
@@ -2003,6 +2026,10 @@ class WorkerManager:
             weights_memfd_pid=self._get_weights_memfd_pid(),
             weights_memfd_fd=self._get_weights_memfd_fd(),
             tensor_meta_memfd_fd=self._get_tensor_meta_memfd_fd(),
+            flash_host_pages_memfd_pid=os.getpid(),
+            flash_host_pages_memfd_fd=self._get_flash_host_pages_memfd_fd(),
+            island_id=self._island_id,
+            allowed_numa_nodes=self._allowed_numa_nodes,
             distributed_weight_config=(
                 str(self._distributed_weight_config_path)
                 if self.args.distributed_weight_config is not None
@@ -2079,6 +2106,27 @@ class WorkerManager:
 
             self._kda_record_map_memfd_fd = create_memfd("kda_record_map")
         return self._kda_record_map_memfd_fd
+
+    # The hy_v4_flash FlashHostPages side-state arena is an anonymous memfd
+    # owned by this process, published like the KDA record map above. It is
+    # created empty on the first spawn and sized (or size-checked) by the
+    # first hy_v4_flash cohort that builds its host arena; the fd stays open
+    # here for the server's life, so the arena survives a worker-pool restart
+    # together with the host KV pages whose IDs index it.
+    def _get_flash_host_pages_memfd_fd(self) -> int:
+        if self._flash_host_pages_memfd_fd < 0:
+            self._flash_host_pages_memfd_fd = create_memfd("batchgen_hy4_host_pages")
+        return self._flash_host_pages_memfd_fd
+
+    def _close_flash_host_pages_memfd(self) -> None:
+        """Release the Flash host-page arena memfd at final server shutdown."""
+        fd = getattr(self, "_flash_host_pages_memfd_fd", -1)
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError as e:
+                logging.warning(f"Failed to close Flash host-page memfd: {e}")
+            self._flash_host_pages_memfd_fd = -1
 
     # The prefix-cache coordinator region is an anonymous memfd owned by this
     # process, published to the workers like the host-KV regions below.
@@ -2727,6 +2775,7 @@ class WorkerManager:
                 converted_ckpt_dir=converted_ckpt_dir,
                 enable_hugetlbfs=getattr(self.args, "enable_hugetlbfs", False),
                 enable_thp=getattr(self.args, "fast_init", False),
+                allowed_numa_nodes=getattr(self, "_allowed_numa_nodes", ()),
                 debug_num_layers=getattr(self.args, "debug_num_layers", None),
                 speculative_algorithm=getattr(self.args, "speculative_algorithm", None),
             )
@@ -2861,16 +2910,18 @@ class WorkerManager:
         primary_shm_name: str,
         aux_shm_name: str,
         enable_thp: bool = False,
+        kv_dtype: str = "bfloat16",
+        allowed_numa_nodes: Tuple[int, ...] = (),
     ) -> Any:
-        from batchgen.kv_cache.dual_host_kv_coordinator import (
-            DualHostKVCoordinator,
-        )
+        from batchgen.kv_cache.dual_host_kv_coordinator import create_dual_host_kv_managers
+        from batchgen.kv_cache.host_kv_mananger_config import build_server_host_kv_config
 
         # DSA models: split budget into primary + auxiliary
-        dual = DualHostKVCoordinator.create_managers(
+        dual = create_dual_host_kv_managers(
             model_name=model_name,
             host_kv_cache_size=int(host_kv_cache_size_gb * (1024**3)),
             enable_thp=enable_thp,
+            allowed_numa_nodes=allowed_numa_nodes,
             primary_shm_name=primary_shm_name,
             aux_shm_name=aux_shm_name,
         )
@@ -2881,10 +2932,12 @@ class WorkerManager:
             )
             return primary_mgr, aux_mgr
 
-        config = build_host_kv_config(
+        config = build_server_host_kv_config(
             host_kv_cache_size=host_kv_cache_size_gb * (1024**3),
             model_name=model_name,
             shm_name=primary_shm_name,
+            kv_dtype=kv_dtype,
+            allowed_numa_nodes=allowed_numa_nodes,
         )
         config.enable_thp = enable_thp
         # Select manager based on model's KV cache configuration
@@ -2915,6 +2968,7 @@ class WorkerManager:
         if configs is None:
             host_config = build_host_kv_config(
                 model_name=self.args.model, host_kv_cache_size=host_budget,
+                kv_dtype=self.args.kv_dtype,
             )
             aux_config = None
         else:

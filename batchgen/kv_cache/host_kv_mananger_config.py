@@ -43,6 +43,7 @@ HOST_KV_AUX_SHM_NAME = "batchgen_host_kv_cache_aux"
 
 __all__ = [
     "build_host_kv_config",
+    "build_server_host_kv_config",
     "build_host_kv_config_from_profile",
     "build_host_kv_worker_view",
     "build_gpu_kv_config",
@@ -56,6 +57,7 @@ __all__ = [
 
 def _torch_dtype_from_string(dtype: str) -> torch.dtype:
     mapping = {
+        "uint8": torch.uint8,
         "float32": torch.float32,
         "float16": torch.float16,
         "bfloat16": torch.bfloat16,
@@ -68,9 +70,9 @@ def _torch_dtype_from_string(dtype: str) -> torch.dtype:
     return mapping[key]
 
 
-def _resolve_profile(model_name: str) -> HostKVModelProfile:
+def _resolve_profile(model_name: str, kv_dtype: str = "bfloat16") -> HostKVModelProfile:
     """Resolve the primary KV profile for ``model_name`` from the active catalog."""
-    return get_installed_kv_catalog().resolve_primary(model_name)
+    return get_installed_kv_catalog().resolve_primary(model_name, kv_dtype=kv_dtype)
 
 
 def _resolve_indexer_profile(model_name: str) -> HostKVModelProfile | None:
@@ -110,6 +112,7 @@ def build_host_kv_config_from_profile(
     *,
     require_min_one_page: bool = True,
     attach_layer_map: bool = True,
+    allowed_numa_nodes: tuple[int, ...] = (),
 ) -> Any:
     """Build a core HostPagedKVConfig directly from a validated ``HostKVModelProfile``."""
     if host_kv_cache_size is None:
@@ -138,6 +141,8 @@ def build_host_kv_config_from_profile(
 
     num_pages_per_layer = host_budget // denom
     config = bg_lib.HostPagedKVConfig()
+    if allowed_numa_nodes:
+        config.allowed_numa_nodes = allowed_numa_nodes
     config.shm_name = shm_name
     config.num_layers = profile.num_layers
     config.num_pages = num_pages_per_layer
@@ -167,15 +172,35 @@ def build_host_kv_config(
     model_name: str,
     host_kv_cache_size: int,
     shm_name: str = HOST_KV_SHM_NAME,
+    *,
+    kv_dtype: str = "bfloat16",
+) -> Any:
+    """Build a config without a creator placement constraint."""
+    return build_server_host_kv_config(
+        model_name,
+        host_kv_cache_size,
+        shm_name,
+        kv_dtype=kv_dtype,
+    )
+
+
+def build_server_host_kv_config(
+    model_name: str,
+    host_kv_cache_size: int,
+    shm_name: str = HOST_KV_SHM_NAME,
+    *,
+    kv_dtype: str = "bfloat16",
+    allowed_numa_nodes: tuple[int, ...] = (),
 ) -> Any:
     """Build a core HostPagedKVConfig for the given model and host budget."""
-    profile = _resolve_profile(model_name)
+    profile = _resolve_profile(model_name, kv_dtype=kv_dtype)
     return build_host_kv_config_from_profile(
         profile,
         host_kv_cache_size,
         shm_name=shm_name,
         require_min_one_page=True,
         attach_layer_map=True,
+        allowed_numa_nodes=allowed_numa_nodes,
     )
 
 
@@ -251,10 +276,10 @@ def build_gpu_kv_config_from_profile(
 
 
 def build_gpu_kv_config(
-    model_name: str, sequence_tokens: Sequence[int]
+    model_name: str, sequence_tokens: Sequence[int], *, kv_dtype: str = "bfloat16"
 ) -> GPUPagedKVConfig:
     """Build a GPUPagedKVConfig sized for the provided sequence lengths."""
-    profile = _resolve_profile(model_name)
+    profile = _resolve_profile(model_name, kv_dtype=kv_dtype)
     return build_gpu_kv_config_from_profile(profile, sequence_tokens)
 
 
@@ -298,9 +323,10 @@ def build_gpu_kv_config_fixed_size(
     model_name: str,
     gpu_kv_cache_size_gb: float,
     page_size_tokens: int = 64,
+    *, kv_dtype: str = "bfloat16",
 ) -> 'GPUPagedKVConfig':
     """Build GPU KV config with a fixed memory budget."""
-    profile = _resolve_profile(model_name)
+    profile = _resolve_profile(model_name, kv_dtype=kv_dtype)
 
     bytes_per_page_all_layers = profile.bytes_per_page() * profile.num_layers
     total_bytes = int(gpu_kv_cache_size_gb * (1024 ** 3))

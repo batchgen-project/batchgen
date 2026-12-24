@@ -190,6 +190,7 @@ PINS = {
                 "user",
                 "reasoning_effort",
                 "tools",
+                "response_format",
                 "thinking",
                 "enable_thinking",
                 "clear_thinking",

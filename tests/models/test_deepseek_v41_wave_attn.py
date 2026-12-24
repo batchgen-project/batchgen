@@ -156,8 +156,10 @@ def test_wave_attention_contract():
     tree = ast.parse(_KERNEL.read_text())
     fns = {f.name: f for f in tree.body if isinstance(f, ast.FunctionDef)}
     kv = fns["_kv"]
-    compressed = next(n for n in kv.body if isinstance(n, ast.If))
-    assert ast.unparse(compressed.test) == "COMPRESSED"
+    compressed = next(
+        n for n in kv.body
+        if isinstance(n, ast.If) and ast.unparse(n.test) == "COMPRESSED"
+    )
     assert "d = OFFSET + tl.arange(0, 256)" in ast.unparse(kv)
     assert not any(isinstance(n, ast.Attribute) and n.attr in {"join", "interleave"}
                    for n in ast.walk(compressed))

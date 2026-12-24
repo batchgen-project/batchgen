@@ -43,7 +43,8 @@ except ImportError:
 
 
 class DeepSeek_Parameter_Server:
-    def __init__(self, huggingface_ckpt_name, cache_dir, converted_ckpt_dir, enable_hugetlbfs, enable_thp=False):
+    def __init__(self, huggingface_ckpt_name, cache_dir, converted_ckpt_dir, enable_hugetlbfs, enable_thp=False,
+                 allowed_numa_nodes=()):
         self.cache_dir = cache_dir
         self.huggingface_ckpt_name = huggingface_ckpt_name
         self.converted_ckpt_dir = converted_ckpt_dir
@@ -51,6 +52,7 @@ class DeepSeek_Parameter_Server:
         self.state_dict_name_map = {}
         self.enable_hugetlbfs = enable_hugetlbfs
         self.enable_thp = enable_thp
+        self.allowed_numa_nodes = allowed_numa_nodes
         # Use BatchGen's unified config system instead of HuggingFace config classes
         self.model_config = load_config(huggingface_ckpt_name)
 
@@ -90,7 +92,8 @@ class DeepSeek_Parameter_Server:
         logging.info(f"GPU 0 free mem before cpp pm instantiate: {gpu0_memory} GB / {total_memory} GB")
 
         self.parameter_server = Parameter_Server(
-            native_log_level(), self.enable_hugetlbfs, self.enable_thp
+            native_log_level(), self.enable_hugetlbfs, self.enable_thp,
+            self.allowed_numa_nodes,
         )
         logging.info(f"architectures: {self.model_config.architectures[0]}")
         if self.model_config.architectures[0] == "DeepseekV2ForCausalLM":

@@ -20,6 +20,7 @@
 
 #pragma once
 #include "Parameter_Server.h"
+#include <sched.h>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -57,7 +58,31 @@ void* allocate_shared_pinned_memory(const std::string& log_level,
                                     int memfd_creator_pid = -1,
                                     int memfd_fd = -1,
                                     int* out_memfd_fd = nullptr,
-                                    int64_t* out_mapped_size = nullptr);
+                                    int64_t* out_mapped_size = nullptr,
+                                    const std::vector<int>& allowed_numa_nodes = {});
+
+namespace batchgen {
+class PagePlacement {
+   public:
+    PagePlacement(const std::shared_ptr<spdlog::logger>& logger,
+                  const std::vector<int>& allowed_numa_nodes);
+    void bind_mapping(void* ptr, size_t bytes) const;
+    int thread_count() const { return threads_; }
+    void enter_thread(int index) const;
+    void leave_thread() const;
+    void touch(int index, void* ptr, size_t bytes, size_t stride) const;
+
+   private:
+    std::shared_ptr<spdlog::logger> logger_;
+    int threads_;
+    std::vector<int> nodes_;
+    std::vector<cpu_set_t> cpus_;
+    unsigned long maxnode_ = 0;
+    std::vector<unsigned long> mask_;
+    std::vector<std::vector<unsigned long>> thread_masks_;
+};
+}  // namespace batchgen
+
 // Unmap a region from allocate_shared_pinned_memory. The owner releases its
 // CUDA registrations first.
 void unmap_shared_memory(const std::string& log_level, void* ptr,

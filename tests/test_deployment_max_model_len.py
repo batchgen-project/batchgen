@@ -249,7 +249,7 @@ def test_pool_is_verified_before_allocation_and_recreation_uses_cached_size(monk
 def test_worker_collects_remote_host_regions_before_accepting_length(monkeypatch, auto_fit):
     profile = SimpleNamespace(page_size=64, num_layers=2, bytes_per_page=lambda: 512)
     module = SimpleNamespace(
-        _resolve_profile=lambda name: profile,
+        _resolve_profile=lambda name, *, kv_dtype: profile,
         _resolve_indexer_profile=lambda name: profile,
         is_dsa_model=lambda name: True,
     )
