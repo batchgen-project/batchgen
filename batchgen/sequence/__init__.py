@@ -8,6 +8,7 @@ from typing import Dict, List, Optional, Set, Tuple
 import torch
 
 from batchgen.contracts.decode_step import DecodeAdmissionConfig
+from .multimodal import image_identity, is_image_payload
 
 
 def configure_page_buffers(
@@ -74,6 +75,7 @@ class SequenceEntry:
         'uuid', 'global_idx', 'prompt_length', 'max_decode_length',
         'status', 'decoded_length', 'current_context_length',
         'input_ids', 'decoded_tokens', 'multimodal_inputs', 'token_types',
+        'image_digest', 'multimodal_input_ids',
         'kv_token_budget', 'assigned_rank', 'eos_reached', 'completion_delivered',
         # Prefix-grouped admission order, the default assignment; a wave on
         # prefix_rank_assignment_mode 'global_idx' leaves this unset.
@@ -160,7 +162,13 @@ class SequenceEntry:
         *,
         multimodal_inputs: Optional[object] = None,
         token_types: Optional[torch.Tensor] = None,
+        media_namespace: Optional[bytes] = None,
     ):
+        self.multimodal_input_ids: Optional[torch.Tensor] = None
+        self.image_digest = (
+            image_identity(multimodal_inputs, token_types)
+            if media_namespace is None and is_image_payload(multimodal_inputs) else media_namespace
+        )
         self.uuid = uuid
         self.global_idx = global_idx
         self.prompt_length = prompt_length
@@ -466,12 +474,20 @@ class SequenceEntry:
                 f"is smaller than decoded_length={self.decoded_length}",
             )
 
+    def release_multimodal(self) -> None:
+        self.multimodal_input_ids = None
+        self.multimodal_inputs = None
+        self.token_types = None
+        self.image_digest = None
+
     def status_transition(self, new_status: SequenceStatus) -> None:
         if new_status in self.VALID_TRANSITIONS[self.status]:
             self.status = new_status
-            if new_status == SequenceStatus.PREFILLED:
-                # The transition runs on every rank, including non-owning DP replicas.
+            if new_status == SequenceStatus.PREFILLED and not is_image_payload(self.multimodal_inputs):
+                # Model-owned media is consumed once. Image prompts need replay after eviction.
                 self.multimodal_inputs = self.token_types = None
+            if new_status == SequenceStatus.COMPLETED:
+                self.release_multimodal()
         else:
             raise ValueError(
                 f"Invalid status transition from {self.status.name} to {new_status.name} "
@@ -1110,6 +1126,8 @@ class SequenceBatch:
         # (e.g., mmlu-0..mmlu-31).
         existing = self.sequences.get(sequence.uuid)
         if existing is not None:
+            if existing is not sequence:
+                existing.release_multimodal()
             self._status_index[existing.status].discard(sequence.uuid)
             if (existing.assigned_rank is not None
                     and existing.assigned_rank in self._rank_index):
@@ -1141,6 +1159,7 @@ class SequenceBatch:
         self._composition_epoch = next(_COMPOSITION_EPOCHS)
         seq = self.sequences.pop(uuid, None)
         if seq:
+            seq.release_multimodal()
             self._status_index[seq.status].discard(uuid)
             if seq.assigned_rank is not None and seq.assigned_rank in self._rank_index:
                 self._rank_index[seq.assigned_rank].discard(uuid)

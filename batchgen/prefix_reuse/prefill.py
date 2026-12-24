@@ -69,6 +69,7 @@ def lookup_prefix_cache_for_prefill(
     page_size_tokens: int,
     num_groups: int = 1,
     max_cached_tokens: Sequence[int] | None = None,
+    namespaces: Sequence[Sequence[int]] | None = None,
 ) -> PrefixCachePrefillLookup:
     """Attach page-aligned prefixes in request order.
 
@@ -96,8 +97,9 @@ def lookup_prefix_cache_for_prefill(
             limit = len(token_ids) if max_cached_tokens is None else max_cached_tokens[index]
             if not 0 <= limit <= len(token_ids):
                 raise ValueError("invalid prefix artifact token limit")
+            namespace = namespace_digest if namespaces is None else namespaces[index]
             result = coordinator.lookup_and_attach(
-                [int(value) for value in namespace_digest], token_ids[:limit]
+                [int(value) for value in namespace], token_ids[:limit]
             )
             results.append(result)
             cached = _validate_lookup_result(
