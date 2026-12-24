@@ -33,12 +33,9 @@ from batchgen.ops.attention.mla.paged_decode import DecodeSchedule
 from batchgen.models.hy.hy_v4.rotary import apply_rope_interleaved
 
 from .fp8_moe import native_linear
+from .serving_indexer import _is_sm120
 
 logger = logging.getLogger(__name__)
-
-
-def _is_sm120() -> bool:
-    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 12
 
 
 def mla_paged_decode(query, blocked_k, *args, **kwargs):
@@ -334,6 +331,19 @@ def _reduce_tp(module, tensor: torch.Tensor, tp_comm=None) -> torch.Tensor:
 
             dist.all_reduce(tensor, group=module.attn_tp_group)
     return tensor
+
+
+def prefill_cos_sin(rotary, positions, max_pos, *, rope_positions=None):
+    """Share one rotation between MLA and DSA without changing packed KV addresses."""
+    from .serving_indexer import ensure_rotary_tables
+
+    if rope_positions is not None:
+        if rope_positions.shape != (3, positions.numel()):
+            raise ValueError("HY4 MRoPE must cover every packed prefill token")
+        return rotary(rope_positions)
+    cos, sin = ensure_rotary_tables(rotary, max_pos, positions.device)
+    rows = positions.long()
+    return cos.index_select(0, rows), sin.index_select(0, rows)
 
 
 def project_mla_2d(

@@ -16,9 +16,11 @@ from typing import Optional, Sequence, Tuple
 import torch
 import torch.nn.functional as F
 
-from batchgen.models.hy.hy_v4.model import apply_rope_interleaved
+from .rotary import apply_rope_interleaved
 
-from .serving_attn import _is_sm120
+
+def _is_sm120() -> bool:
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 12
 
 
 def ensure_rotary_tables(rotary, max_pos: int, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -66,12 +68,15 @@ def write_decode_index_keys_fp8(
     aux_page_table: torch.Tensor,
     slot_indices: torch.Tensor,
     page_size: int,
+    rope_positions: Optional[torch.Tensor] = None,
     k_fp8_out: Optional[torch.Tensor] = None,
     scales_out: Optional[torch.Tensor] = None,
     num_valid_tokens: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Quantize every row; negative slots suppress only the paged store.
 
+    ``positions`` addresses the paged cache. Only rotary table lookup uses
+    the image-adjusted ``rope_positions``.
     ``num_valid_tokens`` suppresses the padded suffix. Non-contiguous finished
     or capped rows MUST also carry slot -1. The kernel checks that sentinel
     before reading token indices or the page table, while still filling the
@@ -82,6 +87,9 @@ def write_decode_index_keys_fp8(
     )
     k_raw = F.linear(hidden_2d, indexer.wk.weight).to(torch.bfloat16).contiguous()
     pos_i32 = positions.to(device=k_raw.device, dtype=torch.int32).contiguous()
+    rope_i32 = pos_i32 if rope_positions is None else rope_positions.to(
+        device=k_raw.device, dtype=torch.int32,
+    ).contiguous()
     return fused_indexer_k_norm_rope_write_fp8(
         aux_cache=aux_blocked_k,
         k_raw=k_raw,
@@ -90,7 +98,7 @@ def write_decode_index_keys_fp8(
         ln_eps=float(indexer.k_norm.eps),
         cos_cache=cos_cache,
         sin_cache=sin_cache,
-        positions=pos_i32,
+        positions=rope_i32,
         page_table=aux_page_table,
         slot_indices=slot_indices.to(device=aux_page_table.device, dtype=torch.int32),
         token_indices=pos_i32,
