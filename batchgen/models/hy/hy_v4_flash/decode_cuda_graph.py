@@ -198,7 +198,9 @@ class HyV4FlashCudaGraphAdapter(ModelCudaGraphAdapter):
         raise RuntimeError("Flash eager comparison requires an isolated copy of paged decode state")
 
     def release_all(self, *, manager):
-        self.release_context()
+        if getattr(self, "model", None) is not None:
+            self.model.owner.graphs.release()
+        self.captured_buckets = ()
 
     def release_context(self):
         if getattr(self, "model", None) is not None:

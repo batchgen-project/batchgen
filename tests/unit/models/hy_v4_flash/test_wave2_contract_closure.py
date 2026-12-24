@@ -187,6 +187,13 @@ def test_flash_runtime_capture_and_teardown(monkeypatch):
     owner = SimpleNamespace(graphs=graphs, _sealed=False, prewarm_decode_graphs=prewarm)
     model = SimpleNamespace(owner=owner, _decode_shape=lambda n, length: (4, "sparse"))
     manager = Mock()
+    dropped = set()
+    manager.is_captured = True
+    def _drop_bucket(bucket):
+        dropped.add(bucket)
+        if dropped >= set(buckets()):
+            manager.is_captured = False
+    manager.drop_bucket.side_effect = _drop_bucket
     monkeypatch.setattr(GraphRuntime, "new_manager", lambda self, bucketing, device: manager)
     pool = object()
     runtime.capture_startup_decode_graphs(
