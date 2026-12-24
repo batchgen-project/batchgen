@@ -20,7 +20,7 @@ Kimi-K3 (2.8T) — `language_model.` prefix, MXFP4-packed routed experts:
     language_model.model.layers.{L}.block_sparse_moe.experts.{E}
                                     .w{1,2,3}.{weight_packed,weight_scale}
     language_model.model.layers.{L}.block_sparse_moe.shared_experts.{...}
-    vision_tower.* / mm_projector.*  → explicitly ignored (168 tensors)
+    vision_tower.* / mm_projector.*  → BF16 prefill skeleton with vision_config
 
 The K3 name map, module shapes and the checkpoint-completeness proof live in
 `k3/tensor_map.py`; this file only dispatches, sizes the reservation, and runs

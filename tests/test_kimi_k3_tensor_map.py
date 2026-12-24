@@ -238,8 +238,8 @@ _GLOBAL_TEMPLATES: Tuple[Tuple[str, List[int], torch.dtype], ...] = (
     ("model.output_attn_res_proj.weight", [1, 7168], BF16),
 )
 
-# Vision: out of scope, but its bytes are part of the checkpoint total and of
-# the ignored-set pin, so it is in the fixture with its real shapes.
+# These weights are required by the multimodal wrapper. The text-only stand-in
+# still accounts for their bytes with the historical ignore pins.
 _VISION_BLOCK_TEMPLATES: Tuple[Tuple[str, List[int]], ...] = (
     ("mlp.fc0.weight", [4096, 1024]),
     ("mlp.fc1.weight", [1024, 4096]),
@@ -802,9 +802,10 @@ def test_reconciles_against_the_real_checkpoint():
     assert report.ok, report.render()
     assert report.n_checkpoint == CKPT_TENSORS
     assert report.n_mapped == N_MODULE_TENSORS
-    assert report.n_skeleton == N_SKELETON_TENSORS
-    assert report.n_ignored == N_IGNORED_TENSORS
+    assert cfg.vision_config == raw["vision_config"]
+    assert report.n_skeleton == N_SKELETON_TENSORS + N_IGNORED_TENSORS
+    assert report.n_ignored == 0
     assert report.declared_bytes == CKPT_TOTAL_BYTES
-    assert report.declared_ignored_bytes == IGNORED_BYTES
+    assert report.declared_ignored_bytes == 0
     assert "tensor_mismatch" not in report.counts
     assert tm.k3_shm_byte_size(_CKPT) == CKPT_TOTAL_BYTES + CKPT_SHARDS * 4096
