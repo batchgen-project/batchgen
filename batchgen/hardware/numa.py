@@ -132,7 +132,6 @@ def _read_text(path: Union[str, Path]) -> Optional[str]:
             _WARNED_UNREADABLE_PATHS.add(key)
             logger.warning("Failed to read NUMA sysfs/procfs path %s: %s", key, error)
         return None
-        return None
 
 
 def _numa_syscall_number(table: Mapping[str, int]) -> Optional[int]:
@@ -380,7 +379,6 @@ def _nvml_bus_ids(identifiers: Sequence[str]) -> Optional[Dict[str, str]]:
                 "pynvml is unavailable (%s); resolving GPU PCIe affinity via nvidia-smi",
                 error,
             )
-        return None
         return None
     try:
         pynvml.nvmlInit()
