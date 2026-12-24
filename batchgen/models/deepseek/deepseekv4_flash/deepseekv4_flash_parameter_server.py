@@ -46,6 +46,7 @@ class DeepSeekV4Flash_Parameter_Server:
         converted_ckpt_dir,
         enable_hugetlbfs,
         enable_thp=False,
+        allowed_numa_nodes=(),
     ):
         self.cache_dir = cache_dir
         self.huggingface_ckpt_name = huggingface_ckpt_name
@@ -54,6 +55,7 @@ class DeepSeekV4Flash_Parameter_Server:
         self.state_dict_name_map = {}
         self.enable_hugetlbfs = enable_hugetlbfs
         self.enable_thp = enable_thp
+        self.allowed_numa_nodes = allowed_numa_nodes
         self.model_config = load_config(huggingface_ckpt_name)
 
     def Init(self):
@@ -62,6 +64,7 @@ class DeepSeekV4Flash_Parameter_Server:
             native_log_level(),
             self.enable_hugetlbfs,
             self.enable_thp,
+            self.allowed_numa_nodes,
         )
 
         byte_size = get_model_byte_size(self.huggingface_ckpt_name)

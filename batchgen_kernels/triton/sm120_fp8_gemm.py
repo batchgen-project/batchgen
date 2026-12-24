@@ -112,7 +112,7 @@ def _check_weight(w, scales, k):
 
 
 def _select_single_cfg(m: int, n: int, k: int) -> tuple[int, int, int, int, int]:
-    """Return tuned SM120 (bm, bn, split_k, num_warps, num_stages) for M < 512."""
+    """Return tuned SM120 (bm, bn, split_k, num_warps, num_stages) for the Triton path."""
     if m <= 16:
         bm, bn = 16, 64
         sk = 4 if k >= 8192 else 1
@@ -180,11 +180,13 @@ def sm120_block_fp8_linear(x, w_fp8, w_scale_inv, *, flashinfer_min_m=512) -> to
     m = len(flat)
     if not m:
         return x.new_empty(shape)
-    large = m >= flashinfer_min_m
-    if large and m % 4:
+    # FlashInfer can silently corrupt partial 128-column scale blocks on SM120.
+    # Keep those projections on the masked Triton kernel without row padding.
+    use_flashinfer = m >= flashinfer_min_m and w_fp8.size(0) % 128 == 0
+    if use_flashinfer and m % 4:
         flat = torch.nn.functional.pad(flat, (0, 0, 0, -m % 4))
     q, scales = per_token_group128_fp8_quant(flat)
-    if large:
+    if use_flashinfer:
         from flashinfer.gemm import gemm_fp8_nt_groupwise
 
         out = gemm_fp8_nt_groupwise(q, w_fp8, scales, w_scale_inv,

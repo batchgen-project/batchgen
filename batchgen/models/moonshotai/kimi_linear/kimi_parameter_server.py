@@ -20,7 +20,7 @@ Kimi-K3 (2.8T) — `language_model.` prefix, MXFP4-packed routed experts:
     language_model.model.layers.{L}.block_sparse_moe.experts.{E}
                                     .w{1,2,3}.{weight_packed,weight_scale}
     language_model.model.layers.{L}.block_sparse_moe.shared_experts.{...}
-    vision_tower.* / mm_projector.*  → explicitly ignored (168 tensors)
+    vision_tower.* / mm_projector.*  → BF16 prefill skeleton with vision_config
 
 The K3 name map, module shapes and the checkpoint-completeness proof live in
 `k3/tensor_map.py`; this file only dispatches, sizes the reservation, and runs
@@ -158,7 +158,8 @@ class KimiLinear_Parameter_Server:
     """Parameter server for Kimi-Linear (BF16) and Kimi-K3 (MXFP4 experts)."""
 
     def __init__(self, huggingface_ckpt_name, cache_dir, converted_ckpt_dir,
-                 enable_hugetlbfs, enable_thp=False, debug_num_layers=None):
+                 enable_hugetlbfs, enable_thp=False, debug_num_layers=None,
+                 allowed_numa_nodes=()):
         self.cache_dir = cache_dir
         self.huggingface_ckpt_name = huggingface_ckpt_name
         self.converted_ckpt_dir = converted_ckpt_dir
@@ -166,6 +167,7 @@ class KimiLinear_Parameter_Server:
         self.state_dict_name_map = {}
         self.enable_hugetlbfs = enable_hugetlbfs
         self.enable_thp = enable_thp
+        self.allowed_numa_nodes = allowed_numa_nodes
 
         self.family = _detect_kimi_family(huggingface_ckpt_name, cache_dir)
 
@@ -225,7 +227,8 @@ class KimiLinear_Parameter_Server:
         self._parse_state_dict()
 
         self.parameter_server = Parameter_Server(
-            native_log_level(), self.enable_hugetlbfs, self.enable_thp
+            native_log_level(), self.enable_hugetlbfs, self.enable_thp,
+            self.allowed_numa_nodes,
         )
 
         byte_size = self._shm_byte_size()

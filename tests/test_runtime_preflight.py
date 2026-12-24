@@ -463,3 +463,41 @@ def test_sm103_missing_deepgemm_entrypoint_fails_before_serving(monkeypatch,mode
         with pytest.raises(preflight.RuntimePreflightError,match=missing):
             preflight._check_deepgemm(required)
         setattr(module,missing,value)
+
+
+@pytest.mark.parametrize("model_type", ["glm_moe_dsa_5_3", "kimi_k31", "hy_v4_vl"])
+def test_sm120_dsa_contract(model_type):
+    contract = preflight._contract_for_capability(model_type, (12, 0))
+    assert contract is preflight._CONTRACTS[model_type].sm120
+    modules = ("flashinfer", "libucx")
+    if model_type != "kimi_k31":
+        modules += ("batchgen_kernels.triton.sm120_fp8_gemm", "batchgen_kernels.triton.sm120_fp8_moe")
+    assert contract.modules == modules + (
+        "batchgen_kernels.triton.sm120_sparse_mla",
+        "batchgen_kernels.triton.sm120_mqa_logits",
+    )
+    assert contract.require_deepgemm is False
+    assert not contract.deepgemm_symbols
+    assert not contract.hopper_extensions
+    with pytest.raises(preflight.RuntimePreflightError, match="unsupported capability"):
+        preflight._contract_for_capability(model_type, (12, 1))
+
+
+@pytest.mark.parametrize("model_type", ["glm_moe_dsa_5_3", "kimi_k31", "hy_v4_vl"])
+def test_missing_sm120_indexer_fails_before_core_engine(monkeypatch, model_type):
+    monkeypatch.setattr(preflight, "_check_torch", lambda: None)
+    monkeypatch.setattr(preflight, "_resolve_model_type", lambda _: model_type)
+    monkeypatch.setattr(preflight, "_detect_runtime_capability", lambda: ((12, 0), 128))
+    monkeypatch.setattr(preflight, "_check_tokenizer", lambda _: None)
+    monkeypatch.setattr(preflight, "_check_ucx", lambda _: None)
+    monkeypatch.setattr(preflight, "check_flashinfer_version", lambda _: None)
+    monkeypatch.setattr(preflight, "_check_core_engine", lambda: pytest.fail("core engine reached"))
+
+    def missing_indexer(name):
+        if name == "batchgen_kernels.triton.sm120_mqa_logits":
+            raise ModuleNotFoundError(name)
+        return SimpleNamespace()
+
+    monkeypatch.setattr(preflight.importlib, "import_module", missing_indexer)
+    with pytest.raises(preflight.RuntimePreflightError, match="sm120_mqa_logits"):
+        preflight.run_runtime_preflight(SimpleNamespace(model="m"))

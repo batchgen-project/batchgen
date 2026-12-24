@@ -216,6 +216,42 @@ def _prompt_fields(prompt):
     return {"input_ids": prompt}
 
 
+def _process_images(tokenizer, messages, model, image_count, template_kwargs):
+    """The tokenizer declares image support by exposing process_multimodal."""
+    process = getattr(tokenizer, "process_multimodal", None)
+    if not callable(process):
+        raise ValueError(f"Model {model!r} does not support multimodal image inputs")
+
+    import torch
+
+    with torch.no_grad():
+        inputs = dict(process(messages, add_generation_prompt=True, **template_kwargs))
+    for key in ("input_ids", "token_types", "pixel_values", "grid_thw"):
+        tensor = inputs.get(key)
+        dtypes = (torch.bfloat16, torch.float32) if key == "pixel_values" else (torch.int64,)
+        if (not isinstance(tensor, torch.Tensor) or tensor.device.type != "cpu"
+                or tensor.dtype not in dtypes):
+            raise ValueError(f"{model}: expected CPU {key} tensor with dtype in {dtypes}")
+    ids = inputs.pop("input_ids").numpy()
+    types = inputs.pop("token_types")
+    if ids.ndim != 1 or not ids.size or types.shape != ids.shape:
+        raise ValueError(f"{model}: expected aligned, nonempty flat input_ids and token_types")
+    if ids.min() < 0 or ids.max() > _INT32_MAX:
+        raise ValueError(f"{model}: input_ids outside [0, {_INT32_MAX}]")
+    if (types < -1).any() or (types >= 0).sum().item() < image_count:
+        raise ValueError(f"{model}: token_types must mark image tokens and use -1 for text")
+    if "mrope_delta" in inputs and torch.as_tensor(inputs["mrope_delta"]).device.type != "cpu":
+        raise ValueError(f"{model}: mrope_delta must be on the host")
+    grid = inputs["grid_thw"]
+    pixels = inputs["pixel_values"]
+    if grid.shape != (image_count, 3) or (grid <= 0).any():
+        raise ValueError(f"{model}: expected a positive grid_thw triple per image")
+    patches = sum(math.prod(row) for row in grid.tolist())
+    if pixels.ndim < 2 or not pixels.numel() or len(pixels) not in (image_count, patches):
+        raise ValueError(f"{model}: pixel_values must contain one row per image or patch")
+    return _MultimodalPrompt(np.ascontiguousarray(ids), types, inputs)
+
+
 def tokenizer_family_mismatch(
     request_model: str, served_model: str,
 ) -> Optional[str]:
@@ -1113,6 +1149,14 @@ class BatchScheduler:
                 messages, prepared = prepared_chat
                 template_kwargs = {}
             try:
+                if prepared is None and not callable(getattr(tokenizer, "prepare_chat_inputs", None)):
+                    image_count = sum(
+                        part.get("type") in ("image", "image_url")
+                        for message in messages if isinstance(message.get("content"), list)
+                        for part in message["content"]
+                    )
+                    if image_count:
+                        return _process_images(tokenizer, messages, body.model, image_count, template_kwargs)
                 token_ids, types, inputs = self._chat_prompt_ids(
                     messages, body.model, tokenizer, prepared=prepared, **template_kwargs
                 )
@@ -1852,6 +1896,12 @@ class BatchScheduler:
                         token_types=entry.raw_request.get("token_types"),
                     )
 
+                    # Opaque model media has no portable content key. Give all
+                    # ranks the same private namespace for this admission.
+                    if (entry.raw_request.get("multimodal_inputs") is not None
+                            and entry.raw_request["input_ids"].dtype == np.int32):
+                        admit_entries[-1]["media_namespace"] = uuid.uuid4().bytes
+
             admission_msg = {
                 "type": "admit",
                 "entries": admit_entries,
@@ -1863,6 +1913,7 @@ class BatchScheduler:
                     self._intake_pool.requeue(entry)
                 for entry in drained:
                     self._scheduling_pool.free_slot(entry.request_id)
+                del admission_msg, admit_entries, drained, entry
                 await asyncio.sleep(0)
                 continue
             self.worker.request_queue.put(admission_msg)

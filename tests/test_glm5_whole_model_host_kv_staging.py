@@ -277,6 +277,7 @@ def _bare_full_segment(*, page_split=True):
     """
 
     seg = object.__new__(dsa.Glm5FullDsaAttnSegment)
+    seg._fuse_qkv_a_norm_quant = False
     seg.attn = SimpleNamespace(
         kv_lora_rank=KV_LORA_RANK,
         qk_rope_head_dim=QK_ROPE_HEAD_DIM,
@@ -295,6 +296,7 @@ def _bare_full_segment(*, page_split=True):
 
 def _bare_reuse_segment():
     seg = object.__new__(reuse.Glm5ReuseTopkAttnSegment)
+    seg._fuse_qkv_a_norm_quant = False
     seg.attn = SimpleNamespace(
         kv_lora_rank=KV_LORA_RANK,
         qk_rope_head_dim=QK_ROPE_HEAD_DIM,
@@ -526,6 +528,7 @@ def test_aux_slices_without_a_primary_slice_fail_loud():
 
 
 class _RecordingInnerSegment:
+    consumes_fused_hidden_fp8 = False
     """Minimal stand-in for an attention segment, recording the forwarded call."""
 
     WRITES_AUX_HOST_KV = True
@@ -594,6 +597,7 @@ def test_real_layer_wrapper_forwards_the_uninstall():
 
 
 class _InnerWithoutSetter:
+    consumes_fused_hidden_fp8 = False
     """An attention segment that cannot take staging slices at all."""
 
     SELECTS_TOP_K = True

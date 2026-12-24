@@ -8,6 +8,7 @@ Contract (all architectures):
     schedule     DecodeSchedule from ``decode_schedule`` (optional): one per
                  step, shared by every MLA layer of that step
     returns      [B, 1, H, head_dim_v] BF16, head_dim_v = head_dim_ckv (512)
+                 plus natural-log LSE [B, H, 1] FP32 when return_lse=True
 
 Every backend launches from device tensors and shape-derived integers only, so
 a call (and a ``decode_schedule`` call) can be captured in a CUDA graph and
@@ -26,7 +27,8 @@ Backends (resolved once per process from the device capability):
             reads the block table in 128-token groups: its column count must
             be a multiple of ``128 // S`` (``block_table_width``); a narrower
             table is padded with -1 columns that no length reaches.
-Blackwell LSE requests use a CPU-prepared FlashInfer MLA plan over views of
+    12.x -> Triton split-KV paged MLA decode (graph-capturable, no external schedule).
+10.x LSE requests use a CPU-prepared FlashInfer MLA plan over views of
 the same BF16 cache. Plan once before the layer loop; only run is capturable.
 Anything else fails loud.
 """
@@ -34,6 +36,7 @@ Anything else fails loud.
 from __future__ import annotations
 
 import inspect
+from importlib import import_module
 from typing import NamedTuple, Optional
 
 import torch
@@ -63,6 +66,8 @@ def _backend() -> str:
             _BACKEND = "flashmla"
         elif major == 10:
             _BACKEND = "flashinfer-trtllm-gen"
+        elif major == 12:
+            _BACKEND = "triton-sm120"
         else:
             raise RuntimeError(
                 f"no dense paged MLA decode backend for compute capability {major}.x"
@@ -73,11 +78,12 @@ def _backend() -> str:
 def graph_capturable() -> bool:
     """Whether the selected decode kernel can be captured in a CUDA graph.
 
-    Both backends launch from device tensors and static integers: flash_mla
+    All backends launch from device tensors and static integers: flash_mla
     from its on-device scheduler metadata, trtllm-gen from device lengths, a
-    fixed workspace and a shape-derived ``max_seq_len``.
+    fixed workspace and a shape-derived ``max_seq_len``, Triton from device lengths
+    and a shape-derived split count.
     """
-    return _backend() in ("flashmla", "flashinfer-trtllm-gen")
+    return _backend() in ("flashmla", "flashinfer-trtllm-gen", "triton-sm120")
 
 
 def flashmla_dense_kwargs() -> dict:
@@ -98,7 +104,7 @@ def block_table_width(max_pages: int, page_size: int) -> int:
     this many columns so the decode reads it in place; any narrower table is
     padded per call.
     """
-    if _backend() == "flashmla":
+    if _backend() in ("flashmla", "triton-sm120"):
         return int(max_pages)
     group = _TRTLLM_GEN_TOKENS_PER_TABLE_GROUP
     if page_size <= 0 or (group % page_size and page_size % group):
@@ -157,14 +163,33 @@ def mla_paged_decode(
 ):
     batch, q_len, num_heads, head_dim = query.shape
     assert q_len == 1, "dense paged MLA decode takes one query token per sequence"
-    if _backend() == "flashinfer-trtllm-gen" and return_lse:
+    backend = _backend()
+    if backend == "triton-sm120":
+        kernels = import_module("batchgen_kernels.triton.mla_h8_decode")
+        if num_heads <= 16:
+            decode = kernels.triton_mla_h8_decode
+        else:
+            decode = getattr(kernels, "triton_mla_paged_decode", None)
+            if decode is None:
+                raise RuntimeError(
+                    f"SM120 dense MLA decode with {num_heads} heads requires "
+                    "batchgen_kernels.triton.mla_h8_decode.triton_mla_paged_decode"
+                )
+        q_nope = query[..., :head_dim_v].contiguous()
+        q_rope = query[..., head_dim_v:].contiguous()
+        out, lse = decode(
+            q_nope, q_rope, blocked_k, block_table, cache_seqlens, softmax_scale
+        )
+        return (out, lse) if return_lse else out
+
+    if backend == "flashinfer-trtllm-gen" and return_lse:
         from batchgen.ops.attention.flashinfer_plan import run_mla_decode
 
         return run_mla_decode(query, blocked_k, head_dim_v, softmax_scale, flashinfer_plan)
     if schedule is None:
         schedule = decode_schedule(cache_seqlens, num_heads)
 
-    if _backend() == "flashmla":
+    if backend == "flashmla":
         from flash_mla import flash_mla_with_kvcache
 
         out, lse = flash_mla_with_kvcache(

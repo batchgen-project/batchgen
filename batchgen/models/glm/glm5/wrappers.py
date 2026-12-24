@@ -81,7 +81,8 @@ except Exception as _e:
 # management) is selected by this switch; its weights are built in
 # initialize_fused_kernels, where a missing DeepGEMM fails loud instead of
 # falling back silently.
-from batchgen.models.glm.glm5.indexer_wk_backend import glm5_indexer_wk_is_deepgemm
+from batchgen.models.glm.glm5.fp8_backend import is_sm120, sm120_linear, sm120_mlp
+from batchgen.models.glm.glm5.indexer_wk_backend import Sm120IndexerBackend, glm5_indexer_wk_is_deepgemm
 
 # Try importing fused scoring pipeline (WP4)
 try:
@@ -315,6 +316,19 @@ class GLM5ExpertWrapper(ExpertWrapperBase):
         ``x_fp8``/``x_scale`` likewise: only the fused chain has a seam where a
         pre-quantized activation can be substituted for its own x quantize.
         """
+        if is_sm120(hidden_states.device):
+            if x_fp8 is not None or x_scale is not None:
+                raise ValueError("SM120 experts require unquantized BF16 activations")
+            scales = self.weight_dequant_scale
+            fused = self.cached_gate_up is not None
+            return sm120_mlp(
+                hidden_states,
+                self.cached_gate_up if fused else self.cached_gate,
+                self.cached_gate_up_scale if fused else scales["gate_proj.weight_scale_inv"],
+                None if fused else self.cached_up,
+                None if fused else scales["up_proj.weight_scale_inv"],
+                self.cached_down, scales["down_proj.weight_scale_inv"], out=out,
+            )
         if self.cached_gate_up is not None:
             return self._forward_fused_gate_up(hidden_states, out, x_fp8, x_scale)
         if out is not None:
@@ -640,7 +654,6 @@ class GLM5AttnWrapper(AttnWrapperBase):
         q_absorb and out_absorb matrices. Eliminates 78× per-step
         dequantization in _forward_decode_dsa().
         """
-        from batchgen.ops.attention.mla.flashmla_backend import deepseek_v3_dequantization
         if self._decode_kv_b_proj_released:
             raise RuntimeError(
                 f"[layer {self.layer_idx}] initialize_decode_absorb after "
@@ -653,8 +666,14 @@ class GLM5AttnWrapper(AttnWrapperBase):
         weight_scale = self.weight_dequant_scale
         if weight_scale is None or "kv_b_proj.weight_scale_inv" not in weight_scale:
             return
-        kv_b_proj = deepseek_v3_dequantization(
-            attn.kv_b_proj.weight.data if kv_b_weight is None else kv_b_weight,
+        weight = attn.kv_b_proj.weight.data if kv_b_weight is None else kv_b_weight
+        if is_sm120(weight.device):
+            dequantize = glm5_fp8_dequantization
+        else:
+            from batchgen.ops.attention.mla.flashmla_backend import deepseek_v3_dequantization as dequantize
+
+        kv_b_proj = dequantize(
+            weight,
             weight_scale["kv_b_proj.weight_scale_inv"],
         ).view(attn.num_heads, -1, attn.kv_lora_rank)
         # Slice 2c-2: these BF16 matrices are now the ONES WE KEEP. They used
@@ -766,7 +785,8 @@ class GLM5AttnWrapper(AttnWrapperBase):
             "_setup_fp8_scales attached indexer.wk_scale"
         )
 
-        self._indexer_cuda_module = build_backend(indexer.wk.weight.device)
+        sm120 = is_sm120(indexer.wk.weight.device)
+        self._indexer_cuda_module = Sm120IndexerBackend() if sm120 else build_backend(indexer.wk.weight.device)
         self._indexer_cuda_weights = self._indexer_cuda_module.weights(
             indexer.wk.weight.data, indexer.wk_scale,
         )
@@ -781,7 +801,7 @@ class GLM5AttnWrapper(AttnWrapperBase):
         # No try/except: with this backend selected the DSA graph cannot run
         # without these weights, and a warn-and-None would be a silent
         # fallback to the other version's numerics.
-        if glm5_indexer_wk_is_deepgemm():
+        if not sm120 and glm5_indexer_wk_is_deepgemm():
             from batchgen_kernels.attention.dsa.indexer_wk_proj_deepgemm import (
                 IndexerWkDeepGemmWeights,
             )
@@ -1106,6 +1126,7 @@ class GLM5AttnWrapper(AttnWrapperBase):
                     slots=pool_batch.slots,
                     page_tokens=AttnWrapperBase.current_phase_state().prefill_pool.page_tokens,
                     max_cache_seqlen=pool_batch.max_cache_seqlen,
+                    total_keys=sum(item.token_end for item in pool_batch.items),
                 )
                 GLM5AttnWrapper._dsa_prefill_pool = pool_ctx
                 starts, ends = pool_ctx.causal_starts, pool_ctx.causal_ends
@@ -1221,9 +1242,14 @@ class GLM5AttnWrapper(AttnWrapperBase):
             # skip the indexer-K compute + offload entirely. GLM-5 layers always
             # have a real indexer so this block always runs there.
             if self.module.indexer is not None:
+                full_lengths = self.phase_state.prepack_full_seq_lengths
                 indexer_kv = self.module.indexer.compute_indexer_kv(
                     hidden_states_2d.unsqueeze(0),
                     positions=self.phase_state.position_ids.to(hidden_states_2d.device),
+                    max_seqlen=(
+                        max(full_lengths) if full_lengths is not None
+                        else self.phase_state.prepack_max_seqlen
+                    ),
                     apply_hadamard=self._indexer_applies_hadamard(),
                 )
                 if indexer_kv is None:
@@ -1416,8 +1442,8 @@ class GLM5AttnWrapper(AttnWrapperBase):
             return (attn_output, updated_past_key, updated_scale)
 
     def _project_dsa_attn_heads(self, attn_heads: torch.Tensor) -> torch.Tensor:
-        from batchgen.ops.attention.mla.fa3_backend import act_quant
-        from batchgen.ops.gemm.w8a8_deepgemm import w8a8_deepgemm
+        from batchgen.ops.quantization.act_quant import act_quant
+        from .fp8_backend import w8a8_deepgemm
 
         attn = self.module
         bsz = attn_heads.shape[0]
@@ -1425,6 +1451,10 @@ class GLM5AttnWrapper(AttnWrapperBase):
             bsz,
             attn.num_heads * attn.v_head_dim,
         )
+        if is_sm120(attn_heads_flat.device):
+            return sm120_linear(
+                attn_heads_flat, attn.o_proj.weight, self.weight_dequant_scale["o_proj.weight_scale_inv"],
+            ).view(bsz, 1, -1)
         attn_output_fp8, attn_output_scale = act_quant(attn_heads_flat)
         attn_output = w8a8_deepgemm(
             attn_output_fp8,
@@ -1545,12 +1575,16 @@ class GLM5AttnWrapper(AttnWrapperBase):
             _absorb_q_nope, _q_b_wq_b_merged_operand,
         )
         from batchgen.ops.attention.dsa.aux_indexer_k_writer import write_aux_indexer_k
-        from batchgen.ops.attention.mla.fa3_backend import act_quant
         from batchgen_kernels.triton.fused_rmsnorm_rope import (
             fused_rmsnorm_rope_with_q_native,
         )
-        from batchgen.ops.attention.mla.sparse_dispatch import sparse_mla_decode
-        from batchgen.ops.gemm.w8a8_deepgemm import w8a8_deepgemm
+        sm120 = is_sm120(hidden_states.device)
+        if sm120:
+            from .fp8_backend import sm120_sparse_mla as sparse_mla_decode
+        else:
+            from batchgen.ops.attention.mla.fa3_backend import act_quant
+            from batchgen.ops.attention.mla.sparse_dispatch import sparse_mla_decode
+            from batchgen.ops.gemm.w8a8_deepgemm import w8a8_deepgemm
 
         attn = self.module
         rows = hidden_states.shape[0]
@@ -1578,18 +1612,24 @@ class GLM5AttnWrapper(AttnWrapperBase):
             raise ValueError("full verify indexer requires an auxiliary KV manager")
         weight_scale = self.weight_dequant_scale
         hidden_flat = hidden_states.reshape(rows, attn.hidden_size)
-        x, xs = act_quant(hidden_flat)
-        q_a = attn.q_a_layernorm(w8a8_deepgemm(
-            x, xs, attn.q_a_proj.weight, weight_scale["q_a_proj.weight_scale_inv"],
-        ))
-        qa, qs = act_quant(q_a)
+        if sm120:
+            q_a = attn.q_a_layernorm(sm120_linear(
+                hidden_flat, attn.q_a_proj.weight, weight_scale["q_a_proj.weight_scale_inv"],
+            ))
+        else:
+            x, xs = act_quant(hidden_flat)
+            q_a = attn.q_a_layernorm(w8a8_deepgemm(
+                x, xs, attn.q_a_proj.weight, weight_scale["q_a_proj.weight_scale_inv"],
+            ))
+            qa, qs = act_quant(q_a)
         merged = _q_b_wq_b_merged_operand(self)
         q_index_raw = None
         if merged is None:
-            q = w8a8_deepgemm(qa, qs, attn.q_b_proj.weight,
-                             weight_scale["q_b_proj.weight_scale_inv"])
+            weight = attn.q_b_proj.weight
+            scale = weight_scale["q_b_proj.weight_scale_inv"]
+            q = sm120_linear(q_a, weight, scale) if sm120 else w8a8_deepgemm(qa, qs, weight, scale)
         else:
-            q_all = w8a8_deepgemm(qa, qs, *merged)
+            q_all = sm120_linear(q_a, *merged) if sm120 else w8a8_deepgemm(qa, qs, *merged)
             q_cols = attn.num_heads * attn.q_head_dim
             q = q_all[:, :q_cols]
             q_index_raw = q_all[:, q_cols:].reshape(
@@ -1598,10 +1638,16 @@ class GLM5AttnWrapper(AttnWrapperBase):
         q = q.reshape(rows, attn.num_heads, 1, attn.q_head_dim)
         q_nope, q_pe = torch.split(q, [attn.qk_nope_head_dim, attn.qk_rope_head_dim], dim=-1)
         q_pe = q_pe.contiguous()
-        compressed = w8a8_deepgemm(
-            x, xs, attn.kv_a_proj_with_mqa.weight,
-            weight_scale["kv_a_proj_with_mqa.weight_scale_inv"],
-        ).view(rows, 1, -1)
+        if sm120:
+            compressed = sm120_linear(
+                hidden_flat, attn.kv_a_proj_with_mqa.weight,
+                weight_scale["kv_a_proj_with_mqa.weight_scale_inv"],
+            ).view(rows, 1, -1)
+        else:
+            compressed = w8a8_deepgemm(
+                x, xs, attn.kv_a_proj_with_mqa.weight,
+                weight_scale["kv_a_proj_with_mqa.weight_scale_inv"],
+            ).view(rows, 1, -1)
         cos, sin = attn.rotary_emb(q_pe, seq_len=context.max_seqlen)
         primary_k = fused_rmsnorm_rope_with_q_native(
             compressed, q_pe, cos, sin, context.position_ids,
@@ -1729,8 +1775,8 @@ class GLM5AttnWrapper(AttnWrapperBase):
         from batchgen.models.glm.glm5.glm5_decode_selector import (
             build_glm5_dsa_flashmla_inputs,
         )
-        from batchgen.ops.attention.mla.fa3_backend import act_quant
-        from batchgen.ops.gemm.w8a8_deepgemm import w8a8_deepgemm
+        from batchgen.ops.quantization.act_quant import act_quant
+        from .fp8_backend import w8a8_deepgemm
         from batchgen.profiling.timing import get_decode_timer
 
         weight_scale = self.weight_dequant_scale
@@ -1758,11 +1804,16 @@ class GLM5AttnWrapper(AttnWrapperBase):
                 )
             attn_heads = absorb_out(attn_out, self._fp8_absorb_weights)
             attn_output = attn_heads.reshape(bsz, attn.num_heads * attn.v_head_dim)
-            attn_output_fp8, attn_output_scale = act_quant(attn_output)
-            attn_output = w8a8_deepgemm(
-                attn_output_fp8, attn_output_scale,
-                attn.o_proj.weight, weight_scale["o_proj.weight_scale_inv"],
-            )
+            if is_sm120(attn_output.device):
+                attn_output = sm120_linear(
+                    attn_output, attn.o_proj.weight, weight_scale["o_proj.weight_scale_inv"],
+                )
+            else:
+                attn_output_fp8, attn_output_scale = act_quant(attn_output)
+                attn_output = w8a8_deepgemm(
+                    attn_output_fp8, attn_output_scale,
+                    attn.o_proj.weight, weight_scale["o_proj.weight_scale_inv"],
+                )
             attn_output = attn_output.view(bsz, 1, -1)
 
         return attn_output

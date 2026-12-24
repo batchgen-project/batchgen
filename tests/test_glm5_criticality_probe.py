@@ -456,15 +456,16 @@ def _source_order_calls(fn):
 # callee expressions joined by newlines. With the probe's own calls removed the
 # current methods must reproduce them exactly, i.e. the probe adds calls and
 # nothing else.
+# SM120 adds parallel projection and grouped MoE calls to the static inventory.
 # Reviewed extensions: decode_row_alignment selects the architecture
 # alignment; optional speculative taps add reshape/clone calls under the
 # capture-layer guard. Residual launch guards are checked independently in
 # test_glm5_fold_elementwise_into_neighbours. No probe call is exempted.
 _PRE_PROBE_CALL_SNAPSHOT = {
     ("cuda_graph_segments.py", "Glm5FullDsaAttnSegment", "forward"):
-        (60, "33b3e845aeb6b44fe110c98044381da8a54c9a6016c16e8d2e926d741f47b7f8"),
+        (63, "e79d0764e905b3f9a94390860fc331639b4ce001d43f6ce4785de5c69fb3da34"),
     ("reuse_topk_segment.py", "Glm5ReuseTopkAttnSegment", "forward"):
-        (35, "a10f74043a783277001b673b9554e28230fa302976a4bb8be1163c69eb836bb1"),
+        (38, "2905d0936cd4d5f8bd6199293f72375ae5480fde1412fa3964a915eea372ec8c"),
     # The decoder-layer op sequence moved VERBATIM out of
     # Glm5DecoderLayerGraphSegment.forward into the ONE shared body function
     # (layer_body.py) that the eager layer also runs, so this entry was
@@ -475,7 +476,7 @@ _PRE_PROBE_CALL_SNAPSHOT = {
     ("layer_body.py", None, "run_glm5_layer_body"):
         (15, "c8c1b2b217607fccdc375ce708b63151272edea7ad23a1b5f86b7d5e795f83b6"),
     ("moe_cuda_graph_segments.py", "Glm5MoEGraphSegment", "forward"):
-        (19, "ce2b1711322f207babd9865c8d400444224b995eea6f3ba0b5cb3d2e061d4a62"),
+        (20, "659060e06d2a4ad427228fbc75db819e195f361bc75dd41ff92a82a0c76779bb"),
     ("moe_cuda_graph_segments.py", "Glm5MoEGraphSegment", "_forward_deepep"):
         (24, "dc71b3a5d36cca3589eedda08d8fcc47dd2084b885ac216c8e0d63bd18db3cd8"),
     # The four per-step attribute writes and five current_phase_state() reads

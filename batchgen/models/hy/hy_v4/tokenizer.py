@@ -36,7 +36,6 @@ from pathlib import Path
 from typing import Dict, List, Optional, Union
 
 from batchgen.config.fast_tokenizer import FastTokenizer
-from batchgen.config.tokenizer_registry import register_tokenizer
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +73,13 @@ HY4_PINNED_TOKENS: Dict[int, str] = {
     120041: "</arg_key:opensource>",
     120042: "<arg_value:opensource>",
     120043: "</arg_value:opensource>",
+    120118: "<｜hy_image▁start:opensource｜>",
+    120119: "<｜hy_image▁end:opensource｜>",
+    120120: "<｜hy_image▁pad:opensource｜>",
+    120121: "<｜hy_image▁newline:opensource｜>",
+    120122: "<｜hy_video▁start:opensource｜>",
+    120123: "<｜hy_video▁end:opensource｜>",
+    120124: "<｜hy_video▁pad:opensource｜>",
 }
 
 # Markers that are NON-special in the checkpoint (skip_special_tokens will
@@ -224,7 +230,6 @@ def _normalize_tool_call_arguments(messages: List[Dict]) -> List[Dict]:
     return out
 
 
-@register_tokenizer("hy_v4")
 class HyV4Tokenizer(FastTokenizer):
     """HY4 A49B tokenizer.
 
@@ -234,10 +239,7 @@ class HyV4Tokenizer(FastTokenizer):
     """
 
     CHAT_TEMPLATE_FILENAME = "chat_template.jinja"
-    # Subclasses (hy_v4_flash shares the vocab and template byte-for-byte,
-    # verified by md5 2026-11-30) override this to their OWN vendored assets
-    # directory; every gate below then runs against that copy. Never a
-    # cross-package path: each model vendors its own files.
+    # Subclasses override this directory to validate their own vendored assets.
     ASSETS_DIR = TOKENIZER_DIR
 
     def __init__(self):
@@ -308,6 +310,15 @@ class HyV4Tokenizer(FastTokenizer):
             self.vocab_size, self.eos_token_id, self.pad_token_id,
         )
 
+    def process_multimodal(self, messages, *, add_generation_prompt=True, **kwargs):
+        """Expand inline images in the checkpoint template's placeholder order."""
+        from .processor import HYV4Processor, message_images
+
+        ids = self.apply_chat_template(
+            messages, add_generation_prompt=add_generation_prompt, **kwargs,
+        )
+        return HYV4Processor().serving_inputs(ids, list(message_images(messages)))
+
     def apply_chat_template(
         self,
         messages: List[Dict[str, str]],
@@ -322,6 +333,16 @@ class HyV4Tokenizer(FastTokenizer):
         ``tokenize=True`` path by construction (the post-processor adds no
         tokens of its own; verified in the oracle test).
         """
+        for message in messages:
+            parts = message.get("content")
+            if isinstance(parts, list) and any(
+                isinstance(part, dict) and (
+                    part.get("type") in ("video", "video_url")
+                    or "video" in part or "video_url" in part
+                )
+                for part in parts
+            ):
+                raise ValueError("HY4 does not support video inputs")
         rendered = self._jinja_template.render(
             messages=_normalize_tool_call_arguments(messages),
             bos_token=self.bos_token,
@@ -393,3 +414,9 @@ class HyV4Tokenizer(FastTokenizer):
             })
         visible = self._TOOL_CALL_RE.sub("", text).strip()
         return tool_calls, visible
+
+
+# Registry warm-up can load tokenizers derived from this class.
+from batchgen.config.tokenizer_registry import register_tokenizer  # noqa: E402
+
+register_tokenizer("hy_v4")(HyV4Tokenizer)

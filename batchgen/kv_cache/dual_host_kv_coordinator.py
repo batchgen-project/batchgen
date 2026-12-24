@@ -405,11 +405,13 @@ class DualHostKVCoordinator:
 
 		Returns (primary_manager, aux_manager) or None if not DSA.
 		"""
-		configs = cls.build_host_configs(
-			model_name, host_kv_cache_size, primary_shm_name, aux_shm_name,
+		return create_dual_host_kv_managers(
+			model_name, host_kv_cache_size, enable_thp, primary_shm_name, aux_shm_name,
+			coordinator=cls,
 		)
-		if configs is None:
-			return None
+
+	@staticmethod
+	def _initialize_managers(configs, enable_thp):
 		primary_config, aux_config = configs
 
 		# Set distinct logger names to avoid C++ logger name collision
@@ -657,3 +659,25 @@ class DualHostKVCoordinator:
 			finally:
 				raise self._poison_after_partial_operation("variable-count host KV append", error) from error
 		return DualAsyncKVTask(primary_task, aux_task, tensors=(primary_entries, auxiliary_entries))
+
+
+def create_dual_host_kv_managers(
+	model_name: str,
+	host_kv_cache_size: int,
+	enable_thp: bool = False,
+	primary_shm_name: str | None = None,
+	aux_shm_name: str | None = None,
+	*,
+	allowed_numa_nodes: tuple[int, ...] = (),
+	coordinator=DualHostKVCoordinator,
+) -> Optional[Tuple[Any, Any]]:
+	"""Apply creator placement to both regions before either manager initializes."""
+	configs = coordinator.build_host_configs(
+		model_name, host_kv_cache_size, primary_shm_name, aux_shm_name,
+	)
+	if configs is None:
+		return None
+	if allowed_numa_nodes:
+		for config in configs:
+			config.allowed_numa_nodes = allowed_numa_nodes
+	return coordinator._initialize_managers(configs, enable_thp)

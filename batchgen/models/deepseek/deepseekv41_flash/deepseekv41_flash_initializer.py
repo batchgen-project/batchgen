@@ -203,7 +203,7 @@ class DeepSeekV41FlashInitializer:
         basic.server_layout = plan_layout(args, basic.machine_family)
         expected = (
             "hopper"
-            if basic.machine_family == MachineFamily.H200
+            if basic.machine_family in (MachineFamily.H20, MachineFamily.H200)
             else "blackwell"
         )
         if basic.gpu_arch != expected:

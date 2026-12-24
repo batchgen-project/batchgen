@@ -5,6 +5,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from batchgen.contracts.kv_profile import FP8_DS_MLA_BYTES_PER_TOKEN
 from batchgen.models.wrappers.attention import AttnWrapperBase
 from .decode_cuda_graph import DECODE_REGIMES
 from .host_prefix import FlashHostPages
@@ -34,7 +35,11 @@ class FlashWorkerModel(nn.Module):
         self.config = phase.config
         self.device = phase.device
         self.kv_width, self.kv_dtype = kv_storage_layout(
-            self.config, manager.engine_config.Basic_Config.kv_dtype,
+            self.config,
+            getattr(getattr(manager, "engine_config", None), "Basic_Config", None).kv_dtype
+            if getattr(getattr(manager, "engine_config", None), "Basic_Config", None) is not None
+            and getattr(getattr(manager, "engine_config", None).Basic_Config, "kv_dtype", None) is not None
+            else "bfloat16",
         )
         self.bound = {}
         self.shared_group_pages = {}
@@ -105,8 +110,14 @@ class FlashWorkerModel(nn.Module):
             expected = pages * page_tokens * self.kv_width * self.kv_dtype.itemsize
             if stride != expected:
                 raise ValueError(f"Invalid host MLA layer stride {stride}, expected {expected} bytes")
+            basic_cfg = getattr(getattr(self.owner, "engine_config", None), "Basic_Config", None)
+            memfd_identity = (
+                getattr(basic_cfg, "flash_host_pages_memfd_identity", None)
+                or getattr(self.owner.core_engine, "flash_host_pages_memfd_identity", None)
+            )
             self.owner.host_pages = FlashHostPages.create(
-                pages, page_tokens, layers, self.owner.world_size, self.owner.rank)
+                pages, page_tokens, layers, self.owner.world_size, self.owner.rank,
+                memfd_identity=memfd_identity)
         if self.device.type == "cuda" and not hasattr(self.owner.host_pages, "address"):
             self.owner.host_pages.map_device(self.device)
         return view, self.owner.host_pages
