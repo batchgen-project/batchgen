@@ -284,7 +284,9 @@ class HyV4FlashInitializer:
             prefill_token_cap_for_mode(batching, basic.prefill_moe_mode),
         )
         self.engine_config.EP_Config.enable = True
-        self.engine_config.EP_Config.num_local_expert_per_layer = rich.n_routed_experts // basic.world_size
+        self.engine_config.EP_Config.num_local_expert_per_layer = (
+            rich.n_routed_experts // self.server_layout.decode.moe.group_size
+        )
         for kv in (self.engine_config.Host_Paged_KV_Config, self.engine_config.Device_Paged_KV_Config):
             kv.num_layers, kv.num_k_heads, kv.k_head_dim = rich.num_hidden_layers, 1, row_width
             kv.kv_dtype = str(storage_dtype).removeprefix("torch.")
