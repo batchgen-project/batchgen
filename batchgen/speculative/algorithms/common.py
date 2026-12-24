@@ -388,8 +388,12 @@ class GatedMLP(nn.Module):
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
+_SDPA_SCORE_ELEMENTS = 16 * 1024 * 1024
+_SDPA_KV_ELEMENTS = 128 * 1024 * 1024
+
+
 def attend(q, k, v, mask, *, sink=None):
-    """One batched SDPA on [B,T,H,D]; True mask entries are visible.
+    """Batched SDPA on [B,T,H,D]; True mask entries are visible.
 
     CUDA keeps the native query dtype and lets SDPA own GQA head sharing and
     accumulation. CPU reference math promotes BF16 inputs to FP32. The pinned
@@ -397,6 +401,42 @@ def attend(q, k, v, mask, *, sink=None):
     """
     if q.shape[2] % k.shape[2] or k.shape[2] != v.shape[2]:
         raise ValueError("attention query heads must be divisible by KV heads")
+    if q.device.type == "cuda" or not q.numel() or not k.numel():
+        return _attend_tile(q, k, v, mask, sink)
+
+    # The math backend can materialize scores. Keep the full key axis for
+    # softmax and split only whole KV groups and independent queries.
+    batch, width, heads, _ = q.shape
+    groups = k.shape[2]
+    ratio = heads // groups
+    keys = k.shape[1] + int(sink is not None)
+    scores = batch * ratio * keys
+    kv = batch * keys * (k.shape[-1] + v.shape[-1])
+    group_tile = min(groups, _SDPA_SCORE_ELEMENTS // scores, _SDPA_KV_ELEMENTS // kv)
+    if not group_tile:
+        raise ValueError("caller batch exceeds SDPA score budget or KV workspace")
+    query_tile = _SDPA_SCORE_ELEMENTS // (scores * group_tile)
+    if group_tile == groups and query_tile >= width:
+        return _attend_tile(q, k, v, mask, sink)
+
+    outputs = []
+    for start in range(0, groups, group_tile):
+        group = slice(start, start + group_tile)
+        head = slice(start * ratio, (start + group_tile) * ratio)
+        bias = None if sink is None else sink[head]
+        dtype = torch.float64 if q.dtype == torch.float64 else torch.float32
+        key = k[:, :, group].to(dtype)
+        value = v[:, :, group].to(dtype)
+        chunks = []
+        for offset in range(0, width, query_tile):
+            rows = slice(offset, offset + query_tile)
+            visible = mask if mask.shape[1] == 1 else mask[:, rows]
+            chunks.append(_attend_tile(q[:, rows, head], key, value, visible, bias))
+        outputs.append(torch.cat(chunks, dim=1))
+    return torch.cat(outputs, dim=2)
+
+
+def _attend_tile(q, k, v, mask, sink):
     dtype = q.dtype if q.device.type == "cuda" or q.dtype == torch.float64 else torch.float32
     query = q.transpose(1, 2).to(dtype)
     key, value = k.transpose(1, 2).to(dtype), v.transpose(1, 2).to(dtype)

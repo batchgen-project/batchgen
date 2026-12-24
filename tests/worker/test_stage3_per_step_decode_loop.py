@@ -23,6 +23,7 @@ from batchgen.worker.completion import (
 from batchgen.worker.decode_state import DecodeRuntimeState
 from batchgen.worker.deferred_readback import TokenReadbackRing
 from batchgen.worker.kv_plan import effective_chunk_size, host_capacity_due
+from batchgen.worker.rank_context import RankContext
 from batchgen.worker.step_control_transport import (
     LocalSingleRankStepControlTransport,
 )
@@ -160,7 +161,17 @@ def test_eos_step_three_delivers_by_step_four_before_offload_reclamation(batch, 
     worker.decode_state.step_scheduler = scheduler
     queue = SimpleQueue()
     outlet = CompletionOutlet(
-        decode_ctx=SimpleNamespace(sched=SimpleNamespace(trajectories=worker.traj_store, prefix=SimpleNamespace(prefix_sequence_states={}))),
+        decode_ctx=SimpleNamespace(
+            facts=SimpleNamespace(
+                rank_ctx=RankContext(
+                    rank=0, world_size=1, local_rank=0, local_world_size=1, decode_group_size=1,
+                )
+            ),
+            sched=SimpleNamespace(
+                trajectories=worker.traj_store,
+                prefix=SimpleNamespace(prefix_sequence_states={}),
+            ),
+        ),
         completion_ctx=CompletionContext(frozenset({2}), 10000, 0),
         query_book={}, tokenizer=SimpleNamespace(decode=lambda ids, **kw: str(ids)),
         pad_token_id=0, detokenization_include_special_tokens=False,

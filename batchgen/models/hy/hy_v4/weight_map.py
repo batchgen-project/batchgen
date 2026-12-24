@@ -5,7 +5,7 @@ release checkpoint ships (verified 1:1 against model.safetensors.index.json
 of tencent/Hy4 on 2026-11-30: 2710 names; inventory doc:
 knowledge/.../hy4-a49b-model-support/e6-tensor-inventory-a49b.md).
 `classify(name)` assigns every tensor to an engine consumer group or an
-explicit DEFERRED group (DFly unless opted in, vision tower). Anything that fits
+explicit DEFERRED group (DFly unless opted in). Anything that fits
 neither raises — a checkpoint with unknown tensors must fail staging (e2),
 never load partially.
 
@@ -33,7 +33,7 @@ GROUP_DENSE_MLP = "dense_mlp"
 GROUP_MOE = "moe"
 GROUP_HEAD = "lm_head"
 GROUP_DFLY = "dfly_drafter"      # loaded only with explicit load_dfly=True
-GROUP_VIT = "vision_tower"       # deferred (vision follow-up sub-project)
+GROUP_VIT = "vision_tower"
 
 _MLA_SUFFIXES = (
     "self_attn.q_a_proj.weight",
@@ -149,12 +149,11 @@ def expected_tensor_names(cfg) -> Set[str]:
         for i in range(dfly_layers):
             for s in _DFLY_PER_LAYER:
                 names.add(f"model.dfly_layers.{i}.{s}")
-    # Vision tower layer count is a VL-wrapper fact, not in the text config;
-    # the release tower is 40 layers (vision_config.num_hidden_layers).
-    names.update(_VIT_FIXED)
-    for i in range(40):
-        for s in _VIT_PER_LAYER:
-            names.add(f"vit.layers.{i}.{s}")
+    if cfg.vision_config is not None:
+        names.update(_VIT_FIXED)
+        names.update(f"vit.layers.{i}.{leaf}"
+                     for i in range(cfg.vision_config.num_hidden_layers)
+                     for leaf in _VIT_PER_LAYER)
     if cfg.quantization == "fp8":
         for i in range(cfg.first_k_dense_replace, cfg.num_hidden_layers):
             base = f"model.layers.{i}.mlp.experts"
@@ -183,7 +182,10 @@ def classify(name: str, load_dfly: bool = False) -> Tuple[str, bool]:
     if re.fullmatch(r"model\.layers\.\d+\.mlp\.experts\.\d+\.(gate|up|down)_proj\.weight", name):
         return GROUP_MOE, False
     if name.startswith("vit."):
-        return GROUP_VIT, True
+        match = re.fullmatch(r"vit\.layers\.(\d+)\.(.+)", name)
+        if name in _VIT_FIXED or (match and int(match[1]) < 40 and match[2] in _VIT_PER_LAYER):
+            return GROUP_VIT, False
+        raise ValueError(f"hy_v4 weight_map: unknown checkpoint tensor {name!r}")
     if name.startswith("model.dfly_layers."):
         return GROUP_DFLY, not load_dfly
     if name in ("model.embed_tokens.weight",):
@@ -234,9 +236,7 @@ def expected_header_dtype(name, group, quantization=None):
 
 
 def refuse_deferred_key(key: str, load_dfly: bool = False) -> None:
-    if key in ("vit", GROUP_VIT) or key.startswith("vit."):
-        group = "vit"
-    elif key in ("dfly", GROUP_DFLY, "model.dfly_layers") or key.startswith(
+    if key in ("dfly", GROUP_DFLY, "model.dfly_layers") or key.startswith(
         ("dfly.", "model.dfly_layers.")
     ):
         if load_dfly:

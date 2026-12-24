@@ -88,8 +88,15 @@ class GLM5Initializer:
         self.engine_config = EngineConfig()
         logging.info(f"device: {input_arguments.device}")
         self.engine_config = set_basic_config(self.engine_config, input_arguments)
+        if self.engine_config.Basic_Config.gpu_arch == "sm120":
+            from .fp8_backend import validate_sm120_runtime
+
+            validate_sm120_runtime()
         self._default_engine_config()
-        self.planner = GLM5Planner(model_name=input_arguments.huggingface_ckpt_name)
+        self.planner = GLM5Planner(
+            model_name=input_arguments.huggingface_ckpt_name,
+            model_config=self.loaded_model_config,
+        )
         self.engine_config = self.planner.generate_config(
             self.engine_config, self.model_config.model_type
         )

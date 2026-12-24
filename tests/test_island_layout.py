@@ -63,7 +63,7 @@ def test_cohort_plan_matches_model_and_global_request_stays_invalid(mode):
         plan_layout,
     )
 
-    launch = args(prefill_moe_mode=mode, prefill_attention_tp=2)
+    launch = args(prefill_moe_mode=mode, prefill_attention_tp=2, gpu_arch="sm120")
     layout = plan_island_layout(launch)
     with pytest.raises(UnsupportedLayoutError, match="decode_moe_ep"):
         plan_layout(launch)

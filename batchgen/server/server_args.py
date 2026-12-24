@@ -287,7 +287,7 @@ class ServerArgs:
     parse_thinking: Optional[bool] = None  # Extract reasoning_content from model output
     parse_tool_call: Optional[bool] = None  # Extract tool_calls from model output
     enable_cuda_graph: bool = False  # Explicitly enable CUDA graph capture for supported models
-    disable_cuda_graphs: bool = False
+    disable_cuda_graphs: bool = False  # Explicit opt-out, matching the CLI
     cuda_graph_max_bucket_size: int = 128  # Max batch size per rank for CUDA graph capture
     cuda_graph_num_buckets: int = 16  # Number of CUDA graph bucket sizes
     persistent_phase_instances: bool = False  # Keep prefill/decode model instances across phase switches
@@ -610,7 +610,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Number of ports reserved for PyNccl initialization and recovery",
     )
     parser.add_argument(
-        "--kv-dtype", type=str, default="bfloat16", help="KV cache dtype"
+        "--kv-dtype", type=str, default="bfloat16",
+        help="KV cache dtype (default bfloat16, Hy4-Flash also supports fp8_ds_mla)",
     )
     parser.add_argument(
         "--host-kv-cache-size",
@@ -837,7 +838,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--disable-cuda-graphs",
         action="store_true",
         default=False,
-        help="Disable CUDA graph capture for decode attention (enabled by default for supported models)",
+        help="Disable decode CUDA graph capture",
     )
     parser.add_argument(
         "--glm5-disable-decode-host-kv-staging",
@@ -1119,6 +1120,8 @@ def validate_server_args(args: ServerArgs) -> None:
                 "collectives. Use the default streamed prefill with the "
                 "prefix cache, or drop --enable-prefix-cache."
             )
+    if args.cuda_graph_max_bucket_size <= 0 or args.cuda_graph_num_buckets <= 0:
+        raise ValueError("--cuda-graph-max-bucket-size and --cuda-graph-num-buckets must be positive")
     validate_shared_runtime_capability(args)
     launch_caps = get_model_launch_capabilities(args.model)
     if args.distributed_weight_config is not None:
@@ -1177,7 +1180,7 @@ def validate_server_args(args: ServerArgs) -> None:
 
 
 def validate_shared_runtime_capability(args: ServerArgs) -> None:
-    """Reject any unqualified shared-host configuration before allocation."""
+    """Validate graph policy in both modes and shared-host isolation when requested."""
     if args.enable_cuda_graph and args.disable_cuda_graphs:
         raise ValueError("--enable-cuda-graph conflicts with --disable-cuda-graphs")
     require_cuda_graph_flag_supported(
@@ -1206,11 +1209,7 @@ def validate_shared_runtime_capability(args: ServerArgs) -> None:
         )
     if args.enable_ep_with_offloading and not launch_caps.supports_ep_offloading_in_shared:
         raise ValueError(
-            "shared mode rejects EP offloading for this model"
-        )
-    if args.enable_cuda_graph:
-        raise ValueError(
-            "shared mode rejects CUDA graph capture"
+            f"shared mode rejects EP offloading for this model {args.model!r} (--enable-ep-with-offloading)"
         )
     if args.watchdog_timeout is not None or args.decode_step_timeout is not None:
         raise ValueError(

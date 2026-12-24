@@ -43,7 +43,7 @@ def test_host_kv_creator_nodes(monkeypatch):
     single = load("host_kv_mananger_config")
     dual = load("dual_host_kv_coordinator")
     profile = HostKVModelProfile(num_layers=1, num_k_heads=1, k_head_dim=64)
-    monkeypatch.setattr(single, "_resolve_profile", lambda model: profile)
+    monkeypatch.setattr(single, "_resolve_profile", lambda model, **kwargs: profile)
     monkeypatch.setattr(single, "is_dsa_model", lambda model: True)
     monkeypatch.setattr(dual, "_compute_dual_page_count", lambda *args: (profile, profile, 2))
     nodes = (2, 65)

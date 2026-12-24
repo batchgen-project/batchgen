@@ -1419,6 +1419,80 @@ class KimiLinearForCausalLM(nn.Module):
         self.model = KimiLinearModel(config)
         self.vocab_size = config.vocab_size
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        self.vision_tower = None
+        self.gather_prefill_last_token_hidden = None
+
+    def _embed_prefill(self, input_ids, multimodal_inputs, token_types):
+        """Replace media pads after the (possibly vocab-sharded) embedding lookup."""
+        if multimodal_inputs is None and token_types is None:
+            if self.vision_tower is not None:
+                from .k3.vision import MEDIA_PAD_ID
+
+                torch._assert_async(
+                    (input_ids != MEDIA_PAD_ID).all(), "Kimi-K3 media_pad requires an image payload"
+                )
+            return self.model.embed_tokens(input_ids)
+        if multimodal_inputs is None or token_types is None:
+            raise ValueError("Image prefill needs both multimodal_inputs and token_types")
+        if self.vision_tower is None:
+            raise ValueError("Image inputs require a loaded prefill vision tower")
+        from .k3.vision import scatter_vision_embeddings
+
+        if input_ids.ndim == 1:
+            from batchgen.models.wrappers import AttnWrapperBase
+
+            # The worker binds host row lengths for both prepack and pooled
+            # chunks. GPU tail_rows can omit entire rows and cannot delimit them.
+            lengths = AttnWrapperBase.current_phase_state().prepack_seq_lengths
+            if lengths is None:
+                if len(multimodal_inputs) != 1:
+                    raise ValueError("Packed multimodal prefill needs per-sequence lengths")
+                lengths = [input_ids.numel()]
+        elif input_ids.ndim == 2:
+            lengths = [input_ids.shape[1]] * input_ids.shape[0]
+        else:
+            raise ValueError("Expected packed or padded prefill input_ids")
+        return scatter_vision_embeddings(
+            self.vision_tower, self.model.embed_tokens(input_ids), input_ids,
+            token_types, lengths, multimodal_inputs,
+        )
+
+    def run_prefill_model_pass(
+        self, input_ids, tail_rows, *, layer_probe=None, multimodal_inputs=None, token_types=None
+    ):
+        """Run packed prefill with the worker's attention metadata and tail rows."""
+        if input_ids.ndim != 1:
+            raise ValueError("Packed prefill expects flat input_ids")
+        hidden = self._embed_prefill(input_ids, multimodal_inputs, token_types).unsqueeze(0)
+        model = self.model
+        use_residuals = model.use_attn_residuals
+        residual = model._new_block_residual(hidden) if use_residuals else None
+        try:
+            for index, layer in enumerate(model.layers):
+                if use_residuals:
+                    hidden, residual = layer(hidden, block_residual=residual, use_cache=False)
+                else:
+                    hidden = layer(hidden, use_cache=False)[0]
+                if layer_probe is not None:
+                    layer_probe(index, layer, residual)
+            if tail_rows is None:
+                return None
+            if use_residuals:
+                # The final hidden rows can be sharded even though the input
+                # and block residuals cover the entire packed batch.
+                hidden = model._apply_output_attn_res(hidden.flatten(0, 1), residual).view_as(hidden)
+        finally:
+            if use_residuals:
+                residual = None
+                model._release_block_residual()
+
+        if self.gather_prefill_last_token_hidden is None:
+            last = model.norm(hidden[:, tail_rows, :])[0]
+        else:
+            last = self.gather_prefill_last_token_hidden(model.norm(hidden), tail_rows, input_ids.numel())
+        # The serving hook slices the last token of padded batches. These
+        # rows are already selected, including for VocabParallelLMHead.
+        return self.lm_head.forward(last).float()
 
     def get_spec_target_interface(self, *, kda_state_manager=None):
         """Resolve callable TP vocabulary modules and the KDA verify/commit seam.
@@ -1437,8 +1511,18 @@ class KimiLinearForCausalLM(nn.Module):
         position_ids: Optional[torch.LongTensor] = None,
         past_key_values=None,
         cu_seqlens: Optional[torch.Tensor] = None,
+        multimodal_inputs=None,
+        token_types: Optional[torch.Tensor] = None,
         **kwargs,
     ) -> torch.Tensor:
+        if (multimodal_inputs is not None or token_types is not None
+                or (self.vision_tower is not None and input_ids is not None)):
+            if input_ids is None or inputs_embeds is not None:
+                raise ValueError("Image prefill requires input_ids and cannot accept inputs_embeds")
+            inputs_embeds = self._embed_prefill(input_ids, multimodal_inputs, token_types)
+            if inputs_embeds.ndim == 2:
+                inputs_embeds = inputs_embeds.unsqueeze(0)
+            input_ids = None
         hidden_states = self.model(
             input_ids=input_ids,
             inputs_embeds=inputs_embeds,

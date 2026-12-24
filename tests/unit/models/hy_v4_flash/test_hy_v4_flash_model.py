@@ -39,8 +39,8 @@ def test_worker_replays_selected_graph_with_only_live_outputs(monkeypatch):
     shape = SimpleNamespace(index_topk=2048, compressed_kv_dim=576)
     phase = SimpleNamespace(model=torch.nn.Identity(), config=shape, device=torch.device("cpu"),
                             layout=SimpleNamespace(phase="decode"))
-    owner = SimpleNamespace(engine_config=SimpleNamespace(Basic_Config=SimpleNamespace(enable_cuda_graphs=True)),
-                            world_size=1, graphs=Mock())
+    basic = SimpleNamespace(enable_cuda_graphs=True, kv_dtype="bfloat16")
+    owner = SimpleNamespace(engine_config=SimpleNamespace(Basic_Config=basic), world_size=1, graphs=Mock())
     model = FlashWorkerModel(owner, phase)
     model.free_pages = []
     model.widths = (1, 2, 4)
@@ -83,9 +83,10 @@ def _check_gloo_decode_shape(rank, rendezvous):
     dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2,
                             timeout=timedelta(seconds=30))
     try:
-        phase = SimpleNamespace(model=torch.nn.Identity(), config=SimpleNamespace(index_topk=2048),
+        phase = SimpleNamespace(model=torch.nn.Identity(), config=SimpleNamespace(index_topk=2048, compressed_kv_dim=576),
                                 device=torch.device("cpu"))
-        worker = FlashWorkerModel(SimpleNamespace(world_size=2), phase)
+        engine = SimpleNamespace(Basic_Config=SimpleNamespace(kv_dtype="bfloat16"))
+        worker = FlashWorkerModel(SimpleNamespace(world_size=2, engine_config=engine), phase)
         worker.widths = (1, 2, 4, 8)
         worker.decode_gloo = dist.new_group(backend="gloo")
         worker.step_maxima = torch.empty(2, dtype=torch.int64)

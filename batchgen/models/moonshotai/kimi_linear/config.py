@@ -136,6 +136,11 @@ class KimiLinearConfig(BaseModelConfig):
     # dataclass by :meth:`dsa` / kimi_k3/config.py (model gate).
     dsa_config: Optional[Dict[str, Any]] = None
 
+    # K3 wrapper fields, outside text_config. Older text-only configurations
+    # do not declare a tower and keep the original checkpoint partition.
+    vision_config: Optional[Dict[str, Any]] = None
+    media_placeholder_token_id: Optional[int] = None
+
     # ==================== MoE ====================
     num_local_experts: int = 256
     n_routed_experts: Optional[int] = 256
@@ -213,6 +218,8 @@ class KimiLinearConfig(BaseModelConfig):
                     .format(top_model_type, sorted(_K3_WRAPPER_MODEL_TYPES)))
             merged.update(data["text_config"])
             merged["model_type"] = top_model_type
+            for key in ("vision_config", "media_placeholder_token_id"):
+                merged[key] = data.get(key)
         else:
             merged.update(data)
             merged.setdefault("model_type", top_model_type)
@@ -228,6 +235,18 @@ class KimiLinearConfig(BaseModelConfig):
         return cls(**filtered)
 
     def __post_init__(self):
+        if self.vision_config is not None:
+            from .k3.vision import MEDIA_PAD_ID, MoonViTV2Config
+
+            if not is_k3_model_type(self.model_type):
+                raise ValueError("MoonViT-V2 requires a Kimi-K3 wrapper")
+            vision = MoonViTV2Config.from_hf_dict(self.vision_config)
+            if (type(self.media_placeholder_token_id) is not int
+                    or self.media_placeholder_token_id != MEDIA_PAD_ID):
+                raise ValueError(f"Kimi-K3 requires media_placeholder_token_id={MEDIA_PAD_ID}")
+            if vision.text_hidden_size != self.hidden_size:
+                raise ValueError("vision_config.text_hidden_size must match the language model hidden_size")
+
         # derived attention dims
         if self.qk_nope_head_dim is not None and self.qk_rope_head_dim is not None:
             self.head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim

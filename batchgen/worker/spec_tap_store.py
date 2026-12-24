@@ -14,13 +14,14 @@ from collections import OrderedDict
 import torch
 
 from batchgen.contracts.spec_algorithm import CaptureSpec, CapturedHiddenStates
+from batchgen.sequence.multimodal import digest_bytes
 
 MODULE_CONTRACT = {
     "purpose": "Retain committed target features on the host across phase changes and GPU eviction.",
     "state_lifetime": "process",
     "owned_mutable_state": ("SpecHiddenTapStore.entries", "SpecHiddenTapStore.staging",
                             "SpecHiddenTapStore.prefixes", "SpecTapEntry._buffers"),
-    "allowed_collaborators": ("batchgen.contracts.spec_algorithm",),
+    "allowed_collaborators": ("batchgen.contracts.spec_algorithm", "batchgen.sequence.multimodal"),
 }
 
 
@@ -54,6 +55,7 @@ class SpecTapEntry:
     last_token: int
     selections: dict[int, torch.Tensor] = field(default_factory=dict)
     capture_spec: CaptureSpec | None = None
+    image_digest: bytes | None = None
     _buffers: dict = field(default_factory=dict, init=False, repr=False, compare=False)
 
     @torch.inference_mode()
@@ -161,6 +163,8 @@ class SpecHiddenTapStore:
         key = tuple(entry.input_ids)
         # Python integer keys, never device scalars; this is prefill/retirement.
         key = tuple(int(token) for token in key)
+        if entry.image_digest is not None:
+            key = (entry.image_digest, *key)
         size = sum(t.numel() * t.element_size() for t in
                    (entry.input_ids, *entry.hidden_history.values(), *entry.selections.values()))
         if size > self.prefix_capacity_bytes:
@@ -169,18 +173,20 @@ class SpecHiddenTapStore:
         # their lengths while keeping the larger backing allocations alive.
         snapshot = SpecTapEntry({layer: value.clone() for layer, value in entry.hidden_history.items()},
                                 entry.input_ids.clone(), entry.last_token,
-                                {layer: value.clone() for layer, value in entry.selections.items()}, entry.capture_spec)
+                                {layer: value.clone() for layer, value in entry.selections.items()}, entry.capture_spec, entry.image_digest)
         self.prefixes.pop(key, None)
         self.prefixes[key] = (snapshot, size)
         while sum(size for _, size in self.prefixes.values()) > self.prefix_capacity_bytes:
             self.prefixes.popitem(last=False)
 
-    def seed_prefix(self, seq_uuid, prompt_tokens):
+    def seed_prefix(self, seq_uuid, prompt_tokens, *, image_digest=None):
         """Return the longest host-feature prefix eligible for a KV lookup."""
         best, best_length = None, 0
         candidates = [entry for entry, _ in self.prefixes.values()] + list(self.entries.values())
         prompt = torch.as_tensor(prompt_tokens, dtype=torch.int64, device="cpu")
         for entry in candidates:
+            if entry.image_digest != image_digest:
+                continue
             self._validate_entry(entry)
             length = min(prompt.numel(), entry.input_ids.numel())
             different = (prompt[:length] != entry.input_ids[:length]).nonzero()
@@ -210,7 +216,7 @@ class SpecHiddenTapStore:
                 taps,
                 best.input_ids[:best_length].clone(), int(prompt[best_length - 1]),
                 sel,
-                best.capture_spec,
+                best.capture_spec, image_digest,
             )
         return best_length
 
@@ -256,7 +262,7 @@ class SpecHiddenTapStore:
         self.entries[seq_uuid].last_token = int(token)
 
     @contextmanager
-    def prefill_capture(self, model, capture_factory, rows, input_ids):
+    def prefill_capture(self, model, capture_factory, rows, input_ids, *, sequence_for=None):
         """rows = (uuid, flat start, flat end, absolute context start)."""
         if not self.capture_layer_indices:
             yield
@@ -285,6 +291,8 @@ class SpecHiddenTapStore:
             self.capture(uuid, CapturedHiddenStates({layer: value[first:end] for layer, value in flat.items()},
                                                    capture_spec=self.capture_spec),
                          ids[first:end], int(ids[end - 1]), start=start)
+            if sequence_for is not None:
+                self.entries[uuid].image_digest = digest_bytes(sequence_for(uuid))
             for layer, (selected, key_slots, causal_starts) in getattr(taps, "selections", {}).items():
                 selected = selected.detach().to(device="cpu")[first:end].clone()
                 if causal_starts is not None:

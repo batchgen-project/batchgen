@@ -289,6 +289,10 @@ def run_deepgemm_masked_moe(
     row-major ``[E, S, 2I]`` buffer satisfies, so no copy and no compaction is
     needed to split them.
     """
+    from .fp8_backend import is_sm120
+
+    if is_sm120(x_fp8.device):
+        raise ValueError("SM120 grouped FP8 MoE consumes BF16 tokens before masked dispatch")
     if not isinstance(expected_m, int):
         raise RuntimeError(
             "expected_m must be a host int (it is a captured constant); got "

@@ -244,6 +244,7 @@ def test_kv_b_proj_is_phase_managed_so_the_skeleton_can_never_alias_it():
 # ===========================================================================
 
 def _buffers_class():
+    from batchgen.models.glm.glm5.fp8_backend import is_sm120
     from batchgen.models.glm.glm5.moe_ragged import (
         make_quant_buffers,
         ragged_row_capacity,
@@ -252,6 +253,7 @@ def _buffers_class():
     namespace = {
         "torch": torch,
         "logging": __import__("logging"),
+        "is_sm120": is_sm120,
         "_glm5_ragged_row_capacity": ragged_row_capacity,
         "_glm5_make_quant_buffers": make_quant_buffers,
     }
