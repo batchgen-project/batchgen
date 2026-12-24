@@ -443,7 +443,7 @@ class HyV4FlashConfig(BaseModelConfig):
 
 
 def load_serving_config(directory):
-    """Validate the released dimensions used by the Hopper cache and projection kernels."""
+    """Validate the released dimensions used by the Hopper and SM120 cache and projection kernels."""
     from pathlib import Path
     config = HyV4FlashConfig.from_json(Path(directory) / "config.json")
     validate_serving_config(config)

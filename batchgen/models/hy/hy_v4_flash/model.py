@@ -80,9 +80,13 @@ class FlashMLA(HyV4MLA):
     def materialize_pool_segment(self, *, latent, slots):
         from batchgen.models.wrappers.attention import AttnWrapperBase
         pool = AttnWrapperBase.current_phase_state().prefill_pool
-        if pool is None or slots.numel() != latent.shape[0] or latent.dtype != torch.bfloat16:
+        if pool is None or slots.numel() != latent.shape[0]:
             raise ValueError("Invalid Flash prefix materialization")
-        pool.k[self.layer_idx].view(-1, 576).index_copy_(0, slots.long(), latent.reshape(-1, 576))
+        cache = pool.k[self.layer_idx]
+        width = cache.size(-1)
+        if latent.dtype != cache.dtype or latent.numel() != slots.numel() * width:
+            raise ValueError("Flash prefix layout disagrees with MLA pool")
+        cache.view(-1, width).index_copy_(0, slots.long(), latent.reshape(-1, width))
         return len(slots)
 
     def forward(self, x, positions, start, cache):
