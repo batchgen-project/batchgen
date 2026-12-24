@@ -2,8 +2,6 @@
 from dataclasses import dataclass
 import torch
 
-from batchgen.contracts.kv_profile import FP8_DS_MLA_BYTES_PER_TOKEN
-
 from batchgen.config.config import EngineConfig, ModelConfig, prefill_token_cap_for_mode
 from ..hy_v4.hy_v4_native import PublishedWeights, initialize_engine
 
@@ -16,7 +14,7 @@ from .config import load_serving_config
 from .hy_v4_flash_publication import text_schema
 from .weight_map import DSA
 from .serving_arch import device_arch, layout_arch
-from .serving_attn import _PREFILL_ATTN_TILE_ROWS
+from .serving_attn import _PREFILL_ATTN_TILE_ROWS, kv_storage_layout
 from .serving_compressed_indexer import SCORE_QUERY_ROWS
 from .serving_moe import EXPERT_CHUNK_ROWS
 
@@ -79,7 +77,8 @@ def cache_bytes(config, *, kv_pages, page_tokens, index_pages, slots, kv_dtype="
         raise ValueError("Invalid HY4 Flash cache dimensions")
     layers = len(config.layer_types)
     dsa = config.layer_types.count(DSA)
-    row_bytes = FP8_DS_MLA_BYTES_PER_TOKEN if kv_dtype == "fp8_ds_mla" else config.compressed_kv_dim * 2
+    width, dtype = kv_storage_layout(config, kv_dtype)
+    row_bytes = width * dtype.itemsize
     return CacheBytes(layers * kv_pages * page_tokens * row_bytes,
                       dsa * index_pages * 64 * (config.index_head_dim + 4),
                       dsa * slots * 4 * (config.index_head_dim + 3) * 4, slots * 2 * 8)
@@ -168,19 +167,83 @@ def hy4_flash_prefill_prefix_pool_workspace_bytes(
     return ((total + gi - 1) // gi) * gi
 
 
+_ATTN_SHARDED_PREFIXES = (
+    "q_b_proj.", "kv_b_proj.", "linear_gate.", "o_proj.", "learnable_sink_param",
+)
+
+
+def resident_gpu_weight_bytes(schema, tp: int, ep: int) -> int:
+    """Checkpoint tensors materialized per rank, excluding the host Engram tables."""
+    experts = 0
+    sharded = 0
+    other = 0
+    for name, entry in schema.items():
+        if name.endswith(".multi_head_embedding.embedding.weight"):
+            continue
+        # Both BlockFP8Linear and FlashPhase._expert expand BF16 scales to FP32.
+        size = entry.byte_size * (2 if name.endswith("_scale_inv") else 1)
+        if ".mlp.experts." in name:
+            experts += size
+        elif (".self_attn." in name
+              and name.split(".self_attn.", 1)[1].startswith(_ATTN_SHARDED_PREFIXES)):
+            sharded += size
+        elif (".engram_layer." in name
+              and (".key_projs." in name or ".value_proj." in name)
+              and name.endswith(".weight")):
+            sharded += size
+        else:
+            other += size
+    return other + sharded // tp + experts // ep
+
+
+def resident_ep_prefill_token_cap_for_device(
+    rich, schema, prefill_layout, *, default_cap: int,
+    device_total_bytes: int, gpu_memory_frac: float,
+) -> int:
+    """Return a tighter resident-EP prefill micro-batch cap when default_cap overflows GPU HBM.
+
+    Returns 0 when default_cap fits (no override needed), or the largest power-of-2
+    cap <= default_cap whose resident weights + K3 prefill workspace fit inside
+    int(device_total_bytes * gpu_memory_frac).
+    """
+    if not 0 < gpu_memory_frac <= 1:
+        raise ValueError(f"hy_v4_flash requires 0 < gpu_memory_frac <= 1, got {gpu_memory_frac}")
+    tp = prefill_layout.attention.group_size
+    ep = prefill_layout.moe.group_size
+    budget = int(device_total_bytes * gpu_memory_frac) - resident_gpu_weight_bytes(schema, tp, ep)
+    cap = default_cap
+    while cap >= 8_192:
+        ws = hy4_flash_prefill_prefix_pool_workspace_bytes(rich, tp, ep, rich.quantization, cap)
+        if ws <= budget:
+            return 0 if cap == default_cap else cap
+        cap //= 2
+    raise ValueError(
+        f"hy_v4_flash resident_ep prefill cannot fit the minimum 8192-token workspace "
+        f"with {budget} bytes available after resident weights"
+    )
+
+
+def _device_total_memory_bytes(device_index: int) -> int:
+    count = torch.cuda.device_count()
+    if not 0 <= device_index < count:
+        raise ValueError(f"hy_v4_flash CUDA device {device_index} unavailable ({count} visible)")
+    return int(torch.cuda.get_device_properties(device_index).total_memory)
+
+
 class HyV4FlashInitializer:
     def __init__(self, input_arguments):
         if input_arguments is None:
             raise NotImplementedError("hy_v4_flash requires a checkpoint and single-node layout")
         arch, self.server_layout = _plan_layout(input_arguments)
         kv_dtype = getattr(input_arguments, "kv_dtype", "bfloat16")
-        if kv_dtype not in ("bf16", "bfloat16", "fp8_ds_mla"):
-            raise ValueError(f"Unsupported hy_v4_flash kv_dtype {kv_dtype!r}, expected BF16 or fp8_ds_mla")
         if getattr(input_arguments, "debug_num_layers", None) is not None:
             raise ValueError("hy_v4_flash does not support layer truncation")
         self.loaded_model_config = load_serving_config(input_arguments.cache_dir)
+        rich = self.loaded_model_config
+        row_width, storage_dtype = kv_storage_layout(rich, kv_dtype)
         self.args = input_arguments
         rich = self.loaded_model_config
+        row_width, storage_dtype = kv_storage_layout(rich, kv_dtype)
         self.model_config = ModelConfig()
         for name in ("model_type", "num_hidden_layers", "num_local_experts", "num_attention_heads",
                      "num_key_value_heads", "hidden_size", "intermediate_size", "compressed_kv_dim",
@@ -202,14 +265,19 @@ class HyV4FlashInitializer:
         basic.max_decoding_length = getattr(input_arguments, "max_decoding_length", None)
         basic.prefill_moe_mode = ("streamed" if self.server_layout.prefill.moe.residency == RESIDENCY_STREAMED
                                   else "resident_ep")
-        basic.weight_dtype = basic.kv_dtype = basic.attention_dtype = basic.activation_dtype = "bfloat16"
-        basic.kv_dtype_torch = basic.activation_dtype_torch = basic.weight_dtype_torch = torch.bfloat16
-        row_width = rich.compressed_kv_dim
-        if kv_dtype == "fp8_ds_mla":
-            basic.kv_dtype = kv_dtype
-            basic.kv_dtype_torch = torch.uint8
-            row_width = FP8_DS_MLA_BYTES_PER_TOKEN
+        basic.weight_dtype = basic.attention_dtype = basic.activation_dtype = "bfloat16"
+        basic.activation_dtype_torch = basic.weight_dtype_torch = torch.bfloat16
+        basic.kv_dtype = "bfloat16" if kv_dtype == "bf16" else kv_dtype
+        basic.kv_dtype_torch = storage_dtype
+        schema = text_schema(self.loaded_model_config)
         batching = self.engine_config.Module_Batching_Config
+        if basic.prefill_moe_mode == "resident_ep":
+            batching.resident_ep_prefill_token_cap = resident_ep_prefill_token_cap_for_device(
+                rich, schema, self.server_layout.prefill,
+                default_cap=batching.prefill_micro_batch_token_cap,
+                device_total_bytes=_device_total_memory_bytes(basic.device),
+                gpu_memory_frac=float(input_arguments.gpu_memory_frac),
+            )
         batching.prefill_prefix_pool_workspace_bytes = hy4_flash_prefill_prefix_pool_workspace_bytes(
             rich, self.server_layout.prefill.attention.group_size,
             self.server_layout.prefill.moe.group_size, rich.quantization,
@@ -219,11 +287,10 @@ class HyV4FlashInitializer:
         self.engine_config.EP_Config.num_local_expert_per_layer = rich.n_routed_experts // basic.world_size
         for kv in (self.engine_config.Host_Paged_KV_Config, self.engine_config.Device_Paged_KV_Config):
             kv.num_layers, kv.num_k_heads, kv.k_head_dim = rich.num_hidden_layers, 1, row_width
-            kv.kv_dtype = "uint8" if kv_dtype == "fp8_ds_mla" else "bfloat16"
+            kv.kv_dtype = str(storage_dtype).removeprefix("torch.")
         buffers = self.engine_config.GPU_Buffer_Config
         buffers.num_prefill_module_buffer = {}
         buffers.num_decoding_module_buffer = {}
-        schema = text_schema(self.loaded_model_config)
         self.engram_table_bytes = sum(v.byte_size for n, v in schema.items()
                                       if n.endswith(".multi_head_embedding.embedding.weight"))
         self.transformer_bytes = sum(v.byte_size for v in schema.values()) - self.engram_table_bytes

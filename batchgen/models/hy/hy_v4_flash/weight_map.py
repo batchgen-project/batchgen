@@ -69,7 +69,9 @@ def expected_tensor_names(config, *, quantization="bf16"):
 def classify(name):
     if name in GLOBAL:
         return shared.classify(name)
-    if name in shared._VIT_FIXED or name in shared._DFLY_FIXED:
+    if name in shared._VIT_FIXED:
+        return GROUP_VIT, True
+    if name in shared._DFLY_FIXED:
         return shared.classify(name)
     match = re.fullmatch(r"(vit\.layers|model\.dfly_layers|model\.layers)\.(0|[1-9][0-9]*)\.(.+)", name)
     if match:

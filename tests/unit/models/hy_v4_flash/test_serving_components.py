@@ -216,6 +216,15 @@ def test_multisequence_packed_state():
         [120002, 120002], [1, 120002], [22, 21], [3, 22], [4, 3]]
 
 
+def _phase_weights(cfg):
+    schema = text_schema(cfg)
+    tensors = {}
+    for name, record in schema.items():
+        path, _, leaf = name.rpartition(".")
+        tensors.setdefault(path, {})[leaf] = torch.zeros(record.shape, dtype=getattr(torch, record.dtype))
+    return SimpleNamespace(get_weights=tensors.__getitem__)
+
+
 @pytest.mark.parametrize("quant", ["fp8", "bf16"])
 def test_phase_binds_attention_and_expert_shards(tiny, monkeypatch, quant):
     from batchgen.models.hy.hy_v4_flash.Parallel_Strategy_Manager import FlashPhase
@@ -223,12 +232,7 @@ def test_phase_binds_attention_and_expert_shards(tiny, monkeypatch, quant):
                   swa_v_head_dim=128, qk_nope_head_dim=192, swa_qk_nope_head_dim=192,
                   engram=dict(tiny.engram, layer_ids=[]))
     # Use block-aligned K and local head widths so TP weight and scale slices match.
-    schema = text_schema(cfg)
-    tensors = {}
-    for name, record in schema.items():
-        path, _, leaf = name.rpartition(".")
-        tensors.setdefault(path, {})[leaf] = torch.zeros(record.shape, dtype=getattr(torch, record.dtype))
-    weights = SimpleNamespace(get_weights=tensors.__getitem__)
+    weights = _phase_weights(cfg)
     layout = plan_layout(SimpleNamespace(gpu_arch="hopper", world_size=2, decode_attention_tp=2))
     phase = FlashPhase(cfg, layout.decode, 1, weights, "cpu", object(), object())
     assert [l.self_attn.num_heads for l in phase.model.model.layers] == [1, 2, 1, 2]
@@ -374,6 +378,78 @@ def test_prefix_transfer_between_workers(tiny, length):
         dst.restore(1, [1, 2], damaged)
 
 
+@pytest.mark.parametrize("decode_tp,decode_first", [(1, False), (1, True), (2, False), (4, False), (8, False)])
+def test_phase_skeleton_and_stream_buffers(tiny, monkeypatch, decode_tp, decode_first):
+    from batchgen.config.config import EngineConfig
+    from batchgen.models.hy.hy_v4_flash.Parallel_Strategy_Manager import (
+        HyV4FlashParallelStrategyManager,
+    )
+    from batchgen.contracts.phase_lifecycle import ExitMode, PhaseEnterContext, PhaseKey
+
+    cfg = replace(tiny, quantization="bf16", num_attention_heads=8, swa_num_attention_heads=8,
+                  n_routed_experts=8, num_local_experts=8, engram=dict(tiny.engram, layer_ids=[]))
+    cfg.parameter_server = _phase_weights(cfg)
+    engine = EngineConfig()
+    engine.Basic_Config.kv_dtype = "bfloat16"
+    engine.Basic_Config.server_layout = plan_layout(SimpleNamespace(
+        gpu_arch="sm120", world_size=8, decode_attention_tp=decode_tp,
+    ))
+    pm = HyV4FlashParallelStrategyManager(cfg, engine, local_rank=1, global_rank=1, world_size=8)
+    pm.device = torch.device("cpu")
+    ep = object()
+    monkeypatch.setattr(pm, "_groups", lambda layout: (object(), ep))
+    build = pm.build_phase
+
+    def check_lazy_build(*args):
+        phase = build(*args)
+        if phase.streamed:
+            assert phase._buffers is phase._copy_stream is phase._ready is phase._consumed is None
+        return phase
+
+    monkeypatch.setattr(pm, "build_phase", check_lazy_build)
+    p, d = (PhaseKey(name, "streamed") for name in ("prefill", "decode"))
+    ctx = PhaseEnterContext(max_num_seq=4, comm=object())
+    if decode_first:
+        decode = pm.phase_enter(d, ctx)[0].phase
+        pm.phase_exit(d, ExitMode.SUSPEND)
+    worker = pm.phase_enter(p, ctx)[0]
+    prefill = worker.phase
+    buffers = prefill._buffers
+    assert len(buffers) == 2 and buffers[0]["gate_up_proj"] is not buffers[1]["gate_up_proj"]
+    prefill.ensure_stream_buffers()
+    assert prefill._buffers is buffers
+    worker.finish_phase()
+    assert prefill._buffers is None
+    monkeypatch.setattr("batchgen.models.hy.hy_v4_flash.Parallel_Strategy_Manager.forward_packed",
+                        lambda *args, **kwargs: prefill._buffers)
+    assert prefill.forward(None, rows_per_rank=1) is prefill._buffers
+    assert prefill._buffers is not buffers and prefill._buffers is not None
+    pm.phase_exit(p, ExitMode.SUSPEND)
+    assert prefill._buffers is None
+    if not decode_first:
+        decode = pm.phase_enter(d, ctx)[0].phase
+        pm.phase_exit(d, ExitMode.SUSPEND)
+
+    assert (prefill.model is decode.model) == (decode_tp == 1)
+    assert (prefill.embeddings is decode.embeddings) == (decode_tp == 1)
+    assert prefill.streamed and not decode.streamed and prefill.experts is not decode.experts
+    assert prefill.ep_group is None and decode.ep_group is ep
+    assert prefill.expert_start == 0 and decode.expert_start == 1
+    assert prefill.experts[1]["gate_up_proj"].shape[0] == 8
+    assert decode.experts[1]["gate_up_proj"].shape[0] == 1
+
+    assert pm.phase_enter(p, ctx)[0] is worker and prefill._buffers is not None
+    if decode_first:
+        pm.phase_exit(d, ExitMode.RETIRE)
+        assert prefill.model is decode.model and prefill.embeddings is decode.embeddings
+    pm.phase_exit(p, ExitMode.RETIRE)
+    assert prefill._buffers is None
+    if not decode_first:
+        assert pm.phase_enter(d, ctx)[0].phase is decode
+        assert decode.model.model.layers[0].self_attn.num_heads == 8 // decode_tp
+        pm.phase_exit(d, ExitMode.RETIRE)
+
+
 @pytest.fixture
 def worker_manager(tiny, monkeypatch):
     from batchgen.config.config import EngineConfig
@@ -382,13 +458,15 @@ def worker_manager(tiny, monkeypatch):
 
     engine = EngineConfig()
     engine.Basic_Config.enable_cuda_graphs = True
+    engine.Basic_Config.kv_dtype = "bfloat16"
     engine.Basic_Config.server_layout = plan_layout(SimpleNamespace(gpu_arch="hopper", world_size=1))
     tiny.parameter_server = object()
     pm = HyV4FlashParallelStrategyManager(tiny, engine)
     def build(phase, weights, tp, ep):
         assert weights is tiny.parameter_server and tp is ep is None
         return SimpleNamespace(config=tiny, device=torch.device("cpu"), tp_group=tp, rank=0,
-                               layout=getattr(pm.layout, phase), model=HyV4FlashForCausalLM(tiny))
+                               layout=getattr(pm.layout, phase), model=HyV4FlashForCausalLM(tiny),
+                               ensure_stream_buffers=lambda: None, release_stream_buffers=lambda: None)
     monkeypatch.setattr(pm, "build_phase", build)
     return pm
 
@@ -547,8 +625,11 @@ def test_workspace_matches_planner(release, tmp_path, monkeypatch, quant, tp, ex
     from batchgen.models.hy.hy_v4_flash import hy_v4_flash_initializer as module
     cfg = replace(release, quantization=quant)
     monkeypatch.setattr(module, "load_serving_config", lambda _: cfg)
-    init = module.HyV4FlashInitializer(SimpleNamespace(gpu_arch="hopper", world_size=8, cache_dir=tmp_path,
-                                                        prefill_attention_tp=tp, prefill_moe_mode="resident_ep"))
+    monkeypatch.setattr(module, "_device_total_memory_bytes", lambda _: 128 << 30)
+    init = module.HyV4FlashInitializer(SimpleNamespace(
+        gpu_arch="hopper", world_size=8, cache_dir=tmp_path, gpu_memory_frac=0.90,
+        prefill_attention_tp=tp, prefill_moe_mode="resident_ep",
+    ))
     assert module.hy4_flash_prefill_prefix_pool_workspace_bytes(cfg, tp, 8, quant, 131072) == expected_gib << 30
     assert init.engine_config.Module_Batching_Config.prefill_prefix_pool_workspace_bytes == expected_gib << 30
     assert module.hy4_flash_prefill_prefix_pool_workspace_bytes(cfg, tp, 8, quant, 1) == 3 << 30
@@ -560,6 +641,58 @@ def test_workspace_refuses_invalid_geometry(release, tp, ep, q, n):
     from batchgen.models.hy.hy_v4_flash.hy_v4_flash_initializer import hy4_flash_prefill_prefix_pool_workspace_bytes
     with pytest.raises(ValueError, match="workspace layout"):
         hy4_flash_prefill_prefix_pool_workspace_bytes(release, tp, ep, q, n)
+
+
+@pytest.mark.parametrize("world_size,device_gib,expected_cap,expected_ws_gib", [
+    (4, 71.12, 65_536, 15),
+    (8, 71.12, 0, 21),
+    (4, 141.0, 0, 21),
+])
+def test_resident_ep_prefill_token_cap_scales_with_device_memory(
+    release, tmp_path, monkeypatch, world_size, device_gib, expected_cap, expected_ws_gib
+):
+    from batchgen.models.hy.hy_v4_flash import hy_v4_flash_initializer as module
+    cfg = replace(release, quantization="fp8")
+    monkeypatch.setattr(module, "load_serving_config", lambda _: cfg)
+    monkeypatch.setattr(module, "_device_total_memory_bytes", lambda _: int(device_gib * (1 << 30)))
+    init = module.HyV4FlashInitializer(SimpleNamespace(
+        gpu_arch="sm120", world_size=world_size, cache_dir=tmp_path,
+        prefill_attention_tp=1, decode_attention_tp=1,
+        prefill_moe_mode="resident_ep", gpu_memory_frac=0.90,
+    ))
+    batching = init.engine_config.Module_Batching_Config
+    assert batching.resident_ep_prefill_token_cap == expected_cap
+    assert batching.prefill_prefix_pool_workspace_bytes == expected_ws_gib << 30
+
+
+def test_resident_ep_cap_refuses_unusable_budget(release, monkeypatch):
+    from batchgen.models.hy.hy_v4_flash import hy_v4_flash_initializer as module
+    cfg = replace(release, quantization="fp8")
+    layout = plan_layout(SimpleNamespace(gpu_arch="sm120", world_size=4, prefill_moe_mode="resident_ep"))
+    schema = text_schema(cfg)
+    # BF16 scales are published at two bytes per element and resident at four.
+    expected = sum(
+        (entry.byte_size * (2 if name.endswith("_scale_inv") else 1)) // (4 if ".mlp.experts." in name else 1)
+        for name, entry in schema.items() if not name.endswith(".multi_head_embedding.embedding.weight")
+    )
+    assert module.resident_gpu_weight_bytes(schema, 1, 4) == expected
+    minimum = module.hy4_flash_prefill_prefix_pool_workspace_bytes(cfg, 1, 4, "fp8", 8192)
+
+    def cap(available, fraction):
+        return module.resident_ep_prefill_token_cap_for_device(
+            cfg, schema, layout.prefill, default_cap=131072,
+            device_total_bytes=expected + available, gpu_memory_frac=fraction,
+        )
+
+    assert cap(minimum, 1.0) == 8192
+    with pytest.raises(ValueError, match="cannot fit"):
+        cap(minimum - 1, 1.0)
+    for fraction in (0, -1, 1.1):
+        with pytest.raises(ValueError, match="gpu_memory_frac"):
+            cap(minimum, fraction)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    with pytest.raises(ValueError, match="CUDA device 1 unavailable"):
+        module._device_total_memory_bytes(1)
 
 
 def test_admission_restores_host_prefix_before_decode(worker_manager, monkeypatch):
@@ -1233,7 +1366,7 @@ def test_same_chunk_prefix_segments_plan_and_history_parity(tiny):
     owner = SimpleNamespace(
         rank=0, world_size=1, host_pages=host,
         core_engine=SimpleNamespace(host_paged_kv_worker_view=FakeView()),
-        engine_config=SimpleNamespace(Basic_Config=SimpleNamespace(enable_cuda_graphs=False)),
+        engine_config=SimpleNamespace(Basic_Config=SimpleNamespace(enable_cuda_graphs=False, kv_dtype="bfloat16")),
     )
     runtime = FlashWorkerModel(owner, FakePhase())
     runtime._host = lambda: (FakeView(), host)

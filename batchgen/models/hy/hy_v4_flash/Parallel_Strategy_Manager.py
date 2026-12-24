@@ -29,7 +29,8 @@ from .wrappers import forward_packed
 class FlashPhase:
     """One phase with head-sharded attention, local experts and host-owned Engram tables."""
 
-    def __init__(self, config, layout, rank, weights, device, tp_group, ep_group, resident_experts=None):
+    def __init__(self, config, layout, rank, weights, device, tp_group, ep_group,
+                 resident_experts=None, shared_skeleton=None):
         self.config, self.layout, self.rank = config, layout, rank
         tp = layout.attention.group_size
         ep = layout.moe.group_size
@@ -43,14 +44,25 @@ class FlashPhase:
         self.device = torch.device(device)
         self.streamed = layout.moe.residency == "streamed"
         self.expert_start = rank % ep * (config.n_routed_experts // ep)
-        self.embeddings = {}
+        self._copy_stream = None
+        self._buffers = None
+        self._ready = None
+        self._consumed = None
+        self._used = [False, False]
         self.experts = {} if resident_experts is None else resident_experts
-        with _true_module_shapes(), torch.device("meta"):
-            self.model = HyV4FlashForCausalLM(config).eval()
+        if shared_skeleton is None:
+            self.embeddings = {}
+            with _true_module_shapes(), torch.device("meta"):
+                self.model = HyV4FlashForCausalLM(config).eval()
+        else:
+            self.model, self.embeddings = shared_skeleton
         schema = text_schema(config)
         scaled = {}
         modules = {}
         for name, entry in schema.items():
+            is_expert = ".mlp.experts." in name
+            if shared_skeleton is not None and not is_expert:
+                continue
             parent, _, leaf = name.rpartition(".")
             if parent not in modules:
                 modules[parent] = weights.get_weights(parent)
@@ -61,7 +73,7 @@ class FlashPhase:
             if ".multi_head_embedding.embedding.weight" in name:
                 self.embeddings[int(name.split(".")[2])] = MappedEmbedding(tensor, self.device)
                 continue
-            if ".mlp.experts." in name:
+            if is_expert:
                 if resident_experts is not None:
                     continue
                 count = config.n_routed_experts // ep
@@ -91,6 +103,9 @@ class FlashPhase:
                     setattr(dest, key, value)
                 else:
                     setattr(dest, key, nn.Parameter(value, requires_grad=False))
+        if shared_skeleton is not None:
+            # Sharding and binding below modify the model in place.
+            return
         for parent, args in scaled.items():
             path, _, key = parent.rpartition(".")
             setattr(self.model.get_submodule(path), key, BlockFP8Linear(args["weight"], args["weight_scale_inv"]))
@@ -115,16 +130,36 @@ class FlashPhase:
                 self.embeddings[i] = (self.embeddings[i], gamma, torch.cat([p.weight for p in projections]),
                                       bias, stack_carrier_weights(eng), first, tp_group)
 
-        if self.streamed:
-            self._copy_stream = torch.cuda.Stream(device=self.device)
-            self._buffers = []
-            template = self.experts[config.first_k_dense_replace]
-            for _ in range(2):
-                self._buffers.append({k: torch.empty_like(v, device=self.device)
-                                      for k, v in template.items()})
+    def ensure_stream_buffers(self):
+        if not self.streamed or self._buffers is not None:
+            return
+        template = self.experts[self.config.first_k_dense_replace]
+        if self.device.type == "cuda":
+            if self._copy_stream is None:
+                self._copy_stream = torch.cuda.Stream(device=self.device)
             self._ready = [torch.cuda.Event(), torch.cuda.Event()]
             self._consumed = [torch.cuda.Event(), torch.cuda.Event()]
-            self._used = [False, False]
+        self._buffers = [
+            {k: torch.empty_like(v, device=self.device) for k, v in template.items()}
+            for _ in range(2)
+        ]
+        if self._copy_stream is not None:
+            # Recycled storage can still have pending work on the allocating stream.
+            self._copy_stream.wait_stream(torch.cuda.current_stream(self.device))
+        self._used = [False, False]
+
+    def release_stream_buffers(self):
+        if not self.streamed or self._buffers is None:
+            return
+        # Drain both users of the double buffer at the phase boundary.
+        if self.device.type == "cuda":
+            torch.cuda.current_stream(self.device).synchronize()
+            if self._copy_stream is not None:
+                self._copy_stream.synchronize()
+        self._buffers = None
+        self._ready = None
+        self._consumed = None
+        self._used = [False, False]
 
     @classmethod
     def alias(cls, source, layout):
@@ -165,6 +200,8 @@ class FlashPhase:
 
     @torch.inference_mode()
     def forward(self, input_ids, *, rows_per_rank, **state):
+        if self.streamed:
+            self.ensure_stream_buffers()
         tp = self.layout.attention.group_size
 
         @contextmanager
@@ -238,18 +275,20 @@ class HyV4FlashParallelStrategyManager(HyV4WorkerDiagnostics):
         if phase not in ("prefill", "decode"):
             raise ValueError(f"Unknown hy_v4_flash phase {phase!r}")
         layout = getattr(self.layout, phase)
-        resident = None
-        if layout.moe.residency == RESIDENCY_RESIDENT:
-            for _, model in self._instances.values():
-                peer = model.phase
-                if (peer.layout.attention == layout.attention and peer.layout.moe == layout.moe
-                        and peer.layout.world_size == layout.world_size and not peer.streamed):
+        resident = shared_skeleton = None
+        for _, model in self._instances.values():
+            peer = model.phase
+            if peer.device != self.device or peer.layout.world_size != layout.world_size:
+                continue
+            same_attention = peer.layout.attention == layout.attention
+            if layout.moe.residency == RESIDENCY_RESIDENT and not peer.streamed and peer.layout.moe == layout.moe:
+                if same_attention:
                     return FlashPhase.alias(peer, layout)
-                if peer.layout.moe == layout.moe:
-                    resident = peer.experts
-                    break
-        return FlashPhase(self.config, layout, self.rank, weights, self.device,
-                          tp_group, ep_group, resident_experts=resident)
+                resident = peer.experts
+            if same_attention:
+                shared_skeleton = (peer.model, peer.embeddings)
+        return FlashPhase(self.config, layout, self.rank, weights, self.device, tp_group, ep_group,
+                          resident_experts=resident, shared_skeleton=shared_skeleton)
 
     def prewarm_decode(self, phase, state, bucket_inputs):
         if phase.layout != self.layout.decode:
@@ -348,6 +387,7 @@ class HyV4FlashParallelStrategyManager(HyV4WorkerDiagnostics):
             phase = self.build_phase(key.phase, self.config.parameter_server, *groups)
             existing = (key, FlashWorkerModel(self, phase))
             self._instances[key.phase] = existing
+        existing[1].phase.ensure_stream_buffers()
         self._active, self.model = key, existing[1]
         self.attn_tp_size = getattr(self.layout, key.phase).attention.group_size
         self.attn_tp_group = self.model.phase.tp_group
@@ -382,6 +422,7 @@ class HyV4FlashParallelStrategyManager(HyV4WorkerDiagnostics):
         if self._active == key:
             existing[1].finish_phase()
             self._active, self.model = None, None
+        existing[1].phase.release_stream_buffers()
         if mode is ExitMode.RETIRE:
             del self._instances[key.phase]
             if key.phase == "decode":

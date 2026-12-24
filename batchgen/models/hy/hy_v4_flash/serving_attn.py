@@ -14,6 +14,17 @@ from .serving_arch import is_sm120 as _is_sm120
 _PREFILL_ATTN_TILE_ROWS = 32768
 
 
+def kv_storage_layout(config, kv_dtype):
+    """Physical row width and storage dtype shared by host and device MLA."""
+    if kv_dtype in ("bf16", "bfloat16"):
+        return config.compressed_kv_dim, torch.bfloat16
+    if kv_dtype == "fp8_ds_mla":
+        if (config.kv_lora_rank, config.qk_rope_head_dim) != (512, 64):
+            raise ValueError("hy_v4_flash fp8_ds_mla requires 512 latent and 64 RoPE values")
+        return FP8_DS_MLA_BYTES_PER_TOKEN, torch.uint8
+    raise ValueError(f"Unsupported hy_v4_flash kv_dtype {kv_dtype!r}, expected BF16 or fp8_ds_mla")
+
+
 class BlockFP8Linear(nn.Module):
     def __init__(self, weight, scale_inv):
         super().__init__()
