@@ -857,15 +857,25 @@ class LateDeepGemmCompileError(RuntimeError):
 
 _deepgemm_baseline: Optional[frozenset] = None
 _unarmed_reported: set = set()
+_warned_missing_deepgemm_cache = False
 
 
 def _deepgemm_kernel_names() -> frozenset:
     """Snapshot the node-wide cache by name so an eviction cannot hide a compile."""
+    global _warned_missing_deepgemm_cache
     root = os.environ.get("DG_JIT_CACHE_DIR") or Path.home() / ".deep_gemm"
+    cache_dir = Path(root) / "cache"
     try:
-        with os.scandir(Path(root) / "cache") as entries:
+        with os.scandir(cache_dir) as entries:
             return frozenset(e.name for e in entries if e.name.startswith("kernel.") and e.is_dir())
     except FileNotFoundError:
+        if not _warned_missing_deepgemm_cache:
+            _warned_missing_deepgemm_cache = True
+            logger.warning(
+                "%s DeepGEMM cache directory %s does not exist; starting with empty baseline",
+                DEEPGEMM_LOG_TAG,
+                cache_dir,
+            )
         return frozenset()
 
 
