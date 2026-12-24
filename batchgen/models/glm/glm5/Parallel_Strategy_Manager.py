@@ -556,6 +556,8 @@ class GLM5ParallelStrategyManager:
         It bounds the geometry span (the context-proportional statics cap),
         so the worker hands it down here — nothing else sets it.
         """
+        if getattr(self.engine_config.Basic_Config, "gpu_arch", None) == "sm120":
+            return 0.0
         if gpu_manager is None:
             if torch.cuda.is_available():
                 raise RuntimeError("GLM-5 decode prewarm requires a bound GPU KV manager")
@@ -617,6 +619,8 @@ class GLM5ParallelStrategyManager:
         geometry). The serving kernels' keys and the reasons for every
         witness are in ``triton_prewarm``.
         """
+        if getattr(self.engine_config.Basic_Config, "gpu_arch", None) == "sm120":
+            return 0.0
         if not torch.cuda.is_available():
             return 0.0
         from .triton_prewarm import (
@@ -669,6 +673,8 @@ class GLM5ParallelStrategyManager:
     def _check_late_deepgemm_compiles(self, where):
         """Log the DeepGEMM kernels compiled since the last geometry
         prewarm; ``debug_state.glm5_triton_strict`` makes it raise."""
+        if getattr(self.engine_config.Basic_Config, "gpu_arch", None) == "sm120":
+            return
         if not torch.cuda.is_available():
             return
         from .deepgemm_prewarm import check_late_compiles
@@ -1847,7 +1853,7 @@ class GLM5ParallelStrategyManager:
             # layout from enable_deepep and adopts a 2-tuple here, a 3-tuple
             # otherwise; the two must agree, which the destination rows below
             # and that method's alias check together enforce.
-            fused = bool(getattr(moe, "glm5_deepep_ll", False))
+            fused = bool(getattr(moe, "glm5_deepep_ll", False) or getattr(moe, "_sm120", False))
             gate_shape = first[names[0]].shape
             up_shape = first[names[1]].shape
             if fused and (tuple(gate_shape) != tuple(up_shape)):
@@ -2013,6 +2019,14 @@ class GLM5ParallelStrategyManager:
                     mla_decoding_flashmla_attn_mode_3_fp8_kv_bf16_attn, attn_module))
                 setattr(attn_module, "fused_get_query_states_triton", types.MethodType(
                     fused_get_query_states_triton, attn_module))
+            elif self.engine_config.Basic_Config.gpu_arch == "sm120":
+                from batchgen.models.wrappers.attention import AttnWrapperBase as PhaseOwner
+                from .fp8_backend import sm120_dense_prefill
+
+                attn_module.batchgen_phase_state = PhaseOwner.current_phase_state()
+                attn_module.prefill_attn_w8a16_prepacked = types.MethodType(
+                    sm120_dense_prefill, attn_module,
+                )
             elif self.engine_config.Basic_Config.gpu_arch == "ampere":
                 from batchgen.ops.attention.mla.fa2_backend import mla_chunked_prefill_flashattention2
                 from batchgen.ops.attention.mla.torch_backend import mla_decoding_torch
@@ -2574,6 +2588,10 @@ class GLM5ParallelStrategyManager:
             GLM5AttnWrapper._dsa_short_count = 0
             GLM5AttnWrapper._dsa_prev_topk_indices = None
         else:
+            # SM120 selects the short path from CPU max_seqlen. Do not
+            # synchronize a GPU count of the short rows.
+            if getattr(self.engine_config.Basic_Config, "gpu_arch", None) == "sm120":
+                index_topk = None
             reset_sparse_decode_step_state(
                 GLM5AttnWrapper, cache_seqlens, index_topk
             )
