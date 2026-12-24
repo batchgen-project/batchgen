@@ -43,7 +43,7 @@ from .eplb import (
     validate_rank_eplb_tables,
     verify_fixed_eplb_plan_consistent,
 )
-from .fp8_moe import ExpertStack, grouped_moe, require_kernels
+from .fp8_moe import ExpertStack, grouped_moe, prepare_fp8_linear_ue8m0, require_kernels
 from .hy_v4_native import PublishedWeights
 from .hy_v4_parameter_server import HyV4ParameterServer, _build_skeleton
 from .model import (
@@ -1434,6 +1434,9 @@ class HyV4ParallelStrategyManager(HyV4WorkerDiagnostics):
                 }
             for name, tensor in parameters.items():
                 _bind_parameter(model, f"model.layers.{i}.self_attn.module.{name}", tensor)
+            if attn.module_type == "attn_fp8":
+                prepare_fp8_linear_ue8m0(attn.module.o_proj)
+                prepare_fp8_linear_ue8m0(attn.module.linear_gate)
             if attn.persistent and use_serving_fast_path:
                 bind_absorbed_kv_weights(attn.module)
                 bind_packed_qkv_gate_weight(attn.module)
