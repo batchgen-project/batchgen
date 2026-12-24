@@ -638,6 +638,18 @@ class BatchGenWorkerArgs:
     weights_memfd_pid: int = -1
     weights_memfd_fd: int = -1
     tensor_meta_memfd_fd: int = -1
+    # hy_v4_flash FlashHostPages side-state arena: an anonymous memfd the
+    # server owns, so the arena outlives a worker-pool restart exactly like
+    # the host KV pages it is indexed by.
+    flash_host_pages_memfd_pid: int = -1
+    flash_host_pages_memfd_fd: int = -1
+
+    # Worker island this cohort belongs to (0 = the single, whole-node
+    # island every launch uses today) and the NUMA nodes its host
+    # allocations may land on (empty = no restriction beyond the inherited
+    # cpuset/mempolicy).
+    island_id: int = 0
+    allowed_numa_nodes: Tuple[int, ...] = ()
 
     distributed_weight_config: Optional[str] = None
     distributed_weight_cohort: Optional[str] = None
@@ -1380,6 +1392,12 @@ class BatchGenWorker:
             self._kv_state.update_host_kv_views(worker_view_aux=self._kv_state.host_paged_kv_worker_view.auxiliary)
         else:
             self.core_engine.host_paged_kv_worker_view = self._kv_state.host_paged_kv_worker_view
+        # The native engine only accepts bound properties. Keep the arena
+        # identity on the Python config shared with the model manager.
+        self.engine_config.Basic_Config.flash_host_pages_memfd_identity = (
+            int(getattr(self.args, "flash_host_pages_memfd_pid", -1)),
+            int(getattr(self.args, "flash_host_pages_memfd_fd", -1)),
+        )
         self.engine_config.Basic_Config.num_queries = num_queries
 
         require_cuda_graph_flag_supported(self.model_name, enable_cuda_graph=getattr(self.args, "enable_cuda_graph", False))
