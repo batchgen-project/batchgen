@@ -7,6 +7,7 @@ import argparse
 import fcntl
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -22,6 +23,7 @@ from typing import Any, Iterable
 
 
 HOST_LOCK_ROOT = Path("/tmp/batchgen-runtime-locks")
+logger = logging.getLogger(__name__)
 LANE_LOCK_ROOT = Path("/tmp/batchgen-lane-leases")
 STATE_ROOT = Path("/tmp/batchgen-lanes")
 SHM_ROOT = Path("/dev/shm")
@@ -478,9 +480,7 @@ def _memfd_resident_lower_bound(
         maps_text = maps_path.read_text()
         numa_text = numa_maps_path.read_text()
     except OSError as exc:
-        import logging
-
-        logging.getLogger(__name__).warning(
+        logger.warning(
             "Cannot inspect proc maps for pid %s (%s); treating resident memory as 0",
             pid,
             exc,
