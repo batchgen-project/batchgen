@@ -172,10 +172,16 @@ def build_host_kv_config(
     model_name: str,
     host_kv_cache_size: int,
     shm_name: str = HOST_KV_SHM_NAME,
-    *, kv_dtype: str = "bfloat16",
+    *,
+    kv_dtype: str = "bfloat16",
 ) -> Any:
     """Build a config without a creator placement constraint."""
-    return build_server_host_kv_config(model_name, host_kv_cache_size, shm_name)
+    return build_server_host_kv_config(
+        model_name,
+        host_kv_cache_size,
+        shm_name,
+        kv_dtype=kv_dtype,
+    )
 
 
 def build_server_host_kv_config(
@@ -183,6 +189,7 @@ def build_server_host_kv_config(
     host_kv_cache_size: int,
     shm_name: str = HOST_KV_SHM_NAME,
     *,
+    kv_dtype: str = "bfloat16",
     allowed_numa_nodes: tuple[int, ...] = (),
 ) -> Any:
     """Build a core HostPagedKVConfig for the given model and host budget."""
