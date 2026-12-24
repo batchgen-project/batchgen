@@ -88,6 +88,24 @@ def test_mixed_temperature_dp_groups_keep_sampling_collectives_within_tp(name, m
             torch.testing.assert_close(a, b, atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("sink_enabled", [False, True])
+def test_math_sdpa_tiles_preserve_group_order_and_query_masks(monkeypatch, sink_enabled):
+    from batchgen.speculative.algorithms import common
+
+    q = torch.randn(2, 5, 6, 4)
+    k = torch.randn(2, 7, 3, 4)
+    v = torch.randn(2, 7, 3, 2)
+    mask = torch.rand(2, 5, 7) > 0.5
+    mask[:, 2] = False
+    sink = torch.randn(6) if sink_enabled else None
+    expected = attend(q, k, v, mask, sink=sink)
+    # Force two KV groups and two queries per tile, with both tails partial.
+    keys = 7 + int(sink_enabled)
+    monkeypatch.setattr(common, "_SDPA_KV_ELEMENTS", 2 * keys * 2 * 6)
+    monkeypatch.setattr(common, "_SDPA_SCORE_ELEMENTS", 2 * keys * 4 * 2)
+    torch.testing.assert_close(attend(q, k, v, mask, sink=sink), expected)
+
+
 @pytest.mark.parametrize("width", [1, 4, 10])
 @pytest.mark.parametrize("sink_enabled", [False, True])
 def test_attention_groups_heads_without_changing_fp32_softmax(monkeypatch, width, sink_enabled):
