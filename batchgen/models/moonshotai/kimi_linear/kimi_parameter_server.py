@@ -158,7 +158,8 @@ class KimiLinear_Parameter_Server:
     """Parameter server for Kimi-Linear (BF16) and Kimi-K3 (MXFP4 experts)."""
 
     def __init__(self, huggingface_ckpt_name, cache_dir, converted_ckpt_dir,
-                 enable_hugetlbfs, enable_thp=False, debug_num_layers=None):
+                 enable_hugetlbfs, enable_thp=False, debug_num_layers=None,
+                 allowed_numa_nodes=()):
         self.cache_dir = cache_dir
         self.huggingface_ckpt_name = huggingface_ckpt_name
         self.converted_ckpt_dir = converted_ckpt_dir
@@ -166,6 +167,7 @@ class KimiLinear_Parameter_Server:
         self.state_dict_name_map = {}
         self.enable_hugetlbfs = enable_hugetlbfs
         self.enable_thp = enable_thp
+        self.allowed_numa_nodes = allowed_numa_nodes
 
         self.family = _detect_kimi_family(huggingface_ckpt_name, cache_dir)
 
@@ -225,7 +227,8 @@ class KimiLinear_Parameter_Server:
         self._parse_state_dict()
 
         self.parameter_server = Parameter_Server(
-            native_log_level(), self.enable_hugetlbfs, self.enable_thp
+            native_log_level(), self.enable_hugetlbfs, self.enable_thp,
+            self.allowed_numa_nodes,
         )
 
         byte_size = self._shm_byte_size()

@@ -8,7 +8,7 @@ from typing import Dict, List, Optional, Set, Tuple
 import torch
 
 from batchgen.contracts.decode_step import DecodeAdmissionConfig
-from .multimodal import media_identity
+from .multimodal import image_identity, is_image_payload
 
 
 def configure_page_buffers(
@@ -74,7 +74,8 @@ class SequenceEntry:
     __slots__ = (
         'uuid', 'global_idx', 'prompt_length', 'max_decode_length',
         'status', 'decoded_length', 'current_context_length',
-        'input_ids', 'decoded_tokens', 'multimodal_inputs', 'token_types', 'media_digest',
+        'input_ids', 'decoded_tokens', 'multimodal_inputs', 'token_types',
+        'image_digest', 'multimodal_input_ids',
         'kv_token_budget', 'assigned_rank', 'eos_reached', 'completion_delivered',
         # Prefix-grouped admission order, the default assignment; a wave on
         # prefix_rank_assignment_mode 'global_idx' leaves this unset.
@@ -161,8 +162,13 @@ class SequenceEntry:
         *,
         multimodal_inputs: Optional[object] = None,
         token_types: Optional[torch.Tensor] = None,
-        media_digest: Optional[str] = None,
+        media_namespace: Optional[bytes] = None,
     ):
+        self.multimodal_input_ids: Optional[torch.Tensor] = None
+        self.image_digest = (
+            image_identity(multimodal_inputs, token_types)
+            if media_namespace is None and is_image_payload(multimodal_inputs) else media_namespace
+        )
         self.uuid = uuid
         self.global_idx = global_idx
         self.prompt_length = prompt_length
@@ -171,8 +177,7 @@ class SequenceEntry:
         self.decoded_length = 0
         self.current_context_length = prompt_length
         self.input_ids: Optional[torch.Tensor] = None
-        # Eviction can replay the prompt, so retain host media until completion.
-        self.media_digest = media_digest or media_identity(multimodal_inputs, token_types)
+        # Host metadata survives allocation resets until the prefill wave completes.
         self.multimodal_inputs = multimodal_inputs
         self.token_types = token_types  # -1 for text, nonnegative for image tokens
         self.decoded_tokens: Optional[torch.Tensor] = None
@@ -469,17 +474,18 @@ class SequenceEntry:
                 f"is smaller than decoded_length={self.decoded_length}",
             )
 
-    @property
-    def image_digest(self):
-        """Compatibility name for the media identity retained after prefill."""
-        return self.media_digest
-
-    def release_multimodal(self):
-        self.multimodal_inputs = self.token_types = self.media_digest = None
+    def release_multimodal(self) -> None:
+        self.multimodal_input_ids = None
+        self.multimodal_inputs = None
+        self.token_types = None
+        self.image_digest = None
 
     def status_transition(self, new_status: SequenceStatus) -> None:
         if new_status in self.VALID_TRANSITIONS[self.status]:
             self.status = new_status
+            if new_status == SequenceStatus.PREFILLED and not is_image_payload(self.multimodal_inputs):
+                # Model-owned media is consumed once. Image prompts need replay after eviction.
+                self.multimodal_inputs = self.token_types = None
             if new_status == SequenceStatus.COMPLETED:
                 self.release_multimodal()
         else:

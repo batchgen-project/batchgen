@@ -14,14 +14,13 @@ from collections import OrderedDict
 import torch
 
 from batchgen.contracts.spec_algorithm import CaptureSpec, CapturedHiddenStates
-from batchgen.sequence.multimodal import digest_bytes
 
 MODULE_CONTRACT = {
     "purpose": "Retain committed target features on the host across phase changes and GPU eviction.",
     "state_lifetime": "process",
     "owned_mutable_state": ("SpecHiddenTapStore.entries", "SpecHiddenTapStore.staging",
                             "SpecHiddenTapStore.prefixes", "SpecTapEntry._buffers"),
-    "allowed_collaborators": ("batchgen.contracts.spec_algorithm", "batchgen.sequence.multimodal"),
+    "allowed_collaborators": ("batchgen.contracts.spec_algorithm",),
 }
 
 
@@ -292,7 +291,7 @@ class SpecHiddenTapStore:
                                                    capture_spec=self.capture_spec),
                          ids[first:end], int(ids[end - 1]), start=start)
             if sequence_for is not None:
-                self.entries[uuid].image_digest = digest_bytes(sequence_for(uuid))
+                self.entries[uuid].image_digest = getattr(sequence_for(uuid), "image_digest", None)
             for layer, (selected, key_slots, causal_starts) in getattr(taps, "selections", {}).items():
                 selected = selected.detach().to(device="cpu")[first:end].clone()
                 if causal_starts is not None:

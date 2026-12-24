@@ -48,7 +48,7 @@ from typing import Any, Callable, Collection, Dict, Iterable, Iterator, List, Ma
 
 import numpy as np
 
-from batchgen.sequence.multimodal import digest_bytes, planning_tokens, prefix_namespace
+from batchgen.sequence.multimodal import planning_tokens, prefix_namespace
 from batchgen.worker.admission.context import DecodePhaseContext
 
 _UNSET: Any = object()
@@ -133,6 +133,10 @@ class PrefixReuseState:
         self.prefix_cache_runtime_config = None
         self.shared_prefix_admission: bool = True
         self.prefix_rank_cost_profiles = {}
+
+    def bind_tap_store(self, tap_store) -> None:
+        """Attach the worker's tap store once the target model is known."""
+        self.tap_store = tap_store
 
     def next_pool_segment_sid(self) -> int:
         self.pool_sid_counter += 1
@@ -258,8 +262,7 @@ class PrefixReuseState:
             return cached
         shareable = (int(prompt_length) - 1) // int(page_size)
         if shareable <= 0:
-            if image_digest is None:
-                self.prefix_page_digest_cache[global_id] = ()
+            self.prefix_page_digest_cache[global_id] = ()
             return ()
         token_array = np.ascontiguousarray(np.asarray(list(tokens_for()), dtype=np.int64))
         digests = []
@@ -333,7 +336,7 @@ class PrefixReuseState:
                 global_id=int(sequence_for(uuid).global_idx),
                 prompt_length=int(sequence_for(uuid).prompt_length),
                 page_size=int(sequence_for(uuid).PAGE_SIZE),
-                image_digest=digest_bytes(sequence_for(uuid)),
+                image_digest=getattr(sequence_for(uuid), "image_digest", None),
                 tokens_for=lambda uuid=uuid: tokens_for(sequence_for(uuid)),
             )
             for uuid in ordered
@@ -597,7 +600,7 @@ class PrefixReuseState:
                 num_groups=len(resolved_runtime.group_specs),
                 max_cached_tokens=(
                     [self.tap_store.seed_prefix(
-                        uuid, tokens, image_digest=digest_bytes(global_batch.get_sequence(uuid))
+                        uuid, tokens, image_digest=getattr(global_batch.get_sequence(uuid), "image_digest", None)
                     ) for uuid, tokens in zip(owned, prompt_token_ids)]
                     if self.tap_store is not None else None
                 ),

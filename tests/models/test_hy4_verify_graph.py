@@ -452,7 +452,10 @@ def test_manager_derives_verify_ladder_without_changing_vanilla(monkeypatch, dfl
     module = importlib.import_module("batchgen.models.hy.hy_v4.Parallel_Strategy_Manager")
     manager = module.HyV4ParallelStrategyManager.__new__(module.HyV4ParallelStrategyManager)
     cfg = tiny_config()
-    cfg.dfly_config = {"dfly_block_size": 7, "dfly_enable_ihc": True}
+    cfg.num_hidden_layers = 78
+    cfg.dfly_config = {"dfly_block_size": 7, "dfly_enable_ihc": True,
+                       "dfly_num_hidden_layers": 1, "dfly_target_kv_layers": [77],
+                       "dfly_target_index_layer": [77]}
     if tap is not None:
         cfg.dfly_config["hidden_state_layers"] = (tap,)
     config = NS(layout=NS(attention=NS(group_size=8)), first_k_dense_replace=cfg.num_hidden_layers)

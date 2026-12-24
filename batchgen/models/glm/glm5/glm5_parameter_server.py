@@ -61,7 +61,8 @@ except ImportError:
 
 class GLM5_Parameter_Server:
     def __init__(self, huggingface_ckpt_name, cache_dir, converted_ckpt_dir, enable_hugetlbfs, enable_thp=False,
-                 debug_num_layers=None, load_mtp_layer: bool = False):
+                 debug_num_layers=None, load_mtp_layer: bool = False,
+                 allowed_numa_nodes=()):
         self.load_mtp_layer = load_mtp_layer
         self.cache_dir = cache_dir
         self.huggingface_ckpt_name = huggingface_ckpt_name
@@ -70,6 +71,7 @@ class GLM5_Parameter_Server:
         self.state_dict_name_map = {}
         self.enable_hugetlbfs = enable_hugetlbfs
         self.enable_thp = enable_thp
+        self.allowed_numa_nodes = allowed_numa_nodes
         # Single resolved internal config (checkpoint-backed GLM5Config/GLM52Config).
         # Used both for metadata reads and to build the model graph — GLM-5 no
         # longer uses an HF transformers.PretrainedConfig.
@@ -100,7 +102,8 @@ class GLM5_Parameter_Server:
         self._parse_state_dict(load_mtp_layer=self.load_mtp_layer)
 
         self.parameter_server = Parameter_Server(
-            native_log_level(), self.enable_hugetlbfs, self.enable_thp
+            native_log_level(), self.enable_hugetlbfs, self.enable_thp,
+            self.allowed_numa_nodes,
         )
 
         # Convert checkpoint files. A caller-provided converted_ckpt_dir is the

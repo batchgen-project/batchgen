@@ -39,7 +39,21 @@ output uses `response: null` and an `invalid_prompt` error with
 precedence is `max_completion_tokens`, `max_tokens`, batch `max_decoding_length`,
 then `L - prompt_length`. Explicit budgets are bounded by the remaining context
 before building an admission entry. Every entry carries `input_ids` as a flat
-int32 array and a required `max_tokens`.
+array and a required `max_tokens`. Text prompts use int32.
+
+Chat messages accept strings or lists of text, image_url and image parts.
+Model-owned media prepared by the single or batched chat hook gets a
+private prefix namespace per admission, shared across ranks. For image
+requests without a chat preparation hook the tokenizer must expose
+`process_multimodal(messages, add_generation_prompt=True, **template_kwargs)`.
+It expands the prompt before the context check and returns a mapping of CPU
+tensors. Flat int64 `input_ids` and `token_types` align token by token
+(-1 for text, nonnegative for image tokens). Each image has an int64
+`grid_thw` triple. BF16 or FP32 `pixel_values` has one row per image or
+one row per patch in grid order. The scheduler passes the expanded int64
+IDs and token types separately and keeps the other fields, including any
+`mrope_delta`, in `multimodal_inputs`. A missing processor rejects the
+request before it reaches the intake pool.
 
 Chat content can include inline images and videos. The server validates
 sources and replaces each video with an RGB frame list in `video` and a

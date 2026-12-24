@@ -515,7 +515,7 @@ void Parameter_Server::Init(
                                                this->enable_hugetlbfs,
                                                this->enable_thp_, -1, -1,
                                                &memfd_fd_out,
-                                               &mapped_size);
+                                               &mapped_size, allowed_numa_nodes_);
     this->shm_name = weight_shm_name;
     this->weights_memfd_fd_ = memfd_fd_out;
     this->byte_size_ = byte_size;
@@ -541,7 +541,12 @@ void Parameter_Server::Init(
 
 Parameter_Server::Parameter_Server(const std::string& log_level,
                                    bool enable_hugetlbfs, bool enable_thp)
-    : log_level_(log_level) {
+    : Parameter_Server(log_level, enable_hugetlbfs, enable_thp, {}) {}
+
+Parameter_Server::Parameter_Server(const std::string& log_level,
+                                   bool enable_hugetlbfs, bool enable_thp,
+                                   const std::vector<int>& allowed_numa_nodes)
+    : log_level_(log_level), allowed_numa_nodes_(allowed_numa_nodes) {
     this->logger = init_logger(this->log_level_, "Parameter_Server");
     this->enable_hugetlbfs = enable_hugetlbfs;
     this->enable_thp_ = enable_thp;
