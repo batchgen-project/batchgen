@@ -282,7 +282,7 @@ class ServerArgs:
     parse_thinking: Optional[bool] = None  # Extract reasoning_content from model output
     parse_tool_call: Optional[bool] = None  # Extract tool_calls from model output
     enable_cuda_graph: bool = False  # Explicitly enable CUDA graph capture for supported models
-    disable_cuda_graphs: bool = True  # Disable CUDA graph capture for decode attention (128K+ crash: corrupted num_tokens_per_rank)
+    disable_cuda_graphs: bool = False  # Explicit opt-out, matching the CLI
     cuda_graph_max_bucket_size: int = 128  # Max batch size per rank for CUDA graph capture
     cuda_graph_num_buckets: int = 16  # Number of CUDA graph bucket sizes
     persistent_phase_instances: bool = False  # Keep prefill/decode model instances across phase switches
@@ -822,7 +822,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--disable-cuda-graphs",
         action="store_true",
         default=False,
-        help="Disable CUDA graph capture for decode attention (enabled by default for supported models)",
+        help="Disable decode CUDA graph capture",
     )
     parser.add_argument(
         "--glm5-disable-decode-host-kv-staging",
@@ -1098,9 +1098,13 @@ def validate_server_args(args: ServerArgs) -> None:
                 "collectives. Use the default streamed prefill with the "
                 "prefix cache, or drop --enable-prefix-cache."
             )
+    if args.enable_cuda_graph and args.disable_cuda_graphs:
+        raise ValueError("--enable-cuda-graph conflicts with --disable-cuda-graphs")
     require_cuda_graph_flag_supported(
         args.model, enable_cuda_graph=args.enable_cuda_graph
     )
+    if args.cuda_graph_max_bucket_size <= 0 or args.cuda_graph_num_buckets <= 0:
+        raise ValueError("--cuda-graph-max-bucket-size and --cuda-graph-num-buckets must be positive")
     validate_shared_runtime_capability(args)
     launch_caps = get_model_launch_capabilities(args.model)
     if args.distributed_weight_config is not None:
