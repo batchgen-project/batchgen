@@ -4607,7 +4607,6 @@ class PrefillEngine:
             self._kv_engine._wait_pending_kv_append_tasks(decode_ctx, async_dma=self._async_dma)
             torch.cuda.synchronize(device)
 
-        decode_model = self._model
         switch_index = phase_rt.phase_mem_switch_index
         assign_decode_dp_groups(prefill_uuids)
         if phase_rt.live_phase_key != desired_key:
@@ -4618,7 +4617,7 @@ class PrefillEngine:
         if phase_changed and not resumed:
             self._obs._log_phase_memory_ledger(
                 decode_ctx, "after_configure_prefill",
-                decode_model=decode_model, phase_mem_switch_index=switch_index,
+                decode_model=self._model, phase_mem_switch_index=switch_index,
             )
         if phase_changed:
             if set_phase is None:

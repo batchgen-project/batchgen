@@ -2465,14 +2465,19 @@ def test_worker_wave_finalizer_watchdog_and_shutdown_wiring():
                      and ast.unparse(node.func) == 'finalize_decode_wave_interval')
     kwargs = {kw.arg: ast.unparse(kw.value) for kw in finalizer.keywords}
     assert kwargs['torch_device'] == 'self.torch_device'
-    assert kwargs['deadline_check'] == '_decode_engine.make_step_wait_deadline(deps, self._decode_state.cumulative_decode_iterations)'
+    assert kwargs['deadline_check'] == 'deadline_check'
+    deadline = next(node for node in ast.walk(scope) if isinstance(node, ast.Assign)
+                    and ast.unparse(node.targets[0]) == 'deadline_check')
+    assert ast.unparse(deadline.value) == '_decode_engine.make_step_wait_deadline(deps, self._decode_state.cumulative_decode_iterations)'
+    assert any(isinstance(node, ast.Delete) and ast.unparse(node) == 'del deps'
+               and deadline.lineno < node.lineno < finalizer.lineno for node in ast.walk(scope))
     assert kwargs['shutdown_probe'] == 'self._rank_sync_engine._cohort_shutdown_requested'
     calls_before = [ast.unparse(node.value.func) for node in scope.body
                     if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
                     and node.lineno < finalizer.lineno]
     assert calls_before[-2:] == ['self.enable_decode_watchdog', 'self.feed_decode_watchdog']
     assert [ast.unparse(node) for node in scope.finalbody] == [
-        'self._exit_decode_phase_context()',
+        'deps = None', 'self._exit_decode_phase_context()',
     ]
     exit_fn = next(node for node in ast.walk(WORKER)
                    if isinstance(node, ast.FunctionDef) and node.name == '_exit_decode_phase_context')
@@ -2498,7 +2503,7 @@ def test_worker_wave_finalization_keeps_watchdog_until_finally(monkeypatch, exit
     start = next(i for i, node in enumerate(scope.body) if isinstance(node, ast.If)
                  and ast.unparse(node.test) == 'self._rank_sync_engine.cohort_shutdown_observed')
     # Execute the production latch, finalizer, catch and finally inside a real loop.
-    wrapper = ast.parse('def run(self, decode_uuids):\n    while True:\n        pass').body[0]
+    wrapper = ast.parse('def run(self, decode_uuids, deps):\n    while True:\n        pass').body[0]
     wrapper.body[0].body = [ast.Try(body=scope.body[start:], handlers=[], orelse=[],
                                   finalbody=scope.finalbody), ast.Break()]
     events = []
@@ -2566,15 +2571,15 @@ def test_worker_wave_finalization_keeps_watchdog_until_finally(monkeypatch, exit
     make_deadline = Mock(return_value=deadline)
     namespace = dict(finalize_decode_wave_interval=engine.finalize_decode_wave_interval,
                      _decode_engine=NS(make_step_wait_deadline=make_deadline),
-                     functools=functools, decode_ctx=decode_ctx, deps=deps, BATCHGEN_MULTI_BATCH_DIAG=False)
+                     functools=functools, decode_ctx=decode_ctx, BATCHGEN_MULTI_BATCH_DIAG=False)
     exec(compile(ast.fix_missing_locations(ast.Module(body=[wrapper], type_ignores=[])),
                  str(SOURCE), 'exec'), namespace)
     monkeypatch.setattr(engine, 'bounded_barrier', barrier)
     if exit_mode in ('timeout', 'error'):
         with pytest.raises(TimeoutError if exit_mode == 'timeout' else RuntimeError):
-            namespace['run'](worker, ['live'])
+            namespace['run'](worker, ['live'], deps)
     else:
-        namespace['run'](worker, ['live'])
+        namespace['run'](worker, ['live'], deps)
     assert events[-2:] == ['disable', 'exit']
     assert not state.active
     assert decode_state.decode_group_idx == (1 if exit_mode == 'prefill' else 0)
