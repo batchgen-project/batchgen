@@ -477,7 +477,14 @@ def _memfd_resident_lower_bound(
     try:
         maps_text = maps_path.read_text()
         numa_text = numa_maps_path.read_text()
-    except OSError:
+    except OSError as exc:
+        import logging
+
+        logging.getLogger(__name__).warning(
+            "Cannot inspect proc maps for pid %s (%s); treating resident memory as 0",
+            pid,
+            exc,
+        )
         return 0
     if not _pid_process_identity_matches(manifest):
         return 0
