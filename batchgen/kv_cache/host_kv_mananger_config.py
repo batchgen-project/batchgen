@@ -43,6 +43,7 @@ HOST_KV_AUX_SHM_NAME = "batchgen_host_kv_cache_aux"
 
 __all__ = [
     "build_host_kv_config",
+    "build_server_host_kv_config",
     "build_host_kv_config_from_profile",
     "build_host_kv_worker_view",
     "build_gpu_kv_config",
@@ -111,6 +112,7 @@ def build_host_kv_config_from_profile(
     *,
     require_min_one_page: bool = True,
     attach_layer_map: bool = True,
+    allowed_numa_nodes: tuple[int, ...] = (),
 ) -> Any:
     """Build a core HostPagedKVConfig directly from a validated ``HostKVModelProfile``."""
     if host_kv_cache_size is None:
@@ -139,6 +141,8 @@ def build_host_kv_config_from_profile(
 
     num_pages_per_layer = host_budget // denom
     config = bg_lib.HostPagedKVConfig()
+    if allowed_numa_nodes:
+        config.allowed_numa_nodes = allowed_numa_nodes
     config.shm_name = shm_name
     config.num_layers = profile.num_layers
     config.num_pages = num_pages_per_layer
@@ -168,7 +172,25 @@ def build_host_kv_config(
     model_name: str,
     host_kv_cache_size: int,
     shm_name: str = HOST_KV_SHM_NAME,
-    *, kv_dtype: str = "bfloat16",
+    *,
+    kv_dtype: str = "bfloat16",
+) -> Any:
+    """Build a config without a creator placement constraint."""
+    return build_server_host_kv_config(
+        model_name,
+        host_kv_cache_size,
+        shm_name,
+        kv_dtype=kv_dtype,
+    )
+
+
+def build_server_host_kv_config(
+    model_name: str,
+    host_kv_cache_size: int,
+    shm_name: str = HOST_KV_SHM_NAME,
+    *,
+    kv_dtype: str = "bfloat16",
+    allowed_numa_nodes: tuple[int, ...] = (),
 ) -> Any:
     """Build a core HostPagedKVConfig for the given model and host budget."""
     profile = _resolve_profile(model_name, kv_dtype=kv_dtype)
@@ -178,6 +200,7 @@ def build_host_kv_config(
         shm_name=shm_name,
         require_min_one_page=True,
         attach_layer_map=True,
+        allowed_numa_nodes=allowed_numa_nodes,
     )
 
 

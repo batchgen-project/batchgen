@@ -16,6 +16,8 @@ MODULE_CONTRACT = {
     ),
     "allowed_collaborators": (
         'batchgen.config.tokenizer_registry',
+        'batchgen.sequence.multimodal',
+        'batchgen.sequence.video',
         'batchgen.server.agent_sessions',
         'batchgen.server.intake_pool',
         'batchgen.server.io_struct',
@@ -35,6 +37,7 @@ import os
 import threading
 import time
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -201,6 +204,7 @@ class _MultimodalPrompt:
     input_ids: np.ndarray
     token_types: Any
     multimodal_inputs: Any
+    media_digest: Optional[str] = None
 
     def __len__(self):
         return len(self.input_ids)
@@ -208,12 +212,131 @@ class _MultimodalPrompt:
 
 def _prompt_fields(prompt):
     if isinstance(prompt, _MultimodalPrompt):
-        return {
+        fields = {
             "input_ids": prompt.input_ids,
             "token_types": prompt.token_types,
             "multimodal_inputs": prompt.multimodal_inputs,
         }
+        if prompt.media_digest is not None:
+            fields["media_digest"] = prompt.media_digest
+        return fields
     return {"input_ids": prompt}
+
+
+def _prepare_media(messages):
+    """Keep request objects reusable and record media in prompt order."""
+    videos, media_types = [], []
+
+    def prepare(part):
+        kind = part.get("type")
+        if kind == "tool_result":
+            return dict(part, content=content(part.get("content")))
+        if kind in ("video", "video_url"):
+            from batchgen.sequence.video import decode_video, parse_video_source
+
+            video = decode_video(*parse_video_source(part))
+            videos.append(video)
+            media_types.append(1)
+            return {"type": "video", "video": video.frames, "video_metadata": video}
+        if kind in ("image", "image_url"):
+            media_types.append(0)
+        elif kind != "text":
+            raise ValueError(f"Unsupported multimodal part: {kind}")
+        return part
+
+    def content(value):
+        return [prepare(part) for part in value] if isinstance(value, list) else value
+
+    prepared = [dict(m, content=content(m["content"])) if "content" in m else m for m in messages]
+    return prepared, media_types, videos
+
+
+def _processor_output(result, model, media_types, videos):
+    import torch
+
+    if isinstance(result, Mapping):
+        inputs = dict(result)
+        ids, types = inputs.pop("input_ids"), inputs.pop("token_types")
+    else:
+        ids, types, inputs = result
+    if isinstance(ids, torch.Tensor):
+        if ids.device.type != "cpu" or ids.dtype != torch.int64:
+            raise ValueError(f"{model}: expected CPU int64 input_ids tensor")
+        ids = ids.numpy()
+    if types is not None and (
+        not isinstance(types, torch.Tensor) or types.device.type != "cpu" or types.dtype != torch.long
+    ):
+        raise ValueError(f"{model}: expected CPU int64 token_types tensor")
+    if media_types and (types is None or not inputs):
+        raise ValueError(f"Tokenizer for {model} did not prepare multimodal content")
+    if media_types and ((types < -1).any() or (types >= 0).sum() < len(media_types)):
+        raise ValueError("Expected token_types to mark each media item")
+    if isinstance(inputs, Mapping):
+        inputs = dict(inputs)
+        for key in ("pixel_values", "grid_thw"):
+            tensor = inputs.get(key)
+            dtypes = (torch.bfloat16, torch.float32) if key == "pixel_values" else (torch.int64,)
+            if (
+                not isinstance(tensor, torch.Tensor)
+                or tensor.device.type != "cpu"
+                or not tensor.numel()
+                or tensor.dtype not in dtypes
+            ):
+                raise ValueError(f"{model}: expected nonempty CPU {key} tensor with dtype in {dtypes}")
+        if inputs["grid_thw"].shape != (len(media_types), 3):
+            raise ValueError("Expected one grid_thw triple per media item")
+        if "mrope_delta" in inputs and torch.as_tensor(inputs["mrope_delta"]).device.type != "cpu":
+            raise ValueError(f"{model}: mrope_delta must be on the host")
+        inputs["media_types"] = media_types
+        if videos:
+            digests = [video.source_digest for video in videos]
+            inputs.setdefault("source_digests", digests)
+            inputs.update(
+                video_digests=digests,
+                frame_indices=[video.frame_indices for video in videos],
+                timestamps_sec=[video.timestamps_sec for video in videos],
+                sample_fps=[video.sample_fps for video in videos],
+                source_fps=[video.source_fps for video in videos],
+            )
+    elif videos:
+        raise ValueError("Expected a multimodal mapping for video inputs")
+    return ids, types, inputs
+
+
+def _process_images(tokenizer, messages, model, image_count, template_kwargs):
+    """The tokenizer declares image support by exposing process_multimodal."""
+    process = getattr(tokenizer, "process_multimodal", None)
+    if not callable(process):
+        raise ValueError(f"Model {model!r} does not support multimodal image inputs")
+
+    import torch
+
+    with torch.no_grad():
+        inputs = dict(process(messages, add_generation_prompt=True, **template_kwargs))
+    for key in ("input_ids", "token_types", "pixel_values", "grid_thw"):
+        tensor = inputs.get(key)
+        dtypes = (torch.bfloat16, torch.float32) if key == "pixel_values" else (torch.int64,)
+        if (not isinstance(tensor, torch.Tensor) or tensor.device.type != "cpu"
+                or tensor.dtype not in dtypes):
+            raise ValueError(f"{model}: expected CPU {key} tensor with dtype in {dtypes}")
+    ids = inputs.pop("input_ids").numpy()
+    types = inputs.pop("token_types")
+    if ids.ndim != 1 or not ids.size or types.shape != ids.shape:
+        raise ValueError(f"{model}: expected aligned, nonempty flat input_ids and token_types")
+    if ids.min() < 0 or ids.max() > _INT32_MAX:
+        raise ValueError(f"{model}: input_ids outside [0, {_INT32_MAX}]")
+    if (types < -1).any() or (types >= 0).sum().item() < image_count:
+        raise ValueError(f"{model}: token_types must mark image tokens and use -1 for text")
+    if "mrope_delta" in inputs and torch.as_tensor(inputs["mrope_delta"]).device.type != "cpu":
+        raise ValueError(f"{model}: mrope_delta must be on the host")
+    grid = inputs["grid_thw"]
+    pixels = inputs["pixel_values"]
+    if grid.shape != (image_count, 3) or (grid <= 0).any():
+        raise ValueError(f"{model}: expected a positive grid_thw triple per image")
+    patches = sum(math.prod(row) for row in grid.tolist())
+    if pixels.ndim < 2 or not pixels.numel() or len(pixels) not in (image_count, patches):
+        raise ValueError(f"{model}: pixel_values must contain one row per image or patch")
+    return _MultimodalPrompt(np.ascontiguousarray(ids), types, inputs)
 
 
 def tokenizer_family_mismatch(
@@ -949,7 +1072,7 @@ class BatchScheduler:
             kwargs = json.loads(key)
             try:
                 outputs = prepare_batch(
-                    [messages for _, messages in rows],
+                    [messages for _, messages, _, _ in rows],
                     add_generation_prompt=True, **kwargs,
                 )
             except ValueError as exc:
@@ -963,18 +1086,18 @@ class BatchScheduler:
                     "Batch chat preparation raised ValueError; retrying %d requests individually",
                     len(rows),
                 )
-                for index, _ in rows:
+                for index, _, _, _ in rows:
                     results[index] = self._build_prompt(requests[index], tokenizer)
                 return
             if len(outputs) != len(rows):
                 raise RuntimeError(
                     f"prepare_chat_inputs_batch returned {len(outputs)} results for {len(rows)} prompts"
                 )
-            for (index, messages), output in zip(rows, outputs, strict=True):
+            for (index, messages, media_types, videos), output in zip(rows, outputs, strict=True):
                 if not isinstance(output, (tuple, list)) or len(output) != 3:
                     raise TypeError("Expected a batch chat result of (ids, types, inputs)")
                 results[index] = self._build_prompt(
-                    requests[index], tokenizer, prepared_chat=(messages, output),
+                    requests[index], tokenizer, prepared_chat=(messages, (output, media_types, videos)),
                 )
 
         for index, request in enumerate(requests):
@@ -987,10 +1110,18 @@ class BatchScheduler:
             except ValueError as exc:
                 results[index] = None, f"{type(exc).__name__}: {exc}"
                 continue
+            try:
+                messages, media_types, videos = _prepare_media(messages)
+            except Exception as exc:
+                results[index] = None, (
+                    f"ValueError: request {request.custom_id!r}: the chat template rejected "
+                    f"this conversation: {type(exc).__name__}: {exc}"
+                )
+                continue
             # Tool and schema key order can affect the rendered token stream.
             key = json.dumps(kwargs, ensure_ascii=False, separators=(",", ":"))
             rows = groups.setdefault(key, [])
-            rows.append((index, messages))
+            rows.append((index, messages, media_types, videos))
             if len(rows) == _CHAT_BATCH_SIZE:
                 flush(rows, key)
                 del groups[key]
@@ -1113,6 +1244,19 @@ class BatchScheduler:
                 messages, prepared = prepared_chat
                 template_kwargs = {}
             try:
+                if prepared is None and not callable(getattr(tokenizer, "prepare_chat_inputs", None)):
+                    has_video = any(
+                        part.get("type") in ("video", "video_url")
+                        for message in messages if isinstance(message.get("content"), list)
+                        for part in message["content"]
+                    )
+                    image_count = sum(
+                        part.get("type") in ("image", "image_url")
+                        for message in messages if isinstance(message.get("content"), list)
+                        for part in message["content"]
+                    )
+                    if image_count and not has_video:
+                        return _process_images(tokenizer, messages, body.model, image_count, template_kwargs)
                 token_ids, types, inputs = self._chat_prompt_ids(
                     messages, body.model, tokenizer, prepared=prepared, **template_kwargs
                 )
@@ -1128,7 +1272,10 @@ class BatchScheduler:
             if types is not None and tuple(types.shape) != ids.shape:
                 raise ValueError("Expected one token type per prompt token")
             if inputs is not None or types is not None:
-                return _MultimodalPrompt(ids, types, inputs)
+                from batchgen.sequence.multimodal import media_identity
+
+                digest = media_identity(inputs, types)
+                return _MultimodalPrompt(ids, types, inputs, digest)
             return ids
         if isinstance(body, CompletionRequest):
             encoded = tokenizer(
@@ -1146,23 +1293,22 @@ class BatchScheduler:
         self, messages: List[dict], model: str, tokenizer: Any, *, prepared=None, **kwargs,
     ) -> tuple[Any, Any, Any]:
         """Return token IDs, optional 1-D CPU token types and model-owned media."""
-        def has_media_parts(content):
-            return isinstance(content, list) and any(
-                has_media_parts(part.get("content")) if part.get("type") == "tool_result"
-                else part.get("type") != "text"
-                for part in content
-            )
-
-        has_media = any(has_media_parts(message.get("content")) for message in messages)
-        prepare = getattr(tokenizer, "prepare_chat_inputs", None)
-        if prepared is not None or prepare is not None:
-            if prepared is None:
-                prepared = prepare(messages, add_generation_prompt=True, **kwargs)
+        if prepared is not None:
+            if isinstance(prepared, tuple) and len(prepared) == 3 and isinstance(prepared[1], list):
+                result, media_types, videos = prepared
+                return _processor_output(result, model, media_types, videos)
             ids, types, inputs = prepared
-            if has_media and inputs is None:
-                raise ValueError(f"Tokenizer for {model} did not prepare multimodal content")
             return ids, types, inputs
-        if has_media:
+        media_types, videos = [], []
+        if any(isinstance(message.get("content"), list) for message in messages):
+            messages, media_types, videos = _prepare_media(messages)
+        prepare = getattr(tokenizer, "prepare_chat_inputs", None)
+        if media_types and not callable(prepare):
+            prepare = getattr(tokenizer, "process_multimodal", None)
+        if callable(prepare):
+            result = prepare(messages, add_generation_prompt=True, **kwargs)
+            return _processor_output(result, model, media_types, videos)
+        if media_types:
             raise ValueError(f"Tokenizer for {model} does not support multimodal chat inputs")
         if not hasattr(tokenizer, "apply_chat_template"):
             raise RuntimeError(
@@ -1849,8 +1995,18 @@ class BatchScheduler:
                 if "multimodal_inputs" in entry.raw_request or "token_types" in entry.raw_request:
                     admit_entries[-1].update(
                         multimodal_inputs=entry.raw_request.get("multimodal_inputs"),
+                        media_digest=entry.raw_request.get("media_digest"),
                         token_types=entry.raw_request.get("token_types"),
                     )
+
+                    # Opaque model media has no portable content key. Give all
+                    # ranks the same private namespace for this admission.
+                    if (
+                        entry.raw_request.get("media_digest") is None
+                        and entry.raw_request.get("multimodal_inputs") is not None
+                        and entry.raw_request["input_ids"].dtype == np.int32
+                    ):
+                        admit_entries[-1]["media_namespace"] = uuid.uuid4().bytes
 
             admission_msg = {
                 "type": "admit",
@@ -1863,6 +2019,7 @@ class BatchScheduler:
                     self._intake_pool.requeue(entry)
                 for entry in drained:
                     self._scheduling_pool.free_slot(entry.request_id)
+                del admission_msg, admit_entries, drained, entry
                 await asyncio.sleep(0)
                 continue
             self.worker.request_queue.put(admission_msg)

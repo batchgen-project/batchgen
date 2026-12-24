@@ -33,9 +33,9 @@ class FlashWorkerModel(nn.Module):
         self.network = phase.model
         self.config = phase.config
         self.device = phase.device
-        self.kv_width, self.kv_dtype = kv_storage_layout(
-            self.config, manager.engine_config.Basic_Config.kv_dtype,
-        )
+        basic_cfg = getattr(getattr(manager, "engine_config", None), "Basic_Config", None)
+        kv_dtype_name = getattr(basic_cfg, "kv_dtype", None) or "bfloat16"
+        self.kv_width, self.kv_dtype = kv_storage_layout(self.config, kv_dtype_name)
         self.bound = {}
         self.shared_group_pages = {}
         self.widths = ()
@@ -109,8 +109,14 @@ class FlashWorkerModel(nn.Module):
             expected = pages * page_tokens * self.kv_width * self.kv_dtype.itemsize
             if stride != expected:
                 raise ValueError(f"Invalid host MLA layer stride {stride}, expected {expected} bytes")
+            basic_cfg = getattr(getattr(self.owner, "engine_config", None), "Basic_Config", None)
+            memfd_identity = (
+                getattr(basic_cfg, "flash_host_pages_memfd_identity", None)
+                or getattr(self.owner.core_engine, "flash_host_pages_memfd_identity", None)
+            )
             self.owner.host_pages = FlashHostPages.create(
-                pages, page_tokens, layers, self.owner.world_size, self.owner.rank)
+                pages, page_tokens, layers, self.owner.world_size, self.owner.rank,
+                memfd_identity=memfd_identity)
         if self.device.type == "cuda" and not hasattr(self.owner.host_pages, "address"):
             self.owner.host_pages.map_device(self.device)
         return view, self.owner.host_pages

@@ -127,6 +127,38 @@ def phase_budget_s(
     return table.get(phase, default_budget_s) * scale
 
 
+#: Slot 0 of a record is always the server process itself.
+SERVER_STARTUP_SLOT = 0
+
+
+def startup_phase_slot(*, island_id: int, local_rank: int, ranks_per_island: int) -> int:
+    """The record slot of one worker, keyed by ``(island_id, local_rank)``.
+
+    Slot 0 is the server; the workers follow island-major, so a single-island
+    server (``island_id == 0``) keeps the historic ``1 + local_rank`` layout
+    and a multi-island server gives every island a disjoint slot range.
+    """
+    if ranks_per_island <= 0:
+        raise ValueError(f"ranks_per_island must be positive, got {ranks_per_island}")
+    if island_id < 0:
+        raise ValueError(f"island_id must be non-negative, got {island_id}")
+    if not 0 <= local_rank < ranks_per_island:
+        raise ValueError(
+            f"local_rank {local_rank} is outside the island's [0, {ranks_per_island})"
+        )
+    return SERVER_STARTUP_SLOT + 1 + island_id * ranks_per_island + local_rank
+
+
+def startup_phase_slot_count(*, num_islands: int, ranks_per_island: int) -> int:
+    """Slots a record needs: the server plus every island's ranks."""
+    if num_islands <= 0 or ranks_per_island < 0:
+        raise ValueError(
+            f"a record needs num_islands > 0 and ranks_per_island >= 0, got "
+            f"{num_islands} and {ranks_per_island}"
+        )
+    return 1 + num_islands * ranks_per_island
+
+
 def _phase_index(phase: str) -> int:
     index = _PHASE_INDEX.get(phase)
     if index is None:
@@ -466,4 +498,6 @@ __all__ = [
     "StartupPhaseReporter",
     "StartupPhaseWatchdog",
     "phase_budget_s",
+    "startup_phase_slot",
+    "startup_phase_slot_count",
 ]

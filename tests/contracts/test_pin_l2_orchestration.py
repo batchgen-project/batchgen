@@ -639,6 +639,7 @@ PINS = {
                 "get_reclaimable_gpu_pages",
                 "grant_gpu_pages",
                 "grow_host_kv",
+                "image_digest",
                 "is_active_in_decode",
                 "is_finished",
                 "is_resumable",
@@ -654,6 +655,7 @@ PINS = {
                 "release_all_kv",
                 "release_buffer_slot",
                 "release_gpu_pages",
+                "release_multimodal",
                 "remaining_decode_tokens",
                 "repair_context_identity",
                 "reset_gpu_allocation",
@@ -665,6 +667,8 @@ PINS = {
                 "validate_metadata",
             ],
             "methods": {
+                "image_digest": {"params": ["self"], "returns": None},
+                "release_multimodal": {"params": ["self"], "returns": None},
                 "clamp_decode_to_context": {
                     "params": ["self", "prompt_len", "context_len"],
                     "returns": "int",

@@ -10,7 +10,8 @@ from .hy_v4_flash_publication import build_publication_manifest
 
 class HyV4FlashParameterServer:
     def __init__(self, model_name, cache_dir, converted_ckpt_dir, enable_hugetlbfs,
-                 enable_thp, debug_num_layers=None):
+                 enable_thp, debug_num_layers=None,
+                 allowed_numa_nodes=()):
         if debug_num_layers is not None:
             raise ValueError("hy_v4_flash requires the complete released layer schedule")
         self.cache_dir = Path(cache_dir)
@@ -21,6 +22,7 @@ class HyV4FlashParameterServer:
             raise ValueError(f"{model_name}: checkpoint precision is {self.config.quantization}")
         self.enable_hugetlbfs = enable_hugetlbfs
         self.enable_thp = enable_thp
+        self.allowed_numa_nodes = allowed_numa_nodes
         self.parameter_server = None
         self._lock = Lock()
 
@@ -29,7 +31,7 @@ class HyV4FlashParameterServer:
             if self.parameter_server is None:
                 manifest = build_publication_manifest(self.cache_dir, self.config)
                 manifest.validate_converted(self.converted_ckpt_dir)
-                owner = NativeParameterServer(self.enable_hugetlbfs, self.enable_thp)
+                owner = NativeParameterServer(self.enable_hugetlbfs, self.enable_thp, self.allowed_numa_nodes)
                 labels = (f"/shm_{uuid4()}", f"/shm_{uuid4()}")
                 owner.Init(*labels, manifest.reservation_bytes, str(self.converted_ckpt_dir),
                            manifest.name_map, [s.json_name for s in manifest.shards], [])

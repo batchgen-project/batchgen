@@ -2805,7 +2805,9 @@ class BatchGenWorker:
                 and self.model.config.dfly_config.get("dfly_enable_ihc", False)),
             num_input_rows=input_ids.numel(),
         )
-        return self.spec_tap_store.prefill_capture(self.model, capture, rows, input_ids)
+        return self.spec_tap_store.prefill_capture(
+            self.model, capture, rows, input_ids, sequence_for=self.global_batch.get_sequence,
+        )
 
     def _commit_spec_prefill_tokens(self, batch):
         if self._spec_settings is None:

@@ -57,6 +57,7 @@ MODULE_CONTRACT = {
         "batchgen_kernels.post_readiness",
     ),
     "reads": (
+        "adapter.release_all",
         "args.cuda_graph_max_bucket_size",
         "args.cuda_graph_num_buckets",
         "decode_state.current_decode_local_batch_size",
@@ -106,6 +107,14 @@ class CapturedGraphOwner:
     name: str
     is_alive: Callable[[], bool]
     release: Callable[[], None]
+
+    @classmethod
+    def decode(cls, adapter, manager) -> CapturedGraphOwner:
+        return cls(
+            name="adapter.decode",
+            is_alive=partial(getattr, manager, "is_captured"),
+            release=partial(adapter.release_all, manager=manager),
+        )
 
     @classmethod
     def verify(cls, name: str, provider: Any) -> CapturedGraphOwner:
@@ -545,7 +554,13 @@ class GraphRuntime:
         if torch.cuda.is_available() and getattr(torch_device, "type", None) == "cuda":
             torch.cuda.synchronize(torch_device)
         drop_bucket, bucketing = getattr(manager, "drop_bucket", None), getattr(manager, "bucketing", None)
-        if drop_bucket is not None and bucketing is not None:
+        owner = self._captured_owners.get("adapter.decode")
+        if owner is not None:
+            owner.release()
+            if owner.is_alive():
+                raise RuntimeError("adapter.decode still live after release")
+            del self._captured_owners[owner.name]
+        elif drop_bucket is not None and bucketing is not None:
             for bucket in list(getattr(bucketing, "bucket_sizes", []) or []):
                 drop_bucket(int(bucket))
         elif segment is not None:
@@ -554,7 +569,7 @@ class GraphRuntime:
                 for bucket in list(getattr(self.whole_model_bucketing, "bucket_sizes", []) or []):
                     release(int(bucket))
         self._clear_captured_graphs()
-        if self.cuda_graph_adapter is not None:
+        if owner is None and self.cuda_graph_adapter is not None:
             try:
                 self.cuda_graph_adapter.release_all(manager=None)
             except Exception as exc:
@@ -757,7 +772,13 @@ class GraphRuntime:
         if record_decode_graph_capture is not None:
             record_decode_graph_capture()
         else:
-            self.record_capture()
+            self.record_capture(CapturedGraphOwner.decode(adapter, manager))
+            # The server declaration reports the full ladder. Never publish
+            # readiness with a partially captured whole-model graph.
+            if plan.whole_model_graph:
+                missing = [b for b in bucket_sizes if not manager.has_bucket_for_all_segments(b)]
+                if missing:
+                    raise RuntimeError(f"Missing decode CUDA graph buckets: {missing}")
 
         if plan.update_criticality_probe:
             self.criticality_probe = plan.criticality_probe

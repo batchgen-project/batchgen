@@ -27,6 +27,7 @@ MODELS = {
     "dflash": "openai/gpt-oss-120b",
     "mtp": "zai-org/GLM-5.3",
     "dfly": "HY4-A49B",
+    "dspark": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
 }
 
 
@@ -113,7 +114,10 @@ def test_cli_to_worker_and_serving_settings(tmp_path, monkeypatch, name):
         assert settings.algorithm == name
         assert settings.draft_path == worker_args.speculative_draft_model
         assert settings.num_tokens == worker_args.speculative_num_tokens
-        assert worker.spec_tap_store.capture_layer_indices == settings.capture_layer_indices
+        if name == "dfly":
+            assert worker.spec_tap_store is None and not settings.capture_layer_indices
+        else:
+            assert worker.spec_tap_store.capture_layer_indices == settings.capture_layer_indices
         assert (settings.config is None) == (name in ("mtp", "dfly"))
         assert composition_root.native_spec_manager_options(settings) == (
             {"load_mtp_layer": True} if name == "mtp" else

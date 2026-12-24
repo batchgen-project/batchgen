@@ -11,10 +11,12 @@ MODULE_CONTRACT = {
     "purpose": 'HTTP request/response schemas, chat request normalization and batch object builders.',
     "state_lifetime": 'stateless',
     "owned_mutable_state": (),
-    "allowed_collaborators": (),
+    "allowed_collaborators": ("batchgen.sequence.video",),
 }
 
+import base64
 import logging
+import re
 from datetime import datetime
 from enum import Enum
 from typing import Annotated, Any, Dict, List, Literal, Optional, Union
@@ -26,6 +28,73 @@ from batchgen.contracts.server_debug_state import request_field_refusal
 logger = logging.getLogger(__name__)
 
 
+def _is_inline_image_data_url(url: str) -> bool:
+    header, _, payload = url.partition(",")
+    if not re.fullmatch(r"data:image/[a-zA-Z0-9.+-]+;base64", header):
+        return False
+    try:
+        return bool(base64.b64decode(payload, validate=True))
+    except ValueError:
+        return False
+
+
+def _validate_image(part):
+    """Check every source field before any model-owned image loader runs."""
+    if part["type"] == "image_url":
+        source = part.get("image_url")
+        url = source.get("url") if isinstance(source, dict) else source
+        if isinstance(url, str) and _is_inline_image_data_url(url):
+            return
+        raise ValueError("Expected an inline base64 image data URL")
+
+    keys = [key for key in ("image", "url", "source", "data") if key in part]
+    if len(keys) != 1:
+        raise ValueError("Expected exactly one inline image source")
+    key, = keys
+    source = part[key]
+    if key == "source":
+        if not isinstance(source, dict) or ("url" in source) == ("data" in source):
+            raise ValueError("Invalid image source")
+        key = "url" if "url" in source else "data"
+        source = source[key]
+    if key == "data" and isinstance(source, str) and base64.b64decode(source, validate=True):
+        return
+    if key in ("image", "data") and isinstance(source, bytes) and source:
+        return
+    if key == "image" and source is not None and not isinstance(source, str):
+        from PIL import Image
+
+        if isinstance(source, Image.Image):
+            return
+    if isinstance(source, str):
+        if _is_inline_image_data_url(source):
+            return
+        if key == "image" and source and not source.startswith(("http://", "https://", "file://", "/")):
+            return
+    raise ValueError("Expected an inline base64 image data URL")
+
+
+def _validate_content(content):
+    if isinstance(content, str):
+        return
+    if not isinstance(content, list):
+        raise ValueError("Expected text or a list of content parts")
+    for part in content:
+        kind = part.get("type") if isinstance(part, dict) else None
+        if kind == "text" and isinstance(part.get("text"), str):
+            continue
+        if kind == "tool_result":
+            _validate_content(part.get("content"))
+        elif kind in ("image", "image_url"):
+            _validate_image(part)
+        elif kind in ("video", "video_url"):
+            from batchgen.sequence.video import parse_video_source
+
+            parse_video_source(part)
+        else:
+            raise ValueError(f"Unsupported or malformed chat content part: {kind}")
+
+
 class ChatMessage(BaseModel):
     role: Literal["system", "user", "assistant", "tool"]
     content: Optional[Union[str, List[Dict[str, Any]]]] = None
@@ -33,6 +102,12 @@ class ChatMessage(BaseModel):
     name: Optional[str] = None
     tool_call_id: Optional[str] = None
     tool_calls: Optional[List[Dict[str, Any]]] = None
+
+    @validator("content")
+    def validate_content(cls, content):
+        if content is not None:
+            _validate_content(content)
+        return content
 
 
 class ChatCompletionRequest(BaseModel):
