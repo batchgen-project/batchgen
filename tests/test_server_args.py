@@ -553,8 +553,11 @@ def test_shared_flash_graph_policy(tmp_path, model):
     assert not server_args_module.get_model_launch_capabilities(model).requires_o200k_tiktoken
     validate_shared_runtime_capability(args)
     validate_shared_runtime_capability(_shared_args(tmp_path, model=model, disable_cuda_graphs=True))
-    with pytest.raises(ValueError, match="--disable-cuda-graphs"):
-        validate_shared_runtime_capability(_shared_args(tmp_path, model=model, enable_cuda_graph=True))
+    validate_shared_runtime_capability(_shared_args(tmp_path, model=model, enable_cuda_graph=True))
+    with pytest.raises(ValueError, match="conflicts"):
+        validate_shared_runtime_capability(
+            _shared_args(tmp_path, model=model, enable_cuda_graph=True, disable_cuda_graphs=True)
+        )
     with pytest.raises(ValueError, match="--enable-ep-with-offloading"):
         validate_shared_runtime_capability(_shared_args(tmp_path, model=model, enable_ep_with_offloading=True))
 
