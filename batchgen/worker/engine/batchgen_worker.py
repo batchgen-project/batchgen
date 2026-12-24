@@ -613,8 +613,8 @@ class BatchGenWorkerArgs:
 
     enable_cuda_graph: bool = False
     disable_cuda_graphs: bool = False
-    cuda_graph_max_bucket_size: int = 64
-    cuda_graph_num_buckets: int = 12
+    cuda_graph_max_bucket_size: int = 128
+    cuda_graph_num_buckets: int = 16
     persistent_phase_instances: bool = False
     detokenization_include_special_tokens: bool = False
 
@@ -637,6 +637,18 @@ class BatchGenWorkerArgs:
     weights_memfd_pid: int = -1
     weights_memfd_fd: int = -1
     tensor_meta_memfd_fd: int = -1
+    # hy_v4_flash FlashHostPages side-state arena: an anonymous memfd the
+    # server owns, so the arena outlives a worker-pool restart exactly like
+    # the host KV pages it is indexed by.
+    flash_host_pages_memfd_pid: int = -1
+    flash_host_pages_memfd_fd: int = -1
+
+    # Worker island this cohort belongs to (0 = the single, whole-node
+    # island every launch uses today) and the NUMA nodes its host
+    # allocations may land on (empty = no restriction beyond the inherited
+    # cpuset/mempolicy).
+    island_id: int = 0
+    allowed_numa_nodes: Tuple[int, ...] = ()
 
     distributed_weight_config: Optional[str] = None
     distributed_weight_cohort: Optional[str] = None
@@ -664,6 +676,8 @@ class BatchGenWorkerArgs:
     def __post_init__(self):
         from batchgen.contracts.decode_step import reject_legacy_decode_options
         reject_legacy_decode_options(self)
+        if self.enable_cuda_graph and self.disable_cuda_graphs:
+            raise ValueError("--enable-cuda-graph conflicts with --disable-cuda-graphs")
 
 
 # Deprecated module export. Live workers use BatchGenWorkerArgs.enable_decode_preemption.
@@ -719,15 +733,13 @@ class BatchGenWorker:
             model_name=args.model_name, algorithm=args.speculative_algorithm,
             draft_path=args.speculative_draft_model, num_tokens=args.speculative_num_tokens,
             kda_checkpoint_budget_bytes=args.speculative_kda_checkpoint_budget_bytes,
+            kv_dtype=args.kv_dtype,
         )
         if self._spec_settings is not None:
             preload_spec_target(self._spec_settings.model_name)
-        from batchgen.worker.spec_tap_store import SpecHiddenTapStore
-        self.spec_tap_store = SpecHiddenTapStore(
-            () if self._spec_settings is None else self._spec_settings.capture_layer_indices,
-            capture_spec=None if self._spec_settings is None else self._spec_settings.capture_spec,
-            **({} if self._spec_settings is None else self._spec_settings.tap_retention),
-        )
+        self.spec_tap_store = None
+        if self._spec_settings is None or self._spec_settings.algorithm != "dfly":
+            self._initialize_tap_store()
         self._spec_runtime = None
         self.draft_allocation_bytes = 0
         self.resident_draft_allocation_bytes = 0
@@ -1295,6 +1307,19 @@ class BatchGenWorker:
             rebound[key] = view
         skeleton.update(rebound)
 
+    def _bind_dfly_target(self):
+        self._spec_settings = self._spec_settings.bind_target(self.loaded_model_config)
+        self._initialize_tap_store()
+        self._prefix.bind_tap_store(self.spec_tap_store)
+
+    def _initialize_tap_store(self):
+        from batchgen.worker.spec_tap_store import SpecHiddenTapStore
+        self.spec_tap_store = SpecHiddenTapStore(
+            () if self._spec_settings is None else self._spec_settings.capture_layer_indices,
+            capture_spec=None if self._spec_settings is None else self._spec_settings.capture_spec,
+            **({} if self._spec_settings is None else self._spec_settings.tap_retention),
+        )
+
     def _initialize_core_components(self, num_queries: int) -> None:
         logging.info(f"Rank {self.rank}: Performing one-time core initialization")
         config_torch_module_initializer()
@@ -1359,6 +1384,8 @@ class BatchGenWorker:
         self.core_engine, self.engine_config, self.model_config, self.loaded_model_config = (
             self.initializer.Init(self.weights_storage)
         )
+        if self._spec_settings is not None and self._spec_settings.algorithm == "dfly":
+            self._bind_dfly_target()
         require_layer_truncation_applied(
             self.huggingface_ckpt_name, self.loaded_model_config, getattr(self.args, "debug_num_layers", None)
         )
@@ -1376,6 +1403,13 @@ class BatchGenWorker:
             self._kv_state.update_host_kv_views(worker_view_aux=self._kv_state.host_paged_kv_worker_view.auxiliary)
         else:
             self.core_engine.host_paged_kv_worker_view = self._kv_state.host_paged_kv_worker_view
+        # The server-owned FlashHostPages arena memfd, reachable from the
+        # hy_v4_flash model through the same engine handle as the host KV view
+        # it is indexed by ((-1, -1) = none published).
+        self.engine_config.Basic_Config.flash_host_pages_memfd_identity = (
+            int(getattr(self.args, "flash_host_pages_memfd_pid", -1)),
+            int(getattr(self.args, "flash_host_pages_memfd_fd", -1)),
+        )
         self.engine_config.Basic_Config.num_queries = num_queries
 
         require_cuda_graph_flag_supported(self.model_name, enable_cuda_graph=getattr(self.args, "enable_cuda_graph", False))
@@ -1872,6 +1906,10 @@ class BatchGenWorker:
         self._require_resumable_instance(desired)
         resumed = desired.phase == "decode" and manager.holds_instance("decode")
         if desired.phase == "decode":
+            # Core init allocates the prefill ring. Decode-first startup has no
+            # prefill exit to resize it before model construction and KV sizing.
+            if live is None and not self._prefill_state.streamed_sp8_h2d_installed and not self._persistent_phase_enabled():
+                self.core_engine.reset_decoding_buffer()
             self.init_nvshmem()
         elif hasattr(manager, "set_comm"):
             manager.set_comm(self._rank_sync_engine.comm)
@@ -2358,7 +2396,14 @@ class BatchGenWorker:
 
                 pool_wave_start = time.perf_counter() if prefill_uuids and self._prefill_engine._prefill_prefix_pool_enabled() else None
                 reassigned_wave = False
-                if pool_wave_start is not None and self.rank_ctx.num_nodes == 1 and not _prefill_sequence_limits(self.parallel_manager):
+                # For G > 1, RankContext.owns_sequence uses the decode_dp_group
+                # placed by assign_decode_dp_groups at admission.
+                if (
+                    pool_wave_start is not None
+                    and self.rank_ctx.num_nodes == 1
+                    and self.rank_ctx.decode_group_size == 1
+                    and not _prefill_sequence_limits(self.parallel_manager)
+                ):
                     wave_seqs = [self.global_batch.get_sequence(u) for u in prefill_uuids]
                     queueing = [seq.status == SequenceStatus.QUEUEING for seq in wave_seqs]
                     if any(queueing) if self._prefill_engine._prefix_rank_packing_mode(wave_seqs) else all(queueing):
@@ -2615,9 +2660,14 @@ class BatchGenWorker:
                     self.enable_decode_watchdog()
                     self.feed_decode_watchdog()
                     try:
+                        deadline_check = _decode_engine.make_step_wait_deadline(
+                            deps, self._decode_state.cumulative_decode_iterations,
+                        )
+                        # DecodeRoundDeps owns the model that interval cleanup can retire.
+                        del deps
                         wave_exit = finalize_decode_wave_interval(
                             torch_device=self.torch_device,
-                            deadline_check=_decode_engine.make_step_wait_deadline(deps, self._decode_state.cumulative_decode_iterations),
+                            deadline_check=deadline_check,
                             shutdown_probe=self._rank_sync_engine._cohort_shutdown_requested,
                             rank=self.rank, decode_uuids=decode_uuids, decode_group_idx=self._decode_state.decode_group_idx,
                             global_batch=self.global_batch, admission_queue=self._admission_queue,
@@ -2636,6 +2686,7 @@ class BatchGenWorker:
                         self._decode_state.update_batch_sizing(group_idx=self._decode_state.decode_group_idx + 1)
                         break
                 finally:
+                    deps = None
                     self._exit_decode_phase_context()
 
         generation_time = time.perf_counter() - generation_start_time
@@ -2777,6 +2828,8 @@ class BatchGenWorker:
         from batchgen.worker.engine.composition_root import (
             create_serving_spec_runtime,
         )
+        from batchgen.worker.phase_runtime import PhaseLifecycleObserver
+
         self._spec_runtime = create_serving_spec_runtime(
             settings=self._spec_settings, model=self.model, store=self.spec_tap_store,
             device=self.torch_device, max_cache_tokens=self.model_context_length,
@@ -2784,7 +2837,7 @@ class BatchGenWorker:
         )
         self.draft_allocation_bytes = self._spec_runtime.draft_allocation_bytes
         self.resident_draft_allocation_bytes = self._spec_runtime.resident_draft_allocation_bytes
-        self.decode_lifecycle_observer = self._spec_runtime
+        self.decode_lifecycle_observer = PhaseLifecycleObserver(self._spec_runtime)
 
     def _capture_spec_prefill(self, rows, input_ids):
         from batchgen.worker.engine.composition_root import (
@@ -2800,7 +2853,9 @@ class BatchGenWorker:
                 and self.model.config.dfly_config.get("dfly_enable_ihc", False)),
             num_input_rows=input_ids.numel(),
         )
-        return self.spec_tap_store.prefill_capture(self.model, capture, rows, input_ids)
+        return self.spec_tap_store.prefill_capture(
+            self.model, capture, rows, input_ids, sequence_for=self.global_batch.get_sequence,
+        )
 
     def _commit_spec_prefill_tokens(self, batch):
         if self._spec_settings is None:
@@ -2971,6 +3026,8 @@ class BatchGenWorker:
             self.parallel_manager.release_class_level_buffers()
         if self._spec_runtime is not None:
             self._spec_runtime.on_sequences_evicted(tuple(self._spec_runtime.sequences))
+            # The wave context can still receive ON_HOLD notifications after cleanup.
+            self.decode_lifecycle_observer.detach()
             self._spec_runtime = None
             self.decode_lifecycle_observer = None
             self.draft_allocation_bytes = 0

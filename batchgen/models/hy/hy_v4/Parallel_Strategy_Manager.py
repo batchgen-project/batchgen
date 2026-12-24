@@ -8,6 +8,7 @@ import torch
 from torch import nn
 from torch.distributed import ProcessGroup, ReduceOp
 
+from batchgen.hardware.machine_family import FAMILY_SIGNATURES
 from batchgen.distributed.utils import StatelessProcessGroup
 from .multimodal import decode_positions, image_rows
 from batchgen.models.wrappers import AttnWrapperBase, phase_state
@@ -563,15 +564,14 @@ def _bind_parameter(model, name, tensor):
 def resolve_decode_expert_split(config, ep_config, world_size):
     """Resolve the shard size and resident count for the host plan.
 
-    One node runs 1..8 ranks; a multi-node world is whole nodes of 8 ranks
-    (the H20/H200 node form this layout is declared for).
+    The EP split is global. Node geometry is checked by the phase planner.
     """
     if type(world_size) is not int or world_size < 1 or (
         world_size > 8 and world_size % 8
     ):
         raise UnsupportedLayoutError(
             "HY4-A49B layout requires world_size in [1, 8] or a multiple of 8 "
-            f"(whole 8-GPU nodes), got {world_size!r}"
+            f"for world EP, got {world_size!r}"
         )
     shard_size, remainder = divmod(config.n_routed_experts, world_size)
     if shard_size < 1 or remainder:
@@ -676,6 +676,10 @@ class HyV4ParallelStrategyManager(HyV4WorkerDiagnostics):
             ),
         ),
     }
+    SUPPORTED_FAMILIES = tuple(
+        sig.family for sig in FAMILY_SIGNATURES
+        if sig.compute_capabilities <= {(9, 0), (12, 0)}
+    )
     decode_prewarm_compiles_kernels = False
     NUM_TOTAL_EXPERTS = HyV4Config.n_routed_experts
     NUM_LAYERS = HyV4Config.num_hidden_layers
@@ -703,9 +707,7 @@ class HyV4ParallelStrategyManager(HyV4WorkerDiagnostics):
                 "HyV4ParallelStrategyManager.__init__: planned world/rank "
                 f"{basic.world_size}/{basic.rank} differs from worker {world_size}/{global_rank}"
             )
-        # One node runs ranks 0..7 locally; on a multi-node world each node
-        # hosts 8 ranks, so the local rank is the global rank within its node.
-        if local_rank != global_rank % 8 or not 0 <= global_rank < world_size:
+        if not 0 <= global_rank < world_size or local_rank != global_rank % basic.local_world_size:
             raise ParallelDeclarationError(
                 "HyV4ParallelStrategyManager.__init__: invalid layout ranks "
                 f"local={local_rank}, global={global_rank}, world={world_size}"
@@ -1332,9 +1334,14 @@ class HyV4ParallelStrategyManager(HyV4WorkerDiagnostics):
             and (config.comm is not None or (fp8 and self.world_size == 1))
         )
         if fp8:
-            if device.type != "cuda" or torch.cuda.get_device_capability(device) != (9, 0):
-                raise RuntimeError("HY4 FP8 serving requires SM90")
-            require_kernels()
+            sm120 = self.engine_config.Basic_Config.gpu_arch == "sm120"
+            expected = (12, 0) if sm120 else (9, 0)
+            if device.type != "cuda" or torch.cuda.get_device_capability(device) != expected:
+                raise RuntimeError(f"HY4 FP8 layout requires CUDA capability {expected}")
+            if sm120:
+                require_kernels(major=12)
+            else:
+                require_kernels()
             if not use_resident_ep and (
                 config.layout.phase == PHASE_DECODE or config.layout.moe.residency == RESIDENCY_RESIDENT
             ):

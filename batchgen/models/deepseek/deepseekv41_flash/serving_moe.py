@@ -13,6 +13,8 @@ from .serving_mxfp8 import (
     swiglu_clamp_mxfp8_linear,
 )
 
+PREFILL_MOE_CHUNK_ROWS = 16384
+
 MODULE_CONTRACT = {
     "purpose": "Route tokens, exchange EP8 rows and reduce experts in checkpoint order.",
     "state_lifetime": "phase",
@@ -126,6 +128,8 @@ class ServingMoE(nn.Module):
         x = x.reshape(-1, original[-1]).contiguous()
         backend = self.backend
         if backend is None:
+            backend = weights.get("backend")
+        if backend is None:
             # A streamed slot is transient (one prefill forward), so skip
             # persistent dual Humming weight preparation on all 384 experts.
             backend = DeepSeekV41FP4MoEBackend.from_packed(
@@ -135,6 +139,21 @@ class ServingMoE(nn.Module):
             8 if backend.experts in (48, 16) else 1
         ):
             raise ValueError("router and expert layout disagree")
+        if self.backend is None and backend.experts in (384, 128):
+            # Bind the slot only once: preparing it overwrites the DMA bytes.
+            try:
+                if len(x) <= PREFILL_MOE_CHUNK_ROWS:
+                    return self._prefill(x, image_mask, weights, backend).view(original)
+                result = torch.empty_like(x)
+                for start in range(0, len(x), PREFILL_MOE_CHUNK_ROWS):
+                    chunk = slice(start, start + PREFILL_MOE_CHUNK_ROWS)
+                    mask = None if image_mask is None else image_mask[chunk]
+                    result[chunk].copy_(self._prefill(x[chunk], mask, weights, backend))
+                return result.view(original)
+            finally:
+                release = getattr(backend, "release_prefill_cache", None)
+                if callable(release):
+                    release()
         tp_ep8 = self.tp_size == 8 and backend.experts in (48, 16)
         if tp_ep8 and x.is_cuda:
             from .serving_ep8 import routed_tp_ep8, tp_aux_stream
@@ -180,3 +199,9 @@ class ServingMoE(nn.Module):
         # Preserve the DP FP32 accumulator and the EP8 BF16 result dtype.
         total.add_(shared_expert(x, weights, self.limit))
         return total.bfloat16().view(original)
+
+    def _prefill(self, x, image_mask, weights, backend):
+        ids, scales = route(x, weights, self.top_k, self.route_scale, image_mask)
+        return backend(
+            x, ids, scales, return_lanes=False, shared=shared_expert(x, weights, self.limit)
+        )

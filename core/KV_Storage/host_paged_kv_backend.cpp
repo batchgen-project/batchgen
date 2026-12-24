@@ -1,5 +1,6 @@
 #include "host_paged_kv_backend.h"
 
+#include "../Parameter_Server/posix_shm.h"
 #include "../utils.h"
 
 #include <fcntl.h>
@@ -193,19 +194,16 @@ void AdviseTransparentHugePages(const std::shared_ptr<spdlog::logger>& logger,
     }
 }
 
-void TouchPagesMultiThreaded(void* ptr, std::size_t size, std::size_t stride) {
-    const int num_threads = std::min(16, static_cast<int>(std::thread::hardware_concurrency()));
-    const std::size_t chunk_size = size / num_threads;
+void TouchPagesMultiThreaded(void* ptr, std::size_t size, std::size_t stride,
+                             const PagePlacement& placement) {
+    const int num_threads = placement.thread_count();
     std::vector<std::thread> threads;
     threads.reserve(num_threads);
     for (int i = 0; i < num_threads; ++i) {
-        threads.emplace_back([=]() {
-            std::size_t start = i * chunk_size;
-            std::size_t end = (i == num_threads - 1) ? size : start + chunk_size;
-            volatile char* p = static_cast<volatile char*>(ptr);
-            for (std::size_t off = start; off < end; off += stride) {
-                p[off] = 0;
-            }
+        threads.emplace_back([=, &placement]() {
+            placement.enter_thread(i);
+            placement.touch(i, ptr, size, stride);
+            placement.leave_thread();
         });
     }
     for (auto& t : threads) {
@@ -590,6 +588,7 @@ void HostPagedKVBackend::SharedState::Initialize(bool create_region) {
     // however that process died. Attachers reach it through
     // /proc/<creator_pid>/fd/<creator_fd>.
     if (create_region) {
+        PagePlacement placement(BackendLogger(config), config.allowed_numa_nodes);
         // Close-on-exec: an exec'd child must not keep the region alive;
         // attachers open it through /proc, not by inheritance.
         int fd = memfd_create_wrapper("batchgen_kv", MFD_CLOEXEC);
@@ -615,9 +614,12 @@ void HostPagedKVBackend::SharedState::Initialize(bool create_region) {
 
         AdviseTransparentHugePages(BackendLogger(config), mapped, total_bytes,
                                    config.enable_thp);
-        if (config.enable_thp) {
-            TouchPagesMultiThreaded(mapped, total_bytes, kHugePageSize);
-        }
+        placement.bind_mapping(mapped, total_bytes);
+        // Fault every base page before ConstructSharedState's serial memset.
+        // MADV_HUGEPAGE is only a hint and can leave ordinary pages anywhere.
+        if (config.enable_thp)
+            BackendLogger(config)->info("THP prefault stride: {} bytes", page_size);
+        TouchPagesMultiThreaded(mapped, total_bytes, page_size, placement);
 
         shm_fd = fd;
         memfd_fd_value = fd;

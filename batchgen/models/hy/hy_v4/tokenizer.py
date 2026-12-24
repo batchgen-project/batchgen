@@ -239,10 +239,7 @@ class HyV4Tokenizer(FastTokenizer):
     """
 
     CHAT_TEMPLATE_FILENAME = "chat_template.jinja"
-    # Subclasses (hy_v4_flash shares the vocab and template byte-for-byte,
-    # verified by md5 2026-11-30) override this to their OWN vendored assets
-    # directory; every gate below then runs against that copy. Never a
-    # cross-package path: each model vendors its own files.
+    # Subclasses override this directory to validate their own vendored assets.
     ASSETS_DIR = TOKENIZER_DIR
 
     def __init__(self):

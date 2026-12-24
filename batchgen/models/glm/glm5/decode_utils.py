@@ -65,6 +65,9 @@ def reorder_block_table_to_batch_slots(
             "GLM-5 decode block-table row mismatch: "
             f"rows={block_table.shape[0]}, batch={row_indices.shape[0]}"
         )
+    if block_table.is_cuda and torch.cuda.get_device_capability(block_table.device) == (12, 0):
+        # torch.equal would read the result of a device comparison on every layer.
+        return block_table.index_select(0, row_indices)
     expected = torch.arange(
         row_indices.shape[0], device=block_table.device, dtype=torch.long
     )

@@ -554,6 +554,78 @@ def _decode_ue8m0_u8(raw):
 
 
 @triton.jit
+def _indexer_fp8(x):
+    scale = tl.div_rn(tl.maximum(tl.max(tl.abs(x), 0), 1e-6), 448.)
+    return tl.clamp(tl.div_rn(x, scale), -448., 448.).to(tl.float8e4nv), scale
+
+
+@triton.jit(do_not_specialize=["pages", "cols", "Table"])
+def dsv41_unpack_indexer_68b_to_fp8_kernel(Pool, Table, K, SF, pages, cols, SLOTS: tl.constexpr):
+    row = tl.program_id(0)
+    col = row // SLOTS
+    page = tl.load(Table + col, col < cols, -1)
+    valid = (page >= 0) & (page < pages)
+    base = Pool + (page.to(tl.int64) * SLOTS + row % SLOTS) * 68
+    i = tl.arange(0, 128)
+    # Low nibble first, one UE8M0 scale per 16 packed bytes.
+    packed = tl.load(base + i // 2, valid, 0).to(tl.int32)
+    code = (packed >> ((i % 2) * 4)) & 15
+    m = code & 7
+    normal = ((m + 252) << 22).to(tl.float32, bitcast=True)
+    mag = tl.where(m < 2, m.to(tl.float32) * 0.5, normal)
+    exp = tl.load(base + 64 + i // 32, valid, 127)
+    x = tl.where(code < 8, mag, -mag) * _decode_ue8m0_u8(exp)
+    x = tl.where(tl.abs(x) < float("inf"), x, 0.)
+    fp8, scale = _indexer_fp8(x)
+    tl.store(K + row * 128 + i, fp8)
+    tl.store(SF + row, tl.where(valid, scale, 1e-6))
+
+
+def dsv41_unpack_indexer_68b_to_fp8(pool, table_row, k_len, ratio):
+    """Decode a single paged indexer prefix without staging dense BF16 keys."""
+    if ratio not in (1, 2) or k_len < 0 or not pool.is_cuda or not pool.is_contiguous():
+        raise ValueError("expected contiguous CUDA indexer pages and ratio 1 or 2")
+    slots = 64 // ratio
+    _check(pool, "pool", pool.device, (len(pool), slots, 68), (torch.uint8,))
+    _check(table_row, "table_row", pool.device, (table_row.numel(),), (torch.int32,))
+    keys = pool.new_empty((k_len, 128), dtype=torch.float8_e4m3fn)
+    sf = pool.new_empty((k_len,), dtype=torch.float32)
+    if k_len:
+        with torch.cuda.device(pool.device):
+            dsv41_unpack_indexer_68b_to_fp8_kernel[(k_len,)](
+                pool, table_row.contiguous(), keys, sf, len(pool), len(table_row), slots,
+                num_warps=1,
+            )
+    return keys, sf
+
+
+@triton.jit
+def dsv41_quantize_indexer_q_fp8_kernel(Q, Coeff, Q8, W):
+    row = tl.program_id(0)
+    i = row * 128 + tl.arange(0, 128)
+    x = tl.load(Q + i).to(tl.float32)
+    fp8, scale = _indexer_fp8(x)
+    tl.store(Q8 + i, fp8)
+    tl.store(W + row, tl.load(Coeff + row).to(tl.float32) * scale)
+
+
+def dsv41_quantize_indexer_q_fp8(q, coeff):
+    """Fold each positive query scale into its head weight across ReLU."""
+    if not q.is_cuda:
+        raise ValueError("expected CUDA query")
+    _check(q, "q", q.device, (len(q), 32, 128), (torch.bfloat16,))
+    _check(coeff, "coeff", q.device, (len(q), 32), (torch.bfloat16, torch.float32))
+    q8 = q.new_empty(q.shape, dtype=torch.float8_e4m3fn)
+    w = q.new_empty(coeff.shape, dtype=torch.float32)
+    if len(q):
+        with torch.cuda.device(q.device):
+            dsv41_quantize_indexer_q_fp8_kernel[(coeff.numel(),)](
+                q.contiguous(), coeff.contiguous(), q8, w, num_warps=1,
+            )
+    return q8, w
+
+
+@triton.jit
 def _v4_load(Src, row, KIND: tl.constexpr):
     i = tl.arange(0, 512)
     if KIND == "bf16":
@@ -770,7 +842,8 @@ def dsv41_side_kv_commit_all_kernel(
 @triton.jit
 def dsv41_side_meta_commit_all_kernel(
     TailPtrs, Tail, History, Src, Lengths, Table, Starts, Counts,
-    sb, ss, sn, hs, hw, Q: tl.constexpr, H: tl.constexpr, BLOCK: tl.constexpr,
+    sb, sc, ss, sn, hs, hw, PAGE: tl.constexpr, COLS: tl.constexpr,
+    Q: tl.constexpr, H: tl.constexpr, BLOCK: tl.constexpr,
     TAIL_FLOATS: tl.constexpr, TAIL_PAD: tl.constexpr,
 ):
     b = tl.program_id(0).to(tl.int64)
@@ -778,14 +851,23 @@ def dsv41_side_meta_commit_all_kernel(
     n = tl.load(Counts + b * sn).to(tl.int64)
     if n <= 0:
         return
-    head = tl.load(Table + b * sb).to(tl.int64)
-    invalid = (head < 0) | (head >= hs)
+    start = tl.load(Starts + b * ss).to(tl.int64)
+    end = start + n
+    # Decode verification spans at most two pages. Compute the physical
+    # destinations in registers so replay can use a different accepted count.
+    col = start // PAGE + tl.program_id(2)
+    if col * PAGE >= end:
+        return
+    page = tl.load(Table + b * sb + col * sc, (start >= 0) & (col < COLS), -1).to(tl.int64)
+    invalid = (page < 0) | (page >= hs) | (n > PAGE)
     if Tail is not None:
         invalid = invalid | (n > Q)
     if invalid:
         tl.inline_asm_elementwise("trap; mov.u32 $0, $1;", constraints="=r,r",
                                   args=[layer], dtype=tl.int32, is_pure=False, pack=1)
         return
+    length = tl.minimum((col + 1) * PAGE, end)
+    accepted = length - start
     if layer == 0:
         if Src is not None:
             if n + H > hw:
@@ -793,16 +875,16 @@ def dsv41_side_meta_commit_all_kernel(
                                           args=[layer], dtype=tl.int32, is_pure=False, pack=1)
                 return
             j = tl.arange(0, BLOCK)
-            data = tl.load(Src + b * hw + n + j, j < H, 0)
-            tl.store(History + head * H + j, data, j < H)
-        tl.store(Lengths + head, tl.load(Starts + b * ss) + n)
+            data = tl.load(Src + b * hw + accepted + j, j < H, 0)
+            tl.store(History + page * H + j, data, j < H)
+        tl.store(Lengths + page, length)
     else:
         if Tail is not None:
             dst = tl.load(TailPtrs + (layer - 1)).to(tl.pointer_type(tl.float32))
-            row = ((layer - 1) * tl.num_programs(0).to(tl.int64) + b) * Q + n - 1
+            row = ((layer - 1) * tl.num_programs(0).to(tl.int64) + b) * Q + accepted - 1
             i = tl.arange(0, TAIL_PAD)
-            tail = tl.load(Tail + row * TAIL_FLOATS + i, i < TAIL_FLOATS, 0)
-            tl.store(dst + head * TAIL_FLOATS + i, tail, i < TAIL_FLOATS)
+            tail = tl.load(Tail + row * TAIL_FLOATS + i, (i < TAIL_FLOATS) & (length % 2 == 1), 0)
+            tl.store(dst + page * TAIL_FLOATS + i, tail, i < TAIL_FLOATS)
 
 
 def _side_args(device, b, table, starts, counts, *buffers):
@@ -844,9 +926,11 @@ def dsv41_side_kv_commit_all(
 
 
 def dsv41_side_meta_commit_all(
-    tail_dst_ptrs, tail_src, history_dst, history_src, lengths_dst, table, starts, counts,
+    tail_dst_ptrs, tail_src, history_dst, history_src, lengths_dst, table, starts, counts, page_size=64,
 ):
-    """Commit metadata at each first page. History needs max(counts) + H columns."""
+    """Snapshot each touched decode page. History needs max(counts) + H columns."""
+    if type(page_size) is not int or page_size <= 0 or page_size % 2:
+        raise ValueError("expected positive even page_size")
     _v4_tensor(lengths_dst, "lengths_dst", 1, (torch.int64,))
     device = lengths_dst.device
     b = len(starts)
@@ -869,13 +953,14 @@ def dsv41_side_meta_commit_all(
         h, hw = history_dst.size(1), history_src.size(1)
         if len(history_dst) != len(lengths_dst) or len(history_src) != b or hw < h:
             raise ValueError("invalid history geometry")
-    sb, _, _ = _side_args(device, b, table, starts, counts, tail_dst_ptrs, tail_src,
+    sb, sc, cols = _side_args(device, b, table, starts, counts, tail_dst_ptrs, tail_src,
                           history_dst, history_src, lengths_dst)
     if b:
         with torch.cuda.device(device):
-            dsv41_side_meta_commit_all_kernel[(b, layers + 1)](
+            dsv41_side_meta_commit_all_kernel[(b, layers + 1, 2)](
                 tail_dst_ptrs, tail_src, history_dst, history_src, lengths_dst, table,
-                starts, counts, sb, starts.stride(0), counts.stride(0), len(lengths_dst), hw,
+                starts, counts, sb, sc, starts.stride(0), counts.stride(0), len(lengths_dst), hw,
+                page_size, cols,
                 q, h, triton.next_power_of_2(max(1, h)),
                 tail_floats, triton.next_power_of_2(tail_floats),
             )
@@ -885,6 +970,97 @@ def _v4_tensor(t, name, ndim, types, device=None):
     if (not isinstance(t, torch.Tensor) or not t.is_cuda or t.ndim != ndim
             or t.dtype not in types or (device is not None and t.device != device)):
         raise ValueError(f"expected {ndim}D CUDA {name} with dtype in {types} on {device or 'CUDA'}")
+
+
+@triton.jit
+def _convert_pages_v4(Src, Pages, Dst, COUNT, ROWS: tl.constexpr, KIND: tl.constexpr):
+    row = tl.program_id(0).to(tl.int64)
+    page = tl.load(Pages + row // ROWS).to(tl.int64)
+    valid = (page >= 0) & (page < COUNT)
+    tl.device_assert(valid, "invalid V4 source page")
+    if valid:
+        vals = _v4_load(Src, page * ROWS + row % ROWS, KIND)
+        # Bulk page conversion scans full physical pages, including trailing
+        # unwritten slots of partially filled pages whose raw arena bytes may
+        # decode as NaN/Inf. Masking non-finite lanes avoids trapping in
+        # ue8m0_scale; causal attention indices never address unwritten slots.
+        finite = tl.abs(vals.to(tl.float32)) < float("inf")
+        _v4_store(Dst, row, tl.where(finite, vals, 0.).to(tl.bfloat16))
+
+
+def _convert_v4(src, page_ids, dst, width, kind):
+    _v4_tensor(src, "src", 3, (torch.uint8,))
+    _v4_tensor(page_ids, "page_ids", 1, _V4_INT, src.device)
+    rows = src.size(1)
+    if src.size(2) != width or rows not in ((64,) if width == 528 else (32, 64)):
+        raise ValueError("invalid V4 source page geometry")
+    count = len(page_ids) * rows
+    pages = (count + 63) // 64
+    shape = (pages, 64, 1, 584) if dst.ndim == 4 else (pages, 64, 584)
+    _check(dst, "dst", src.device, shape, (torch.uint8,))
+    if not all(x.is_contiguous() for x in (src, page_ids, dst)):
+        raise ValueError("V4 conversion requires contiguous pages and IDs")
+    if count:
+        with torch.cuda.device(src.device):
+            _convert_pages_v4[(count,)](src, page_ids, dst, len(src), rows, kind)
+
+
+def dsv41_convert_528_to_v4(src_pages, page_ids, dst_v4):
+    """Gather valid physical pages and requantize directly into full V4 pages."""
+    _convert_v4(src_pages, page_ids, dst_v4, 528, "window")
+
+
+def dsv41_convert_288_to_v4(src_pages, page_ids, dst_v4):
+    """Pack consecutive compressed rows, rounding the final V4 page up to 64."""
+    _convert_v4(src_pages, page_ids, dst_v4, 288, "compressed")
+
+
+@triton.jit
+def _varlen_v4_indices_kernel(Rows, Positions, Table, Ids, Out, N, Cols,
+                              WIDTH: tl.constexpr, RATIO: tl.constexpr, BLOCK: tl.constexpr):
+    t = tl.program_id(0).to(tl.int64)
+    row = tl.load(Rows + t).to(tl.int64)
+    end = tl.load(Positions + t).to(tl.int64)
+    lane = tl.arange(0, BLOCK)
+    offset = t * WIDTH + lane
+    if Ids is None:
+        last = end + 1 - WIDTH + lane
+    else:
+        idx = tl.load(Ids + offset, lane < WIDTH, -1).to(tl.int64)
+        last = (idx + 1) * RATIO - 1
+    col = last // 64
+    valid = (row >= 0) & (row < N) & (last >= 0) & (last <= end) & (col < Cols)
+    page = tl.load(Table + row * Cols + col, valid, -1)
+    flat = page * (64 // RATIO) + (last % 64) // RATIO
+    tl.store(Out + offset, tl.where(page >= 0, flat, -1), lane < WIDTH)
+
+
+def _varlen_v4_indices(rows, positions, table, ids, width, ratio):
+    _v4_tensor(rows, "rows", 1, _V4_INT)
+    _check(positions, "positions", rows.device, rows.shape, _V4_INT)
+    _v4_tensor(table, "compact_table", 2, (torch.int32,), rows.device)
+    if ratio not in (1, 2) or width < 1 or not table.numel():
+        raise ValueError("invalid packed V4 index geometry")
+    if ids is not None:
+        _check(ids, "ids", rows.device, (len(rows), width), _V4_INT)
+    if any(x is not None and not x.is_contiguous() for x in (rows, positions, table, ids)):
+        raise ValueError("expected contiguous packed V4 metadata")
+    out = rows.new_empty((len(rows), width), dtype=torch.int32)
+    if len(rows):
+        with torch.cuda.device(rows.device):
+            _varlen_v4_indices_kernel[(len(rows),)](
+                rows, positions, table, ids, out, *table.shape, width, ratio,
+                triton.next_power_of_2(width),
+            )
+    return out
+
+
+def dsv41_varlen_v4_window_indices(row_of_tok, positions, compact_table, window):
+    return _varlen_v4_indices(row_of_tok, positions, compact_table, None, window, 1)
+
+
+def dsv41_varlen_v4_extra_indices(row_of_tok, positions, compact_table, ids, ratio):
+    return _varlen_v4_indices(row_of_tok, positions, compact_table, ids, ids.size(-1), ratio)
 
 
 def _v4_mapping(device, b, table, slots, ratio):

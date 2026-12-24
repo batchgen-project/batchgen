@@ -1239,6 +1239,13 @@ def test_gather_turns_a_reclaimable_count_failure_into_the_named_error():
     worker = FakeWorker(
         pool=pool, coordinator=BrokenCoordinator(pool), sequences=[],
     )
+    [row] = worker.kv_engine._gather_host_kv_stats_by_node(
+        worker._decode_ctx(), pool, need_reclaimable=False,
+    )
+    assert row == {
+        "node_id": 0, "num_free_pages": 100, "num_total_pages": 100,
+        "num_reclaimable_pages": 0,
+    }
     with pytest.raises(RuntimeError, match="host-KV stats snapshot failed"):
         worker._gather_host_kv_stats_by_node(pool)
 

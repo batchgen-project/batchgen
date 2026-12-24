@@ -13,7 +13,7 @@ from __future__ import annotations
 # does not match, or a source change this does not cover, fails that test.
 MODULE_CONTRACT = {
     "purpose": (
-        "Plan page-boundary decode completions, GPU-KV extensions, host "
+        "Plan page-boundary decode completions, spare GPU-KV reservations, host "
         "evictions, ON_HOLD transitions, and async host-to-GPU loads."
     ),
     "state_lifetime": "stateless",
@@ -40,12 +40,14 @@ MODULE_CONTRACT = {
         "ctx.sched.pool.get_sequence().get_additional_gpu_pages_needed",
         "ctx.sched.pool.get_sequence().get_gpu_pages_for_initial_load",
         "ctx.sched.pool.get_sequence().get_host_growth_pages",
+        "ctx.sched.pool.get_sequence().get_reclaimable_gpu_pages",
         "ctx.sched.pool.get_sequence().global_idx",
         "ctx.sched.pool.get_sequence().gpu_pages_allocated",
         "ctx.sched.pool.get_sequence().host_owned_pages",
         "ctx.sched.pool.get_sequence().host_pages_allocated",
         "ctx.sched.pool.get_sequence().host_token_capacity",
         "ctx.sched.pool.get_sequence().kda_record_pages",
+        "ctx.sched.pool.get_sequence().kv_token_budget",
         "ctx.sched.pool.get_sequence().log_event",
         "ctx.sched.pool.get_sequence().max_decode_length",
         "ctx.sched.pool.get_sequence().mirror_decode_state",
@@ -102,8 +104,8 @@ from typing import Any, Callable, List, Optional
 
 import torch.distributed as dist
 
-from batchgen.sequence.lifespan import SeqEvent
 from batchgen.sequence import SequenceStatus
+from batchgen.sequence.lifespan import SeqEvent
 from batchgen.worker.boundary import (
     BoundaryDecisions,
     BoundaryHandler,
@@ -261,6 +263,10 @@ class BoundaryPlanner:
                         max_step_tokens=ctx.facts.max_step_tokens,
                         crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
                     )
+                    reclaimable = seq.get_reclaimable_gpu_pages(
+                        max_step_tokens=ctx.facts.max_step_tokens,
+                        crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
+                    )
                 except Exception as exc:
                     local_payload_error = (
                         f"decode {uuid}: {type(exc).__name__}: {exc}"
@@ -276,6 +282,8 @@ class BoundaryPlanner:
                     'completed': is_completed,
                     'completion_delivered': seq.completion_delivered,
                     'additional_pages_needed': additional_pages,
+                    'reclaimable_gpu_pages': reclaimable,
+                    'kv_token_budget': seq.kv_token_budget,
                     'assigned_rank': seq.assigned_rank,  # Include for consistency
                     # Option 1 (G>1): the serve-group id. The boundary validator keys
                     # group ownership on this (a uuid is reported by exactly its G
@@ -364,6 +372,8 @@ class BoundaryPlanner:
             # Report this as a potential load candidate
             local_candidate_state[uuid] = {
                 'pages_needed': pages_needed,
+                'current_context_length': seq.current_context_length,
+                'kv_token_budget': seq.kv_token_budget,
                 'assigned_rank': seq.assigned_rank,
                 'decode_dp_group': seq.decode_dp_group,  # Option 1 group-ownership key
                 'status': seq.status.name,  # Include status for debugging
@@ -444,6 +454,12 @@ class BoundaryPlanner:
                         merged['owning_rank'] = rank_idx
                         global_seq_state[uuid] = merged
 
+        # All ranks see the same merged state. Keep the stats collective
+        # aligned even when leaders can skip scanning retained prefixes.
+        need_reclaimable = any(
+            bool(state.get("needs_host_growth")) for state in global_seq_state.values()
+        )
+
         # Physical sharing can differ across replicas. Only the smallest
         # exclusive release is guaranteed usable by the entire TP group.
         if _G_merge > 1:
@@ -453,11 +469,21 @@ class BoundaryPlanner:
                     for payload in all_payloads if uuid in payload['seq_state']
                 )
 
-        # Merge candidate state
+        # TP ownership is group membership. Only the scheduling inputs
+        # must agree across replicas, independent of their DP placement.
         global_candidate_info = {}
+        candidate_fields = (
+            'pages_needed', 'current_context_length', 'kv_token_budget',
+            'decode_dp_group', 'decoded_length', 'status',
+        )
         for payload in all_payloads:
             if payload and payload['candidate_state']:
-                global_candidate_info.update(payload['candidate_state'])
+                for uuid, info in payload['candidate_state'].items():
+                    first = global_candidate_info.setdefault(uuid, info)
+                    if first is not info and any(first[field] != info[field] for field in candidate_fields):
+                        raise RuntimeError(
+                            f"[SCHED_INVARIANT] load candidate {uuid} diverged across TP ranks"
+                        )
 
         # VALIDATION: Check that all decode_uuids have state reported
         missing_uuids = [u for u in decode_uuids if u not in global_seq_state]
@@ -577,7 +603,9 @@ class BoundaryPlanner:
         )
         if worker_view is None:
             worker_view = getattr(ctx.core_engine, "host_paged_kv_worker_view", None)
-        per_node_host_stats = kv._gather_host_kv_stats_by_node(ctx, worker_view, **wait_kwargs)
+        per_node_host_stats = kv._gather_host_kv_stats_by_node(
+            ctx, worker_view, need_reclaimable=need_reclaimable, **wait_kwargs
+        )
 
         if ctx.facts.rank == 0:
             try:

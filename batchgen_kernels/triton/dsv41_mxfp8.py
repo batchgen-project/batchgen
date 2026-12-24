@@ -7,11 +7,135 @@ import triton.language as tl
 from .ue8m0 import ue8m0_scale
 
 MODULE_CONTRACT = {
-    "purpose": "Normalize and quantize V4.1 activations, accumulate scaled FP8 products and reduce MoE outputs.",
+    "purpose": "Quantize V4.1 weights and activations, accumulate scaled FP8 products and reduce MoE outputs.",
     "state_lifetime": "stateless",
     "owned_mutable_state": (),
     "allowed_collaborators": ("batchgen_kernels.triton.ue8m0",),
 }
+
+
+@triton.jit
+def _quant_128(x):
+    sf = tl.div_rn(tl.maximum(tl.max(tl.abs(x), 1), 1e-12), 448.0)
+    return tl.clamp(x / sf[:, None], -448.0, 448.0).to(tl.float8e4nv), sf
+
+
+@triton.jit
+def _decode_mxfp4_tile(W, S, offset, col):
+    pair = tl.load(W + offset // 2).to(tl.int32)
+    code = (pair >> ((col[None, :] & 1) * 4)) & 15
+    mag = code & 7
+    # E2M1 magnitudes 0, .5, 1, 1.5, 2, 3, 4, 6.
+    value = tl.where(mag < 4, mag * 0.5, tl.where(mag < 6, mag - 2, mag * 2 - 8))
+    exponent = tl.load(S + offset // 32).to(tl.int32)
+    scale = (exponent << 23).to(tl.float32, bitcast=True)
+    x = tl.where(code < 8, value, -value) * tl.where(exponent == 255, 0., scale)
+    return tl.where(tl.abs(x) < float("inf"), x, 0.)
+
+
+@triton.jit
+def _mxfp4_to_fp8_128x128(W, S, Q, SF, K: tl.constexpr):
+    # One 128x128 weight block per CTA in 16-row L1-resident strips.
+    block = tl.program_id(0).to(tl.int64)
+    group = tl.program_id(1).to(tl.int64)
+    row_base = block * 128
+    col = group * 128 + tl.arange(0, 128)
+    amax = tl.full((), 1e-12, tl.float32)
+    for sub in tl.static_range(8):
+        row = row_base + sub * 16 + tl.arange(0, 16)
+        x = _decode_mxfp4_tile(W, S, row[:, None] * K + col[None, :], col)
+        amax = tl.maximum(amax, tl.max(tl.abs(x)))
+    sf = tl.div_rn(amax, 448.0)
+    tl.store(SF + block * (K // 128) + group, sf)
+    for sub in tl.static_range(8):
+        row = row_base + sub * 16 + tl.arange(0, 16)
+        offset = row[:, None] * K + col[None, :]
+        x = _decode_mxfp4_tile(W, S, offset, col)
+        tl.store(Q + offset, tl.clamp(x / sf, -448.0, 448.0).to(tl.float8e4nv))
+
+
+def dsv41_mxfp4_to_fp8_128x128(weight, scale):
+    """Convert packed E2M1 to dense FP8 with contiguous 128x128 block scales."""
+    e, n, half = weight.shape
+    k = half * 2
+    if (n % 128 or k % 128 or scale.shape != (e, n, k // 32)
+            or weight.device != scale.device or any(
+                t.dtype != torch.uint8 or not t.is_contiguous() for t in (weight, scale)
+            )):
+        raise ValueError("expected aligned contiguous MXFP4 weights and UE8M0 bytes")
+    q = weight.new_empty((e, n, k), dtype=torch.float8_e4m3fn)
+    sf = weight.new_empty((e, n // 128, k // 128), dtype=torch.float32)
+    with torch.cuda.device(weight.device):
+        _mxfp4_to_fp8_128x128[(e * (n // 128), k // 128)](
+            weight, scale, q, sf, k, num_warps=4,
+        )
+    return q, sf
+
+
+@triton.jit
+def _moe_quant_128(X, ROWS, ROUTES, Q, SF, M, K: tl.constexpr,
+                   TOP_K: tl.constexpr, LIMIT: tl.constexpr):
+    slot = tl.program_id(0).to(tl.int64)
+    groups: tl.constexpr = 2 if K % 256 == 0 else 1
+    g = tl.program_id(1) * groups + tl.arange(0, groups)
+    col = g[:, None] * 128 + tl.arange(0, 128)[None, :]
+    if TOP_K:
+        row = tl.load(ROWS + slot).to(tl.int64)
+        x = tl.load(X + (slot // TOP_K) * K + col).to(tl.float32)
+        live = row >= 0
+    else:
+        row = slot
+        live = tl.load(ROWS + row) >= 0
+        gate = tl.load(X + row * (2 * K) + col, live, 0.).to(tl.float32)
+        up = tl.load(X + row * (2 * K) + K + col, live, 0.).to(tl.float32)
+        gate = tl.minimum(gate, LIMIT)
+        x = gate * tl.sigmoid(gate) * tl.clamp(up, -LIMIT, LIMIT)
+        if ROUTES is not None:
+            x *= tl.load(ROUTES + row)
+        x = x.to(tl.bfloat16).to(tl.float32)
+    q, sf = _quant_128(x)
+    valid = (row >= 0) & (row < M)
+    tl.store(Q + row * K + col, q, valid)
+    tl.store(SF + g.to(tl.int64) * M + row, tl.where(live, sf, 0.), valid)
+
+
+def dsv41_moe_gather_quant_fp8_1x128(x, row_dst, topk_routes, m_padded, k, top_k):
+    """Scatter live token copies into zero-padded expert segments."""
+    if (x.shape != (len(x), k) or not x.is_contiguous() or k % 128 or m_padded % 128
+            or x.dtype != torch.bfloat16 or row_dst.device != x.device
+            or row_dst.dtype not in (torch.int32, torch.int64) or top_k <= 0
+            or row_dst.numel() != len(x) * top_k or topk_routes.numel() != row_dst.numel()):
+        raise ValueError("invalid grouped activation layout")
+    q = x.new_zeros((m_padded, k), dtype=torch.float8_e4m3fn)
+    sf = x.new_zeros((k // 128, m_padded), dtype=torch.float32)
+    with torch.cuda.device(x.device):
+        _moe_quant_128[(row_dst.numel(), k // (256 if k % 256 == 0 else 128))](
+            x, row_dst.contiguous(), None, q, sf, m_padded, k, top_k, 0.,
+        )
+    return q, sf.t()
+
+
+def dsv41_moe_swiglu_clamp_quant_fp8_1x128(
+    gate_up, m_indices, swiglu_limit=10.0, *, grouped_weights=None,
+):
+    """Apply optional grouped route weights before BF16 rounding and FP8 quantization."""
+    m, n = gate_up.shape
+    k = n // 2
+    if (m % 128 or n % 256 or not gate_up.is_contiguous()
+            or gate_up.dtype != torch.bfloat16 or m_indices.device != gate_up.device
+            or m_indices.dtype != torch.int32
+            or m_indices.shape != (m,) or not m_indices.is_contiguous()
+            or (grouped_weights is not None and (
+                grouped_weights.device != gate_up.device or grouped_weights.dtype != torch.float32
+                or grouped_weights.shape != (m,) or not grouped_weights.is_contiguous()))):
+        raise ValueError("invalid grouped SwiGLU layout")
+    q = gate_up.new_empty((m, k), dtype=torch.float8_e4m3fn)
+    sf = gate_up.new_empty((k // 128, m), dtype=torch.float32)
+    with torch.cuda.device(gate_up.device):
+        _moe_quant_128[(m, k // (256 if k % 256 == 0 else 128))](
+            gate_up, m_indices, grouped_weights, q, sf, m, k, 0, swiglu_limit,
+        )
+    return q, sf.t()
 
 
 @triton.jit

@@ -2,7 +2,9 @@
 
 import sys
 from pathlib import Path
+from textwrap import dedent
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -261,6 +263,40 @@ def _mixed_wave(rank):
                               input_ids=torch.tensor([[7, 8]]),
                               evicted_token_ids=None),
     }
+
+
+def test_replicated_wave_rejects_rank_assignment_before_slot_release(monkeypatch):
+    seqs = _mixed_wave(0)
+    worker = _packing_worker(0, seqs, {"q0": 4})
+    worker.rank_ctx = RankContext(0, 2, 0, 2, decode_group_size=2)
+    _install_packer(monkeypatch, (1, 0), {})
+    before = worker.query_book.copy()
+
+    with pytest.raises(RuntimeError, match=r"current_wave=True.*decode_group_size > 1"):
+        _assignment_method()(worker, ["q0", "q1"], current_wave=True)
+
+    assert worker.query_book == before
+    assert worker._uuid_to_local_map == {"q0": 4}
+    assert (seqs["q0"].assigned_rank, seqs["q1"].assigned_rank) == (0, 1)
+
+
+@pytest.mark.parametrize("nodes, group_size, expected", [(1, 1, True), (1, 2, False), (2, 1, False)])
+def test_worker_reassigns_only_single_node_pure_dp_waves(nodes, group_size, expected):
+    # Run the selection block in isolation from the worker's device loop.
+    source = WORKER.read_text()
+    start = source.rindex("\n", 0, source.index("reassigned_wave = False"))
+    end = source.index("if prefill_uuids and not self._run_prefill_wave_reserve", start)
+    worker = Mock(rank_ctx=RankContext(0, 2 * nodes, 0, 2, group_size))
+    worker.global_batch.get_sequence.return_value.status = SequenceStatus.QUEUEING
+    worker._prefill_engine._prefix_rank_packing_mode.return_value = True
+    namespace = dict(self=worker, prefill_uuids=["q0"], pool_wave_start=0.0,
+                     SequenceStatus=SequenceStatus, _prefill_sequence_limits=lambda _: None)
+    exec(dedent(source[start:end]), namespace)
+    assert namespace["reassigned_wave"] is expected
+    if expected:
+        worker._assign_admitted_sequences_to_ranks.assert_called_once_with(["q0"], current_wave=True)
+    else:
+        worker._assign_admitted_sequences_to_ranks.assert_not_called()
 
 
 def test_packing_mode_pins_the_evicted_member_and_repacks_only_queued(monkeypatch):

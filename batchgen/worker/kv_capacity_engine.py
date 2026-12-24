@@ -17,7 +17,7 @@ from __future__ import annotations
 
 MODULE_CONTRACT = {
     "purpose": (
-        "Process-lifetime worker KV capacity, GPU/Host KV pool binding, "
+        "Process-lifetime worker KV capacity, exact GPU page grants, GPU/Host KV pool binding, "
         "watermark, host-KV migration, deferred KV offload, page-table "
         "rebuild, and host-to-GPU load engine backed by KVCapacityState."
     ),
@@ -133,7 +133,9 @@ MODULE_CONTRACT = {
         "ctx.sched.pool.get_sequence().decoded_length",
         "ctx.sched.pool.get_sequence().get_additional_gpu_pages_needed",
         "ctx.sched.pool.get_sequence().get_gpu_pages_for_initial_load",
+        "ctx.sched.pool.get_sequence().get_reclaimable_gpu_pages",
         "ctx.sched.pool.get_sequence().global_idx",
+        "ctx.sched.pool.get_sequence().gpu_lookahead_pages",
         "ctx.sched.pool.get_sequence().gpu_pages_allocated",
         "ctx.sched.pool.get_sequence().grant_gpu_pages",
         "ctx.sched.pool.get_sequence().had_initial_gpu_reservation",
@@ -142,6 +144,7 @@ MODULE_CONTRACT = {
         "ctx.sched.pool.get_sequence().kv_token_budget",
         "ctx.sched.pool.get_sequence().log_event",
         "ctx.sched.pool.get_sequence().prompt_length",
+        "ctx.sched.pool.get_sequence().record_gpu_lookahead",
         "ctx.sched.pool.get_sequence().release_gpu_pages",
         "ctx.sched.pool.get_sequence().restore_migrated_lengths",
         "ctx.sched.pool.get_sequence().status",
@@ -190,6 +193,8 @@ MODULE_CONTRACT = {
         "pending_async_task.wait",
         "phase_state.bind_kv_append",
         "phase_state.bind_step",
+        "pages_by_uuid.items",
+        "pages_by_uuid.values",
         "pointers.aux_k_ptrs",
         "pointers.aux_page_counts",
         "pointers.aux_v_ptrs",
@@ -1284,7 +1289,10 @@ class KVCapacityEngine:
         )
         return _dataclasses.asdict(native_obj)
 
-    def _gather_host_kv_stats_by_node(self, ctx, worker_view: Optional[object], *, deadline_check=None, shutdown_probe=None) -> List[Dict[str, int]]:
+    def _gather_host_kv_stats_by_node(
+        self, ctx, worker_view: Optional[object], *, need_reclaimable: bool = True,
+        deadline_check=None, shutdown_probe=None,
+    ) -> List[Dict[str, int]]:
         """Gather one host-KV pool stat record per node.
 
         Host KV is shared by ranks on the same node, not globally. Rank 0 uses
@@ -1295,7 +1303,7 @@ class KVCapacityEngine:
         right now (resident, no live attachment, no pending load): growth may
         consume them exactly as prefill admission does, and the boundary's
         growth phase releases them on demand before the fresh capacity
-        preflight. Zero when the prefix cache is off.
+        preflight. Zero when the prefix cache is off or no row needs growth.
         """
         from batchgen.worker.bounded_collective import (
             drain_cuda_stream_bounded,
@@ -1318,7 +1326,8 @@ class KVCapacityEngine:
                 report_reclaimable = (
                     max(0, int(ctx.prefix_coordinator.count_releasable_pages(0)))
                     if (
-                        ctx.facts.enable_prefix_cache
+                        need_reclaimable
+                        and ctx.facts.enable_prefix_cache
                         and ctx.prefix_coordinator is not None
                     )
                     else 0
@@ -2296,10 +2305,11 @@ class KVCapacityEngine:
     def _collective_gpu_kv_allocation_preflight(
         self, ctx, required_pages: int, free_pages: int,
         *,
+        invariant_error: Optional[str] = None,
         deadline_check=None,
         shutdown_probe=None,
     ) -> bool:
-        """Require every rank to approve a GPU-KV allocation before mutation."""
+        """MIN vote: all ranks approve (1), refuse (0), or abort together (-1)."""
         from batchgen.worker.bounded_collective import (
             drain_cuda_stream_bounded,
             make_wait_probe,
@@ -2307,8 +2317,12 @@ class KVCapacityEngine:
         probe = make_wait_probe(
             "boundary KV collective_gpu_kv_allocation_preflight", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
         )
-        local_can_allocate = int(required_pages >= 0 and required_pages <= free_pages)
+        if required_pages < 0 or free_pages < 0:
+            invariant_error = f"invalid GPU KV counts: required={required_pages}, free={free_pages}"
+        local_can_allocate = -1 if invariant_error else int(required_pages <= free_pages)
         if ctx.facts.world_size == 1:
+            if invariant_error:
+                raise RuntimeError(f"[SCHED_INVARIANT] {invariant_error}")
             return bool(local_can_allocate)
         if not dist.is_initialized():
             raise RuntimeError(
@@ -2325,7 +2339,11 @@ class KVCapacityEngine:
         else:
             if not bounded_all_reduce(can_allocate, op=dist.ReduceOp.MIN, probe=probe):
                 raise BoundedCollectiveShutdown("cohort shutdown during boundary KV collective")
-        return bool(int(can_allocate.item()))
+        verdict = int(can_allocate.item())
+        if verdict < 0:
+            reason = invariant_error or "a peer reported an invalid GPU KV allocation"
+            raise RuntimeError(f"[SCHED_INVARIANT] {reason}")
+        return bool(verdict)
 
     def _allocate_gpu_kv_for_decode(
         self, ctx,
@@ -2497,34 +2515,34 @@ class KVCapacityEngine:
         )
         return True
 
-    def _extend_gpu_kv_allocation(self, ctx, uuids: List[str]) -> bool:
-        """
-        Extend GPU KV allocation for sequences that need more pages.
-    
-        Returns:
-            True if all extensions succeeded, False if insufficient pages
-        """
+    def _extend_gpu_kv_allocation(self, ctx, pages_by_uuid: Dict[str, int]) -> bool:
+        """Apply the exact local grants, with mandatory writes taking priority."""
         manager = ctx.gpu_kv
         if manager is None:
             return False
-    
-        free_pages = manager.free_page_count_fast()
-    
-        extensions_needed = []
-        total_additional = 0
-    
-        for uuid in uuids:
+
+        grants = []
+        for uuid, pages in pages_by_uuid.items():
             if uuid not in ctx.sched.seq_table.uuid_to_local:
-                continue
+                raise ValueError(f"GPU extension for non-local row {uuid}")
             seq = ctx.sched.pool.get_sequence(uuid)
-            additional = seq.get_additional_gpu_pages_needed(
+            mandatory = seq.get_additional_gpu_pages_needed(
                 max_step_tokens=ctx.facts.max_step_tokens,
                 crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
             )
-            if additional > 0:
-                extensions_needed.append((uuid, additional))
-                total_additional += additional
-    
+            if type(pages) is not int or pages < max(1, mandatory):
+                raise ValueError(f"invalid GPU extension for {uuid}: {pages}, need {mandatory}")
+            total = seq.gpu_pages_allocated + pages
+            if (total - 1) * ctx.facts.page_size >= seq.kv_token_budget:
+                raise ValueError(f"GPU extension for {uuid} exceeds its token budget")
+            unused = seq.get_reclaimable_gpu_pages(
+                max_step_tokens=ctx.facts.max_step_tokens,
+                crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
+            )
+            grants.append((seq, total, pages, unused + pages - mandatory))
+
+        total_additional = sum(pages_by_uuid.values())
+        free_pages = manager.free_page_count_fast()
         if total_additional > free_pages:
             logging.warning(
                 f"Rank {ctx.facts.rank}: Insufficient GPU pages for extension: "
@@ -2532,19 +2550,20 @@ class KVCapacityEngine:
             )
             return False
     
-        # Perform extensions
-        for uuid, additional in extensions_needed:
-            seq = ctx.sched.pool.get_sequence(uuid)
-            local_idx = ctx.sched.seq_table.uuid_to_local[uuid]
-            global_id = seq.global_idx
-        
-            # Extend allocation
-            new_total_pages = seq.gpu_pages_allocated + additional
-            new_total_tokens = new_total_pages * ctx.facts.page_size
-        
-            manager.extend_pages_for_sequence(global_id, new_total_tokens)
-            seq.grant_gpu_pages(new_total_pages, initial=False)
-    
+        for seq, total, pages, lookahead in grants:
+            try:
+                added = manager.extend_pages_for_sequence(
+                    seq.global_idx, total * ctx.facts.page_size
+                )
+            except RuntimeError:
+                # The caller coordinates ON_HOLD after an allocator refusal.
+                logging.exception("Rank %s: GPU allocator rejected extension", ctx.facts.rank)
+                return False
+            if added != pages:
+                raise RuntimeError(f"GPU allocator added {added} pages, expected {pages}")
+            seq.grant_gpu_pages(total, initial=False)
+            seq.record_gpu_lookahead(lookahead)
+
         return True
 
     def _shared_page_identity_sources(self, ctx, manager):
@@ -3792,6 +3811,7 @@ class KVCapacityEngine:
             world_size=ctx.facts.world_size,
             num_gpus_per_node=ctx.facts.local_world_size,
             max_rank_bsz=max_rank_bsz,
+            page_size=ctx.facts.page_size,
             draft_kv_pages_per_seq=ctx.facts.draft_kv_pages_per_seq,
             enable_host_kv_eviction=ctx.facts.enable_host_kv_eviction,
             attn_tp_size=ctx.facts.attn_tp_size,
@@ -5052,7 +5072,7 @@ class KVCapacityEngine:
                 seq.get_gpu_pages_for_initial_load(
                     max_step_tokens=ctx.facts.max_step_tokens,
                     crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
-                ), initial=True
+                ) + seq.gpu_lookahead_pages, initial=True
             )
             ctx.gpu_resident.mark_resident(uuid)
             seq.validate_metadata(f"rank {ctx.facts.rank} _finalize_async_load_minimal")

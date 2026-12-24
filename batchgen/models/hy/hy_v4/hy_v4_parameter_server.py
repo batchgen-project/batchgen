@@ -324,7 +324,8 @@ class HyV4NativeParameterServer:
 
     def __init__(self, huggingface_ckpt_name, cache_dir, converted_ckpt_dir,
                  enable_hugetlbfs, enable_thp, debug_num_layers=None, *,
-                 requested_weight_keys=(), num_hidden_layers=None, load_dfly: bool = False):
+                 requested_weight_keys=(), num_hidden_layers=None, load_dfly: bool = False,
+                 allowed_numa_nodes=()):
         refuse_debug_num_layers(debug_num_layers)
         refuse_deferred_requests(requested_weight_keys, load_dfly=load_dfly)
         self.load_dfly = load_dfly
@@ -336,6 +337,7 @@ class HyV4NativeParameterServer:
         )
         self.enable_hugetlbfs = enable_hugetlbfs
         self.enable_thp = enable_thp
+        self.allowed_numa_nodes = allowed_numa_nodes
         self._requested_layers = num_hidden_layers
         self.parameter_server = None
         self._labels = None
@@ -357,7 +359,7 @@ class HyV4NativeParameterServer:
             )
             manifest.validate_converted(Path(self.converted_ckpt_dir))
             labels = (f"/shm_{uuid4()}", f"/shm_{uuid4()}")
-            owner = NativeParameterServer(self.enable_hugetlbfs, self.enable_thp)
+            owner = NativeParameterServer(self.enable_hugetlbfs, self.enable_thp, self.allowed_numa_nodes)
             owner.Init(
                 *labels, manifest.reservation_bytes, self.converted_ckpt_dir,
                 manifest.name_map, [shard.json_name for shard in manifest.shards], [],

@@ -4,6 +4,12 @@ from pathlib import Path
 
 import torch
 
+from batchgen.hardware.machine_family import (
+    FAMILY_SIGNATURES,
+    MachineFamily,
+    classify_machine_family,
+    detect_device_facts,
+)
 from batchgen.config.config import EngineConfig, ModelConfig
 from batchgen.contracts.parallel_declaration import (
     PHASE_DECODE,
@@ -170,12 +176,70 @@ def _resolve_hy4_attention_tp(requested, world_size: int, num_heads: int, flag: 
     return tp
 
 
-class _HyV4HostPlanner:
-    """Project a layout and its tensor geometry without budgeting device memory."""
+def _non_fp8_decode_bytes(cfg, tp):
+    """Remaining released tensors after counting FP8 blocks and scales."""
+    h, q, k = cfg.hidden_size, cfg.q_lora_rank, cfg.kv_lora_rank
+    heads = cfg.num_attention_heads // tp
+    layers, dense = cfg.num_hidden_layers, cfg.first_k_dense_replace
+    routed = layers - dense
+    # Embedding is replicated. The vocabulary head pads each shard to 64 rows.
+    vocab_rows = (cfg.vocab_size + 64 * tp - 1) // (64 * tp) * 64
+    embedding_head = h * (cfg.vocab_size + vocab_rows)
+    norms = h * (2 * layers + 1)
+    mlp = 3 * h * (
+        dense * cfg.intermediate_size + routed * cfg.n_shared_experts * cfg.moe_intermediate_size
+    ) // tp
+    router = routed * cfg.n_routed_experts
+    # Q/KV down projections and their norms replicate. Up projections shard by head.
+    mla = h * (q + cfg.compressed_kv_dim) + q + k + heads * (
+        q * cfg.qk_head_dim + k * (cfg.qk_nope_head_dim + cfg.v_head_dim)
+    )
+    gate_output = dense * 2 * heads * cfg.v_head_dim * h
+    full = cfg.indexer_types.count("full")
+    index = cfg.index_head_dim * (q * cfg.index_n_heads + h) + h * cfg.index_n_heads
+    bf16 = embedding_head + norms + mlp + router * h + layers * mla + gate_output + full * index
+    # The FP8 release stores both indexer LayerNorm vectors in BF16.
+    bf16 += full * 2 * cfg.index_head_dim
+    fp32 = router + layers * heads
+    hc = cfg.hc_mult
+    carrier = 2 * hc * (hc * h + 1) + 2
+    head = hc * (hc * h + 1) + 1
+    return 2 * bf16 + 4 * fp32, 4 * (2 * layers * carrier + head)
 
-    def __init__(self, args, rich, parameter_server):
+
+_SM120_FAMILIES = tuple(
+    sig.family for sig in FAMILY_SIGNATURES if (12, 0) in sig.compute_capabilities
+)
+
+
+class _HyV4HostPlanner:
+    """Resolve phase layouts and account for per-rank weight residency."""
+
+    def __init__(self, args, rich, parameter_server, *, device_facts=None):
         self.config = EngineConfig()
         basic = self.config.Basic_Config
+        family = getattr(args, "machine_family", None)
+        if family is not None:
+            family = MachineFamily(family)
+        if device_facts is not None:
+            detected = classify_machine_family(device_facts)
+            if family is not None and family != detected:
+                raise UnsupportedLayoutError(f"HY4 requested {family} but detected {detected}")
+            family = detected
+        if getattr(args, "gpu_arch", None) == "sm120":
+            if family is not None and family not in _SM120_FAMILIES:
+                raise UnsupportedLayoutError(f"HY4 sm120 conflicts with machine family {family}")
+            if family is None:
+                if len(_SM120_FAMILIES) != 1:
+                    raise UnsupportedLayoutError("HY4 requires a unique SM120 machine family")
+                family = _SM120_FAMILIES[0]
+        if family is not None and family not in HyV4ParallelStrategyManager.SUPPORTED_FAMILIES:
+            raise UnsupportedLayoutError(f"HY4 unsupported machine family {family}")
+        basic.machine_family = family
+        sm120 = family in _SM120_FAMILIES
+        basic.gpu_arch = "sm120" if sm120 else "hopper"
+        if sm120 and rich.quantization != "fp8":
+            raise UnsupportedLayoutError("HY4 SM120 serving requires block-FP8 weights")
         kv_dtype = getattr(args, "kv_dtype", "bfloat16")
         if kv_dtype not in ("bf16", "bfloat16"):
             raise NotImplementedError(
@@ -198,12 +262,28 @@ class _HyV4HostPlanner:
             rich.num_attention_heads,
             "--prefill-attention-tp",
         )
+        decode_tp = getattr(args, "decode_attention_tp", None)
+        if decode_tp is None and sm120:
+            decode_tp = min(8, basic.world_size)
         decode_attn_tp = _resolve_hy4_attention_tp(
-            getattr(args, "decode_attention_tp", None),
+            decode_tp,
             basic.world_size,
             rich.num_attention_heads,
             "--decode-attention-tp",
         )
+        local_world = getattr(args, "local_world_size", None)
+        if local_world is None:
+            nodes = getattr(args, "nnodes", 1)
+            if type(nodes) is not int or nodes < 1 or basic.world_size % nodes:
+                raise UnsupportedLayoutError(f"Invalid HY4 node count {nodes}")
+            local_world = basic.world_size // nodes
+        if (type(local_world) is not int or local_world < 1 or basic.world_size % local_world
+                or local_world % prefill_attn_tp or local_world % decode_attn_tp):
+            raise UnsupportedLayoutError(
+                f"HY4 local_world_size={local_world} must divide world_size={basic.world_size} "
+                f"and contain whole prefill TP{prefill_attn_tp} and decode TP{decode_attn_tp} groups"
+            )
+        basic.local_world_size = local_world
         mode = getattr(args, "prefill_moe_mode", None)
         if mode is None:
             mode = "streamed"
@@ -288,6 +368,16 @@ class _HyV4HostPlanner:
         )
         basic.server_layout = layout
         self._project_tensor_geometry(rich, parameter_server)
+        if sm120:
+            capacity = device_facts.total_memory_bytes if device_facts is not None else 72 * _GIB
+            if self.decode_resident_weight_bytes > capacity:
+                raise UnsupportedLayoutError(
+                    f"HY4 SM120 resident EP{basic.world_size} TP{decode_attn_tp} requires "
+                    f"{self.decode_resident_weight_bytes} bytes "
+                    f"({self.decode_projection_and_embedding_bytes / _GIB:.2f} GiB plus FP32 iHC), "
+                    f"exceeding {capacity} bytes ({capacity / _GIB:.2f} GiB). "
+                    "HY4 FP8 decode requires resident EP regardless of prefill mode."
+                )
 
     def _project_tensor_geometry(self, rich, parameter_server):
         # The parameter server checks every parameter against the HY4 meta
@@ -341,6 +431,9 @@ class _HyV4HostPlanner:
             self.decode_fp8_weight_bytes = (
                 self.decode_routed_weight_bytes + layers * 2 * block_weight_bytes(width // decode_tp, hidden)
             )
+            other, ihc = _non_fp8_decode_bytes(rich, decode_tp)
+            self.decode_projection_and_embedding_bytes = self.decode_fp8_weight_bytes + other
+            self.decode_resident_weight_bytes = self.decode_projection_and_embedding_bytes + ihc
             attn_slots = layers if prefill.attention.residency == RESIDENCY_RESIDENT else 2
             self.prefill_fp8_weight_bytes = (
                 self.prefill_routed_weight_bytes + attn_slots * 2 * block_weight_bytes(width // prefill_tp, hidden)
@@ -348,24 +441,7 @@ class _HyV4HostPlanner:
             if basic.prefill_moe_mode == "streamed":
                 self.prefill_fp8_weight_bytes += 2 * layout_bytes(expert_layout(1, hidden, rich.moe_intermediate_size))
 
-            from .decode_cuda_graph import (
-                DEFAULT_HY4_TP1_BUCKETS,
-                DEFAULT_HY4_TP8_BUCKETS,
-            )
-
-            buckets = DEFAULT_HY4_TP1_BUCKETS if decode_tp == 1 else DEFAULT_HY4_TP8_BUCKETS
-            scratch = graph_scratch_layout(rich, max(buckets), basic.world_size, decode_tp)
-            self.decode_graph_fp8_scratch_bytes = layout_bytes(scratch)
-            if "layout" in scratch:
-                rows, = scratch["layout"][0]
-                moe_quant_bytes = quant_bytes(rows, hidden) + quant_bytes(rows, rich.moe_intermediate_size)
-            else:
-                # Masked decode scratch pre-allocates x_fp8/x_scale_mn/act_fp8/act_scale_mn.
-                moe_quant_bytes = 0
-            self.decode_graph_fp8_quant_bytes = max(
-                moe_quant_bytes,
-                quant_bytes(max(buckets), hidden), quant_bytes(max(buckets), width // decode_tp),
-            )
+            self._project_graph_scratch(rich, basic, decode_tp, width, hidden)
 
         # MLA stores one compressed key record per token per layer.
         # Page counts, storage and auxiliary KV allocation belong to device setup.
@@ -374,6 +450,32 @@ class _HyV4HostPlanner:
             kv.num_k_heads = 1
             kv.k_head_dim = rich.compressed_kv_dim
             kv.kv_dtype = self.config.Basic_Config.kv_dtype
+
+    def _project_graph_scratch(self, rich, basic, decode_tp, width, hidden):
+        if basic.gpu_arch == "sm120":
+            # Triton bypasses both the DeepGEMM workspace and its quantizer.
+            self.decode_graph_fp8_scratch_bytes = 0
+            self.decode_graph_fp8_quant_bytes = 0
+            return
+
+        from .decode_cuda_graph import (
+            DEFAULT_HY4_TP1_BUCKETS,
+            DEFAULT_HY4_TP8_BUCKETS,
+        )
+
+        buckets = DEFAULT_HY4_TP1_BUCKETS if decode_tp == 1 else DEFAULT_HY4_TP8_BUCKETS
+        scratch = graph_scratch_layout(rich, max(buckets), basic.world_size, decode_tp)
+        self.decode_graph_fp8_scratch_bytes = layout_bytes(scratch)
+        if "layout" in scratch:
+            rows, = scratch["layout"][0]
+            moe_quant_bytes = quant_bytes(rows, hidden) + quant_bytes(rows, rich.moe_intermediate_size)
+        else:
+            # Masked decode scratch pre-allocates x_fp8/x_scale_mn/act_fp8/act_scale_mn.
+            moe_quant_bytes = 0
+        self.decode_graph_fp8_quant_bytes = max(
+            moe_quant_bytes,
+            quant_bytes(max(buckets), hidden), quant_bytes(max(buckets), width // decode_tp),
+        )
 
 
 class HyV4Initializer:
@@ -425,8 +527,10 @@ class HyV4Initializer:
             self.skeleton_state_dict = server.skeleton_state_dict
             self._plan_host(server)
 
-    def _plan_host(self, weights):
-        self.planner = _HyV4HostPlanner(self._input_arguments, self.loaded_model_config, weights)
+    def _plan_host(self, weights, *, device_facts=None):
+        self.planner = _HyV4HostPlanner(
+            self._input_arguments, self.loaded_model_config, weights, device_facts=device_facts,
+        )
         self.parameter_server = weights
         self.loaded_model_config.parameter_server = weights
 
@@ -475,15 +579,24 @@ class HyV4Initializer:
                 raise ValueError(
                     "HyV4Initializer.Init: weights_storage requires published skeleton_state_dict"
                 )
-            self._plan_host(PublishedWeights(weights_storage, self.skeleton_state_dict,
-                                             load_dfly=self.load_dfly))
             torch.cuda.set_device(self.device)
-            if (self.loaded_model_config.quantization == "fp8"
-                    and torch.cuda.get_device_capability() != (9, 0)):
-                raise NotImplementedError("HY4 block-FP8 serving requires SM90")
+            facts = None
+            capability = None
+            if self.loaded_model_config.quantization == "fp8":
+                capability = torch.cuda.get_device_capability()
+                if capability[0] == 12:
+                    facts = detect_device_facts(self.device)
+                elif capability != (9, 0):
+                    raise NotImplementedError("HY4 block-FP8 serving requires SM90 or SM120")
+            self._plan_host(
+                PublishedWeights(weights_storage, self.skeleton_state_dict, load_dfly=self.load_dfly),
+                device_facts=facts,
+            )
 
             config = self.engine_config
             basic = config.Basic_Config
+            if basic.gpu_arch == "sm120" and capability != (12, 0):
+                raise UnsupportedLayoutError(f"HY4 FP8 layout requires SM120, got {capability}")
             basic.device = self.device
             basic.device_torch = torch.device("cuda", self.device)
             buffers = config.GPU_Buffer_Config

@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional
 from batchgen.config.model_config import BaseModelConfig
 from batchgen.config.model_registry import register_config
 
+from .. import register_hy4_configs
 from .fp8_config import validate_fp8_config
 from .vision import HyV4VisionConfig
 from .weight_map import refuse_deferred_requests
@@ -68,7 +69,6 @@ _DFLY_KEYS = (
 )
 
 
-@register_config("hy_v4_vl")
 @dataclass
 class HyV4Config(BaseModelConfig):
     """HY4 A49B (HYV4VLForConditionalGeneration, text path) configuration."""
@@ -119,9 +119,7 @@ class HyV4Config(BaseModelConfig):
     # full at layers [0,1] then every 4th (21 full / 57 shared). The engine
     # consumes THIS array — never a hardcoded modulo (ledger risk B4).
     indexer_types: List[str] = field(default_factory=list)
-    # Per-layer attention kinds; A49B release is uniformly
-    # "deepseek_sparse_attention" (hy_v4_flash mixes in sliding_window —
-    # that model registers its own config, no family fallback).
+    # All A49B layers use deepseek_sparse_attention.
     layer_types: List[str] = field(default_factory=list)
 
     # ==================== Hyper-connections (iHC) ====================
@@ -406,8 +404,7 @@ class HyV4Config(BaseModelConfig):
             if other:
                 raise ValueError(
                     f"{type(self).__name__}.validate: unsupported layer_types "
-                    f"{other} for hy_v4_vl (refused by name; the mixed-stack "
-                    f"model is hy_v4_flash and registers separately).")
+                    f"{other} for hy_v4_vl (refused by name).")
 
         if self.enable_ihc and self.hc_mult <= 1:
             raise ValueError(
@@ -429,6 +426,9 @@ class HyV4Config(BaseModelConfig):
             if getattr(self, name) <= 0:
                 raise ValueError(
                     f"{type(self).__name__}.validate: {name} must be > 0.")
+
+
+register_hy4_configs(register_config, HyV4Config)
 
 
 _FULL_LAYER_COUNT = 78

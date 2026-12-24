@@ -77,6 +77,7 @@ def _state(
         "needs_host_growth": needs_host_growth,
         "host_growth_pages": host_growth_pages,
         "current_context_length": current_context_length,
+        "kv_token_budget": max(current_context_length + 1, 4096),
         "host_token_capacity": host_token_capacity,
         "decode_dp_group": decode_dp_group,
     }
@@ -101,7 +102,11 @@ def _req(
     return BoundaryDecisionRequest(
         decode_uuids=tuple(decode_uuids),
         global_seq_state=global_seq_state,
-        global_candidate_info=global_candidate_info or {},
+        global_candidate_info={
+            uuid: {"current_context_length": (row["pages_needed"] - 1) * 64,
+                   "kv_token_budget": 4096, **row}
+            for uuid, row in (global_candidate_info or {}).items()
+        },
         per_rank_free=tuple(per_rank_free),
         per_rank_total=(tuple(per_rank_total) if per_rank_total is not None else ()),
         chunk_size=chunk_size,
@@ -653,7 +658,9 @@ def test_empty_decode_uuids():
 
 
 def test_select_for_loading_checks_slots_before_pages_and_counts_admitted_only():
-    from batchgen.worker.engine.continuous_batching import select_sequences_for_loading
+    from batchgen.worker.engine.continuous_batching import (
+        select_sequences_for_loading,
+    )
 
     candidates = {
         "big": {"decoded_length": 90, "pages_needed": 50, "assigned_rank": 0},

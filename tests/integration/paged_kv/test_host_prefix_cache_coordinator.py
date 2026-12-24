@@ -675,7 +675,8 @@ def test_host_prefix_cache_counts_releasable_pages_without_mutating():
         pass
 
 
-def test_host_prefix_cache_counts_a_shared_page_once_and_not_when_pinned():
+@pytest.mark.parametrize("shared,pin_first", [(42, True), (0, False), (90001, False)])
+def test_host_prefix_cache_counts_a_shared_page_once_and_not_when_pinned(shared, pin_first):
     """Two namespaces over one physical page: the budget holds it once.
 
     Counting group-entry handles would report 4 group-0 pages here while an
@@ -694,7 +695,7 @@ def test_host_prefix_cache_counts_a_shared_page_once_and_not_when_pinned():
             token_ids,
             8,
             [
-                _group_pages(0, [_page(42), _page(43)]),
+                _group_pages(0, [_page(shared), _page(43)]),
                 _group_pages(1, [_page(7)]),
             ],
         )
@@ -703,29 +704,28 @@ def test_host_prefix_cache_counts_a_shared_page_once_and_not_when_pinned():
             token_ids,
             8,
             [
-                _group_pages(0, [_page(42), _page(44)]),
+                _group_pages(0, [_page(shared), _page(44)]),
                 _group_pages(1, [_page(7)]),
             ],
         )
 
-        # Distinct pages 42, 43, 44 -- not the 4 handles the two nodes hold.
+        # The shared ID can be zero or exceed the number of page handles.
         assert coordinator.count_releasable_pages(0) == 3
         assert coordinator.count_releasable_pages(1) == 1
 
-        # Pinning namespace_a takes 42 out of the budget too: node A keeps a
-        # ref, so evicting node B cannot free it.
-        attached = coordinator.lookup_and_attach(namespace_a, token_ids)
+        # A protected reference wins regardless of node traversal order.
+        attached = coordinator.lookup_and_attach(namespace_a if pin_first else namespace_b, token_ids)
         assert attached.common_cached_tokens == 8
         assert coordinator.count_releasable_pages(0) == 1
         assert coordinator.count_releasable_pages(1) == 0
 
         # What the counter promised is exactly what evicting every unprotected
-        # node actually frees: page 44, never the shared 42.
+        # node actually frees: only the unpinned private page.
         cleared = coordinator.clear_unprotected()
         assert [
             [page.page_id for page in pages.pages]
             for pages in cleared.evicted_group_pages
-        ] == [[44]]
+        ] == [[44 if pin_first else 43]]
         assert coordinator.count_releasable_pages(0) == 0
 
         coordinator.release_attachment(attached.attachment_handle)
