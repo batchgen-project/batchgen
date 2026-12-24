@@ -30,6 +30,28 @@ def test_blackwell_attention_contracts(model_type, capability):
     assert contract.require_deepgemm is True
 
 
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3)])
+def test_hy_v4_flash_blackwell_contract(capability):
+    contract = preflight._contract_for_capability("hy_v4_flash", capability)
+    assert contract.modules == (
+        "flashinfer",
+        "flash_mla",
+        "libucx",
+        "batchgen.models.hy.hy_v4_flash.config",
+    )
+    assert contract.extensions == (
+        preflight._BLACKWELL_COMMON_EXTENSIONS
+        + preflight._DSA_PAGE_SPLIT_INDEXER_EXTENSIONS
+        + preflight._ext("common._C_mgn_ops")
+    )
+    assert contract.hopper_extensions == ()
+    assert contract.require_deepgemm is True
+    assert contract.deepgemm_symbols == (
+        "fp8_paged_mqa_logits",
+        "get_paged_mqa_logits_metadata",
+    )
+
+
 @pytest.mark.parametrize("model_type", sorted(preflight._CONTRACTS))
 def test_hopper_retains_its_exact_contract(model_type):
     assert preflight._contract_for_capability(model_type, (9, 0)) is preflight._CONTRACTS[model_type]
@@ -448,7 +470,7 @@ def test_the_identifier_table_has_no_shadowed_or_dead_entry():
                 f"{pattern!r} is dead: the later {later!r} resolves it the same way")
 
 
-@pytest.mark.parametrize('model_type',['glm_moe_dsa_5_3','hy_v4_vl'])
+@pytest.mark.parametrize('model_type',['glm_moe_dsa_5_3','hy_v4_vl','hy_v4_flash'])
 def test_sm103_missing_deepgemm_entrypoint_fails_before_serving(monkeypatch,model_type):
     required=preflight._contract_for_capability(model_type,(10,3)).deepgemm_symbols
     assert 'fp8_paged_mqa_logits' in required

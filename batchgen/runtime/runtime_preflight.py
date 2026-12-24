@@ -396,6 +396,22 @@ _CONTRACTS: dict[str, RuntimeContract] = {
             + _ext("common._C_mgn_ops")
         ),
         require_deepgemm=True,
+        deepgemm_symbols=("fp8_paged_mqa_logits", "get_paged_mqa_logits_metadata"),
+        blackwell=RuntimeContract(
+            modules=(
+                "flashinfer",
+                "flash_mla",
+                "libucx",
+                "batchgen.models.hy.hy_v4_flash.config",
+            ),
+            extensions=(
+                _BLACKWELL_COMMON_EXTENSIONS
+                + _DSA_PAGE_SPLIT_INDEXER_EXTENSIONS
+                + _ext("common._C_mgn_ops")
+            ),
+            require_deepgemm=True,
+            deepgemm_symbols=("fp8_paged_mqa_logits", "get_paged_mqa_logits_metadata"),
+        ),
     ),
 }
 
