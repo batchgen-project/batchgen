@@ -707,7 +707,8 @@ class HyV4ParallelStrategyManager(HyV4WorkerDiagnostics):
                 "HyV4ParallelStrategyManager.__init__: planned world/rank "
                 f"{basic.world_size}/{basic.rank} differs from worker {world_size}/{global_rank}"
             )
-        if not 0 <= global_rank < world_size or local_rank != global_rank % basic.local_world_size:
+        local_world_size = getattr(basic, "local_world_size", world_size)
+        if not 0 <= global_rank < world_size or local_rank != global_rank % local_world_size:
             raise ParallelDeclarationError(
                 "HyV4ParallelStrategyManager.__init__: invalid layout ranks "
                 f"local={local_rank}, global={global_rank}, world={world_size}"

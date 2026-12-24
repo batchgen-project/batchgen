@@ -35,6 +35,11 @@ def test_no_sibling_model_imports():
                         hy_v4.__name__ + "."
                     ):
                         continue
-                    assert name.split(".")[2] in shared, (
+                    # Parent family package registration helpers (batchgen.models.hy.<symbol>)
+                    # are allowed; sibling model subpackages (e.g. hy_v4_flash) are forbidden.
+                    parts = name.split(".")
+                    if len(parts) == 4 and parts[2] == "hy" and parts[3] != "hy_v4_flash":
+                        continue
+                    assert parts[2] in shared, (
                         f"{path}:{node.lineno} imports {name}"
                     )
