@@ -5,7 +5,6 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from batchgen.contracts.kv_profile import FP8_DS_MLA_BYTES_PER_TOKEN
 from batchgen.models.wrappers.attention import AttnWrapperBase
 from .decode_cuda_graph import DECODE_REGIMES
 from .host_prefix import FlashHostPages

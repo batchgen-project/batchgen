@@ -2,8 +2,6 @@
 from dataclasses import dataclass
 import torch
 
-from batchgen.contracts.kv_profile import FP8_DS_MLA_BYTES_PER_TOKEN
-
 from batchgen.config.config import EngineConfig, ModelConfig, prefill_token_cap_for_mode
 from ..hy_v4.hy_v4_native import PublishedWeights, initialize_engine
 
