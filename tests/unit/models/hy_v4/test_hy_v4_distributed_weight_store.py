@@ -9,26 +9,23 @@ from pathlib import Path
 import torch
 from safetensors.torch import save_file
 
-from batchgen.models.composition import get_model_launch_capabilities
+from batchgen.models.composition import (
+    get_distributed_weight_store_adapter,
+    get_model_launch_capabilities,
+)
 from batchgen.models.hy.hy_v4.config import HyV4Config
 from batchgen.models.hy.hy_v4.hy_v4_initializer import _HyV4HostPlanner
 from batchgen.models.hy.hy_v4.hy_v4_parameter_server import _build_skeleton
-from batchgen.models.hy.hy_v4.hy_v4_publication import build_publication_manifest
+from batchgen.models.hy.hy_v4.hy_v4_publication import (
+    build_publication_manifest,
+)
 from batchgen.models.hy.hy_v4.store_builder import (
     BUILDER_MODULE,
+    STORE_PAGE_BYTES,
     build_hy4_distributed_store,
 )
 from batchgen.models.hy.hy_v4.weight_map import expected_tensor_names
 from batchgen.models.hy.hy_v4.weights import _target_name
-from batchgen.models.moonshotai.kimi_linear.distributed_weight_store import (
-    read_distributed_metadata,
-    read_distributed_weight_config,
-)
-from batchgen.models.moonshotai.kimi_linear.store_builder import (
-    STORE_PAGE_BYTES,
-    manifest_segment_spans,
-    verify_published_store,
-)
 
 
 def _tiny_hy4_config() -> HyV4Config:
@@ -176,7 +173,8 @@ def test_hy4_launch_capabilities_enable_distributed_weight_store():
 
 def test_hy4_store_builder_end_to_end_4_nodes(tmp_path):
     cache_dir, converted_dir, cfg = _write_synthetic_converted_hy4(tmp_path)
-    ips = ["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"]
+    ips = [f"node{rank}" for rank in range(4)]
+    adapter = get_distributed_weight_store_adapter()
 
     for node_rank in (0, 2):
         out_dir = tmp_path / f"store_node{node_rank}"
@@ -192,7 +190,7 @@ def test_hy4_store_builder_end_to_end_4_nodes(tmp_path):
             workers=2,
             publication=False,
         )
-        node_cfg = read_distributed_weight_config(cfg_path)
+        node_cfg = adapter.read_config(cfg_path)
         assert node_cfg["num_moe_layers"] == 2
         assert node_cfg["num_experts"] == 32
         assert node_cfg["num_nodes"] == 4
@@ -200,41 +198,28 @@ def test_hy4_store_builder_end_to_end_4_nodes(tmp_path):
         assert node_cfg["replicated_bytes"] % STORE_PAGE_BYTES == 0
         assert node_cfg["module_bytes"] == 3 * (64 * 64 * 2)
 
-        verified = verify_published_store(
-            cfg_path,
-            converted_ckpt=converted_dir,
-            cache_dir=cache_dir,
-            node_rank=node_rank,
-            num_nodes=4,
-        )
-        manifest = verified["manifest"]
+        manifest = adapter.verify_manifest(node_cfg, cfg_path)
         assert manifest["builder"]["module"] == BUILDER_MODULE
         assert manifest["n_layers"] == 2
         assert manifest["n_experts"] == 32
         assert manifest["experts_per_owner"] == 8
 
-        rows = read_distributed_metadata(
-            node_cfg["metadata_path"],
-            store_bytes=node_cfg["store_bytes"],
-            num_nodes=4,
-            n_experts=32,
-            module_bytes=node_cfg["module_bytes"],
-        )
-        routed_rows = [r for r in rows if r.module_key.startswith("routed_expert_")]
+        rows = Path(node_cfg["metadata_path"]).read_text().splitlines()
+        routed_rows = [row.split("\t") for row in rows if "\trouted_expert_" in row]
         assert len(routed_rows) == 2 * 32 * 3
         # Verify RemoteOffset invariant matches C++ daemon formula bit-for-bit.
-        for r in routed_rows:
-            if r.tensor_key == "gate_proj.weight":
-                _, _, l_str, e_str = r.module_key.split("_")
+        for _, _, module, tensor, owner, offset, *_ in routed_rows:
+            if tensor == "gate_proj.weight":
+                _, _, l_str, e_str = module.split("_")
                 layer, expert = int(l_str), int(e_str)
                 expected_base = (
                     node_cfg["replicated_bytes"]
                     + ((layer - 1) * 8 + (expert % 8)) * node_cfg["module_bytes"]
                 )
-                assert r.compact_offset == expected_base
-                assert r.owner == expert // 8
+                assert int(offset) == expected_base
+                assert int(owner) == expert // 8
 
-        spans = manifest_segment_spans(node_cfg, manifest)
+        spans = adapter.manifest_segment_spans(node_cfg, manifest)
         assert len(spans) == len(manifest["store"]["segments"])
 
 

@@ -325,6 +325,7 @@ def _normal_reps(n: int, k: int, max_rows: int, num_sms: int) -> Tuple[int, ...]
 # the table's ``reaches`` names refer to.
 # Absolute import: the CPU test suite loads this module from its file path
 # (no package context), where a relative import cannot resolve.
+from batchgen.models.glm.glm5.fp8_backend import is_sm120
 from batchgen.models.glm.glm5.jit_coverage import DEEP_GEMM_INVENTORY
 
 CALL_SITES = DEEP_GEMM_INVENTORY.call_sites
@@ -622,6 +623,8 @@ def prefill_entries(shapes, device, *, max_rows: int,
     given (it is the packed expert-row capacity, tokens x topk plus segment
     padding, not the token count); and, on the packed sparse prefill, the
     indexer's ``fp8_mqa_logits``."""
+    if is_sm120(device):
+        return []
     entries = _dense_entries(dense_sites(shapes, PHASE_PREFILL), max_rows,
                              num_sms, device)
     if contiguous_max_rows > 0:
@@ -641,6 +644,8 @@ def decode_entries(shapes, device, *, max_rows: int, num_sms: int,
                    merge_q_b_wq_b: bool, wk_deepgemm: bool
                    ) -> List[PrewarmEntry]:
     """Every decode Normal site over ``[1, max_rows]``."""
+    if is_sm120(device):
+        return []
     sites = dense_sites(shapes, PHASE_DECODE, merge_q_b_wq_b=merge_q_b_wq_b,
                         wk_deepgemm=wk_deepgemm)
     if _config_selector(device) is not _dg:
@@ -670,6 +675,8 @@ def geometry_entries(shapes, device, *, max_decode_rows: int, num_sms: int,
     ``moe_stacks`` (DeepEP only) adds the MoE masked GEMMs; its group count
     is the stack's leading dimension, the rank's local experts.
     """
+    if is_sm120(device):
+        return []
     rows = range(1, int(max_decode_rows) + 1)
     entries: List[PrewarmEntry] = []
     for site in masked_dense_sites(shapes, merge_q_b_wq_b=merge_q_b_wq_b):
@@ -730,6 +737,8 @@ def geometry_entries(shapes, device, *, max_decode_rows: int, num_sms: int,
 
 def deepgemm_num_sms() -> int:
     """The SM count DeepGEMM's heuristics see (``set_num_sms`` included)."""
+    if is_sm120():
+        return 0
     import deep_gemm
 
     return int(deep_gemm.get_num_sms())
@@ -741,6 +750,8 @@ _VERSION_CHECKED = False
 def check_version(rank) -> None:
     """Log, once per process, whether the installed DeepGEMM is the version
     the config port reproduces. A mismatch still runs the prewarm."""
+    if is_sm120():
+        return
     global _VERSION_CHECKED
     if _VERSION_CHECKED:
         return

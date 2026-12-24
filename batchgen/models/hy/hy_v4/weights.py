@@ -12,7 +12,7 @@ differ from a plain attribute match:
     `mlp.experts_down` (layout oracle: e7).
 
 Deferred groups (indexer = sparse-serving slice; dfly drafter; vision
-tower) are collected, never silently dropped. Unknown names raise via
+tower on a text-only model) are collected, never silently dropped. Unknown names raise via
 weight_map.classify. Loading finishes only if every non-deferred module
 parameter was written exactly once (fail loud on gaps and duplicates).
 """
@@ -23,6 +23,7 @@ import torch
 
 from batchgen.models.hy.hy_v4.weight_map import (
     GROUP_INDEXER,
+    GROUP_VIT,
     classify,
     expected_header_dtype,
 )
@@ -74,7 +75,7 @@ def load_eager_state(model: torch.nn.Module,
     loaded = 0
     for ckpt_name, tensor in tensors.items():
         group, is_deferred = classify(ckpt_name)
-        if is_deferred or group == GROUP_INDEXER:
+        if is_deferred or group == GROUP_INDEXER or (group == GROUP_VIT and not hasattr(model, "vit")):
             deferred.append(ckpt_name)
             continue
         target = _target_name(ckpt_name)

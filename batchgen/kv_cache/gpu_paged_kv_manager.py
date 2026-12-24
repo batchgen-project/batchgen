@@ -107,6 +107,8 @@ def _normalize_device(
 
 class _DtypeResolver:
 	_DTYPE_MAP: Dict[str, torch.dtype] = {
+		"uint8": torch.uint8,
+		"fp8_ds_mla": torch.uint8,
 		"float32": torch.float32,
 		"float16": torch.float16,
 		"bfloat16": torch.bfloat16,

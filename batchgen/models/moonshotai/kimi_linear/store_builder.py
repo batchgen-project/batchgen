@@ -47,7 +47,7 @@ raw checkpoint ``state_dict`` keys:
 * a tensor in :func:`build_k3_state_dict_name_map` keeps that map's
   ``module_key``/``tensor_key`` (``tensor_map.py:382-438``) -- the same
   substitution ``Parameter_Server.cpp:359-368`` performs;
-* every other tensor (skeleton and the explicitly ignored vision roots) goes
+* every other tensor (including the vision tower and projector) goes
   into the single module ``__skeleton__`` under its RAW checkpoint name,
   because the worker rebuilds the skeleton state dict with
   ``get_tensor("__skeleton__")`` (``batchgen_worker.py:990-998``) and the
@@ -64,7 +64,8 @@ Before anything is written, the checkpoint is held to the full expected name
 set in both directions: every name in :func:`build_k3_state_dict_name_map`
 and :func:`k3_skeleton_declaration` must be present (every attention layer,
 every shared and routed expert, every skeleton tensor), and every present name
-must be one of those or under a :data:`K3_IGNORE_RULES` root. A missing module
+must be one of those or, only for text-only configurations, under a
+:data:`K3_VISION_PREFIXES` root. A missing module
 would otherwise produce a smaller, self-consistent store that the engine only
 discovers when a key lookup fails mid-load.
 
@@ -143,7 +144,7 @@ from .distributed_weight_store import (
 )
 from .k3.mxfp4_layout import routed_expert_tensor_names
 from .k3.tensor_map import (
-    K3_IGNORE_RULES,
+    K3_VISION_PREFIXES,
     build_k3_state_dict_name_map,
     k3_skeleton_declaration,
     load_k3_config,
@@ -357,7 +358,7 @@ class StorePlan:
     replicated_records: List[TensorRecord] = field(default_factory=list)
     expert_records: List[TensorRecord] = field(default_factory=list)
     shards: List[ShardMetadata] = field(default_factory=list)
-    #: Tensors under a :data:`K3_IGNORE_RULES` root, carried in the skeleton.
+    #: Optional image weights carried in a text-only configuration's skeleton.
     ignored_tensors: int = 0
 
     @property
@@ -642,13 +643,16 @@ class ExpectedTensorMap:
     skeleton: frozenset
     #: Roots that may be present and are carried in the skeleton untouched.
     ignored_prefixes: Tuple[str, ...]
+    #: Required visual tensors, in sidecar dtype and shape notation.
+    vision: Dict[str, Tuple[str, List[int]]] = field(default_factory=dict)
 
 
 def expected_tensor_map(cfg) -> ExpectedTensorMap:
     """The name map the engine loads with, from the model's own config."""
     try:
         name_map, _ = build_k3_state_dict_name_map(cfg)
-        skeleton = frozenset(k3_skeleton_declaration(cfg))
+        declaration = k3_skeleton_declaration(cfg)
+        skeleton = frozenset(declaration)
     except (ValueError, KeyError, TypeError) as error:
         raise K3StoreBuilderError(
             f"model config is not a loadable Kimi-K3 config: {error}"
@@ -666,7 +670,12 @@ def expected_tensor_map(cfg) -> ExpectedTensorMap:
     return ExpectedTensorMap(
         mapped=mapped,
         skeleton=skeleton,
-        ignored_prefixes=tuple(rule.prefix for rule in K3_IGNORE_RULES),
+        ignored_prefixes=K3_VISION_PREFIXES if getattr(cfg, "vision_config", None) is None else (),
+        vision={
+            name: (str(dtype).removeprefix("torch."), shape)
+            for name, (shape, dtype) in declaration.items()
+            if name.startswith(K3_VISION_PREFIXES)
+        },
     )
 
 
@@ -714,6 +723,11 @@ def _classify(
             if mapped is not None:
                 module_key, tensor_key = mapped
             elif ckpt_name in expected.skeleton:
+                geometry = expected.vision.get(ckpt_name)
+                if geometry is not None and (dtype, shape) != geometry:
+                    raise K3StoreBuilderError(
+                        f"{ckpt_name}: expected {geometry}, got {(dtype, shape)}"
+                    )
                 module_key, tensor_key = SKELETON_MODULE_KEY, ckpt_name
             elif ckpt_name.startswith(expected.ignored_prefixes):
                 module_key, tensor_key = SKELETON_MODULE_KEY, ckpt_name

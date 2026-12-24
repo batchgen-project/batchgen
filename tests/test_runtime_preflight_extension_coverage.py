@@ -172,8 +172,8 @@ def _reachable_extensions(packages, index) -> set[str]:
     return found
 
 
-def _built_extensions() -> tuple[set[str], set[str]]:
-    """(sm90a-only, every-arch) extension names from batchgen_kernels/setup.py."""
+def _built_extensions(*, sm120=False) -> tuple[set[str], set[str]]:
+    """(architecture-specific, every-arch) extension names from batchgen_kernels/setup.py."""
 
     tree = ast.parse((REPO / "batchgen_kernels" / "setup.py").read_text())
     lists = {}
@@ -191,6 +191,15 @@ def _built_extensions() -> tuple[set[str], set[str]]:
                         if kw.arg == "name" and isinstance(kw.value, ast.Constant):
                             names.add(kw.value.value)
             lists[node.targets[0].id] = names
+    if sm120:
+        # setup.py retargets only these declarations from the sm90a list.
+        generic = next(
+            node.value for node in tree.body
+            if isinstance(node, ast.Assign)
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "_SM103A_GENERIC_NAMES"
+        )
+        return lists["_sm90a_extensions"] & ast.literal_eval(generic.args[0]), lists["_sm80_extensions"]
     # The attention decode kernel ships prebuilt for sm_90a as package data.
     sm90a = lists["_sm90a_extensions"] | {
         "batchgen_kernels.attention._C_gqa_mha_decode_bf16"
@@ -272,6 +281,33 @@ def test_hopper_device_imports_hopper_extensions(monkeypatch):
     assert "batchgen_kernels.moe._C_mxfp4_dequant_cute" in imported
 
 
+@pytest.mark.parametrize("capability", [(9, 0), (12, 0)])
+def test_hy4_flash_imports_only_the_selected_runtime(monkeypatch, capability):
+    imported = _run_with_device(monkeypatch, "hy_v4_flash", capability)
+    hopper = capability == (9, 0)
+    assert "hy_v4_flash" not in preflight._BLACKWELL_CONTRACTS
+    contract = (preflight._CONTRACTS if hopper else preflight._SM120_CONTRACTS)["hy_v4_flash"]
+    assert set(contract.modules + contract.extensions) <= set(imported)
+    assert ("flash_attn_interface" in imported) == hopper
+    assert ("batchgen_kernels.triton.sm120_fp8_moe" in imported) == (not hopper)
+    assert "flash_mla" not in imported
+
+
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3), (10, 2), (12, 1), (9, 1), (8, 0)])
+def test_hy4_flash_refuses_undeclared_capabilities(monkeypatch, capability):
+    arch = f"sm{capability[0]}{capability[1]}"
+    reason = f"hy_v4_flash.*{arch}.*not yet implemented"
+    with pytest.raises(preflight.RuntimePreflightError, match=reason):
+        preflight._contract_for_capability("hy_v4_flash", capability)
+    with pytest.raises(preflight.RuntimePreflightError, match=reason):
+        _run_with_device(monkeypatch, "hy_v4_flash", capability)
+
+
+def test_hy4_flash_requires_an_actual_device(monkeypatch):
+    with pytest.raises(preflight.RuntimePreflightError, match="hy_v4_flash.*CUDA"):
+        _run_with_device(monkeypatch, "hy_v4_flash", None)
+
+
 def test_non_hopper_device_skips_only_hopper_extensions(monkeypatch):
     imported = _run_with_device(monkeypatch, "gpt_oss", (10, 0))
     assert "batchgen_kernels.moe._C_expert_mxfp4_wgmma" not in imported
@@ -322,3 +358,27 @@ def test_blackwell_norm_quant_is_required_only_on_blackwell():
         assert _BLACKWELL_NORM_QUANT <= set(contract.extensions)
     hopper = preflight._contract_for_capability("glm_moe_dsa_5_3", (9, 0))
     assert not _BLACKWELL_NORM_QUANT & set(hopper.extensions)
+
+
+@pytest.mark.parametrize("model_type, extra", [
+    ("glm_moe_dsa_5_3", (
+        "attention._C_add_rmsnorm_fp8_quant",
+        "attention._C_fast_hadamard_transform",
+        "attention._C_fused_rope_hadamard",
+        "attention._C_fused_q_split",
+        "moe._C_fp8_blockwise_ops",
+        "moe._C_routing",
+        "moe._C_dispatch_scatter_3d",
+        "common._C_spin_delay",
+    )),
+    ("kimi_k31", ("conv1d._C_causal_conv1d",)),
+    ("hy_v4_vl", ("common._C_mgn_ops",)),
+])
+def test_sm120_dsa_imports_match_build(monkeypatch, model_type, extra):
+    retargeted, portable = _built_extensions(sm120=True)
+    expected = preflight._ext("attention._C_fused_ops", *extra) + tuple(sorted(_K31_ONLY_INDEXER))
+    contract = preflight._contract_for_capability(model_type, (12, 0))
+    assert sorted(contract.extensions) == sorted(expected)
+    assert set(contract.extensions) <= retargeted | portable
+    imported = _run_with_device(monkeypatch, model_type, (12, 0))
+    assert imported == list(contract.modules + contract.extensions)
