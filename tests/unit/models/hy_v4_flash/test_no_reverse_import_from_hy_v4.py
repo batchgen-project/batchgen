@@ -25,7 +25,9 @@ def test_hy4_registry_discovery():
 
 
 if __name__ == "__main__":
-    import batchgen.models
+    import importlib
+
+    importlib.import_module("batchgen.models")
     from batchgen.config.model_registry import get_registered_models
 
     registry = get_registered_models()
