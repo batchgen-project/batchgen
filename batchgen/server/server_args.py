@@ -184,6 +184,11 @@ class ServerArgs:
     # Explicit opt-in to the replicated parameter server on Kimi-K3 multi-node,
     # where the distributed host-weight store is the default path.
     replicated_weights: bool = False
+    # One read-only parameter-server copy per NUMA node, each first-touched on
+    # that node's CPUs, for multi-DP-island serving. Declared ahead of its
+    # implementation so the flag surface is frozen; a launch that sets it is
+    # refused until the island runtime lands.
+    numa_replicated_weights: bool = False
     # Enable the DeepEP low-latency EP exchange for the decode graph (generic across
     # EP models). Default off = NCCL all_gather + reduce_scatter; on requires the
     # DeepEP build and fails fast at startup if it is unavailable (no silent NCCL fallback).
@@ -540,6 +545,16 @@ def _build_parser() -> argparse.ArgumentParser:
             "Explicit opt-in to the replicated parameter server for Kimi-K3 "
             "multi-node serving (the distributed host-weight store is the "
             "default there; see docs/deploy-kimi-k3-h200.md §6)."
+        ),
+    )
+    parser.add_argument(
+        "--numa-replicated-weights",
+        action="store_true",
+        default=False,
+        help=(
+            "Reserved: one read-only parameter-server copy per NUMA node, "
+            "first-touched on that node, for multi-DP-island serving. Not "
+            "implemented yet; a launch that sets it is refused."
         ),
     )
     parser.add_argument(
@@ -966,6 +981,12 @@ def validate_server_args(args: ServerArgs) -> None:
             "contradictory: pick either the distributed host-weight store or "
             "the replicated parameter server, not both"
         )
+    if args.numa_replicated_weights:
+        raise WeightSourceError(
+            "--numa-replicated-weights is reserved for multi-DP-island serving "
+            "and not implemented yet; drop the flag (every launch today maps "
+            "one parameter-server copy interleaved across its NUMA nodes)"
+        )
     if args.decode_eplb_mode not in ("off", "fixed"):
         raise ValueError(
             f"--decode-eplb-mode must be 'off' or 'fixed', got "
@@ -1185,9 +1206,13 @@ def validate_shared_runtime_capability(args: ServerArgs) -> None:
         raise ValueError(
             "shared mode rejects fast-init, hugetlbfs, and DeepEP"
         )
-    if args.enable_ep_with_offloading or args.enable_cuda_graph:
+    if args.enable_ep_with_offloading and not launch_caps.supports_ep_offloading_in_shared:
         raise ValueError(
-            "shared mode rejects EP offloading and CUDA graph capture"
+            "shared mode rejects EP offloading for this model"
+        )
+    if args.enable_cuda_graph:
+        raise ValueError(
+            "shared mode rejects CUDA graph capture"
         )
     if args.watchdog_timeout is not None or args.decode_step_timeout is not None:
         raise ValueError(
@@ -1244,6 +1269,7 @@ def prepare_server_args(argv: Optional[list[str]] = None) -> ServerArgs:
         converted_ckpt_dir=parsed.converted_ckpt_dir,
         distributed_weight_config=parsed.distributed_weight_config,
         replicated_weights=parsed.replicated_weights,
+        numa_replicated_weights=parsed.numa_replicated_weights,
         enable_hugetlbfs=parsed.enable_hugetlbfs,
         fast_init=parsed.fast_init,
         dist_init_addr=parsed.dist_init_addr,

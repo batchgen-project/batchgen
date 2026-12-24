@@ -39,10 +39,12 @@ def test_registry(name, tmp_path):
     )
     assert get_model_byte_size(name) == get_model_byte_size(MODEL)
     request = LocalParameterServerRequest(
-        name, tmp_path, tmp_path, False, False
+        name, tmp_path, tmp_path, False, False, allowed_numa_nodes=(2, 65)
     )
+    server = create_local_parameter_server(request)
+    assert server.allowed_numa_nodes == (2, 65)
     assert (
-        type(create_local_parameter_server(request)).__name__
+        type(server).__name__
         == "DeepSeekV41FlashParameterServer"
     )
     assert (

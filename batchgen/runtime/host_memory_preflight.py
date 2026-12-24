@@ -24,11 +24,22 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Tuple
 
+from batchgen.contracts.server_launch import (
+    HOST_TERM_EXACT,
+    HOST_TERM_RESERVE,
+    HostAuxStateModel,
+    HostMemoryTerm,
+)
+
 MODULE_CONTRACT = {
     "purpose": "Validate host memory budgets for weights and host KV pools before server launch.",
     "state_lifetime": "stateless",
     "owned_mutable_state": (),
-    "allowed_collaborators": ("batchgen.hardware.meminfo", "batchgen.server.process_utils"),
+    "allowed_collaborators": (
+        "batchgen.hardware.meminfo",
+        "batchgen.server.process_utils",
+        "batchgen.contracts.server_launch",
+    ),
 }
 
 logger = logging.getLogger(__name__)
@@ -70,6 +81,22 @@ _PAGE_CACHE_SLACK_CAP_BYTES = 384 * GIB
 def _page_cache_slack_bytes(weights_bytes: int) -> int:
     return min(_PAGE_CACHE_SLACK_CAP_BYTES, max(0, weights_bytes))
 
+
+def worker_private_rss_reserve_bytes(local_world_size: int) -> int:
+    """Calibrated host RSS this node's workers hold outside the shared
+    regions (Python/Torch runtime, CUDA host allocations, staging buffers).
+
+    A conservative reserve, never an allocator identity: it is the measured
+    per-rank steady state times the node's local rank count.
+    """
+
+    return _PER_RANK_TRANSIENT_BYTES * int(local_world_size)
+
+
+#: Weight sources whose byte count is what the allocator fills exactly; any
+#: other source (the per-model envelope) is a conservative upper bound.
+EXACT_WEIGHT_SOURCES = frozenset({"distributed-store", "checkpoint-index"})
+
 _PLAN_TAG = "[MEM-PLAN host]"
 _GPU_PLAN_TAG = "[MEM-PLAN gpu]"
 
@@ -91,7 +118,13 @@ def _gib(byte_count: int) -> int:
 
 @dataclass(frozen=True)
 class HostMemoryPlan:
-    """The host memory one launch commits, against one machine's MemTotal."""
+    """The host memory one launch commits, against one machine's MemTotal.
+
+    Every term is either an exact allocator identity (the byte count the
+    allocator commits, from a published manifest, the checkpoint index or an
+    exact layout formula) or a conservative reserve (a calibrated or
+    upper-bound figure); :meth:`terms` labels each one.
+    """
 
     mem_total_bytes: int
     weights_bytes: int
@@ -99,10 +132,75 @@ class HostMemoryPlan:
     transient_bytes: int
     local_world_size: int
     weights_source: str
+    #: A model's auxiliary host arena that scales with the host KV pool
+    #: (hy_v4_flash ``FlashHostPages``); None for every other model.
+    aux_host_state: Optional[HostAuxStateModel] = None
+
+    @property
+    def aux_host_state_bytes(self) -> int:
+        if self.aux_host_state is None:
+            return 0
+        return self.aux_host_state.bytes_for(self.host_kv_bytes)
+
+    @property
+    def worker_private_rss_reserve_bytes(self) -> int:
+        return worker_private_rss_reserve_bytes(self.local_world_size)
+
+    @property
+    def page_cache_slack_bytes(self) -> int:
+        return self.transient_bytes - self.worker_private_rss_reserve_bytes
+
+    @property
+    def weights_exact(self) -> bool:
+        return self.weights_source in EXACT_WEIGHT_SOURCES
+
+    def terms(self) -> Tuple[HostMemoryTerm, ...]:
+        """Every term the verdict sums, labelled exact or reserve."""
+
+        terms = [
+            HostMemoryTerm(
+                "weights",
+                self.weights_bytes,
+                HOST_TERM_EXACT if self.weights_exact else HOST_TERM_RESERVE,
+                self.weights_source,
+            ),
+            HostMemoryTerm(
+                "host_kv", self.host_kv_bytes, HOST_TERM_EXACT, "--host-kv-cache-size"
+            ),
+        ]
+        if self.aux_host_state is not None:
+            terms.append(
+                HostMemoryTerm(
+                    self.aux_host_state.name,
+                    self.aux_host_state_bytes,
+                    HOST_TERM_EXACT if self.aux_host_state.exact else HOST_TERM_RESERVE,
+                    self.aux_host_state.source,
+                )
+            )
+        terms.extend((
+            HostMemoryTerm(
+                "worker_private_rss",
+                self.worker_private_rss_reserve_bytes,
+                HOST_TERM_RESERVE,
+                f"{self.local_world_size} ranks x {_gib(_PER_RANK_TRANSIENT_BYTES)}GiB",
+            ),
+            HostMemoryTerm(
+                "page_cache_slack",
+                self.page_cache_slack_bytes,
+                HOST_TERM_RESERVE,
+                f"min(weights, {_gib(_PAGE_CACHE_SLACK_CAP_BYTES)}GiB)",
+            ),
+        ))
+        return tuple(terms)
 
     @property
     def required_bytes(self) -> int:
-        return self.weights_bytes + self.host_kv_bytes + self.transient_bytes
+        return (
+            self.weights_bytes
+            + self.host_kv_bytes
+            + self.aux_host_state_bytes
+            + self.transient_bytes
+        )
 
     @property
     def headroom_bytes(self) -> int:
@@ -116,43 +214,82 @@ class HostMemoryPlan:
     def verdict(self) -> str:
         return "OK" if self.fits else "REFUSE"
 
+    def _fits_host_kv(self, host_kv_bytes: int) -> bool:
+        aux = (
+            0
+            if self.aux_host_state is None
+            else self.aux_host_state.bytes_for(host_kv_bytes)
+        )
+        return (
+            self.weights_bytes + host_kv_bytes + aux + self.transient_bytes
+            <= self.mem_total_bytes
+        )
+
     @property
     def max_host_kv_gib(self) -> int:
         """Largest ``--host-kv-cache-size`` (whole GiB) this machine holds.
 
         Zero means the weight region plus the transient term already exceed
-        MemTotal, so no host KV pool fits at all.
+        MemTotal, so no host KV pool fits at all. An auxiliary arena that
+        grows with the host KV pool is charged at every candidate size.
         """
 
-        return max(0, _gib(self.mem_total_bytes - self.weights_bytes
-                           - self.transient_bytes))
+        available = self.mem_total_bytes - self.weights_bytes - self.transient_bytes
+        best = max(0, _gib(available))
+        # The arena only shrinks what fits, and it is monotone in the budget,
+        # so step down from the no-arena bound to the first size that fits.
+        while best > 0 and not self._fits_host_kv(best * GIB):
+            best -= 1
+        return best
 
     def render(self) -> str:
-        """The one-line plan block, carrying every number the verdict used."""
+        """The one-line plan block, carrying every number the verdict used.
 
+        The trailing ``exact=``/``reserve=`` lists say which terms are
+        allocator identities and which are conservative reserves.
+        """
+
+        terms = self.terms()
+        aux = (
+            ""
+            if self.aux_host_state is None
+            else (
+                f"aux_host={self.aux_host_state.name}:"
+                f"{self.aux_host_state_bytes // (1 << 20)}MiB "
+            )
+        )
+        exact = ",".join(t.name for t in terms if t.kind == HOST_TERM_EXACT) or "-"
+        reserve = ",".join(t.name for t in terms if t.kind == HOST_TERM_RESERVE) or "-"
         return (
             f"{_PLAN_TAG} MemTotal={_gib(self.mem_total_bytes)}GiB "
             f"weights={_gib(self.weights_bytes)}GiB "
             f"host_kv={_gib(self.host_kv_bytes)}GiB "
+            f"{aux}"
             f"transient>={_gib(self.transient_bytes)}GiB "
             f"headroom={_gib(self.headroom_bytes)}GiB "
             f"verdict={self.verdict} "
             f"weights_src={self.weights_source} "
             f"ranks={self.local_world_size} "
-            f"max_host_kv={self.max_host_kv_gib}GiB"
+            f"max_host_kv={self.max_host_kv_gib}GiB "
+            f"exact={exact} reserve={reserve}"
         )
 
     def refusal(self) -> str:
         """The actionable refusal: what overcommits, and the flag value that fits."""
 
-        slack_bytes = (
-            self.transient_bytes
-            - _PER_RANK_TRANSIENT_BYTES * self.local_world_size
-        )
         transient_terms = (
             f"{self.local_world_size} ranks x "
             f"{_gib(_PER_RANK_TRANSIENT_BYTES)}GiB + "
-            f"{_gib(slack_bytes)}GiB page-cache slack"
+            f"{_gib(self.page_cache_slack_bytes)}GiB page-cache slack"
+        )
+        aux = (
+            ""
+            if self.aux_host_state is None
+            else (
+                f" + {self.aux_host_state.name} "
+                f"{self.aux_host_state_bytes // (1 << 20)}MiB "
+                f"({self.aux_host_state.source})"
+            )
         )
         max_host_kv = self.max_host_kv_gib
         if max_host_kv <= 0:
@@ -169,7 +306,7 @@ class HostMemoryPlan:
         return (
             f"host memory plan does not fit: weights "
             f"{_gib(self.weights_bytes)}GiB + host KV "
-            f"{_gib(self.host_kv_bytes)}GiB + transient "
+            f"{_gib(self.host_kv_bytes)}GiB{aux} + transient "
             f"{_gib(self.transient_bytes)}GiB ({transient_terms}) exceeds "
             f"MemTotal {_gib(self.mem_total_bytes)}GiB by "
             f"{_gib(-self.headroom_bytes)}GiB. Relaunch with "
@@ -186,12 +323,15 @@ def build_plan(
     host_kv_bytes: int,
     local_world_size: int,
     weights_source: str,
+    aux_host_state: Optional[HostAuxStateModel] = None,
 ) -> HostMemoryPlan:
     """Assemble the plan. Pure arithmetic: every input is already resolved.
 
     ``host_kv_bytes`` is the whole host KV budget.  A DSA model's auxiliary
     pool is carved out of that same budget by ``DualHostKVCoordinator``, and
-    so is the prefix-cache index, so neither is a separate term here.
+    so is the prefix-cache index, so neither is a separate term here.  An
+    arena allocated OUTSIDE that budget but sized by it (``aux_host_state``,
+    hy_v4_flash's ``FlashHostPages``) is a separate term.
     """
 
     if mem_total_bytes <= 0:
@@ -215,6 +355,7 @@ def build_plan(
         transient_bytes=transient_bytes,
         local_world_size=local_world_size,
         weights_source=weights_source,
+        aux_host_state=aux_host_state,
     )
 
 
@@ -313,6 +454,25 @@ def resolve_weights_bytes(server_args: object) -> Tuple[int, str]:
     return int(get_model_byte_size(model)), "host-weight-envelope"
 
 
+def resolve_aux_host_state(server_args: object) -> Optional[HostAuxStateModel]:
+    """The model's auxiliary host arena outside the host KV budget, or None.
+
+    Declared by the model layer (``get_model_aux_host_state``) from the same
+    checkpoint directory the weights figure reads, so the plan charges the
+    arena with the exact allocator formula the workers size it by.
+    """
+
+    from batchgen.server.process_utils import get_model_aux_host_state
+
+    model = str(getattr(server_args, "model", ""))
+    cache_dir = getattr(server_args, "cache_dir", None) or (
+        Path(model) if model and Path(model).is_dir() else None
+    )
+    return get_model_aux_host_state(
+        model, cache_dir=cache_dir, kv_dtype=getattr(server_args, "kv_dtype", "bfloat16")
+    )
+
+
 def _log_gpu_plan(server_args: object) -> None:
     """Print the GPU side of the budget. Print-only: this slice refuses nothing.
 
@@ -376,6 +536,7 @@ def run_host_memory_preflight(server_args: object) -> HostMemoryPlan:
         host_kv_bytes=int(host_kv_gib) * GIB,
         local_world_size=world_size // nnodes,
         weights_source=weights_source,
+        aux_host_state=resolve_aux_host_state(server_args),
     )
     # One block, from the server process only: every worker would print the
     # same machine's plan, and this runs before the workers exist.
@@ -387,11 +548,14 @@ def run_host_memory_preflight(server_args: object) -> HostMemoryPlan:
 
 
 __all__ = [
+    "EXACT_WEIGHT_SOURCES",
     "GIB",
     "HostMemoryPlan",
     "HostMemoryPlanError",
     "build_plan",
     "read_mem_total_bytes",
+    "resolve_aux_host_state",
     "resolve_weights_bytes",
     "run_host_memory_preflight",
+    "worker_private_rss_reserve_bytes",
 ]
