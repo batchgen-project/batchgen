@@ -266,13 +266,14 @@ def test_generate_brackets_the_decode_wave_with_enter_and_a_finally_exit():
 
     # The entry and the try are the LAST two statements of the wave: every
     # statement that follows the entry is inside the try, and the finally is
-    # exactly the exit bracket — so completion break, cohort-shutdown break,
-    # watermark break, loop-back and exceptions all drop the held context.
+    # clears round dependencies and exits on completion, cohort shutdown,
+    # watermark break, loop-back and exceptions.
     assert index == len(body) - 2
     guarded = body[index + 1]
     assert isinstance(guarded, ast.Try)
     assert guarded.handlers == [] and guarded.orelse == []
     assert [ast.unparse(stmt) for stmt in guarded.finalbody] == [
+        "deps = None",
         "self._exit_decode_phase_context()"
     ]
     cleanup, = _worker_method("_exit_decode_phase_context").body[-1:]

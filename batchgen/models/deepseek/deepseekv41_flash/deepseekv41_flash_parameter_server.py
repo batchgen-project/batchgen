@@ -206,12 +206,12 @@ def published_weights(weights_storage):
     return weights
 
 
-def _native_owner(enable_hugetlbfs, enable_thp):
+def _native_owner(enable_hugetlbfs, enable_thp, allowed_numa_nodes):
     from batchgen.eventlog.process import native_log_level
     from batchgen.runtime.native_loader import core_engine
 
     return core_engine.Parameter_Server(
-        native_log_level(), enable_hugetlbfs, enable_thp
+        native_log_level(), enable_hugetlbfs, enable_thp, allowed_numa_nodes
     )
 
 
@@ -225,6 +225,7 @@ class DeepSeekV41FlashParameterServer:
         converted_ckpt_dir=None,
         enable_hugetlbfs=False,
         enable_thp=False,
+        allowed_numa_nodes=(),
     ):
         if cache_dir is None:
             raise ValueError(
@@ -236,6 +237,7 @@ class DeepSeekV41FlashParameterServer:
         )
         self.enable_hugetlbfs = enable_hugetlbfs
         self.enable_thp = enable_thp
+        self.allowed_numa_nodes = allowed_numa_nodes
         self.parameter_server = None
         self._lock = Lock()
 
@@ -250,7 +252,7 @@ class DeepSeekV41FlashParameterServer:
                             f"V4.1 publication requires {size} bytes, exceeding host budget {V41_HOST_WEIGHT_BYTES}"
                         )
                     owner = _native_owner(
-                        self.enable_hugetlbfs, self.enable_thp
+                        self.enable_hugetlbfs, self.enable_thp, self.allowed_numa_nodes
                     )
                     labels = (f"/shm_{uuid4()}", f"/shm_{uuid4()}")
                     owner.Init(*labels, size, tmp, names, files, [])
