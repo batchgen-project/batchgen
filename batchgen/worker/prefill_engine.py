@@ -203,7 +203,12 @@ from batchgen.prefill.prepack import (
 )
 from batchgen.sequence import SequenceStatus
 from batchgen.sequence.lifespan import SeqEvent
-from batchgen.sequence.multimodal import is_image_payload, planning_tokens, prefix_namespace
+from batchgen.sequence.multimodal import (
+    digest_bytes,
+    is_image_payload,
+    planning_tokens,
+    prefix_namespace,
+)
 from batchgen.worker.admission.context import (
     DecodePhaseContext,
     PrefillPhaseContext,
@@ -368,6 +373,7 @@ class PrefillDeploymentConfig:
     prefix_integrity: bool = False
     prefix_rank_assignment_mode: str = "packing_v2"
     prefix_rank_cost_profile: str = "on"
+    kv_dtype: str = "bfloat16"
 
 
 class PrefillModelStateBinder(Protocol):
@@ -682,8 +688,8 @@ def _has_prompt_media(seq):
     )
 
 
-def _prefill_media(sequences, lengths, *, padded_width=None):
-    """Pack complete, prompt-relative media rows in the same order as input_ids."""
+def _prefill_media(sequences, lengths, *, starts=None, padded_width=None):
+    """Pack prompt-relative media spans in the same order as input_ids."""
     if not any(map(_has_prompt_media, sequences)):
         return {}
     samples = []
@@ -691,16 +697,25 @@ def _prefill_media(sequences, lengths, *, padded_width=None):
     types = torch.full(shape, -1, dtype=torch.long, device="cpu")
     offset = 0
     for i, (seq, length) in enumerate(zip(sequences, lengths, strict=True)):
-        samples.append(getattr(seq, "multimodal_inputs", None))
+        sample = getattr(seq, "multimodal_inputs", None)
         if _has_prompt_media(seq):
-            if length != seq.prompt_length:
+            start = 0 if starts is None else starts[i]
+            if starts is None and length != seq.prompt_length:
                 raise ValueError("Multimodal prefill requires complete prompt rows")
+            if start < 0 or start + length > seq.prompt_length:
+                raise ValueError("Multimodal span exceeds prompt bounds")
+            if isinstance(sample, dict) and (start or length != seq.prompt_length):
+                sample = dict(sample, token_start=start)
             source = seq.token_types
             if source is not None:
-                if source.shape != (length,) or source.device.type != "cpu":
+                # Eviction appends generated text to the original media prompt.
+                original = getattr(seq, "original_prompt_length", None) or seq.prompt_length
+                if source.shape != (original,) or source.device.type != "cpu":
                     raise ValueError("Expected one CPU token type per prompt token")
                 row = types[offset:offset + length] if padded_width is None else types[i, :length]
-                row.copy_(source)
+                span = source[start:start + length]
+                row[:len(span)].copy_(span)
+        samples.append(sample)
         offset += length
     return {"multimodal_inputs": samples, "token_types": types}
 
@@ -978,7 +993,9 @@ class PrefillEngine:
         )
 
         return temporary_gpu_kv_config(
-            build_gpu_kv_config(self._config.huggingface_ckpt_name, full_seq_lengths),
+            build_gpu_kv_config(
+                self._config.huggingface_ckpt_name, full_seq_lengths, kv_dtype=self._config.kv_dtype,
+            ),
             full_seq_lengths,
         )
 
@@ -1662,7 +1679,7 @@ class PrefillEngine:
             prefix_reuse.prefix_cache_runtime_config.group_specs[0].raw_page_tokens
         )
         geometry = build_gpu_kv_config(
-            self._config.huggingface_ckpt_name, [page_tokens]
+            self._config.huggingface_ckpt_name, [page_tokens], kv_dtype=self._config.kv_dtype,
         )
         with_v, indexer_layers, indexer_dim = self._prefill_pool_layout(
             geometry, host_view_is_dual=host_view_is_dual
@@ -1771,7 +1788,7 @@ class PrefillEngine:
             plan_kwargs["max_computed_segments"] = max(0, state_slots - len(prompts))
         keys = prompts
         namespaces = []
-        if any(getattr(seq, "image_digest", None) is not None for seq in seqs):
+        if any(digest_bytes(seq) is not None for seq in seqs):
             keys = [planning_tokens(seq, prompt) for seq, prompt in zip(seqs, prompts)]
             base = prefix_reuse.prefix_cache_runtime_config.namespace_digest
             namespaces = [prefix_namespace(seq, base) for seq in seqs]
@@ -1912,7 +1929,7 @@ class PrefillEngine:
         prefix_runtime = self._require_prefix_reuse().prefix_cache_runtime_config
         page_tokens = int(prefix_runtime.group_specs[0].raw_page_tokens)
         geometry = build_gpu_kv_config(
-            self._config.huggingface_ckpt_name, [page_tokens]
+            self._config.huggingface_ckpt_name, [page_tokens], kv_dtype=self._config.kv_dtype,
         )
         element = torch.empty((), dtype=geometry.kv_dtype).element_size()
         with_v, indexer_layers, indexer_dim = self._prefill_pool_layout(
@@ -2046,7 +2063,7 @@ class PrefillEngine:
             host_view_is_dual=host_view_is_dual
         )
         geometry = build_gpu_kv_config(
-            self._config.huggingface_ckpt_name, [wave.page_tokens]
+            self._config.huggingface_ckpt_name, [wave.page_tokens], kv_dtype=self._config.kv_dtype,
         )
         with_v, indexer_layers, indexer_dim = self._prefill_pool_layout(
             geometry, host_view_is_dual=host_view_is_dual
@@ -2342,7 +2359,7 @@ class PrefillEngine:
                 f"this model has groups {sorted(views)}"
             )
         geometry = build_gpu_kv_config(
-            self._config.huggingface_ckpt_name, [int(wave.page_tokens)]
+            self._config.huggingface_ckpt_name, [int(wave.page_tokens)], kv_dtype=self._config.kv_dtype,
         )
         primary = MaterializedSegmentLoader(
             worker_view=views[0],

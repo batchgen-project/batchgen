@@ -93,22 +93,21 @@ import numpy as np
 import torch
 
 from batchgen.sequence import SequenceEntry, SequenceStatus
-from batchgen.sequence.multimodal import planning_tokens
+from batchgen.sequence.multimodal import digest_bytes, planning_tokens
 
 
 def admitted_prompt_ids(entry: dict) -> torch.Tensor:
     """Return one admission entry's prompt token ids as a shared CPU tensor."""
     token_ids = entry.get("input_ids")
-    native_ids = entry.get("multimodal_inputs") is not None and "media_namespace" not in entry
-    dtype = np.int64 if native_ids else np.int32
+    allowed = (np.int32, np.int64) if entry.get("multimodal_inputs") is not None else (np.int32,)
     if not (
         isinstance(token_ids, np.ndarray)
         and token_ids.ndim == 1
-        and token_ids.dtype == dtype
+        and token_ids.dtype in allowed
     ):
         raise TypeError(
             f"admission entry {entry.get('request_id')!r}: input_ids must be a "
-            f"1-D {dtype.__name__} numpy array, got {type(token_ids).__name__}"
+            f"1-D {'/'.join(d.__name__ for d in allowed)} numpy array, got {type(token_ids).__name__}"
             + (
                 f" of shape {token_ids.shape} and dtype {token_ids.dtype}"
                 if isinstance(token_ids, np.ndarray) else ""
@@ -274,6 +273,7 @@ class IntakePolicy:
                 multimodal_inputs=entry.pop("multimodal_inputs", None),
                 token_types=entry.pop("token_types", None),
                 media_namespace=entry.get("media_namespace"),
+                media_digest=entry.get("media_digest"),
             )
             if prompt_ids[-1].dtype == torch.int64:
                 new_seq.multimodal_input_ids = prompt_ids[-1]
@@ -615,8 +615,8 @@ class IntakePolicy:
             hasher.update(
                 resolved_tokens(seq, length=seq.prompt_length).numpy().tobytes()
             )
-            if getattr(seq, "image_digest", None):
-                hasher.update(seq.image_digest)
+            if identity := digest_bytes(seq):
+                hasher.update(identity)
             hasher.update(int(seq.prompt_length).to_bytes(8, "little"))
         for fixed_rank, load in fixed:
             hasher.update(f"{fixed_rank}:{load:.9e};".encode())
