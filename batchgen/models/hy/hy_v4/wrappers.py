@@ -292,6 +292,7 @@ class HyV4AttnWrapper(AttnWrapperBase):
         indexer_selection: Optional[HyV4IndexerSelection] = None,
     ) -> Tuple[torch.Tensor, None, None]:
         from batchgen.models.hy.hy_v4.serving_attn import (
+            _is_sm120,
             prefill_dense_varlen_mla,
             prefill_sparse_mla,
             project_mla_2d,
@@ -357,7 +358,8 @@ class HyV4AttnWrapper(AttnWrapperBase):
                 start_idx = end_idx
 
         full = self.model_config.indexer_types[self.layer_idx] == "full"
-        use_sparse = max_seqlen > self.model_config.index_topk
+        # SM120 attends over all causal rows for short prompts via BF16 sparse MLA.
+        use_sparse = _is_sm120() or max_seqlen > self.model_config.index_topk
         if full:
             causal_starts, causal_ends, causal_lengths = build_packed_causal_bounds(
                 cu_seqlens, positions
@@ -812,7 +814,7 @@ class HyV4AttnWrapper(AttnWrapperBase):
             slots = torch.tensor(
                 [slot_map[seq_id] for seq_id in cur_batch],
                 device="cpu",
-                dtype=torch.long,
+                dtype=torch.long, pin_memory=table.device.type == "cuda",
             )
             table = table.index_select(0, slots.to(table.device, non_blocking=True))
         return table.to(torch.int32).contiguous()
@@ -828,6 +830,7 @@ class HyV4AttnWrapper(AttnWrapperBase):
     ) -> Tuple[torch.Tensor, None, None]:
         from batchgen.models.hy.hy_v4.serving_attn import (
             decode_dense_mla,
+            _is_sm120,
             decode_sparse_mla,
             project_mla_2d,
         )
@@ -955,7 +958,7 @@ class HyV4AttnWrapper(AttnWrapperBase):
             from batchgen.ops.attention.mla.paged_decode import decode_schedule
 
             schedule = None if indexer_selection is None else indexer_selection.dense_schedule
-            if schedule is None:
+            if schedule is None and not _is_sm120():
                 schedule = decode_schedule(seqlens_i32, attn.num_heads)
                 if indexer_selection is not None:
                     indexer_selection.dense_schedule = schedule

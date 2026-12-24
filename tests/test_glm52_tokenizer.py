@@ -7,12 +7,22 @@ import importlib.util
 import sys
 import types
 from pathlib import Path
+from unittest.mock import patch
+
+import pytest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 GLM5_DIR = REPO_ROOT / "batchgen" / "models" / "glm" / "glm5"
 TEMPLATE_PATH = GLM5_DIR / "chat_template_5_2.jinja"
 GLM53_TEMPLATE_PATH = GLM5_DIR / "chat_template_5_3.jinja"
+
+
+@pytest.fixture(autouse=True)
+def isolate_tokenizer_imports():
+    """Restore packages replaced by the standalone tokenizer bootstrap."""
+    with patch.dict(sys.modules):
+        yield
 
 
 def _namespace(name: str, path: Path | None = None):

@@ -35,7 +35,7 @@ try:
 except ImportError:  # pragma: no cover - resolved by the node's FA3 install
     _fa3_with_kvcache = None
 
-from batchgen.ops.attention.mla.fa3_backend import act_quant
+from batchgen.ops.quantization.act_quant import act_quant
 from batchgen.models.glm.glm5.qb_wqb_merge_policy import glm5_qb_wqb_merge_enabled
 from batchgen_kernels.triton.fused_rmsnorm_rope import (
     fused_rmsnorm_rope_with_q_native as _fused_rmsnorm_rope,
@@ -54,7 +54,7 @@ from batchgen.ops.attention.dsa.sparse_decode_mla import (
 )
 from batchgen.ops.attention.dsa.unified_selector import select_mla_kv_for_flashmla_bf16_out
 from batchgen.cuda_graph.graph_manager import TensorSpec
-from batchgen.ops.gemm.w8a8_deepgemm import w8a8_deepgemm
+from batchgen.models.glm.glm5.fp8_backend import is_sm120, sm120_linear, w8a8_deepgemm
 from batchgen_kernels.attention.dsa.fp8_absorb import (
     FP8AbsorbWeights,
 )
@@ -67,9 +67,6 @@ from batchgen_kernels.attention.dsa.indexer_projection import (
     project_out as cuda_wk_proj_gemm_only_out,
     project_out as cuda_wq_b_proj_out,
     make_fp8_activation_scratch,
-)
-from batchgen_kernels.attention.dsa.indexer_wk_proj_deepgemm import (
-    indexer_wk_proj_deepgemm_out,
 )
 from batchgen.models.glm.glm5.indexer_wk_backend import glm5_indexer_wk_is_deepgemm
 from batchgen.models.glm.glm5.norm_quant_fuse_policy import (
@@ -303,6 +300,13 @@ if _split_delta:
 _INDEXER_K_STREAMS: Dict[int, torch.cuda.Stream] = {}
 
 
+def indexer_wk_proj_deepgemm_out(*args, **kwargs):
+    from batchgen_kernels.attention.dsa.indexer_wk_proj_deepgemm import (
+        indexer_wk_proj_deepgemm_out as project,
+    )
+    return project(*args, **kwargs)
+
+
 def _glm5_indexer_k_stream(device: torch.device) -> torch.cuda.Stream:
     if device.type != "cuda":
         raise RuntimeError(
@@ -407,7 +411,7 @@ def _warm_paged_mqa_scorer(
     warm point (first-batch rule).
     """
 
-    if not page_split or not torch.cuda.is_available():
+    if not page_split or not torch.cuda.is_available() or is_sm120(aux_blocked_k.device):
         return
     if torch.cuda.is_current_stream_capturing():
         # Reached only if a capture entered `forward` without pre-built
@@ -620,6 +624,8 @@ class Glm5DsaAttnSegment:
         softmax_scale: float | None = None,
         shared_buffers: Optional[Dict[int, _Glm5DsaSegmentBuffers]] = None,
     ) -> None:
+        if is_sm120(primary_blocked_k.device):
+            raise ValueError("SM120 requires the full DSA graph, not the legacy FlashMLA segment")
         if primary_blocked_k.ndim != 4:
             raise ValueError(
                 "primary_blocked_k must have shape [num_pages, page_size, "
@@ -1206,7 +1212,11 @@ class Glm5FullDsaAttnSegment:
         self.aux_host_kv_dtype = (
             torch.float8_e4m3fn if self.aux_is_page_split else torch.bfloat16
         )
-        if torch.cuda.get_device_capability()[0] != 10 and _fa3_with_kvcache is None:
+        capability = torch.cuda.get_device_capability()
+        self._sm120 = capability == (12, 0)
+        if self._sm120 and not self.aux_is_page_split:
+            raise ValueError("SM120 requires the page-split FP8 index cache")
+        if not self._sm120 and capability[0] != 10 and _fa3_with_kvcache is None:
             raise RuntimeError(
                 "GLM-5 DSA graph requires flash_attn_interface "
                 "(FlashAttention-3): flash_attn_with_kvcache is unavailable"
@@ -1269,7 +1279,7 @@ class Glm5FullDsaAttnSegment:
         # capture: the graph records whichever kernels this forward issues, so
         # the choice cannot be a per-step decision. See
         # indexer_wk_backend.py; `forward` reads only this attribute.
-        self._indexer_wk_deepgemm = glm5_indexer_wk_is_deepgemm()
+        self._indexer_wk_deepgemm = glm5_indexer_wk_is_deepgemm() and not self._sm120
         if self._indexer_wk_deepgemm:
             self._indexer_wk_dg_weights = getattr(
                 self.wrapper, "_indexer_wk_deepgemm_weights", None
@@ -1292,7 +1302,7 @@ class Glm5FullDsaAttnSegment:
         # ``q_a``: fully local to this forward -- the q_a norm and its quantize
         # are adjacent launches on the main stream, so the fused kernel sits
         # exactly where the norm sat.
-        self._fuse_q_a_norm_quant = glm5_norm_quant_fuse_site_enabled("q_a")
+        self._fuse_q_a_norm_quant = not self._sm120 and glm5_norm_quant_fuse_site_enabled("q_a")
         # ``qkv_a``: the producing norm is the LAYER's input_layernorm, one
         # level up, so the layer segment runs the fused kernel and hands the
         # FP8 pair down (``hidden_fp8``/``hidden_scale`` in ``forward``).
@@ -1365,6 +1375,18 @@ class Glm5FullDsaAttnSegment:
         runs only its own half.
         """
 
+        if getattr(self, "_sm120", False):
+            from .fp8_backend import sm120_paged_score_and_topk
+
+            if not paged_mqa_prep_ready:
+                torch.index_select(self.aux_page_table, 0, aux_slot_indices, out=buffers.aux_block_table)
+            return sm120_paged_score_and_topk(
+                q=buffers.q_index_fp8.squeeze(1), aux_blocked_k=self.aux_blocked_k,
+                block_table=buffers.aux_block_table, head_gates=head_gates,
+                cache_seqlens=cache_seqlens, topk=self.index_topk, max_seqlen=self.max_seqlen,
+                index_head_dim=self.attn.indexer.index_head_dim, page_size=self.aux_page_size,
+                top_k_indices=buffers.top_k_indices, num_valid_tokens=num_valid_tokens,
+            )
         if self.aux_is_page_split:
             if paged_mqa_prep_ready:
                 if buffers.aux_schedule_meta is None:
@@ -2083,6 +2105,13 @@ class Glm5FullDsaAttnSegment:
         """
 
         buffers = self._row_validity_buffers(bucket_size)
+        if getattr(self, "_sm120", False):
+            # The validity prologue already zeroed inactive slots and lengths.
+            # Share one batch-ordered page table across all full DSA layers.
+            torch.index_select(
+                self.aux_page_table, 0, buffers.safe_aux_slot_indices, out=buffers.aux_block_table,
+            )
+            return
         buffers.aux_schedule_meta = paged_mqa_step_prologue_out(
             aux_page_table=self.aux_page_table,
             aux_slot_indices=buffers.safe_aux_slot_indices,
@@ -2447,20 +2476,27 @@ class Glm5FullDsaAttnSegment:
             # Unhoisted position: exactly where this quantize sat before the
             # DeepGEMM wk version existed, so the ``fused_cuda`` backend issues
             # the same kernels in the same order on the same streams as before.
-            hidden_fp8, hidden_scale = act_quant(
-                hidden_flat,
-                num_valid_tokens=num_valid_tokens,
-                scale_tma_aligned=num_valid_tokens is not None,
+            if not self._sm120:
+                hidden_fp8, hidden_scale = act_quant(
+                    hidden_flat,
+                    num_valid_tokens=num_valid_tokens,
+                    scale_tma_aligned=num_valid_tokens is not None,
+                )
+        if self._sm120:
+            sm120_linear(
+                hidden_flat, fused_qkv_a_weight, fused_qkv_a_scale,
+                out=buffers.qkv_a,
             )
-        w8a8_deepgemm(
-            hidden_fp8,
-            hidden_scale,
-            fused_qkv_a_weight,
-            fused_qkv_a_scale,
-            out=buffers.qkv_a,
-            num_valid_tokens=num_valid_tokens,
-            expected_m=batch_size,
-        )
+        else:
+            w8a8_deepgemm(
+                hidden_fp8,
+                hidden_scale,
+                fused_qkv_a_weight,
+                fused_qkv_a_scale,
+                out=buffers.qkv_a,
+                num_valid_tokens=num_valid_tokens,
+                expected_m=batch_size,
+            )
         # Masked DeepGEMM leaves rows >= num_valid_tokens unwritten, so this
         # buffer carries stale rows. They are not masked here: every consumer
         # of a masked-GEMM output is row-local (fused_rmsnorm, act_quant, RoPE,
@@ -2490,11 +2526,12 @@ class Glm5FullDsaAttnSegment:
                 attn.q_a_layernorm.eps,
                 out=buffers.q_a_normed,
             )
-            q_a_fp8, q_a_scale = act_quant(
-                q_a_normed,
-                num_valid_tokens=num_valid_tokens,
-                scale_tma_aligned=num_valid_tokens is not None,
-            )
+            if not self._sm120:
+                q_a_fp8, q_a_scale = act_quant(
+                    q_a_normed,
+                    num_valid_tokens=num_valid_tokens,
+                    scale_tma_aligned=num_valid_tokens is not None,
+                )
         if self.criticality_probe is not None:
             self.criticality_probe.mark("after_q_a_norm_quant", self.layer_idx)
         # The q_b projection, in one of its two versions (selected once in
@@ -2515,15 +2552,21 @@ class Glm5FullDsaAttnSegment:
             q_b_weight = attn.q_b_proj.weight
             q_b_scale = self.wrapper.weight_dequant_scale["q_b_proj.weight_scale_inv"]
             q_b_out = buffers.q_flat
-        w8a8_deepgemm(
-            q_a_fp8,
-            q_a_scale,
-            q_b_weight,
-            q_b_scale,
-            out=q_b_out,
-            num_valid_tokens=num_valid_tokens,
-            expected_m=batch_size,
-        )
+        if self._sm120:
+            sm120_linear(
+                q_a_normed, q_b_weight, q_b_scale,
+                out=q_b_out,
+            )
+        else:
+            w8a8_deepgemm(
+                q_a_fp8,
+                q_a_scale,
+                q_b_weight,
+                q_b_scale,
+                out=q_b_out,
+                num_valid_tokens=num_valid_tokens,
+                expected_m=batch_size,
+            )
         # The NoPE/RoPE split is FOLDED INTO THE CONSUMERS. `q_flat` is the
         # q_b_proj output, [batch, num_heads * q_head_dim] with a unit-stride
         # last axis (contiguous on the separate version, a column slice of
@@ -2670,20 +2713,27 @@ class Glm5FullDsaAttnSegment:
             num_valid_tokens=num_valid_tokens,
         )
         attn_heads_flat = buffers.attn_heads.reshape(batch_size, attn.num_heads * attn.v_head_dim)
-        attn_output_fp8, attn_output_scale = act_quant(
-            attn_heads_flat,
-            num_valid_tokens=num_valid_tokens,
-            scale_tma_aligned=num_valid_tokens is not None,
-        )
-        w8a8_deepgemm(
-            attn_output_fp8,
-            attn_output_scale,
-            attn.o_proj.weight,
-            self.wrapper.weight_dequant_scale["o_proj.weight_scale_inv"],
-            out=outputs.attn_output,
-            num_valid_tokens=num_valid_tokens,
-            expected_m=batch_size,
-        )
+        if not self._sm120:
+            attn_output_fp8, attn_output_scale = act_quant(
+                attn_heads_flat,
+                num_valid_tokens=num_valid_tokens,
+                scale_tma_aligned=num_valid_tokens is not None,
+            )
+        if self._sm120:
+            sm120_linear(
+                attn_heads_flat, attn.o_proj.weight, self.wrapper.weight_dequant_scale['o_proj.weight_scale_inv'],
+                out=outputs.attn_output,
+            )
+        else:
+            w8a8_deepgemm(
+                attn_output_fp8,
+                attn_output_scale,
+                attn.o_proj.weight,
+                self.wrapper.weight_dequant_scale["o_proj.weight_scale_inv"],
+                out=outputs.attn_output,
+                num_valid_tokens=num_valid_tokens,
+                expected_m=batch_size,
+            )
         # The one load-bearing row mask in this segment. Everything above is
         # row-local or already row-gated, but `attn_output` leaves the segment
         # into the decoder layer's residual add and from there into the MoE

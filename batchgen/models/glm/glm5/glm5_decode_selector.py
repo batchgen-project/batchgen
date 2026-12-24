@@ -31,11 +31,11 @@ from batchgen.ops.attention.dsa.aux_indexer_k_writer import (
     aux_manager_applies_hadamard,
     write_aux_indexer_k,
 )
-from batchgen.ops.attention.mla.fa3_backend import act_quant
+from batchgen.ops.quantization.act_quant import act_quant
 from batchgen_kernels.triton.fused_rmsnorm_rope import (
     fused_rmsnorm_rope_with_q_native as _fused_rmsnorm_rope,
 )
-from batchgen.ops.gemm.w8a8_deepgemm import w8a8_deepgemm
+from batchgen.models.glm.glm5.fp8_backend import is_sm120, sm120_linear, w8a8_deepgemm
 from batchgen.models.glm.glm5.decode_utils import (
     build_batch_slot_indices,
     build_clamped_dense_token_indices,
@@ -175,23 +175,36 @@ def build_glm5_dsa_graph_segment_inputs(
 
     with (dt.timed("act_quant", li) if dt else nullcontext()):
         hidden_flat = hidden_states.squeeze(1)
-        hidden_fp8, hidden_scale = act_quant(hidden_flat)
+        sm120 = is_sm120(hidden_flat.device)
+        if not sm120:
+            hidden_fp8, hidden_scale = act_quant(hidden_flat)
 
     with (dt.timed("q_proj", li) if dt else nullcontext()):
-        q_a = w8a8_deepgemm(
-            hidden_fp8,
-            hidden_scale,
-            attn.q_a_proj.weight,
-            weight_scale["q_a_proj.weight_scale_inv"],
-        )
+        if sm120:
+            q_a = sm120_linear(
+                hidden_flat, attn.q_a_proj.weight, weight_scale["q_a_proj.weight_scale_inv"],
+            )
+        else:
+            q_a = w8a8_deepgemm(
+                hidden_fp8,
+                hidden_scale,
+                attn.q_a_proj.weight,
+                weight_scale["q_a_proj.weight_scale_inv"],
+            )
         q_a_normed = attn.q_a_layernorm(q_a).contiguous()
-        q_a_fp8, q_a_scale = act_quant(q_a_normed)
-        q = w8a8_deepgemm(
-            q_a_fp8,
-            q_a_scale,
-            attn.q_b_proj.weight,
-            weight_scale["q_b_proj.weight_scale_inv"],
-        )
+        if not sm120:
+            q_a_fp8, q_a_scale = act_quant(q_a_normed)
+        if sm120:
+            q = sm120_linear(
+                q_a_normed, attn.q_b_proj.weight, weight_scale["q_b_proj.weight_scale_inv"],
+            )
+        else:
+            q = w8a8_deepgemm(
+                q_a_fp8,
+                q_a_scale,
+                attn.q_b_proj.weight,
+                weight_scale["q_b_proj.weight_scale_inv"],
+            )
         q = q.view(bsz, 1, attn.num_heads, attn.q_head_dim).transpose(1, 2)
         q_nope, q_pe = torch.split(
             q, [attn.qk_nope_head_dim, attn.qk_rope_head_dim], dim=-1,
@@ -200,12 +213,17 @@ def build_glm5_dsa_graph_segment_inputs(
         q_pe = q_pe.contiguous()
 
     with (dt.timed("kv_proj", li) if dt else nullcontext()):
-        new_compressed_kv = w8a8_deepgemm(
-            hidden_fp8,
-            hidden_scale,
-            attn.kv_a_proj_with_mqa.weight,
-            weight_scale["kv_a_proj_with_mqa.weight_scale_inv"],
-        ).view(bsz, 1, -1)
+        if sm120:
+            new_compressed_kv = sm120_linear(
+                hidden_flat, attn.kv_a_proj_with_mqa.weight, weight_scale["kv_a_proj_with_mqa.weight_scale_inv"],
+            ).view(bsz, 1, -1)
+        else:
+            new_compressed_kv = w8a8_deepgemm(
+                hidden_fp8,
+                hidden_scale,
+                attn.kv_a_proj_with_mqa.weight,
+                weight_scale["kv_a_proj_with_mqa.weight_scale_inv"],
+            ).view(bsz, 1, -1)
         cos, sin = attn.rotary_emb(q_pe, seq_len=max_seqlen)
         offload_kv = _fused_rmsnorm_rope(
             new_compressed_kv,
@@ -382,20 +400,31 @@ def build_glm5_dsa_flashmla_inputs(
 
     with (dt.timed("act_quant", li) if dt else nullcontext()):
         hidden_flat = hidden_states.squeeze(1)
-        hidden_fp8, hidden_scale = act_quant(hidden_flat)
+        sm120 = is_sm120(hidden_flat.device)
+        if not sm120:
+            hidden_fp8, hidden_scale = act_quant(hidden_flat)
 
     with (dt.timed("q_proj", li) if dt else nullcontext()):
-        q_a = w8a8_deepgemm(
-            hidden_fp8,
-            hidden_scale,
-            attn.q_a_proj.weight,
-            weight_scale["q_a_proj.weight_scale_inv"],
-        )
+        if sm120:
+            q_a = sm120_linear(
+                hidden_flat, attn.q_a_proj.weight, weight_scale["q_a_proj.weight_scale_inv"],
+            )
+        else:
+            q_a = w8a8_deepgemm(
+                hidden_fp8,
+                hidden_scale,
+                attn.q_a_proj.weight,
+                weight_scale["q_a_proj.weight_scale_inv"],
+            )
         q_a_normed = attn.q_a_layernorm(q_a)
-        q_a_fp8, q_a_scale = act_quant(q_a_normed)
+        if not sm120:
+            q_a_fp8, q_a_scale = act_quant(q_a_normed)
         if q_b_wq_b is not None:
             q_b_cols = attn.num_heads * attn.q_head_dim
-            q_merged = w8a8_deepgemm(q_a_fp8, q_a_scale, *q_b_wq_b)
+            q_merged = (
+                sm120_linear(q_a_normed, *q_b_wq_b) if sm120
+                else w8a8_deepgemm(q_a_fp8, q_a_scale, *q_b_wq_b)
+            )
             # Column slices of the one output, split on the last axis only
             # (the same `.unflatten` the captured segment uses).
             q = q_merged[:, :q_b_cols].unflatten(
@@ -405,12 +434,17 @@ def build_glm5_dsa_flashmla_inputs(
                 -1, (indexer.index_n_heads, indexer.index_head_dim)
             )
         else:
-            q = w8a8_deepgemm(
-                q_a_fp8,
-                q_a_scale,
-                attn.q_b_proj.weight,
-                weight_scale["q_b_proj.weight_scale_inv"],
-            )
+            if sm120:
+                q = sm120_linear(
+                    q_a_normed, attn.q_b_proj.weight, weight_scale["q_b_proj.weight_scale_inv"],
+                )
+            else:
+                q = w8a8_deepgemm(
+                    q_a_fp8,
+                    q_a_scale,
+                    attn.q_b_proj.weight,
+                    weight_scale["q_b_proj.weight_scale_inv"],
+                )
             q = q.view(bsz, 1, attn.num_heads, attn.q_head_dim).transpose(1, 2)
         q_nope, q_pe = torch.split(
             q, [attn.qk_nope_head_dim, attn.qk_rope_head_dim], dim=-1,
@@ -418,12 +452,17 @@ def build_glm5_dsa_flashmla_inputs(
         q_pe = q_pe.contiguous()
 
     with (dt.timed("kv_proj", li) if dt else nullcontext()):
-        new_compressed_kv = w8a8_deepgemm(
-            hidden_fp8,
-            hidden_scale,
-            attn.kv_a_proj_with_mqa.weight,
-            weight_scale["kv_a_proj_with_mqa.weight_scale_inv"],
-        ).view(bsz, 1, -1)
+        if sm120:
+            new_compressed_kv = sm120_linear(
+                hidden_flat, attn.kv_a_proj_with_mqa.weight, weight_scale["kv_a_proj_with_mqa.weight_scale_inv"],
+            ).view(bsz, 1, -1)
+        else:
+            new_compressed_kv = w8a8_deepgemm(
+                hidden_fp8,
+                hidden_scale,
+                attn.kv_a_proj_with_mqa.weight,
+                weight_scale["kv_a_proj_with_mqa.weight_scale_inv"],
+            ).view(bsz, 1, -1)
         cos, sin = attn.rotary_emb(q_pe, seq_len=max_seqlen)
         offload_kv = _fused_rmsnorm_rope(
             new_compressed_kv,
@@ -567,7 +606,9 @@ def build_glm5_dsa_flashmla_inputs(
             assert top_k_indices is not None, "shared DSA layer has no carried top-k; layer 0 must be full"
             index_topk = top_k_indices.shape[-1]
             row_modes = (cache_seqlens > index_topk).to(torch.int32)
-            branch_label = "reuse-shared"
+            branch_label = (
+                "dense-short-circuit" if sm120 and max_seqlen <= index_topk else "reuse-shared"
+            )
         else:
             # `_dsa_prev_topk_indices` is the ONLY remaining consumer of the
             # dense-short-circuit index build: with the gather gone, the
@@ -751,7 +792,23 @@ def _run_all_short_fa3(
     cache_seqlens: torch.Tensor,
 ) -> torch.Tensor:
     """Dense MLA decode straight over the resident page-`page_size` KV."""
-    if torch.cuda.get_device_capability()[0] == 10:
+    capability = torch.cuda.get_device_capability()
+    if capability == (12, 0):
+        from .decode_utils import build_flat_paged_gather_indices
+
+        table = page_table if cache_batch_idx is None else page_table.index_select(
+            0, cache_batch_idx.to(torch.int64),
+        )
+        # Every valid position is selected for a short sequence. Keep the
+        # width static for capture and let the kernel mask each row by length.
+        page_size = mla_blocked_k.shape[1]
+        width = min(attn.config.index_topk, table.shape[1] * page_size)
+        slots = build_flat_paged_gather_indices(table, width, page_size)
+        return _run_selected_fa3(
+            attn, q_pe, absorbed_q, mla_blocked_k,
+            slots.view(table.shape[0], width).to(torch.int32), cache_seqlens,
+        )
+    if capability[0] == 10:
         from batchgen.ops.attention.mla.paged_decode import mla_paged_decode
 
         # FA3 accepts storage-ordered tables plus slots. The dense MLA seam
@@ -795,7 +852,15 @@ def _run_selected_fa3(
     materialized. ``cache_batch_idx`` is intentionally absent — the token IDs
     are already absolute, so there is no slot indirection.
     """
-    if torch.cuda.get_device_capability()[0] == 10:
+    capability = torch.cuda.get_device_capability()
+    if capability == (12, 0):
+        from batchgen.models.glm.glm5.fp8_backend import sm120_sparse_mla
+
+        return sm120_sparse_mla(
+            q_pe.transpose(1, 2), absorbed_q.unsqueeze(1), mla_blocked_k,
+            selected_token_ids, selected_lengths, float(attn.softmax_scale),
+        )
+    if capability[0] == 10:
         from batchgen.ops.attention.mla.sparse_dispatch import sparse_mla_decode
 
         return sparse_mla_decode(
@@ -854,7 +919,11 @@ def _select_glm5_dsa_indices(
     # This hint is computed once per decode step in the worker. Falling back to
     # a local reduction keeps unit tests and legacy callers functional.
     short_count = GLM5AttnWrapper._dsa_short_count
-    if short_count is None:
+    if is_sm120(hidden_states.device):
+        # A mixed batch uses the paged scorer for every row. The top-k and
+        # physical selector use device lengths to emit dense short rows.
+        short_count = batch_size if max_seqlen <= index_topk else 0
+    elif short_count is None:
         short_count = int(short_mask.sum().item())
 
     any_short = short_count > 0

@@ -21,6 +21,9 @@
 // **CONSOLIDATED: All required includes (duplicates removed)**
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <climits>
+#include <optional>
 #include <chrono>
 #include <cstdlib>
 #include <cstdint>
@@ -147,90 +150,188 @@ static void advise_transparent_huge_pages(
     }
 }
 
-// Helper function for page touching with signal handling
-
-// The creator's touch threads used to first-touch the shared weight memfd
-// on whichever NUMA node the scheduler placed them, so each server
-// lifetime drew a random page placement and the prefill H2D rate swung
-// with the draw. Interleaving the mapping before the touch makes every
-// lifetime's placement deterministic. Raw syscalls: the runtime images
-// ship libnuma.so.1 without the dev headers (numa_compat.h).
-static bool read_online_nodes(unsigned long* mask_out, int* max_node_out) {
-    std::ifstream online("/sys/devices/system/node/online");
-    std::string text;
-    if (!online || !std::getline(online, text)) {
-        return false;
-    }
-    unsigned long mask = 0;
-    int max_node = 0;
-    size_t pos = 0;
-    while (pos < text.size()) {
-        size_t next = text.find(',', pos);
-        std::string part = text.substr(
-            pos, next == std::string::npos ? std::string::npos : next - pos);
-        size_t dash = part.find('-');
-        int lo = std::stoi(part.substr(0, dash));
-        int hi = dash == std::string::npos ? lo
-                                           : std::stoi(part.substr(dash + 1));
-        for (int node = lo; node <= hi && node < 64; ++node) {
-            mask |= 1UL << node;
-            max_node = std::max(max_node, node);
+// Linux exposes both node and CPU lists as comma-separated ranges.
+static std::vector<int> parse_id_list(std::istream& input_list) {
+    std::vector<int> ids;
+    std::string range;
+    while (std::getline(input_list, range, ',')) {
+        std::istringstream input(range);
+        int first, last;
+        if (!(input >> first)) break;
+        last = first;
+        if (input.peek() == '-') {
+            input.get();
+            if (!(input >> last)) break;
         }
-        if (next == std::string::npos) break;
-        pos = next + 1;
+        for (int id = first; id <= last; ++id) ids.push_back(id);
     }
-    *mask_out = mask;
-    *max_node_out = max_node;
-    return mask != 0;
+    return ids;
 }
 
-static bool read_node_cpuset(int node, cpu_set_t* set_out) {
-    std::ifstream cpulist("/sys/devices/system/node/node" +
-                          std::to_string(node) + "/cpulist");
-    std::string text;
-    if (!cpulist || !std::getline(cpulist, text)) {
-        return false;
-    }
-    CPU_ZERO(set_out);
-    size_t pos = 0;
-    bool any = false;
-    while (pos < text.size()) {
-        size_t next = text.find(',', pos);
-        std::string part = text.substr(
-            pos, next == std::string::npos ? std::string::npos : next - pos);
-        size_t dash = part.find('-');
-        int lo = std::stoi(part.substr(0, dash));
-        int hi = dash == std::string::npos ? lo
-                                           : std::stoi(part.substr(dash + 1));
-        for (int cpu = lo; cpu <= hi && cpu < CPU_SETSIZE; ++cpu) {
-            CPU_SET(cpu, set_out);
-            any = true;
-        }
-        if (next == std::string::npos) break;
-        pos = next + 1;
-    }
-    return any;
+static std::vector<int> read_id_list(const std::string& path) {
+    std::ifstream file(path);
+    return parse_id_list(file);
 }
 
-static void interleave_weight_mapping(
-    const std::shared_ptr<spdlog::logger>& logger, void* ptr, int64_t len) {
-    unsigned long mask = 0;
-    int max_node = 0;
-    if (!read_online_nodes(&mask, &max_node) || max_node == 0) {
-        logger->info("Weights NUMA interleave skipped: single node");
+namespace batchgen {
+static std::vector<int> resolve_target_numa_nodes(
+    const std::vector<int>& allowed_numa_nodes,
+    const std::shared_ptr<spdlog::logger>& logger) {
+    if (!allowed_numa_nodes.empty()) return allowed_numa_nodes;
+
+    auto nodes = read_id_list("/sys/devices/system/node/online");
+    if (nodes.empty()) return {};
+
+    std::ifstream status("/proc/self/status");
+    std::string line;
+    std::vector<int> mems;
+    while (std::getline(status, line)) {
+        std::istringstream fields(line);
+        std::string key;
+        if (fields >> key && key == "Mems_allowed_list:") {
+            mems = parse_id_list(fields);
+            break;
+        }
+    }
+    // A kernel without cpusets omits the field: no cpuset restriction then,
+    // the same reading as batchgen.hardware.numa.cpuset_mems_allowed().
+    const bool have_mems = !mems.empty();
+    std::sort(mems.begin(), mems.end());
+
+    // get_mempolicy requires room for the kernel's node range, including
+    // offline IDs. Retry larger masks if the kernel needs more than 1024 bits.
+    constexpr size_t bits = sizeof(unsigned long) * CHAR_BIT;
+    const size_t highest = *std::max_element(nodes.begin(), nodes.end());
+    std::vector<unsigned long> mask(std::max<size_t>(1024 / bits, highest / bits + 1));
+    int mode = MPOL_DEFAULT;
+    while (syscall(SYS_get_mempolicy, &mode, mask.data(),
+                   mask.size() * bits, nullptr, 0UL) != 0) {
+        const int error = errno;
+        if (error == EINVAL && mask.size() * sizeof(unsigned long) < 4096) {
+            mask.resize(mask.size() * 2);
+            continue;
+        }
+        logger->warn("get_mempolicy failed: {}; using online nodes within Mems_allowed",
+                     std::strerror(error));
+        mode = MPOL_DEFAULT;
+        break;
+    }
+    const bool bound = (mode & ~MPOL_MODE_FLAGS) == MPOL_BIND;
+    nodes.erase(std::remove_if(nodes.begin(), nodes.end(), [&](int node) {
+        return (have_mems && !std::binary_search(mems.begin(), mems.end(), node)) ||
+               (bound && !(mask[node / bits] & (1UL << (node % bits))));
+    }), nodes.end());
+    if (nodes.empty())
+        throw std::runtime_error("No online NUMA node satisfies Mems_allowed and task policy");
+    return nodes;
+}
+
+PagePlacement::PagePlacement(const std::shared_ptr<spdlog::logger>& logger,
+                             const std::vector<int>& allowed_numa_nodes)
+    : logger_(logger) {
+    cpu_set_t inherited;
+    const bool captured = sched_getaffinity(0, sizeof(inherited), &inherited) == 0;
+    if (!captured) {
+        logger_->warn("sched_getaffinity failed: {}; retaining inherited affinity",
+                      std::strerror(errno));
+    }
+    nodes_ = resolve_target_numa_nodes(allowed_numa_nodes, logger_);
+    const int limit = std::min(16U, std::thread::hardware_concurrency());
+    threads_ = std::max({1, limit, static_cast<int>(nodes_.size())});
+    if (nodes_.empty()) {
+        logger_->warn("NUMA nodes unavailable; retaining inherited placement");
         return;
     }
-    const long rc = syscall(SYS_mbind, ptr, static_cast<unsigned long>(len),
-                            MPOL_INTERLEAVE, &mask,
-                            static_cast<unsigned long>(max_node + 2), 0UL);
-    if (rc != 0) {
-        logger->warn("Weights NUMA interleave mbind failed: {}",
-                     strerror(errno));
+    if (*std::min_element(nodes_.begin(), nodes_.end()) < 0)
+        throw std::invalid_argument("NUMA node IDs must be nonnegative");
+
+    constexpr size_t bits = sizeof(unsigned long) * CHAR_BIT;
+    // Linux discounts one bit from the syscall's maxnode argument.
+    maxnode_ = static_cast<unsigned long>(*std::max_element(nodes_.begin(), nodes_.end())) + 2;
+    mask_.resize((maxnode_ + bits - 1) / bits);
+    cpus_.resize(nodes_.size());
+    std::ostringstream summary;
+    for (size_t i = 0; i < nodes_.size(); ++i) {
+        const int node = nodes_[i];
+        if (i) summary << ", ";
+        summary << "node" << node;
+        const unsigned long bit = 1UL << (node % bits);
+        mask_[node / bits] |= bit;
+        thread_masks_.emplace_back(mask_.size(), 0UL);
+        thread_masks_.back()[node / bits] = bit;
+        auto& cpus = cpus_[i];
+        CPU_ZERO(&cpus);
+        if (!captured) continue;
+        for (int cpu : read_id_list("/sys/devices/system/node/node" +
+                                    std::to_string(node) + "/cpulist")) {
+            if (cpu >= 0 && cpu < CPU_SETSIZE && CPU_ISSET(cpu, &inherited))
+                CPU_SET(cpu, &cpus);
+        }
+        summary << "=" << CPU_COUNT(&cpus) << " CPUs";
+        if (!CPU_COUNT(&cpus)) {
+            logger_->warn("NUMA node {} has no usable CPUs; retaining inherited affinity", node);
+        }
+    }
+    logger_->info("NUMA touch: {}; thread policy MPOL_BIND", summary.str());
+}
+
+void PagePlacement::bind_mapping(void* ptr, size_t bytes) const {
+    if (nodes_.empty()) return;
+    const int policy = nodes_.size() == 1 ? MPOL_BIND : MPOL_INTERLEAVE;
+    const char* name = policy == MPOL_BIND ? "MPOL_BIND" : "MPOL_INTERLEAVE";
+    if (syscall(SYS_mbind, ptr, bytes, policy, mask_.data(), maxnode_, 0UL) != 0) {
+        logger_->warn("NUMA mbind({}) failed: {}", name, std::strerror(errno));
+    } else {
+        logger_->info("NUMA mapping policy: {} over {} nodes", name, nodes_.size());
+    }
+}
+
+void PagePlacement::enter_thread(int index) const {
+    if (nodes_.empty()) return;
+    const size_t slot = index % nodes_.size();
+    const auto& cpus = cpus_[slot];
+    if (CPU_COUNT(&cpus)) {
+        const int rc = pthread_setaffinity_np(pthread_self(), sizeof(cpus), &cpus);
+        if (rc != 0)
+            logger_->warn("pthread_setaffinity_np(node {}) failed: {}",
+                          nodes_[slot], std::strerror(rc));
+    }
+    if (syscall(SYS_set_mempolicy, MPOL_BIND,
+                thread_masks_[slot].data(), maxnode_) != 0)
+        logger_->warn("set_mempolicy(MPOL_BIND, node {}) failed: {}",
+                      nodes_[slot], std::strerror(errno));
+}
+
+void PagePlacement::leave_thread() const {
+    if (!nodes_.empty() &&
+        syscall(SYS_set_mempolicy, MPOL_DEFAULT, nullptr, 0UL) != 0)
+        logger_->warn("set_mempolicy(MPOL_DEFAULT) failed: {}", std::strerror(errno));
+}
+
+void PagePlacement::touch(int index, void* ptr, size_t bytes, size_t stride) const {
+    volatile char* p = static_cast<volatile char*>(ptr);
+    const size_t threads = thread_count();
+    const size_t nodes = nodes_.size();
+    if (nodes <= 1) {
+        const size_t pages = (bytes + stride - 1) / stride;
+        const size_t end = pages * (index + 1) / threads;
+        for (size_t page = pages * index / threads; page < end; ++page)
+            p[page * stride] = 0;
         return;
     }
-    logger->info("Weights NUMA policy: MPOL_INTERLEAVE nodes mask {:#x}",
-                 mask);
+    // Neither per-VMA mbind nor thread interleave reliably places shmem
+    // huge pages on this kernel. Pin first-touch threads and give stripe s
+    // to nodes_[s % nodes], even when thread counts per node differ.
+    const size_t stripe = std::max<size_t>(64UL << 20, stride);
+    const size_t slot = index % nodes;
+    const size_t lanes = 1 + (threads - 1 - slot) / nodes;
+    for (size_t s = index; s * stripe < bytes; s += nodes * lanes) {
+        const size_t end = std::min(bytes, (s + 1) * stripe);
+        for (size_t offset = s * stripe; offset < end; offset += stride)
+            p[offset] = 0;
+    }
 }
+}  // namespace batchgen
 
 static void log_weight_numa_composition(
     const std::shared_ptr<spdlog::logger>& logger, void* ptr, int64_t len) {
@@ -267,7 +368,8 @@ static void log_weight_numa_composition(
 }
 
 bool touch_pages(const std::shared_ptr<spdlog::logger>& logger, void* ptr,
-                 int64_t size, long page_size, bool multi_threaded) {
+                 int64_t size, long page_size, bool multi_threaded,
+                 const batchgen::PagePlacement& placement) {
     // Set up signal handlers
     struct sigaction sa;
     sa.sa_sigaction = segv_handler;
@@ -282,77 +384,21 @@ bool touch_pages(const std::shared_ptr<spdlog::logger>& logger, void* ptr,
     
     if (multi_threaded) {
         logger->info("Attempting multi-threaded memory initialization...");
-        const int num_threads = std::min(16, (int)std::thread::hardware_concurrency());
-        const int64_t chunk_size = size / num_threads;
-
-        // Weight pages are shared by every GPU on both sockets, so their
-        // placement must not depend on where the scheduler happens to run
-        // the touch threads. Neither the per-VMA mbind nor a thread-level
-        // interleave policy is honored by this kernel's shmem huge-page
-        // allocations (both measured as single-node placements), so the
-        // split is built structurally instead: threads are pinned to a
-        // node's CPUs and fault alternating stripes, and local first-touch
-        // does the rest. A single-node host keeps the historic layout.
-        unsigned long node_mask = 0;
-        int max_node = 0;
-        int nodes = 1;
-        if (read_online_nodes(&node_mask, &max_node) && max_node > 0) {
-            nodes = 0;
-            for (int node = 0; node <= max_node; ++node) {
-                if (node_mask & (1UL << node)) ++nodes;
-            }
-        }
-        const int64_t stripe = 64LL << 20;
-
+        const int num_threads = placement.thread_count();
         std::vector<std::thread> threads;
         std::atomic<int> failed_threads(0);
-
         for (int i = 0; i < num_threads; i++) {
-            threads.emplace_back([=, &failed_threads]() {
-                volatile char* p = reinterpret_cast<volatile char*>(ptr);
-                const int node = nodes > 1 ? i % nodes : 0;
-                if (nodes > 1) {
-                    cpu_set_t cpus;
-                    if (read_node_cpuset(node, &cpus)) {
-                        pthread_setaffinity_np(pthread_self(), sizeof(cpus),
-                                               &cpus);
-                    }
-                }
+            threads.emplace_back([=, &placement, &failed_threads]() {
+                placement.enter_thread(i);
                 g_in_page_touch = true;
                 if (sigsetjmp(g_page_touch_jmpbuf, 1) == 0) {
-                    if (nodes > 1) {
-                        // Stripe s belongs to node s % nodes; the node's
-                        // threads split its stripes round-robin.
-                        const int per_node = num_threads / nodes > 0
-                                                 ? num_threads / nodes
-                                                 : 1;
-                        const int lane = (i / nodes) % per_node;
-                        for (int64_t s = 0; s * stripe < size; ++s) {
-                            if (s % nodes != node) continue;
-                            if ((s / nodes) % per_node != lane) continue;
-                            const int64_t start = s * stripe;
-                            const int64_t end =
-                                std::min<int64_t>(start + stripe, size);
-                            for (int64_t offset = start; offset < end;
-                                 offset += page_size) {
-                                p[offset] = 0;
-                            }
-                        }
-                    } else {
-                        const int64_t start_offset = i * chunk_size;
-                        const int64_t end_offset =
-                            (i == num_threads - 1) ? size
-                                                   : start_offset + chunk_size;
-                        for (int64_t offset = start_offset;
-                             offset < end_offset; offset += page_size) {
-                            p[offset] = 0;
-                        }
-                    }
+                    placement.touch(i, ptr, size, page_size);
                 } else {
                     logger->warn("Thread {} caught signal during page touch", i);
                     failed_threads++;
                 }
                 g_in_page_touch = false;
+                placement.leave_thread();
             });
         }
 
@@ -463,7 +509,8 @@ void* allocate_shared_pinned_memory(const std::string& log_level,
                                     int memfd_creator_pid,
                                     int memfd_fd_arg,
                                     int* out_memfd_fd,
-                                    int64_t* out_mapped_size) {
+                                    int64_t* out_mapped_size,
+                                    const std::vector<int>& allowed_numa_nodes) {
     const auto logger = init_logger(log_level, kShmLoggerName);
     if (size <= 0) {
         logger->error("Invalid allocation size: {}", size);
@@ -476,6 +523,8 @@ void* allocate_shared_pinned_memory(const std::string& log_level,
         throw std::runtime_error("memfd creator requires an output fd");
     }
     if (out_mapped_size) *out_mapped_size = 0;
+    std::optional<batchgen::PagePlacement> placement;
+    if (create) placement.emplace(logger, allowed_numa_nodes);
 
     const size_t page_size = sysconf(_SC_PAGESIZE);
     const size_t huge_page_size = 2 * 1024 * 1024; // 2MB
@@ -518,9 +567,9 @@ void* allocate_shared_pinned_memory(const std::string& log_level,
                 logger->warn("hugepage memfd mmap failed: {}", strerror(errno));
                 ptr = nullptr;
                 close(fd);
-            } else if (interleave_weight_mapping(logger, ptr, hugetlb_size),
+            } else if (placement->bind_mapping(ptr, hugetlb_size),
                        !touch_pages(logger, ptr, size, hugetlb_page_size,
-                                    true)) {
+                                    true, *placement)) {
                 logger->error("Multi-threaded hugepage touch failed. Aborting hugepage allocation.");
                 munmap(ptr, hugetlb_size);
                 ptr = nullptr;
@@ -583,7 +632,7 @@ void* allocate_shared_pinned_memory(const std::string& log_level,
                     std::string(strerror(err)));
             }
             allocated_size = aligned_size;
-            interleave_weight_mapping(logger, ptr, allocated_size);
+            placement->bind_mapping(ptr, allocated_size);
             advise_transparent_huge_pages(logger, ptr, allocated_size,
                                           enable_thp);
             if (enable_thp) {
@@ -606,7 +655,7 @@ void* allocate_shared_pinned_memory(const std::string& log_level,
                     // the extra writes land in already-faulted blocks.
                     bool ok = touch_pages(logger, ptr, allocated_size,
                                           page_size,
-                                          /*multi_threaded=*/true);
+                                          /*multi_threaded=*/true, *placement);
                     auto touch_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                         std::chrono::high_resolution_clock::now() - touch_start).count();
                     if (ok) {
@@ -617,7 +666,7 @@ void* allocate_shared_pinned_memory(const std::string& log_level,
                                      touch_ms / 1000.0);
                     }
                 }
-            } else if (!touch_pages(logger, ptr, size, page_size, true)) {
+            } else if (!touch_pages(logger, ptr, size, page_size, true, *placement)) {
                 logger->error("Multi-threaded regular page touch failed - memory may not be fully resident.");
             }
             log_weight_numa_composition(logger, ptr, allocated_size);

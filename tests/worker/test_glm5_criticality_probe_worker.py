@@ -394,7 +394,7 @@ def test_capture_path_admits_only_the_armed_recapture():
     assert src.index("prepare_capture(") < src.index(
         "manager.warmup_and_capture_buckets"
     )
-    assert src.index("self.record_capture()") < src.rindex(
+    assert src.index("self.record_capture(CapturedGraphOwner.decode(adapter, manager))") < src.rindex(
         "self.criticality_probe_recapture = False"
     )
 
@@ -411,7 +411,7 @@ def test_every_decode_graph_capture_is_guarded_then_counted():
     assert captures
     # Check both the runtime methods used by warmup and explicit callbacks.
     for guard, record in (
-        ("self.assert_capture_allowed(", "self.record_capture()"),
+        ("self.assert_capture_allowed(", "self.record_capture(CapturedGraphOwner.decode(adapter, manager))"),
         ("assert_decode_graph_capture_allowed()", "record_decode_graph_capture()"),
     ):
         guards = _find_all(src, guard)

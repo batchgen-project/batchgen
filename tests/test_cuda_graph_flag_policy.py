@@ -15,6 +15,7 @@ import pytest
 from batchgen.config.cuda_graph_flag_policy import (
     GLM5_FP8_GRAPH_FAMILY,
     GPT_OSS_GRAPH_FAMILY,
+    HY4_FLASH_GRAPH_FAMILY,
     KIMI_K25_GRAPH_FAMILY,
     UnsupportedCudaGraphFlagError,
     cli_enables_whole_model_graph,
@@ -25,6 +26,8 @@ from batchgen.config.cuda_graph_flag_policy import (
 ROOT = Path(__file__).resolve().parents[1]
 
 SUPPORTED = [
+    ("tencent/Hy4-flash", HY4_FLASH_GRAPH_FAMILY, True),
+    ("tencent/Hy4-flash-FP8", HY4_FLASH_GRAPH_FAMILY, True),
     ("openai/gpt-oss-120b", GPT_OSS_GRAPH_FAMILY, True),
     ("moonshotai/Kimi-K2.5", KIMI_K25_GRAPH_FAMILY, True),
     ("moonshotai/Kimi-K2.6", KIMI_K25_GRAPH_FAMILY, True),
@@ -34,6 +37,8 @@ SUPPORTED = [
 ]
 
 UNSUPPORTED = [
+    "hy_v4", "tencent/Hy4", "tencent/Hy4-FP8", "hy4-a49b",
+    "other/hy4-flash", "tencent/Hy4-flash-extra", "hy_v4_flash_extra",
     "deepseek-ai/DeepSeek-R1",
     "deepseek-ai/DeepSeek-V3",
     "deepseek-ai/DeepSeek-V4-Flash",
@@ -110,4 +115,15 @@ def test_server_validation_rejects_flag_before_workers_start(tmp_path, monkeypat
         tmp_path, monkeypatch, model="deepseek-ai/DeepSeek-R1", enable_cuda_graph=True
     )
     with pytest.raises(UnsupportedCudaGraphFlagError, match="DeepSeek-R1"):
+        module.validate_server_args(args)
+
+
+@pytest.mark.parametrize("invalid", [
+    {"enable_cuda_graph": True, "disable_cuda_graphs": True},
+    {"cuda_graph_max_bucket_size": 0},
+    {"cuda_graph_num_buckets": -1},
+])
+def test_invalid_graph_arguments(tmp_path, monkeypatch, invalid):
+    module, args = _server_args(tmp_path, monkeypatch, model="hy_v4_flash", **invalid)
+    with pytest.raises(ValueError, match="--.*cuda-graph"):
         module.validate_server_args(args)

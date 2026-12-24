@@ -1,3 +1,4 @@
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -14,7 +15,8 @@ def test_dense_mlp_long_prefill_matches_full_forward(monkeypatch, fp8_path):
     x = torch.randn(1, 262_145, 8)
 
     if fp8_path:
-        from batchgen.ops.attention.mla import fa3_backend
+        fa3_backend = SimpleNamespace(w8a16_gemm=None, w8a16_gemm_act_quant=None)
+        monkeypatch.setitem(sys.modules, "batchgen.ops.attention.mla.fa3_backend", fa3_backend)
 
         for name in ("gate_scale", "up_scale", "down_scale"):
             setattr(mlp, name, torch.ones(1))

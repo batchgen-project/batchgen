@@ -205,7 +205,7 @@ def test_the_loader_stores_gate_and_up_as_halves_of_one_allocation():
     psm = SimpleNamespace(
         engine_config=SimpleNamespace(Basic_Config=SimpleNamespace(device_torch="cpu")),
         FIRST_K_DENSE=3,
-        model=SimpleNamespace(model=SimpleNamespace(layers=layers)),
+        model=SimpleNamespace(weight_layers=layers),
         core_engine=SimpleNamespace(get_tensor=lambda key: host[int(key.rsplit("_", 1)[1])]),
     )
     load(psm)

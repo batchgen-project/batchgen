@@ -74,7 +74,8 @@ _FP8_EXPERT_TENSOR_NAMES = [
 class MiniMaxM25_Parameter_Server:
     """Parameter server for MiniMax-M2.5 with FP8 weight handling."""
 
-    def __init__(self, huggingface_ckpt_name, cache_dir, converted_ckpt_dir, enable_hugetlbfs, enable_thp=False):
+    def __init__(self, huggingface_ckpt_name, cache_dir, converted_ckpt_dir, enable_hugetlbfs, enable_thp=False,
+                 allowed_numa_nodes=()):
         self.cache_dir = cache_dir
         self.huggingface_ckpt_name = huggingface_ckpt_name
         self.converted_ckpt_dir = converted_ckpt_dir
@@ -82,6 +83,7 @@ class MiniMaxM25_Parameter_Server:
         self.state_dict_name_map = {}
         self.enable_hugetlbfs = enable_hugetlbfs
         self.enable_thp = enable_thp
+        self.allowed_numa_nodes = allowed_numa_nodes
 
         self.model_config = load_config(huggingface_ckpt_name)
         self.num_layers = self.model_config.num_hidden_layers        # 62
@@ -97,7 +99,8 @@ class MiniMaxM25_Parameter_Server:
         self._parse_state_dict()
 
         self.parameter_server = Parameter_Server(
-            native_log_level(), self.enable_hugetlbfs, self.enable_thp
+            native_log_level(), self.enable_hugetlbfs, self.enable_thp,
+            self.allowed_numa_nodes,
         )
 
         # M2.5: ~211GB safetensors (FP8 experts + FP8 attn + skeleton), 250GB with buffer
