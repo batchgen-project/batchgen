@@ -682,9 +682,13 @@ class DeepSeekV41FP4MoEBackend:
             a = x
         else:
             dtype = torch.float8_e4m3fn if self._native_mx else torch.bfloat16
-            a = x.new_empty((capacity, k), dtype=dtype)
+            a = (
+                x.new_zeros((capacity, k), dtype=dtype)
+                if self._native_mx
+                else x.new_empty((capacity, k), dtype=dtype)
+            )
             if self._native_mx:
-                sa = x.new_empty((sf_capacity, k // 32), dtype=torch.uint8)
+                sa = x.new_zeros((sf_capacity, k // 32), dtype=torch.uint8)
             dsv41_moe_quantize_kernel[(len(rows), k // 256)](
                 x, rows, sf_rows, routes, a, sa, ptr[-1], k, self.top_k, 8,
                 swiglu, self._native_mx,

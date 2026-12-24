@@ -61,7 +61,7 @@ def _expert_views(weights, allocate):
 
 def _pack_dense_scales(resident, device):
     """Cache FlashInfer tiles once per resident layer, before graph capture."""
-    if torch.device(device).type == "cuda" and torch.cuda.get_device_capability(device)[0] == 12:
+    if torch.device(device).type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 10:
         for name, scale in resident.items():
             if name.endswith(".scale") and scale.ndim == 2:
                 resident[name] = interleave_mx_scales(scale, block_rows=32)

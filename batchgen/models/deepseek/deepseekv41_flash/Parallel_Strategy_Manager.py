@@ -146,7 +146,12 @@ def _rank_weights(config, layout, rank, weights):
 
 
 class DeepSeekV41FlashParallelStrategyManager:
-    SUPPORTED_FAMILIES = (MachineFamily.H200, MachineFamily.PRO5000)
+    SUPPORTED_FAMILIES = (
+        MachineFamily.H200,
+        MachineFamily.B200,
+        MachineFamily.B300,
+        MachineFamily.PRO5000,
+    )
     SUPPORTED_LAYOUTS = {
         "prefill": (
             LayoutSupport(

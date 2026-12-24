@@ -318,13 +318,14 @@ def test_grouped_copy_destinations_and_streamed_prefill_forward(monkeypatch):
     assert torch.equal(restarted[0][0, :4], layers[0]["experts.4.w1.weight"])
 
 
-def test_resident_dense_scale_cache(monkeypatch):
+@pytest.mark.parametrize("capability", [(10, 0), (10, 3), (12, 0)])
+def test_resident_dense_scale_cache(monkeypatch, capability):
     scale = torch.arange(15, dtype=torch.uint8).reshape(3, 5)
     weights = {"shared_experts.w1.scale": scale, "gate.weight": scale}
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (9, 0))
     wrappers._pack_dense_scales(weights, "cuda")
     assert weights["shared_experts.w1.scale"] is scale
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (12, 0))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
     wrappers._pack_dense_scales(weights, "cuda")
     packed = weights["shared_experts.w1.scale"]
     assert packed.shape == (1024,) and packed.dtype == torch.uint8
@@ -454,8 +455,8 @@ def test_cuda_real_graph_static_addresses_and_masked_padding():
 @torch.no_grad()
 def test_cuda_paged_csa2_replay_crosses_page_and_window_boundaries():
     device = torch.device("cuda", torch.cuda.current_device())
-    if torch.cuda.get_device_capability(device) not in ((9, 0), (12, 0)):
-        pytest.skip("V4.1 kernels require SM90 or SM120")
+    if torch.cuda.get_device_capability(device) not in ((9, 0), (10, 0), (10, 3), (12, 0)):
+        pytest.skip("V4.1 kernels require SM90, SM100, SM103, or SM120")
     torch.manual_seed(812)
     c = replace(
         _small(), hidden_size=128, q_lora_rank=128, head_dim=128,

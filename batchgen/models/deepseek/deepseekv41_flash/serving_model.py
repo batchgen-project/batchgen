@@ -229,8 +229,10 @@ class DeepSeekV41FlashServingModel(WorkerRuntime, nn.Module):
             raise RuntimeError("V4.1 serving requires CUDA")
         if self.device.index is None:
             self.device = torch.device("cuda", torch.cuda.current_device())
-        if torch.cuda.get_device_capability(self.device) not in ((9, 0), (12, 0)):
-            raise RuntimeError("V4.1 serving requires SM90 or SM120")
+        if torch.cuda.get_device_capability(self.device) not in (
+            (9, 0), (10, 0), (10, 3), (12, 0),
+        ):
+            raise RuntimeError("V4.1 serving requires SM90, SM100, SM103, or SM120")
         _check_layout(layout, rank, comm)
         self.layout, self.rank, self.comm = layout, rank, comm
         tp_size = layout.attention.group_size

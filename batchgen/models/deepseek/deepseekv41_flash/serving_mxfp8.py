@@ -292,7 +292,7 @@ def _use_mn_fp32(x, major, n=0):
 
 
 def act_quant_for_linear(x, *, n=0):
-    """Quantize activations for the SM90/SM120 block-32 FP8 projection backend."""
+    """Quantize activations for the SM90/Blackwell block-32 FP8 projection backend."""
     major = _cuda_major(x)
     if _use_mn_fp32(x, major, n):
         from batchgen_kernels.triton.dsv41_mxfp8 import (
@@ -300,7 +300,7 @@ def act_quant_for_linear(x, *, n=0):
         )
 
         return dsv41_act_quant_fp8_mn_fp32(x)
-    if major == 12:
+    if major >= 10:
         from batchgen_kernels.triton.dsv41_mxfp8 import (
             dsv41_act_quant_fp8_ue8m0_swizzled,
         )
@@ -340,7 +340,7 @@ def swiglu_clamp_mxfp8_linear(gate_up, limit, weight, weight_scale, *, out=None)
             dsv41_swiglu_clamp_quant_fp8_ue8m0,
         )
 
-        a, sa = dsv41_swiglu_clamp_quant_fp8_ue8m0(gate_up, limit, swizzle=major == 12)
+        a, sa = dsv41_swiglu_clamp_quant_fp8_ue8m0(gate_up, limit, swizzle=major >= 10)
     shape = (*gate_up.shape[:-1], weight.size(0))
     if out is None:
         return fp8_block32_gemm(a, sa, weight, weight_scale).view(shape)
