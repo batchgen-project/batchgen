@@ -792,6 +792,7 @@ class WorkerManager:
                 result = self.allocate_host_kv_cache(
                     self.args.host_kv_cache_size,
                     self.args.model,
+                    kv_dtype=self.args.kv_dtype,
                     primary_shm_name=self.args.runtime_identity.host_kv_shm_name,
                     aux_shm_name=self.args.runtime_identity.host_kv_aux_shm_name,
                     enable_thp=self.args.fast_init,
@@ -2909,6 +2910,7 @@ class WorkerManager:
         primary_shm_name: str,
         aux_shm_name: str,
         enable_thp: bool = False,
+        kv_dtype: str = "bfloat16",
         allowed_numa_nodes: Tuple[int, ...] = (),
     ) -> Any:
         from batchgen.kv_cache.dual_host_kv_coordinator import create_dual_host_kv_managers
@@ -2934,6 +2936,7 @@ class WorkerManager:
             host_kv_cache_size=host_kv_cache_size_gb * (1024**3),
             model_name=model_name,
             shm_name=primary_shm_name,
+            kv_dtype=kv_dtype,
             allowed_numa_nodes=allowed_numa_nodes,
         )
         config.enable_thp = enable_thp
@@ -2965,6 +2968,7 @@ class WorkerManager:
         if configs is None:
             host_config = build_host_kv_config(
                 model_name=self.args.model, host_kv_cache_size=host_budget,
+                kv_dtype=self.args.kv_dtype,
             )
             aux_config = None
         else:

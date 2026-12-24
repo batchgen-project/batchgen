@@ -520,6 +520,7 @@ class InputArguments:
     prefix_rank_assignment_mode: str = "packing_v2"
     prefix_rank_cost_profile: str = "on"
     debug_num_layers: Optional[int] = None
+    gpu_memory_frac: float = 0.9
 
     def __post_init__(self):
         if self.max_prompt_length is None and self.padding_length is not None:
@@ -715,7 +716,7 @@ class BatchGenWorker:
         )
 
         kv_catalog = ensure_kv_catalog_initialized()
-        self.page_size = kv_catalog.resolve_primary(args.model_name).page_size
+        self.page_size = kv_catalog.resolve_primary(args.model_name, kv_dtype=args.kv_dtype).page_size
 
         from batchgen.worker.engine.composition_root import (
             create_decode_admission_config,
@@ -907,7 +908,8 @@ class BatchGenWorker:
             )
         else:
             worker_kv_config = build_host_kv_config(
-                model_name=args.model_name, host_kv_cache_size=host_budget_bytes, shm_name=args.host_kv_shm_name
+                model_name=args.model_name, host_kv_cache_size=host_budget_bytes,
+                shm_name=args.host_kv_shm_name, kv_dtype=args.kv_dtype,
             )
             worker_kv_config.enable_thp = args.fast_init
             worker_kv_config.memfd_creator_pid = args.kv_memfd_pid
@@ -989,6 +991,7 @@ class BatchGenWorker:
 
     def _prefill_deployment_config(self) -> PrefillDeploymentConfig:
         return PrefillDeploymentConfig(
+            kv_dtype=self.kv_dtype,
             huggingface_ckpt_name=self.huggingface_ckpt_name, model_name=self.model_name,
             torch_device=self.torch_device, enable_prefix_cache=self.enable_prefix_cache,
             enable_prepack=self.enable_prepack, enable_host_kv_eviction=self.enable_host_kv_eviction,
@@ -1358,6 +1361,7 @@ class BatchGenWorker:
             "kv_dtype": self.kv_dtype, "dist_init_addr": self.dist_init_addr,
             "local_rank": self.local_rank, "rank": self.global_rank, "global_rank": self.global_rank,
             "world_size": self.world_size, "gpu_arch": self.gpu_arch,
+            "gpu_memory_frac": self.gpu_memory_frac,
             "enable_ep_with_offloading": self.args.enable_ep_with_offloading,
             "ep_offloading_ratio": self.args.ep_offloading_ratio,
             "pre_dequantize_weights": self.args.pre_dequantize_weights,
@@ -1581,6 +1585,7 @@ class BatchGenWorker:
         length = self._kv_capacity_engine._verify_deployment_max_model_len(
             pool_gb, rank=self.rank, local_rank=self.local_rank, world_size=self.world_size,
             local_world_size=self.local_world_size, huggingface_ckpt_name=self.huggingface_ckpt_name,
+            kv_dtype=self.kv_dtype,
             model_context_length=self.model_context_length, args=self.args, traj=self._traj,
             decode_attn_tp_size=self._phase_runtime.server_layout.decode.attention.group_size,
             ctx=decode_ctx,
@@ -1597,7 +1602,7 @@ class BatchGenWorker:
             rank=self.rank, local_rank=self.local_rank, torch_device=self.torch_device,
             gpu_memory_frac=self.gpu_memory_frac, phase=self._phase_runtime.phase,
             draft_bytes_per_token=0 if self._spec_runtime is None else self._spec_runtime.draft_pool_bytes_per_token,
-            huggingface_ckpt_name=self.huggingface_ckpt_name,
+            huggingface_ckpt_name=self.huggingface_ckpt_name, kv_dtype=self.kv_dtype,
             _with_cuda_graph_page_table_capacity=self._with_cuda_graph_page_table_capacity,
             _bind_gpu_paged_kv_manager=self._bind_gpu_paged_kv_manager,
             _verify_deployment_max_model_len=self._verify_deployment_max_model_len,
