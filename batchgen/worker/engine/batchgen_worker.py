@@ -2362,7 +2362,14 @@ class BatchGenWorker:
 
                 pool_wave_start = time.perf_counter() if prefill_uuids and self._prefill_engine._prefill_prefix_pool_enabled() else None
                 reassigned_wave = False
-                if pool_wave_start is not None and self.rank_ctx.num_nodes == 1 and not _prefill_sequence_limits(self.parallel_manager):
+                # For G > 1, RankContext.owns_sequence uses the decode_dp_group
+                # placed by assign_decode_dp_groups at admission.
+                if (
+                    pool_wave_start is not None
+                    and self.rank_ctx.num_nodes == 1
+                    and self.rank_ctx.decode_group_size == 1
+                    and not _prefill_sequence_limits(self.parallel_manager)
+                ):
                     wave_seqs = [self.global_batch.get_sequence(u) for u in prefill_uuids]
                     queueing = [seq.status == SequenceStatus.QUEUEING for seq in wave_seqs]
                     if any(queueing) if self._prefill_engine._prefix_rank_packing_mode(wave_seqs) else all(queueing):

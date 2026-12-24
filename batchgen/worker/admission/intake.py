@@ -672,6 +672,12 @@ class IntakePolicy:
         dist_module: Any = None,
     ) -> None:
         """Keep prompts sharing a prefix on one DP rank."""
+        if current_wave and rank_ctx is not None and rank_ctx.decode_group_size > 1:
+            raise RuntimeError(
+                "Pure-DP wave rank reassignment (current_wave=True) is invalid "
+                "under replicated TP-G ownership (decode_group_size > 1)"
+            )
+
         from batchgen.prefix_reuse.wave_plan import assign_ranks_for_sharing
 
         if release_slot is None:
