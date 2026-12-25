@@ -184,6 +184,11 @@ class ServerArgs:
     # Explicit opt-in to the replicated parameter server on Kimi-K3 multi-node,
     # where the distributed host-weight store is the default path.
     replicated_weights: bool = False
+    # One read-only parameter-server copy per NUMA node, each first-touched on
+    # that node's CPUs, for multi-DP-island serving. Declared ahead of its
+    # implementation so the flag surface is frozen; a launch that sets it is
+    # refused until the island runtime lands.
+    numa_replicated_weights: bool = False
     # Enable the DeepEP low-latency EP exchange for the decode graph (generic across
     # EP models). Default off = NCCL all_gather + reduce_scatter; on requires the
     # DeepEP build and fails fast at startup if it is unavailable (no silent NCCL fallback).
@@ -282,7 +287,7 @@ class ServerArgs:
     parse_thinking: Optional[bool] = None  # Extract reasoning_content from model output
     parse_tool_call: Optional[bool] = None  # Extract tool_calls from model output
     enable_cuda_graph: bool = False  # Explicitly enable CUDA graph capture for supported models
-    disable_cuda_graphs: bool = True  # Disable CUDA graph capture for decode attention (128K+ crash: corrupted num_tokens_per_rank)
+    disable_cuda_graphs: bool = False  # Explicit opt-out, matching the CLI
     cuda_graph_max_bucket_size: int = 128  # Max batch size per rank for CUDA graph capture
     cuda_graph_num_buckets: int = 16  # Number of CUDA graph bucket sizes
     persistent_phase_instances: bool = False  # Keep prefill/decode model instances across phase switches
@@ -540,6 +545,16 @@ def _build_parser() -> argparse.ArgumentParser:
             "Explicit opt-in to the replicated parameter server for Kimi-K3 "
             "multi-node serving (the distributed host-weight store is the "
             "default there; see docs/deploy-kimi-k3-h200.md §6)."
+        ),
+    )
+    parser.add_argument(
+        "--numa-replicated-weights",
+        action="store_true",
+        default=False,
+        help=(
+            "Reserved: one read-only parameter-server copy per NUMA node, "
+            "first-touched on that node, for multi-DP-island serving. Not "
+            "implemented yet; a launch that sets it is refused."
         ),
     )
     parser.add_argument(
@@ -823,7 +838,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--disable-cuda-graphs",
         action="store_true",
         default=False,
-        help="Disable CUDA graph capture for decode attention (enabled by default for supported models)",
+        help="Disable decode CUDA graph capture",
     )
     parser.add_argument(
         "--glm5-disable-decode-host-kv-staging",
@@ -967,6 +982,12 @@ def validate_server_args(args: ServerArgs) -> None:
             "contradictory: pick either the distributed host-weight store or "
             "the replicated parameter server, not both"
         )
+    if args.numa_replicated_weights:
+        raise WeightSourceError(
+            "--numa-replicated-weights is reserved for multi-DP-island serving "
+            "and not implemented yet; drop the flag (every launch today maps "
+            "one parameter-server copy interleaved across its NUMA nodes)"
+        )
     if args.decode_eplb_mode not in ("off", "fixed"):
         raise ValueError(
             f"--decode-eplb-mode must be 'off' or 'fixed', got "
@@ -1099,9 +1120,8 @@ def validate_server_args(args: ServerArgs) -> None:
                 "collectives. Use the default streamed prefill with the "
                 "prefix cache, or drop --enable-prefix-cache."
             )
-    require_cuda_graph_flag_supported(
-        args.model, enable_cuda_graph=args.enable_cuda_graph
-    )
+    if args.cuda_graph_max_bucket_size <= 0 or args.cuda_graph_num_buckets <= 0:
+        raise ValueError("--cuda-graph-max-bucket-size and --cuda-graph-num-buckets must be positive")
     validate_shared_runtime_capability(args)
     launch_caps = get_model_launch_capabilities(args.model)
     if args.distributed_weight_config is not None:
@@ -1160,7 +1180,12 @@ def validate_server_args(args: ServerArgs) -> None:
 
 
 def validate_shared_runtime_capability(args: ServerArgs) -> None:
-    """Reject any unqualified shared-host configuration before allocation."""
+    """Validate graph policy in both modes and shared-host isolation when requested."""
+    if args.enable_cuda_graph and args.disable_cuda_graphs:
+        raise ValueError("--enable-cuda-graph conflicts with --disable-cuda-graphs")
+    require_cuda_graph_flag_supported(
+        args.model, enable_cuda_graph=args.enable_cuda_graph
+    )
     if args.runtime_mode == "exclusive":
         if args.lane_lease_manifest_fd is not None:
             raise ValueError(
@@ -1182,9 +1207,9 @@ def validate_shared_runtime_capability(args: ServerArgs) -> None:
         raise ValueError(
             "shared mode rejects fast-init, hugetlbfs, and DeepEP"
         )
-    if args.enable_ep_with_offloading or args.enable_cuda_graph:
+    if args.enable_ep_with_offloading and not launch_caps.supports_ep_offloading_in_shared:
         raise ValueError(
-            "shared mode rejects EP offloading and CUDA graph capture"
+            f"shared mode rejects EP offloading for this model {args.model!r} (--enable-ep-with-offloading)"
         )
     if args.watchdog_timeout is not None or args.decode_step_timeout is not None:
         raise ValueError(
@@ -1241,6 +1266,7 @@ def prepare_server_args(argv: Optional[list[str]] = None) -> ServerArgs:
         converted_ckpt_dir=parsed.converted_ckpt_dir,
         distributed_weight_config=parsed.distributed_weight_config,
         replicated_weights=parsed.replicated_weights,
+        numa_replicated_weights=parsed.numa_replicated_weights,
         enable_hugetlbfs=parsed.enable_hugetlbfs,
         fast_init=parsed.fast_init,
         dist_init_addr=parsed.dist_init_addr,

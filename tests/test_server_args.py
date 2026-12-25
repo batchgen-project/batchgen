@@ -406,7 +406,9 @@ def test_shared_capability_accepts_only_qualified_shape(tmp_path):
         ({"enable_hugetlbfs": True}, "rejects fast-init"),
         ({"enable_deepep": True}, "rejects fast-init"),
         ({"enable_ep_with_offloading": True}, "EP offloading"),
-        ({"enable_cuda_graph": True}, "CUDA graph"),
+        ({"enable_cuda_graph": True, "disable_cuda_graphs": True}, "conflicts"),
+        ({"distributed_weight_config": "weights.json"}, "distributed host weights"),
+        ({"model": "tencent/Hy4-Flash"}, "tencent/Hy4-Flash"),
         ({"watchdog_timeout": 30}, "watchdog"),
         ({"decode_step_timeout": 30}, "watchdog"),
         ({"lane_lease_manifest_fd": None}, "lease-manifest"),
@@ -430,6 +432,46 @@ def test_shared_capability_rejects_overlapping_ports(tmp_path):
     with pytest.raises(ValueError, match="allocations overlap"):
         validate_shared_runtime_capability(
             _shared_args(tmp_path, listen_port=21001, world_size=2)
+        )
+
+
+def test_shared_ep_offloading_follows_the_model_capability(tmp_path, monkeypatch):
+    """EP offloading in shared mode is a per-model capability; no model
+    declares it yet, and a model that does is no longer refused for it."""
+    from dataclasses import replace
+
+    with pytest.raises(ValueError, match="rejects EP offloading for this model"):
+        validate_shared_runtime_capability(
+            _shared_args(tmp_path, enable_ep_with_offloading=True)
+        )
+    real = server_args_module.get_model_launch_capabilities
+    monkeypatch.setattr(
+        server_args_module,
+        "get_model_launch_capabilities",
+        lambda model: replace(real(model), supports_ep_offloading_in_shared=True),
+    )
+    validate_shared_runtime_capability(
+        _shared_args(tmp_path, enable_ep_with_offloading=True)
+    )
+
+
+def test_numa_replicated_weights_is_declared_and_refused(tmp_path):
+    parsed = server_args_module._build_parser().parse_args(
+        ["--model", "openai/gpt-oss-120b", "--numa-replicated-weights"]
+    )
+    assert parsed.numa_replicated_weights is True
+    assert ServerArgs(model="m").numa_replicated_weights is False
+    with pytest.raises(
+        server_args_module.WeightSourceError, match="not implemented yet"
+    ):
+        validate_server_args(
+            _args(
+                tmp_path,
+                distributed_weight_config=None,
+                nnodes=1,
+                world_size=1,
+                numa_replicated_weights=True,
+            )
         )
 
 
@@ -501,3 +543,58 @@ def test_output_parsing_flags_are_tri_state(tmp_path, monkeypatch, flags, expect
 def test_output_parsing_dataclass_defaults_are_model_default():
     args = ServerArgs(model="openai/gpt-oss-120b")
     assert (args.parse_thinking, args.parse_tool_call) == (None, None)
+
+
+@pytest.mark.parametrize("model", ["tencent/Hy4-flash", "tencent/Hy4-flash-FP8"])
+def test_shared_flash_graph_policy(tmp_path, model):
+    args = _shared_args(tmp_path, model=model)
+    parsed = server_args_module._build_parser().parse_args(["--model", model])
+    assert parsed.disable_cuda_graphs is args.disable_cuda_graphs is False
+    assert not server_args_module.get_model_launch_capabilities(model).requires_o200k_tiktoken
+    validate_shared_runtime_capability(args)
+    validate_shared_runtime_capability(_shared_args(tmp_path, model=model, disable_cuda_graphs=True))
+    validate_shared_runtime_capability(_shared_args(tmp_path, model=model, enable_cuda_graph=True))
+    with pytest.raises(ValueError, match="conflicts"):
+        validate_shared_runtime_capability(
+            _shared_args(tmp_path, model=model, enable_cuda_graph=True, disable_cuda_graphs=True)
+        )
+    with pytest.raises(ValueError, match="--enable-ep-with-offloading"):
+        validate_shared_runtime_capability(_shared_args(tmp_path, model=model, enable_ep_with_offloading=True))
+
+
+def test_shared_gpt_oss_explicit_graph(tmp_path):
+    validate_shared_runtime_capability(_shared_args(tmp_path, enable_cuda_graph=True))
+
+
+def test_gpt_oss_planner_and_layout_see_ep_offloading(monkeypatch):
+    """Run the initializer and real layout without loading the native server."""
+    from types import SimpleNamespace
+
+    package = "batchgen.models.openai.gpt_oss_120b"
+    monkeypatch.setitem(sys.modules, "batchgen.core_engine", SimpleNamespace(batchgen=None))
+    monkeypatch.setitem(
+        sys.modules, package + ".gpt_oss_parameter_server",
+        SimpleNamespace(GptOss_Parameter_Server=object),
+    )
+    spec = importlib.util.find_spec(package + ".gpt_oss_initializer")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    initializer = module.GptOssInitializer
+    monkeypatch.setattr(initializer, "_default_engine_config", lambda self: None)
+    monkeypatch.setattr(
+        initializer, "_parse_model_config",
+        lambda self: SimpleNamespace(model_type="gpt_oss", num_local_experts=128),
+    )
+    args = SimpleNamespace(
+        huggingface_ckpt_name="openai/gpt-oss-120b", host_kv_cache_size=1,
+        global_host_kv_cache_size_gb=1, local_rank=0, global_rank=0, rank=0,
+        world_size=2, device="cpu", padding_length=1, max_decoding_length=1,
+        shm_name="weights", tensor_meta_shm_name="metadata",
+        enable_ep_with_offloading=True, ep_offloading_ratio=0.25,
+    )
+    config = initializer(args).engine_config
+    layout = config.Basic_Config.server_layout
+    assert config.EP_Config.num_local_expert_per_layer == 48
+    assert config.GPU_Buffer_Config.num_decoding_module_buffer["routed_expert"] == 18
+    assert layout.prefill.moe.residency == "streamed"
+    assert layout.decode.moe.residency == "partial"

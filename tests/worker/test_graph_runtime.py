@@ -34,7 +34,7 @@ from batchgen.cuda_graph.adapter import GraphMode, ModelCudaGraphAdapter
 from batchgen.cuda_graph.buckets import generate_bucket_sizes
 from batchgen.contracts.phase_lifecycle import PHASES
 from batchgen.worker.graph_runtime import CapturedGraphOwner, GraphRuntime
-from batchgen.worker.phase_runtime import PhaseRuntime
+from batchgen.worker.phase_runtime import PhaseLifecycleObserver, PhaseRuntime
 from batchgen.worker.worker_lifecycle_engine import release_decode_graph_state
 
 _ROOT = Path(__file__).resolve().parents[2]
@@ -826,6 +826,7 @@ def test_deep_free_releases_verify_before_model_deletion():
 
     runtime.release_verify_graphs = release
     worker._spec_runtime = runtime
+    worker.decode_lifecycle_observer = PhaseLifecycleObserver(runtime)
     worker._graph.record_capture(CapturedGraphOwner.verify("verify", runtime))
     model = worker.model
     worker._deep_free()

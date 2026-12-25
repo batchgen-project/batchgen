@@ -4,6 +4,7 @@ import asyncio
 import threading
 
 import numpy as np
+import torch
 import pytest
 
 from tests.test_prompt_token_id_seam import _real_scheduler, bs, io_struct
@@ -154,10 +155,10 @@ def test_failed_chunk_requires_a_single_request_hook():
 
 
 def test_batch_output_preserves_media_and_per_request_validation():
-    parts = [{"type": "tool_result", "content": [{"type": "image"}]}]
+    parts = [{"type": "tool_result", "content": [{"type": "image", "data": "YQ=="}]}]
     tokenizer = _Tokenizer()
-    media = object()
-    types = np.array([1, 0])
+    media = (torch.ones(1),)
+    types = torch.tensor([-1, 0])
     tokenizer.prepare_chat_inputs_batch = lambda *_args, **_kwargs: [
         ([8, 9], types, media), ([3], None, None), ([2], types, media),
     ]
@@ -185,3 +186,33 @@ def test_broken_batch_contract_fails_without_retry(output, error):
     with pytest.raises(error):
         _build([_request(0)], tokenizer)
     assert not tokenizer.singles
+
+
+def test_batch_video_digest_matches_single_and_isolates_distinct_sources():
+    from PIL import Image
+
+    requests = [
+        _request(i, content=[{"type": "video", "video": [Image.new("L", (2, 2), i)]}])
+        for i in range(2)
+    ]
+
+    def prepare(messages, **kwargs):
+        part = messages[0]["content"][0]
+        assert part["video"][0].mode == "RGB"
+        assert part["video_metadata"].total_frames == 1
+        # Identical processor tensors and tokens leave only source metadata to distinguish rows.
+        return [8], torch.tensor([0]), {
+            "pixel_values": torch.ones(1, 3, 2, 2),
+            "grid_thw": torch.ones(1, 3, dtype=torch.long),
+        }
+
+    tokenizer = _Tokenizer()
+    tokenizer.prepare_chat_inputs_batch = lambda rows, **kw: [prepare(row) for row in rows]
+    batched, _, _, rejected = _build(requests, tokenizer)
+    assert not rejected and not tokenizer.singles
+    tokenizer.prepare_chat_inputs_batch = None
+    tokenizer.prepare_chat_inputs = prepare
+    single, _, _, rejected = _build(requests, tokenizer)
+    assert not rejected
+    assert batched[0].media_digest != batched[1].media_digest
+    assert [p.media_digest for p in batched] == [p.media_digest for p in single]

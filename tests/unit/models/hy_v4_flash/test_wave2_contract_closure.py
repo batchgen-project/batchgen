@@ -15,7 +15,8 @@ from batchgen.models.hy.hy_v4_flash.Parallel_Strategy_Manager import FlashPhase
 from batchgen.models.hy.hy_v4_flash.expert_storage import WaveTiming, prepare_host_tensor, stream_buffers
 from batchgen.models.hy.hy_v4_flash.worker_runtime import FlashWorkerModel
 from batchgen.models.wrappers.attention import AttnWrapperBase
-from .test_serving_components import release, tiny, worker_manager  # noqa: F401
+
+pytest_plugins = ("tests.unit.models.hy_v4_flash.test_serving_components",)
 
 
 def test_flash_has_no_sibling_imports():
@@ -186,6 +187,13 @@ def test_flash_runtime_capture_and_teardown(monkeypatch):
     owner = SimpleNamespace(graphs=graphs, _sealed=False, prewarm_decode_graphs=prewarm)
     model = SimpleNamespace(owner=owner, _decode_shape=lambda n, length: (4, "sparse"))
     manager = Mock()
+    dropped = set()
+    manager.is_captured = True
+    def _drop_bucket(bucket):
+        dropped.add(bucket)
+        if dropped >= set(buckets()):
+            manager.is_captured = False
+    manager.drop_bucket.side_effect = _drop_bucket
     monkeypatch.setattr(GraphRuntime, "new_manager", lambda self, bucketing, device: manager)
     pool = object()
     runtime.capture_startup_decode_graphs(

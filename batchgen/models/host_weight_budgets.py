@@ -4,6 +4,10 @@ Owned by the model layer (L4) and consumed by:
   - model parameter servers/initializers directly (L4 -> L4), and
   - ``batchgen.server.process_utils`` via ``batchgen.worker.engine.composition_root`` for
     launch-time hugepage and host-memory preflight sizing.
+
+Also declares the hy_v4_flash ``FlashHostPages`` side-state arena geometry
+(``flash_host_pages_record_bytes`` / ``flash_host_pages_bytes``), the single
+source of truth for that host region's size.
 """
 
 from __future__ import annotations
@@ -97,3 +101,65 @@ def get_model_byte_size(model_name: str) -> int:
         "named after that id and its Base/Instruct/dated variants then "
         "resolve to it."
     )
+
+
+# hy_v4_flash FlashHostPages side-state arena geometry.  One fixed-size record
+# per primary host KV page; the arena (and the server-owned memfd backing it)
+# is ``host_kv_pages`` records.  These two functions are the single source of
+# truth for that stride: ``FlashHostPages`` lays its views out from them and
+# sizes/validates its backing region with them.
+#
+# Record layout (bytes):
+#   [0, 8)    int64 prefix length ending in this page
+#   [8, 24)   int64 x2, the last two raw token IDs (full-page endpoint)
+#   per DSA layer: (page_tokens // 4) compressed index groups x 132 bytes
+#   per DSA layer: one 4 x 131 float32 partial-group tail ring
+_FLASH_RECORD_HEADER_BYTES = 24
+_FLASH_INDEX_GROUP_TOKENS = 4
+_FLASH_INDEX_GROUP_BYTES = 132
+_FLASH_TAIL_BYTES = 4 * 131 * 4
+
+
+def flash_host_pages_record_bytes(n_dsa_layers: int, page_tokens: int) -> int:
+    """Bytes of one hy_v4_flash host-page side-state record.
+
+    Raises:
+        ValueError: ``page_tokens`` does not hold whole 4-token index groups,
+            ``n_dsa_layers`` is negative, or the record is not 8-byte aligned.
+    """
+    page_tokens = int(page_tokens)
+    n_dsa_layers = int(n_dsa_layers)
+    if page_tokens < _FLASH_INDEX_GROUP_TOKENS or page_tokens % _FLASH_INDEX_GROUP_TOKENS:
+        raise ValueError(
+            f"Flash host page size {page_tokens} must contain whole index groups"
+        )
+    if n_dsa_layers < 0:
+        raise ValueError(
+            f"Flash host arena needs a non-negative DSA layer count, got {n_dsa_layers}"
+        )
+    per_layer = (
+        (page_tokens // _FLASH_INDEX_GROUP_TOKENS) * _FLASH_INDEX_GROUP_BYTES
+        + _FLASH_TAIL_BYTES
+    )
+    record_bytes = _FLASH_RECORD_HEADER_BYTES + n_dsa_layers * per_layer
+    if record_bytes % 8 != 0:
+        raise ValueError(
+            f"Flash host arena record_bytes={record_bytes} must be 8-byte aligned"
+        )
+    return record_bytes
+
+
+def flash_host_pages_bytes(n_dsa_layers: int, host_kv_pages: int, page_tokens: int) -> int:
+    """Total bytes of the hy_v4_flash host-page side-state arena.
+
+    Equals ``host_kv_pages * flash_host_pages_record_bytes(...)``.
+
+    Raises:
+        ValueError: ``host_kv_pages`` is not positive, or the record geometry
+            is invalid (see ``flash_host_pages_record_bytes``).
+    """
+    record_bytes = flash_host_pages_record_bytes(n_dsa_layers, page_tokens)
+    host_kv_pages = int(host_kv_pages)
+    if host_kv_pages <= 0:
+        raise ValueError("Flash requires positive host KV capacity")
+    return host_kv_pages * record_bytes

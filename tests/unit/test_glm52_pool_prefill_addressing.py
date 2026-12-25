@@ -11,13 +11,9 @@ import random
 import sys
 from pathlib import Path
 
-import pytest
 import torch
 
-from tests.triton_cpu_stub import importorskip_real_triton  # noqa: E402
-
-importorskip_real_triton()
-from batchgen.models.glm.glm5 import sparse_prefill  # noqa: E402
+from batchgen.models.glm.glm5 import sparse_prefill
 
 
 def _load(name, *relative):
@@ -65,6 +61,7 @@ def check_wave(prompts, chunk_tokens=1000, same_chunk=True):
             slots=batch.slots,
             page_tokens=B,
             max_cache_seqlen=batch.max_cache_seqlen,
+            total_keys=sum(item.token_end for item in batch.items),
         )
         assert torch.equal(ctx.slots, batch.slots)
         assert int((ctx.causal_ends - ctx.causal_starts).max()) <= ctx.max_cache_seqlen

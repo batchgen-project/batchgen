@@ -203,9 +203,11 @@ class HyV4AttnWrapper(AttnWrapperBase):
         prefill_length: Optional[int] = None,
     ) -> Tuple[torch.Tensor, None, None]:
         tokens = hidden_states.size(1)
+        if indexer_selection is not None and indexer_selection.rope_positions is not None:
+            position_ids = indexer_selection.rope_positions
         if position_ids is None:
             position_ids = torch.arange(tokens, device=hidden_states.device)
-        else:
+        elif position_ids.shape != (3, tokens):
             position_ids = position_ids.reshape(-1)
             if position_ids.numel() != tokens:
                 raise ValueError("HyV4 eager position_ids must cover the complete context")
@@ -292,13 +294,13 @@ class HyV4AttnWrapper(AttnWrapperBase):
         indexer_selection: Optional[HyV4IndexerSelection] = None,
     ) -> Tuple[torch.Tensor, None, None]:
         from batchgen.models.hy.hy_v4.serving_attn import (
+            _is_sm120,
             prefill_dense_varlen_mla,
             prefill_sparse_mla,
             project_mla_2d,
         )
         from batchgen.models.hy.hy_v4.serving_indexer import (
             build_packed_causal_bounds,
-            ensure_rotary_tables,
             prefill_index_keys_and_topk,
         )
 
@@ -330,11 +332,11 @@ class HyV4AttnWrapper(AttnWrapperBase):
         positions = position_ids.reshape(-1).to(device=hidden_2d.device)
 
         attn = self.module
-        cos_cache, sin_cache = ensure_rotary_tables(
-            attn.rotary_emb, max(max_seqlen + 16, 65536), hidden_2d.device
+        from .serving_attn import prefill_cos_sin
+        cos, sin = prefill_cos_sin(
+            attn.rotary_emb, positions, max(max_seqlen + 16, 65536),
+            rope_positions=getattr(indexer_selection, "rope_positions", None),
         )
-        cos = cos_cache.index_select(0, positions.long())
-        sin = sin_cache.index_select(0, positions.long())
         q_a_norm, q_nope, q_rope, new_kv = project_mla_2d(attn, hidden_2d, cos, sin)
 
         if ps.host_paged_kv_worker_view is not None:
@@ -357,7 +359,8 @@ class HyV4AttnWrapper(AttnWrapperBase):
                 start_idx = end_idx
 
         full = self.model_config.indexer_types[self.layer_idx] == "full"
-        use_sparse = max_seqlen > self.model_config.index_topk
+        # SM120 attends over all causal rows for short prompts via BF16 sparse MLA.
+        use_sparse = _is_sm120() or max_seqlen > self.model_config.index_topk
         if full:
             causal_starts, causal_ends, causal_lengths = build_packed_causal_bounds(
                 cu_seqlens, positions
@@ -440,7 +443,6 @@ class HyV4AttnWrapper(AttnWrapperBase):
         )
         from batchgen.models.hy.hy_v4.serving_indexer import (
             build_hy4_pool_prefill,
-            ensure_rotary_tables,
             prefill_pooled_index_keys_and_topk,
         )
 
@@ -470,13 +472,11 @@ class HyV4AttnWrapper(AttnWrapperBase):
                 indexer_selection.pool_ctx = pool_ctx
 
         attn = self.module
-        cos_cache, sin_cache = ensure_rotary_tables(
-            attn.rotary_emb,
-            max(pool_ctx.max_cache_seqlen + 16, 65536),
-            hidden_2d.device,
+        from .serving_attn import prefill_cos_sin
+        cos, sin = prefill_cos_sin(
+            attn.rotary_emb, positions, max(pool_ctx.max_cache_seqlen + 16, 65536),
+            rope_positions=getattr(indexer_selection, "rope_positions", None),
         )
-        cos = cos_cache.index_select(0, positions.long())
-        sin = sin_cache.index_select(0, positions.long())
         q_a_norm, q_nope, q_rope, new_kv = project_mla_2d(attn, hidden_2d, cos, sin)
 
         latent_flat = pool.k[self.layer_idx].view(-1, new_kv.shape[-1])
@@ -762,7 +762,10 @@ class HyV4AttnWrapper(AttnWrapperBase):
 
         attn = self.module
         hidden_rows = hidden_states[:, 0]
-        cos, sin = attn.rotary_emb(positions[:, 0])
+        rope = getattr(indexer_selection, "rope_positions", None)
+        if rope is None:
+            rope = positions[:, 0]
+        cos, sin = attn.rotary_emb(rope)
         q = attn.project_query(hidden_states, cos[:, None, None], sin[:, None, None])
         new_kv = torch.cat(
             attn.project_kv(hidden_states, cos[:, None, None], sin[:, None, None]), dim=-1,
@@ -772,7 +775,7 @@ class HyV4AttnWrapper(AttnWrapperBase):
         valid_keys = token_indices < lengths[:, None]
         full = self.model_config.indexer_types[self.layer_idx] == "full"
         if full:
-            q_index, k_index, weights = self.project_indexer(hidden_rows, positions[:, 0])
+            q_index, k_index, weights = self.project_indexer(hidden_rows, rope)
             new_index = k_index[:, None, None, :]
             auxiliary = self._paged_kv_view(ps.gpu_paged_kv_manager_aux, new_index, max_seqlen)
             index_keys = self._append_and_gather(
@@ -812,7 +815,7 @@ class HyV4AttnWrapper(AttnWrapperBase):
             slots = torch.tensor(
                 [slot_map[seq_id] for seq_id in cur_batch],
                 device="cpu",
-                dtype=torch.long,
+                dtype=torch.long, pin_memory=table.device.type == "cuda",
             )
             table = table.index_select(0, slots.to(table.device, non_blocking=True))
         return table.to(torch.int32).contiguous()
@@ -828,6 +831,7 @@ class HyV4AttnWrapper(AttnWrapperBase):
     ) -> Tuple[torch.Tensor, None, None]:
         from batchgen.models.hy.hy_v4.serving_attn import (
             decode_dense_mla,
+            _is_sm120,
             decode_sparse_mla,
             project_mla_2d,
         )
@@ -847,8 +851,10 @@ class HyV4AttnWrapper(AttnWrapperBase):
         cos_cache, sin_cache = ensure_rotary_tables(
             attn.rotary_emb, max(int(max_seqlen) + 16, 65536), hidden_2d.device
         )
-        cos = cos_cache.index_select(0, pos_1d.long())
-        sin = sin_cache.index_select(0, pos_1d.long())
+        rope = getattr(indexer_selection, "rope_positions", None)
+        lookup = (pos_1d if rope is None else rope).long()
+        cos = cos_cache.index_select(0, lookup)
+        sin = sin_cache.index_select(0, lookup)
 
         ps = self.phase_state
         primary_mgr = ps.gpu_paged_kv_manager
@@ -891,6 +897,7 @@ class HyV4AttnWrapper(AttnWrapperBase):
                 cos_cache=cos_cache,
                 sin_cache=sin_cache,
                 positions=pos_1d,
+                rope_positions=rope,
                 aux_blocked_k=aux_blocked_k,
                 aux_page_table=aux_page_table,
                 slot_indices=aux_slots,
@@ -955,7 +962,7 @@ class HyV4AttnWrapper(AttnWrapperBase):
             from batchgen.ops.attention.mla.paged_decode import decode_schedule
 
             schedule = None if indexer_selection is None else indexer_selection.dense_schedule
-            if schedule is None:
+            if schedule is None and not _is_sm120():
                 schedule = decode_schedule(seqlens_i32, attn.num_heads)
                 if indexer_selection is not None:
                     indexer_selection.dense_schedule = schedule

@@ -5,6 +5,10 @@ import types
 import torch
 import pytest
 
+from tests.triton_cpu_stub import install_triton_cpu_stub
+
+install_triton_cpu_stub()
+
 from batchgen.config.decode_strategy import normalize_attn_mode
 from batchgen.ops.attention.dsa.sparse_gather import sparse_gather_from_paged_kv
 from batchgen.cuda_graph import BatchSizeBucketing
@@ -120,7 +124,8 @@ def test_clamp_token_indices_to_seqlens_caps_topk_tail():
     assert clamped.tolist() == [[0, 1, 2, 2], [5, 8, 8, 8]]
 
 
-def test_clamped_dense_indices_prevent_stale_tail_reads():
+def test_clamped_dense_indices_prevent_stale_tail_reads(monkeypatch):
+    monkeypatch.setattr("batchgen.ops.attention.dsa.sparse_gather._fused_paged_gather", None)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     page_size = 64
     blocked_k = torch.zeros(4, page_size, 1, 1, dtype=torch.float32, device=device)
@@ -158,7 +163,8 @@ def test_build_batch_slot_indices_uses_explicit_slot_mapping():
     assert slots.tolist() == [2, 0, 1]
 
 
-def test_reordered_block_table_prevents_cross_sequence_reads():
+def test_reordered_block_table_prevents_cross_sequence_reads(monkeypatch):
+    monkeypatch.setattr("batchgen.ops.attention.dsa.sparse_gather._fused_paged_gather", None)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     page_size = 4
     blocked_k = torch.zeros(2, page_size, 1, 1, dtype=torch.float32, device=device)
@@ -455,8 +461,8 @@ def test_glm5_dsa_graph_segment_inputs_expose_rotated_q_rope(monkeypatch):
     monkeypatch.setattr(selector, "w8a8_deepgemm", fake_w8a8)
     monkeypatch.setattr(selector, "_fused_rmsnorm_rope", fake_fused_rmsnorm_rope)
 
-    kv_proj_mod = types.ModuleType("batchgen_kernels.attention.dsa.fused_indexer_kv_proj_cuda")
-    kv_proj_mod.cuda_wk_proj_gemm_only = lambda hidden_flat, weights, module: torch.zeros(
+    kv_proj_mod = types.ModuleType("batchgen_kernels.attention.dsa.indexer_projection")
+    kv_proj_mod.project = lambda hidden_flat, weights, module: torch.zeros(
         hidden_flat.shape[0],
         index_dim,
         dtype=torch.bfloat16,
@@ -471,7 +477,7 @@ def test_glm5_dsa_graph_segment_inputs_expose_rotated_q_rope(monkeypatch):
     )
     monkeypatch.setitem(
         sys.modules,
-        "batchgen_kernels.attention.dsa.fused_indexer_kv_proj_cuda",
+        "batchgen_kernels.attention.dsa.indexer_projection",
         kv_proj_mod,
     )
     monkeypatch.setitem(
@@ -686,12 +692,10 @@ def test_glm5_enable_cuda_graph_defaults_to_whole_model_graph():
     assert glm5_any_cuda_graph_requested_for_model(
         "zai-org/GLM-5.1-FP8",
         enable_cuda_graph=True,
-        environ=env,
     )
     assert glm5_any_cuda_graph_requested_for_model(
         "zai-org/GLM-5.2-FP8",
         enable_cuda_graph=True,
-        environ=env,
     )
     assert not glm5_whole_model_cuda_graph_requested_for_model(
         "zai-org/GLM-5-FP8",
@@ -706,7 +710,6 @@ def test_glm5_enable_cuda_graph_defaults_to_whole_model_graph():
     assert not glm5_any_cuda_graph_requested_for_model(
         "gpt-oss-120b",
         enable_cuda_graph=True,
-        environ=env,
     )
 
 
@@ -838,13 +841,17 @@ def test_glm5_dispatch_trace_records_requested_paths(monkeypatch):
 
     worker = object.__new__(BatchGenWorker)
     worker.rank = 0
+    from batchgen.worker.decode_engine import configure_decode_dispatch_trace_for_round
+
     worker.parallel_manager = object.__new__(GLM5ParallelStrategyManager)
+    deps = types.SimpleNamespace(attn_wrapper_base=AttnWrapperBase, rank_ctx=worker,
+                                 parallel_manager=worker.parallel_manager)
     seqs = [
         types.SimpleNamespace(batch_id="batch-a", global_idx=7),
         types.SimpleNamespace(batch_id="batch-a", global_idx=3),
     ]
 
-    worker._configure_decode_dispatch_trace(seqs)
+    configure_decode_dispatch_trace_for_round(deps, seqs)
     assert GLM5AttnWrapper.glm5_dispatch_trace_enabled
     assert GLM5AttnWrapper.glm5_dispatch_trace_context == {
         "rank": 0,
@@ -882,7 +889,7 @@ def test_glm5_dispatch_trace_records_requested_paths(monkeypatch):
     }
 
     monkeypatch.setattr(ps, "batchgen_debug", {}, raising=False)
-    worker._configure_decode_dispatch_trace(seqs)
+    configure_decode_dispatch_trace_for_round(deps, seqs)
     assert not GLM5AttnWrapper.glm5_dispatch_trace_enabled
     assert GLM5AttnWrapper.glm5_dispatch_counts == {}
 
@@ -1060,7 +1067,11 @@ def test_glm5_composite_fallback_forward_delegates_through_decode_model_forward(
         rank=0,
     )
 
-    out = worker._decode_model_forward(torch.zeros(2, 1, dtype=torch.long))
+    from batchgen.worker.decode_engine import eager_decode_model_forward
+
+    deps = types.SimpleNamespace(attn_wrapper_base=AttnWrapperBase, graph_runtime=worker._graph,
+                                 model=worker.model)
+    out = eager_decode_model_forward(deps, torch.zeros(2, 1, dtype=torch.long))
 
     assert out.logits.shape == (2, 1, 4)
     assert seen_debug == {"glm5_moe_router_mode": "custom"}
@@ -1431,17 +1442,21 @@ def test_glm5_setup_cuda_graphs_captures_all_configured_whole_model_buckets(
     # its capture binders; the configured ladder here is the flags' (8, 4).
     from batchgen.cuda_graph.buckets import generate_bucket_sizes
 
+    from batchgen.worker.engine.batchgen_worker import (
+        _bind_graph_capture_kv_manager, _bind_graph_capture_kv_managers,
+    )
+
     worker._graph.setup_cuda_graphs(
         gpu_manager,
         model_name=worker.model_name, args=worker.args, torch_device=worker.torch_device,
         model_config=worker.model_config, model=worker.model, core_engine=worker.core_engine,
         rank=worker.rank, world_size=worker.world_size,
         decode_state=decode_state, engine_config=worker.engine_config,
-        cur_batch=(10, 11), current_max_seqlen=128, debug_values=None,
+        cur_batch=(10, 11), current_max_seqlen=128, deployment_context_tokens=128, debug_values=None,
         decode_graph_bucket_sizes=lambda: generate_bucket_sizes(8, 4),
         max_decode_rank_bsz=lambda: 2,
-        bind_graph_capture_kv_manager=worker._bind_graph_capture_kv_manager,
-        bind_graph_capture_kv_managers=worker._bind_graph_capture_kv_managers,
+        bind_graph_capture_kv_manager=_bind_graph_capture_kv_manager,
+        bind_graph_capture_kv_managers=_bind_graph_capture_kv_managers,
         record_decode_graph_capture=worker._graph.record_capture,
     )
     assert worker._graph.decode_graph_captures == 1
@@ -1453,7 +1468,7 @@ def test_glm5_setup_cuda_graphs_captures_all_configured_whole_model_buckets(
     assert bucket_inputs == expected_buckets
     assert len(reuse_segment_kwargs) == 1
     assert reuse_segment_kwargs[0]["wrapper"].module.indexer is None
-    # No budgets -> the AttnWrapperBase.current_phase_state().max_seqlen fallback (128) exceeds
+    # The deployment context (128) exceeds
     # index_topk (8), so neither segment family is specialized all_short.
     assert len(full_segment_kwargs) == 1
     assert full_segment_kwargs[0]["all_short"] is False
@@ -1557,7 +1572,15 @@ def test_glm5_deep_free_resets_segmented_graph_capture_attempts(monkeypatch):
     worker.rank = 0
     worker.model = FakeModel()
     worker.torch_device = torch.device("cpu")
-    worker.parallel_manager = None
+    from unittest.mock import Mock
+
+    worker.parallel_manager = types.SimpleNamespace(holds_instance=lambda phase: False,
+                                                     release_class_level_buffers=Mock())
+    worker._phase_runtime = Mock(phase_mem_switch_index=0)
+    worker._step_observability_engine = Mock()
+    worker._decode_phase_context = Mock()
+    worker._spec_runtime = None
+    worker._prefill_engine = Mock()
     worker._graph = make_graph_state()
     worker._graph.cuda_graph_manager = object()
     worker._graph.cuda_graph_adapter = adapter
@@ -1574,9 +1597,12 @@ def test_glm5_deep_free_resets_segmented_graph_capture_attempts(monkeypatch):
     assert worker._graph.whole_model_bucketing is None
     assert not worker._graph.whole_model_graph
     assert not adapter._whole_model_active
-    assert adapter._failed_buckets == set()
+    # Releasing a context preserves failed buckets until full adapter teardown.
+    assert adapter._failed_buckets == {64}
     assert adapter._table_sig is None
     assert adapter._unavailable_reason is None
+    adapter.release_all(manager=None)
+    assert adapter._failed_buckets == set()
     # Both Phase-C segmented and E2-c GLM-5/K2.5 fields are gone from GraphRuntime.
     for name in (
         "glm5_whole_model_graph",
@@ -1709,6 +1735,12 @@ def test_glm5_whole_model_segment_composes_decoder_layer_segments():
             raise AssertionError("whole-model graph should use layer segments directly")
 
     class FakeLayerSegment:
+        WRITES_AUX_HOST_KV = True
+
+        def set_host_kv_staging(self, *, key=None, aux_key=None, aux_scale=None):
+            self.key = key
+            self.aux_key = aux_key
+
         # All fake layers share one buffer set per variant, exactly as the
         # worker's shared_dsa_buffers / shared_reuse_buffers do, so the hoisted
         # row-validity prologue must run once per variant, not once per layer.
@@ -1781,6 +1813,8 @@ def test_glm5_whole_model_segment_composes_decoder_layer_segments():
             # ``hidden_states`` is the previous layer's mlp_output when a
             # residual is carried, so this layer's own residual stream is the
             # sum the real layer forms inside its input-norm launch.
+            self.key.fill_(self.value)
+            self.aux_key.fill_(self.value)
             stream = hidden_states if residual is None else residual + hidden_states
             return {
                 # The unsummed halves, exactly as the real segment returns them
@@ -1878,7 +1912,7 @@ def test_glm5_whole_model_segment_composes_decoder_layer_segments():
     assert segment.aux_kv_offload_buffers is None
 
 
-def test_glm5_prefill_indexer_kv_uses_legacy_dynamic_max_seqlen(monkeypatch):
+def test_glm5_prefill_indexer_kv_uses_packed_max_seqlen(monkeypatch):
     ps = AttnWrapperBase.current_phase_state()
     monkeypatch.setattr(ps, "prepack_mode", True)
     monkeypatch.setattr(ps, "position_ids", torch.tensor([[0, 1, 2]], dtype=torch.int64))
@@ -1898,7 +1932,7 @@ def test_glm5_prefill_indexer_kv_uses_legacy_dynamic_max_seqlen(monkeypatch):
         ):
             assert hidden_states.shape == (1, 3, 4)
             assert positions.tolist() == [[0, 1, 2]]
-            assert max_seqlen is None
+            assert max_seqlen == 4096
             seen["apply_hadamard"] = apply_hadamard
             return torch.zeros(1, 3, 1, 128)
 
@@ -1913,6 +1947,7 @@ def test_glm5_prefill_indexer_kv_uses_legacy_dynamic_max_seqlen(monkeypatch):
             prepack_max_seqlen,
             prepack_num_sequences,
             weight_dequant_scale,
+            sequence_lengths=None,
         ):
             assert prepack_max_seqlen == 4096
             return torch.zeros_like(hidden_states_2d), torch.zeros(3, 1, 576)
@@ -1958,6 +1993,7 @@ def test_glm5_prefill_requires_indexer_and_prepack_mode(monkeypatch):
             prepack_max_seqlen,
             prepack_num_sequences,
             weight_dequant_scale,
+            sequence_lengths=None,
         ):
             return torch.zeros_like(hidden_states_2d), torch.zeros(2, 1, 576)
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 from concurrent.futures import Future
 from dataclasses import dataclass, fields, replace
 from pathlib import Path
@@ -49,6 +50,8 @@ _MODELS = {
     "gpt-oss-120b": ("eagle3", "dflash"),
     **speculative_model_algorithms(),
     **{alias.lower(): ("dspark",) for alias in DEEPSEEK_V41_MODEL_TYPES},
+    "hy4-flash": ("dfly",),
+    "hy4-flash-fp8": ("dfly",),
     "hy4-a49b": ("eagle3", "dflash", "dfly"),
     "hy4": ("eagle3", "dflash", "dfly"),
     "hy4-fp8": ("eagle3", "dflash", "dfly"),
@@ -71,6 +74,14 @@ class ServingSpecSettings:
     capture_layer_indices: tuple[int, ...]
     kda_checkpoint_budget_bytes: int = 0
 
+    def bind_target(self, target_config):
+        if self.algorithm != "dfly":
+            return self
+        cfg = native_config(self, target_config)
+        if self.num_tokens >= cfg.dfly_block_size:
+            raise ValueError("requested draft depth exceeds checkpoint capability")
+        return replace(self, capture_layer_indices=cfg.hidden_state_layers)
+
     @property
     def tap_retention(self):
         # Native weights may load after the first capture. Only providers that
@@ -79,6 +90,8 @@ class ServingSpecSettings:
             from batchgen.speculative.algorithms.dspark import DSparkAlgorithm
             cap = DSparkAlgorithm.capture_capability(self.config)
         elif self.algorithm == "dfly":
+            if not self.capture_layer_indices:
+                raise ValueError("bind DFly target before creating the tap store")
             from batchgen.speculative.algorithms.mtp import HyV4DflyAlgorithm
             cap = HyV4DflyAlgorithm.capture_capability(self.num_tokens, self.capture_layer_indices)
         else:
@@ -88,6 +101,8 @@ class ServingSpecSettings:
 
     @property
     def capture_spec(self):
+        if self.algorithm == "dfly" and not self.capture_layer_indices:
+            raise ValueError("bind DFly target before requesting capture_spec")
         return (self.config.capture_spec if hasattr(self.config, "capture_spec")
                 else CaptureSpec(self.capture_layer_indices))
 
@@ -115,7 +130,8 @@ class ServingSpecPolicy:
 
 
 def resolve_serving_spec_settings(*, model_name, algorithm, draft_path, num_tokens,
-                                  kda_checkpoint_budget_bytes=0):
+                                  kda_checkpoint_budget_bytes=0, target_config=None,
+                                  kv_dtype=torch.bfloat16):
     if type(kda_checkpoint_budget_bytes) is not int or kda_checkpoint_budget_bytes < 0:
         raise ValueError("speculative_kda_checkpoint_budget_bytes must be a nonnegative integer")
     if algorithm is None:
@@ -258,9 +274,35 @@ def resolve_serving_spec_settings(*, model_name, algorithm, draft_path, num_toke
                 raise ValueError("requested draft depth exceeds checkpoint capability")
             layers = config.target_layer_ids
         else:
-            layers = (77,)
-    return ServingSpecSettings(model_name, algorithm, draft_path, num_tokens, config, layers,
-                               kda_checkpoint_budget_bytes)
+            from batchgen.speculative.algorithms.mtp import NativeMtpConfig
+            # MTP consumes the preceding target layer. DFly needs checkpoint metadata
+            # which the worker obtains from the model initializer before prefill.
+            layers = NativeMtpConfig.hidden_state_layers if algorithm == "mtp" else ()
+            if algorithm == "dfly":
+                _validate_dfly_kv(kv_dtype)
+    settings = ServingSpecSettings(model_name, algorithm, draft_path, num_tokens, config, layers,
+                                   kda_checkpoint_budget_bytes)
+    return settings if target_config is None else settings.bind_target(target_config)
+
+
+def _validate_dfly_kv(dtype):
+    if dtype not in (torch.bfloat16, "bf16", "bfloat16"):
+        raise ValueError(f"DFly requires unpacked BF16 target KV, got kv_dtype={dtype!r}")
+
+
+def _native_theta(target):
+    # Per-attention RoPE supersedes the inherited, generic model default.
+    params = getattr(target, "rope_parameters", None)
+    if getattr(target, "model_type", None) == "hy_v4_flash" or (
+        isinstance(params, dict) and "deepseek_sparse_attention" in params
+    ):
+        dsa = params.get("deepseek_sparse_attention") if isinstance(params, dict) else None
+        theta = dsa.get("rope_theta") if isinstance(dsa, dict) else None
+    else:
+        theta = getattr(target, "rope_theta", None)
+    if type(theta) not in (float, int) or not math.isfinite(theta) or theta <= 0:
+        raise ValueError("native rope_theta must be a finite positive number")
+    return theta
 
 
 def native_config(settings, target_config):
@@ -279,21 +321,76 @@ def native_config(settings, target_config):
         head_dim=target_config.kv_lora_rank + target_config.qk_rope_head_dim,
         vocab_size=target_config.vocab_size,
         rms_norm_eps=target_config.rms_norm_eps,
-        rope_theta=target_config.rope_theta,
+        rope_theta=_native_theta(target_config),
     )
     if settings.algorithm == "mtp":
         return NativeMtpConfig(**values, max_draft_k=settings.num_tokens)
-    declared = target_config.dfly_config
-    names = {f.name for f in fields(HyV4DflyConfig)}
+    _validate_dfly_kv(getattr(target_config, "kv_dtype", torch.bfloat16))
+    declared = getattr(target_config, "dfly_config", None)
+    if not isinstance(declared, dict) or not declared:
+        raise ValueError("DFly requires a nonempty dfly_config")
     for name in ("q_lora_rank", "kv_lora_rank", "qk_nope_head_dim",
                  "qk_rope_head_dim", "v_head_dim", "hc_mult"):
         values[name] = getattr(target_config, name)
-    # The released correction MLP has the target hidden width.
-    values["hidden_correction_intermediate_size"] = target_config.hidden_size
-    values.update({key: value for key, value in declared.items() if key in names})
+    for name in ("dfly_num_hidden_layers", "dfly_block_size"):
+        if name not in declared:
+            raise ValueError(f"missing {name}")
+    dfly_inter = declared.get("dfly_intermediate_size")
+    if dfly_inter is not None:
+        values["intermediate_size"] = dfly_inter
+    elif getattr(target_config, "model_type", None) == "hy_v4_flash":
+        # Official Hy4-flash / Hy4-flash-FP8 config.json omits dfly_intermediate_size
+        # while shipping dense DFly MLP projections of width 3 * hidden_size (9216 vs
+        # layer-0 dense intermediate_size=13824).
+        values["intermediate_size"] = 3 * target_config.hidden_size
+    for field in fields(HyV4DflyConfig):
+        if field.name.startswith("dfly_") and field.name in declared:
+            values[field.name] = declared[field.name]
+    depth = getattr(target_config, "num_hidden_layers", None)
+    if hasattr(target_config, "num_hidden_layers") and (type(depth) is not int or depth <= 0):
+        raise ValueError("invalid target num_hidden_layers")
     for key in ("dfly_target_kv_layers", "dfly_target_index_layer"):
-        if key in values:
-            values[key] = tuple(values[key])
+        layers = declared.get(key)
+        if not isinstance(layers, (list, tuple)) or not layers or any(
+            type(i) is not int or i < 0 or (depth is not None and i >= depth) for i in layers
+        ):
+            raise ValueError(f"invalid {key}")
+        values[key] = tuple(layers)
+    anchor = declared.get("dfly_anchor_layer", getattr(target_config, "dfly_anchor_layer",
+                                                        max(values["dfly_target_kv_layers"])))
+    taps = declared.get("hidden_state_layers", (anchor,))
+    if not isinstance(taps, (tuple, list)) or len(taps) != 1 or type(taps[0]) is not int or (
+        depth is not None and taps[0] >= depth
+    ):
+        raise ValueError("invalid DFly anchor layer")
+    if ("dfly_anchor_layer" in declared or hasattr(target_config, "dfly_anchor_layer")) and taps[0] != anchor:
+        raise ValueError("conflicting DFly anchor layers")
+    values["hidden_state_layers"] = tuple(taps)
+    hc_inter = declared.get("hidden_correction_intermediate_size")
+    if hc_inter is None:
+        hc_inter = getattr(target_config, "hidden_correction_intermediate_size", None)
+    values["hidden_correction_intermediate_size"] = (
+        target_config.hidden_size if hc_inter is None else hc_inter
+    )
+    topk = getattr(target_config, "index_topk", None)
+    if "dfly_target_index_topk" in declared and (
+        declared["dfly_target_index_topk"] is None or
+        (topk is not None and declared["dfly_target_index_topk"] != topk)
+    ):
+        raise ValueError("dfly_target_index_topk must match the shared target index_topk")
+    values.setdefault("dfly_target_index_topk", topk)
+    if hasattr(target_config, "sandwich_norm") and (
+        values.get("dfly_post_proj_norm", target_config.sandwich_norm) != target_config.sandwich_norm
+    ):
+        raise ValueError("conflicting DFly post_proj_norm and sandwich_norm")
+    values.setdefault("dfly_post_proj_norm", getattr(target_config, "sandwich_norm", False))
+    # A49B explicitly excludes every draft projection from target quantization.
+    precision = getattr(target_config, "quantization", None)
+    if getattr(target_config, "model_type", None) == "hy_v4_vl":
+        precision = "bf16"
+    if precision is not None and values.get("dfly_quantization", precision) != precision:
+        raise ValueError("conflicting DFly checkpoint quantization")
+    values.setdefault("dfly_quantization", precision)
     return HyV4DflyConfig(**values)
 
 
@@ -398,6 +495,8 @@ class ServingSpecRuntime:
                          "verification blocks beyond that budget use readonly recompute",
                          self.target_state_allocation_bytes)
         config = settings.config or native_config(settings, model.config)
+        if settings.algorithm == "dfly" and config.hidden_state_layers != settings.capture_layer_indices:
+            raise ValueError("DFly capture layers differ from target configuration")
         self.algorithm = create_spec_algorithm(settings.algorithm, cfg=config,
                                                max_cache_tokens=max_cache_tokens + settings.num_tokens)
         if settings.num_tokens > self.algorithm.capability.max_draft_k:
@@ -479,6 +578,8 @@ class ServingSpecRuntime:
             release()
 
     def bind_pools(self, *, primary, auxiliary, append, record_events, max_seqlen):
+        if self.settings.algorithm == "dfly":
+            _validate_dfly_kv(primary.config.kv_dtype)
         self.draft_token_budget = primary.config.num_pages * primary.config.page_size_tokens + self.draft_headroom_tokens
         if self.native_resources is not None:
             self.native_resources.configure_capacity(self.draft_token_budget)

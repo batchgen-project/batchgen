@@ -1,4 +1,6 @@
-"""Split-KV paged MLA decode for up to sixteen local query heads."""
+"""Split-KV paged MLA decode with sixteen heads per tile."""
+
+import math
 
 import torch
 import triton
@@ -26,7 +28,7 @@ def _mla_h8_decode_stage1(
     b_start = split_id * blocks_per_split
     b_end = tl.minimum(b_start + blocks_per_split, num_blocks)
 
-    h_offs = tl.arange(0, 16)
+    h_offs = tl.program_id(2) * 16 + tl.arange(0, 16)
     h_mask = h_offs < H
     d0 = 0 + tl.arange(0, 128)
     d1 = 128 + tl.arange(0, 128)
@@ -133,8 +135,19 @@ def _mla_h8_decode_stage2(
 
 
 def triton_mla_h8_decode(q_nope, q_rope, blocked_k, block_table, cache_seqlens, softmax_scale, *, num_splits=None):
-    """
-    Triton MLA H8 Decode implementation for HY4-A49B.
+    """HY4-A49B entry point for up to sixteen local heads."""
+    if q_nope.ndim not in (3, 4) or not 1 <= q_nope.shape[-2] <= 16:
+        raise ValueError("MLA decode requires between 1 and 16 local heads")
+    return triton_mla_paged_decode(
+        q_nope, q_rope, blocked_k, block_table, cache_seqlens, softmax_scale,
+        num_splits=num_splits,
+    )
+
+
+def triton_mla_paged_decode(
+    q_nope, q_rope, blocked_k, block_table, cache_seqlens, softmax_scale, *, num_splits=None,
+):
+    """Split-KV decode for any positive number of local heads.
     Accepts q_nope [B, H, 512] or [B, 1, H, 512], q_rope [B, H, 64] or [B, 1, H, 64],
     blocked_k [num_pages, page_size, 576] or [num_pages, page_size, 1, 576] (bf16),
     block_table [B, max_num_blocks] (int32), cache_seqlens [B] (int32), softmax_scale (float).
@@ -145,27 +158,22 @@ def triton_mla_h8_decode(q_nope, q_rope, blocked_k, block_table, cache_seqlens, 
     if q_rope.ndim == 4 and q_rope.shape[1] == 1:
         q_rope = q_rope.squeeze(1)
     if blocked_k.ndim == 4:
-        assert blocked_k.shape[2] == 1, f"Expected blocked_k dim2 to be 1, got {blocked_k.shape}"
         blocked_k = blocked_k.squeeze(2)
-
-    assert q_nope.stride(-1) == 1, "q_nope must be contiguous on last dim"
-    assert q_rope.stride(-1) == 1, "q_rope must be contiguous on last dim"
-    assert blocked_k.stride(-1) == 1, "blocked_k must be contiguous on last dim"
-
+    if any(t.ndim != 3 or t.stride(-1) != 1 for t in (q_nope, q_rope, blocked_k)):
+        raise ValueError("Expected MLA queries and cache with dense last dimension")
     B, H, D_NOPE = q_nope.shape
-    if not 1 <= H <= 16:
-        raise ValueError("MLA decode requires between 1 and 16 local heads")
     D_ROPE = q_rope.shape[-1]
-    assert D_NOPE == 512 and D_ROPE == 64, f"Expected D_NOPE=512, D_ROPE=64, got {D_NOPE}, {D_ROPE}"
     PAGE_SIZE = blocked_k.shape[1]
-    if (q_rope.shape != (B, H, 64) or blocked_k.ndim != 3
-            or blocked_k.shape[-1] != 576 or PAGE_SIZE <= 0
-            or block_table.ndim != 2 or block_table.shape[0] != B
+    if (H < 1 or D_NOPE != 512 or q_rope.shape != (B, H, 64)
+            or blocked_k.shape[-1] != 576 or PAGE_SIZE <= 0 or not blocked_k.shape[0]
+            or block_table.ndim != 2 or block_table.shape[0] != B or not block_table.shape[1]
             or cache_seqlens.shape != (B,) or cache_seqlens.stride(0) != 1):
         raise ValueError("Incompatible paged MLA tensor shapes or sequence strides")
+    if block_table.dtype != torch.int32 or cache_seqlens.dtype != torch.int32:
+        raise ValueError("Paged MLA requires int32 page table and sequence lengths")
+    if isinstance(softmax_scale, bool) or not isinstance(softmax_scale, (int, float)) or not math.isfinite(softmax_scale):
+        raise ValueError("Expected finite softmax_scale")
     tensors = (q_nope, q_rope, blocked_k, block_table, cache_seqlens)
-    if any(not t.is_cuda or t.device != q_nope.device for t in tensors):
-        raise ValueError("Paged MLA tensors must share a CUDA device")
     if any(t.dtype != torch.bfloat16 for t in (q_nope, q_rope, blocked_k)):
         raise ValueError("MLA decode requires BF16 queries and KV cache")
 
@@ -178,15 +186,19 @@ def triton_mla_h8_decode(q_nope, q_rope, blocked_k, block_table, cache_seqlens, 
             num_splits = 4
         else:
             num_splits = 2
-    if num_splits < 1 or num_splits & (num_splits - 1):
+    if type(num_splits) is not int or num_splits < 1 or num_splits & (num_splits - 1):
         raise ValueError("num_splits must be a positive power of two")
 
     device = q_nope.device
+    if any(t.device != device for t in tensors) or (B and not q_nope.is_cuda):
+        raise ValueError("Paged MLA tensors must share a CUDA device")
+    if not B:
+        return q_nope.unsqueeze(1), q_nope.new_empty((0, H, 1), dtype=torch.float32)
     mid_o = torch.empty((B, num_splits, H, D_NOPE), dtype=torch.float32, device=device)
     mid_lse = torch.empty((B, num_splits, H), dtype=torch.float32, device=device)
 
     BLOCK_N = 32
-    grid_stage1 = (B, num_splits)
+    grid_stage1 = (B, num_splits, triton.cdiv(H, 16))
     _mla_h8_decode_stage1[grid_stage1](
         q_nope, q_rope, blocked_k, block_table, cache_seqlens, mid_o, mid_lse, float(softmax_scale),
         q_nope.stride(0), q_nope.stride(1), q_nope.stride(2),

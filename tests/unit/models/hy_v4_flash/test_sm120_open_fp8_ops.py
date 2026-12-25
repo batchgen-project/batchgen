@@ -89,7 +89,7 @@ def test_elementwise_formulas(monkeypatch):
     s_act = torch.empty(1, dtype=torch.float32)
     swiglu_q(
         _Pointer(torch.cat((gate, up))), _Pointer(torch.tensor([0])),
-        _Pointer(q_act), _Pointer(s_act), 128, 1, 10.0, 16,
+        _Pointer(q_act), _Pointer(s_act), 128, 1, 10.0, True, 16,
     )
     expected = torch.nn.functional.silu(gate.float().clamp_max(10)) * up.float().clamp(-10, 10)
     ref_s = expected.abs().max().clamp_min(1e-10) / 448.0

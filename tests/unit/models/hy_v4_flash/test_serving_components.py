@@ -34,6 +34,10 @@ def test_release_bytes(release, quant, total, tmp_path, monkeypatch):
         dict(weight_block_size=[128, 128], activation_scheme="dynamic", fmt="e4m3") if quant == "fp8" else None))
     monkeypatch.setattr(HyV4FlashConfig, "from_json", lambda _: cfg)
     init = HyV4FlashInitializer(SimpleNamespace(gpu_arch="hopper", world_size=8, cache_dir=tmp_path))
+    assert init.engine_config.Basic_Config.enable_cuda_graphs is False
+    assert init.engine_config.EP_Config.num_local_expert_per_layer == (
+        cfg.n_routed_experts // init.server_layout.decode.moe.group_size
+    )
     assert init.engram_table_bytes == 126721231872
     assert init.transformer_bytes == total - init.engram_table_bytes
     cache = cache_bytes(cfg, kv_pages=3, page_tokens=64, index_pages=2, slots=5)

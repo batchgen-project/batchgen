@@ -60,7 +60,7 @@ def test_all_released_dfly_shapes_and_dtypes(tmp_path, monkeypatch, dtype, sink_
     main = {}
     for name in expected_tensor_names(cfg):
         group, _ = classify(name)
-        if group in (GROUP_DFLY, GROUP_VIT):
+        if group == GROUP_DFLY:
             continue
         fp32 = (group == GROUP_IHC or name.endswith(".learnable_sink_param")
                 or name.endswith(".mlp.gate.e_score_correction_bias"))
@@ -72,6 +72,15 @@ def test_all_released_dfly_shapes_and_dtypes(tmp_path, monkeypatch, dtype, sink_
     _sparse_safetensors(tmp_path / "target.safetensors", main)
     _sparse_safetensors(tmp_path / DFLY_SHARD, draft)
     manifest = build_publication_manifest(tmp_path, cfg, load_dfly=True)
+    vision = {name: record for shard in manifest.shards for name, record in shard.records.items()
+              if name.startswith("vit.")}
+    assert len(vision) == 649
+    assert vision.keys() == {name for name in params if name.startswith("vit.")}
+    for name, record in vision.items():
+        assert classify(name) == (GROUP_VIT, False)
+        assert record.module_key is None
+        assert record.tensor.dtype == "bfloat16"
+        assert record.tensor.shape == tuple(params[name].shape)
     records = {name: record for shard in manifest.shards for name, record in shard.records.items()
                if name in RELEASE_SHAPES}
     assert records.keys() == RELEASE_SHAPES.keys()
@@ -106,6 +115,8 @@ def test_all_released_dfly_shapes_and_dtypes(tmp_path, monkeypatch, dtype, sink_
     with monkeypatch.context() as patch:
         patch.setattr(ps, "safe_open", MetaReader)
         server = ps.HyV4ParameterServer(tmp_path, cfg, load_dfly=True)
+    assert server.load_summary["loaded"][GROUP_VIT] == 649
+    assert vision.keys() <= server.skeleton_state_dict.keys()
     assert server.dfly_state_dict.keys() == RELEASE_SHAPES.keys()
     for name, tensor in server.get_weights("dfly").items():
         assert tuple(tensor.shape) == tuple(RELEASE_SHAPES[name])

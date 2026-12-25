@@ -18,7 +18,7 @@ def load_core_engine(operation):
 class NativeParameterServer:
     """Own the pybind object and expose the manager's four owner accessors."""
 
-    def __init__(self, enable_hugetlbfs, enable_thp):
+    def __init__(self, enable_hugetlbfs, enable_thp, allowed_numa_nodes=()):
         operation = "Parameter_Server construction for Init"
         native = load_core_engine(operation)
         try:
@@ -27,7 +27,10 @@ class NativeParameterServer:
             raise RuntimeError(
                 f"HY4 {operation}: native module batchgen.core_engine has no Parameter_Server"
             ) from exc
-        self._owner = constructor(native_log_level(), enable_hugetlbfs, enable_thp)
+        args = (native_log_level(), enable_hugetlbfs, enable_thp)
+        if allowed_numa_nodes:
+            args += (allowed_numa_nodes,)
+        self._owner = constructor(*args)
 
     def Init(self, *args):
         try:

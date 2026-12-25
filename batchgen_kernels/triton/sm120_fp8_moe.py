@@ -1,4 +1,6 @@
 """SM120 grouped E4M3 experts. All routing metadata stays on the GPU."""
+import math
+
 import torch
 import triton
 import triton.language as tl
@@ -47,7 +49,7 @@ def _fp8_gather_kernel(
 @triton.jit
 def _clamped_swiglu_fp8_quant_kernel(
     PAIR, LAYOUT, Q_OUT, S_OUT,
-    N: tl.constexpr, GROUPS: tl.constexpr, LIMIT: tl.constexpr, TILE: tl.constexpr,
+    N: tl.constexpr, GROUPS: tl.constexpr, LIMIT: tl.constexpr, HAS_LIMIT: tl.constexpr, TILE: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     tile_start = (row // TILE) * TILE
@@ -61,9 +63,10 @@ def _clamped_swiglu_fp8_quant_kernel(
             base = row_pair + g * 128 + c
             gate = tl.load(base).to(tl.float32)
             up = tl.load(base + N).to(tl.float32)
-            g_clamped = tl.minimum(gate, LIMIT)
-            u_clamped = tl.clamp(up, -LIMIT, LIMIT)
-            act = g_clamped * tl.sigmoid(g_clamped) * u_clamped
+            if HAS_LIMIT:
+                gate = tl.minimum(gate, LIMIT)
+                up = tl.clamp(up, -LIMIT, LIMIT)
+            act = gate * tl.sigmoid(gate) * up
             scale = tl.maximum(tl.max(tl.abs(act), axis=0), 1e-10) / 448.0
             tl.store(S_OUT + row * GROUPS + g, scale)
             tl.store(
@@ -128,7 +131,7 @@ def _route_fp8(q_in, s_in, ids, experts, tile):
     return q_gathered, s_gathered, positions, layout
 
 
-def _run_chunk(x, weights, local_ids, experts, masked, tile):
+def _run_chunk(x, weights, local_ids, experts, masked, tile, swiglu_limit: float | None = 10.0):
     w13, w2 = experts.gate_up_proj, experts.down_proj
     e, h, n = w2.shape
     m, topk = local_ids.shape
@@ -151,7 +154,8 @@ def _run_chunk(x, weights, local_ids, experts, masked, tile):
     s_act = x.new_empty((rows, n_groups), dtype=torch.float32)
     _clamped_swiglu_fp8_quant_kernel[(rows,)](
         pair, layout, q_act, s_act,
-        N=n, GROUPS=n_groups, LIMIT=10.0, TILE=tile, num_warps=2,
+        N=n, GROUPS=n_groups, LIMIT=swiglu_limit, HAS_LIMIT=swiglu_limit is not None,
+        TILE=tile, num_warps=2,
     )
     del pair
     if masked:
@@ -174,8 +178,13 @@ def _run_chunk(x, weights, local_ids, experts, masked, tile):
     return out
 
 
-def sm120_grouped_fp8_moe(x, weights, local_ids, experts):
+def sm120_grouped_fp8_moe(x, weights, local_ids, experts, swiglu_limit: float | None = 10.0):
     """Ignore non-local slots and reduce the down projection with FP32 route weights."""
+    if swiglu_limit is not None:
+        if (type(swiglu_limit) not in (int, float) or not math.isfinite(swiglu_limit)
+                or swiglu_limit <= 0):
+            raise ValueError("swiglu_limit must be None or a finite positive number")
+        swiglu_limit = float(swiglu_limit)
     w13, w2 = experts.gate_up_proj, experts.down_proj
     e, h, n = w2.shape
     if (not e or not h or not n or h % 128 or n % 128 or w13.shape != (e, 2 * n, h)
@@ -189,16 +198,16 @@ def sm120_grouped_fp8_moe(x, weights, local_ids, experts):
         return torch.zeros_like(x)
     m = local_ids.shape[0]
     if m <= _MASKED_SMALL_TOKENS:
-        return _run_chunk(x, weights, local_ids, experts, True, _DECODE_SMALL_TILE)
+        return _run_chunk(x, weights, local_ids, experts, True, _DECODE_SMALL_TILE, swiglu_limit)
     if m <= _MASKED_MAX_TOKENS:
-        return _run_chunk(x, weights, local_ids, experts, True, _DECODE_LARGE_TILE)
+        return _run_chunk(x, weights, local_ids, experts, True, _DECODE_LARGE_TILE, swiglu_limit)
     if m <= _PREFILL_CHUNK_TOKENS:
-        return _run_chunk(x, weights, local_ids, experts, False, _PREFILL_TILE)
+        return _run_chunk(x, weights, local_ids, experts, False, _PREFILL_TILE, swiglu_limit)
     out = x.new_empty((m, h))
     for start in range(0, m, _PREFILL_CHUNK_TOKENS):
         stop = min(start + _PREFILL_CHUNK_TOKENS, m)
         out[start:stop] = _run_chunk(
             x[start:stop], weights[start:stop], local_ids[start:stop],
-            experts, False, _PREFILL_TILE,
+            experts, False, _PREFILL_TILE, swiglu_limit,
         )
     return out

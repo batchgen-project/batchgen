@@ -62,8 +62,7 @@ class HyV4RMSNorm(nn.Module):
 
 
 class HyV4RotaryEmbedding(nn.Module):
-    """Interleaved RoPE, theta 1e7 (text-degenerate MRoPE: one position
-    stream; mrope_section row selection is a no-op when all axes agree)."""
+    """Interleaved text RoPE or three-axis image MRoPE."""
 
     def __init__(self, dim: int, max_position_embeddings: int,
                  base: float = 10000000.0):
@@ -75,6 +74,9 @@ class HyV4RotaryEmbedding(nn.Module):
 
     def forward(self, positions: torch.Tensor
                 ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if positions.ndim == 2 and positions.size(0) == 3:
+            from .rotary import mrope_cos_sin
+            return mrope_cos_sin(positions, self.inv_freq)
         freqs = torch.outer(positions.to(torch.float32), self.inv_freq)
         return freqs.cos(), freqs.sin()
 
@@ -158,7 +160,9 @@ class HyV4MLA(nn.Module):
         q_len = hidden_states.size(1)
         if position_ids is None:
             position_ids = torch.arange(q_len, device=hidden_states.device)
-        cos, sin = self.rotary_emb(position_ids.reshape(-1))
+        cos, sin = self.rotary_emb(
+            position_ids if position_ids.shape == (3, q_len) else position_ids.reshape(-1)
+        )
         cos, sin = cos.view(q_len, -1), sin.view(q_len, -1)
         q = self.project_query(hidden_states, cos, sin)
         kv_latent, k_rope = self.project_kv(hidden_states, cos, sin)
@@ -641,6 +645,7 @@ class HyV4IndexerSelection:
     valid_lengths: Optional[torch.Tensor] = None
     dense_schedule: Optional[object] = None
     pool_ctx: Optional[object] = None
+    rope_positions: Optional[torch.Tensor] = None
 
 
 class HyV4DecoderLayer(nn.Module):
@@ -687,10 +692,13 @@ class HyV4DecoderLayer(nn.Module):
             token_axis = 1 if getattr(self.self_attn, "uses_paged_decode", False) else 0
             attn_input = h2d.unsqueeze(token_axis)
             attention_kwargs = {}
+            positions = position_ids
             if require_eager_layout is not None and indexer_selection is not None:
                 attention_kwargs["indexer_selection"] = indexer_selection
+            elif indexer_selection is not None and indexer_selection.rope_positions is not None:
+                positions = indexer_selection.rope_positions
             result = self.self_attn(
-                attn_input, attention_mask=attention_mask, position_ids=position_ids,
+                attn_input, attention_mask=attention_mask, position_ids=positions,
                 **attention_kwargs,
             )
             if not issubclass(type(result), tuple):
@@ -758,7 +766,8 @@ class HyV4Model(nn.Module):
                 attention_mask: Optional[torch.Tensor] = None,
                 position_ids: Optional[torch.Tensor] = None, *,
                 capture_layer_indices: tuple[int, ...] = (),
-                capture_collapse_ihc: bool = True):
+                capture_collapse_ihc: bool = True,
+                rope_positions=None, inputs_embeds=None):
         """Return final hidden, or ``(final_hidden, {layer: post_layer_tap})``.
 
         Taps precede the final norm. Raw carriers are cloned because subsequent
@@ -766,12 +775,13 @@ class HyV4Model(nn.Module):
         """
         validate_capture_layers(capture_layer_indices, len(self.layers))
         captures = {} if capture_layer_indices else None
-        hidden_states = self.embed_tokens(input_ids.reshape(-1))
+        hidden_states = (self.embed_tokens(input_ids.reshape(-1))
+                         if inputs_embeds is None else inputs_embeds)
         from batchgen.models.attention_plans import prepare_mla_prefill, prepare_mla_decode
         prepare_mla_prefill(self, device=hidden_states.device, dtype=hidden_states.dtype)
         prepare_mla_decode(self, device=hidden_states.device, dtype=hidden_states.dtype)
 
-        indexer_selection = HyV4IndexerSelection()
+        indexer_selection = HyV4IndexerSelection(rope_positions=rope_positions)
         for layer_idx, layer in enumerate(self.layers):
             hidden_states = layer(hidden_states,
                                   attention_mask=attention_mask,
@@ -1020,9 +1030,11 @@ class HyV4ForCausalLM(nn.Module):
 
     def forward(self, input_ids: torch.Tensor,
                 attention_mask: Optional[torch.Tensor] = None,
-                position_ids: Optional[torch.Tensor] = None) -> torch.Tensor:
+                position_ids: Optional[torch.Tensor] = None, *,
+                rope_positions=None, inputs_embeds=None) -> torch.Tensor:
         hidden = self.model(input_ids, attention_mask=attention_mask,
-                            position_ids=position_ids)
+                            position_ids=position_ids, rope_positions=rope_positions,
+                            inputs_embeds=inputs_embeds)
         return project_lm_head(
             self.lm_head, hidden, enable_fp32=bool(self.config.enable_lm_head_fp32)
         )

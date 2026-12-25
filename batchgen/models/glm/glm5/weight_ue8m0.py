@@ -42,8 +42,9 @@ def requantize_fp8_weights_(state_dict, *, arch_major, block_size=128, device=No
     for hardware FP8 conversion while writing results back to host shared memory.
     Already-UE8M0 pairs retain their exact bytes.
     """
+    # SM120 consumes native FP32 block scales, just like SM90.
     if arch_major != 10:
-        if arch_major not in (8, 9):
+        if arch_major not in (8, 9, 12):
             raise RuntimeError(f"FP8 weight scale policy undefined for SM major {arch_major}")
         return 0, 0.0
     compute_device = torch.device(device) if device is not None else torch.device("cpu")
@@ -112,7 +113,7 @@ def requantize_fp8_weights_(state_dict, *, arch_major, block_size=128, device=No
 
 def require_parameter_server_ue8m0(server, *, arch_major):
     """Check the native loading API before allocating or reading the checkpoint."""
-    if arch_major not in (8, 9, 10):
+    if arch_major not in (8, 9, 10, 12):
         raise RuntimeError(f"FP8 weight scale policy undefined for SM major {arch_major}")
     if arch_major == 10 and not callable(getattr(server, 'get_fp8_state_dict', None)):
         raise RuntimeError("Blackwell UE8M0 loading requires get_fp8_state_dict; rebuild the core extension")
