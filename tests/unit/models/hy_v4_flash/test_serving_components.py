@@ -97,7 +97,8 @@ def test_layout_refusal(key, value):
 
 
 @pytest.mark.parametrize("quant,full,text", [("bf16", 1964, 1436), ("fp8", 2199, 1641)])
-def test_converter_and_owner(release, tiny, quant, full, text, tmp_path, monkeypatch):
+@pytest.mark.parametrize("load_dfly", [False, True])
+def test_converter_and_owner(release, tiny, quant, full, text, tmp_path, monkeypatch, load_dfly):
     # Preserve every released name and dtype. Shrink matrix dimensions so both
     # conversion and readback exercise real files without allocating release weights.
     primes = {str(n): [[3] * 8, [5] * 8] for n in release.engram["layer_ids"]}
@@ -105,13 +106,20 @@ def test_converter_and_owner(release, tiny, quant, full, text, tmp_path, monkeyp
                   indexer_types=release.indexer_types, vocab_size=120832,
                   engram=dict(tiny.engram, layer_ids=release.engram["layer_ids"], lookup_table_size=120818,
                               pad_id=120002, layer_head_vocab_sizes=primes))
-    schema = text_schema(cfg)
+    if load_dfly:
+        cfg = replace(cfg, compressed_indexer=release.compressed_indexer,
+                      index_n_heads=release.index_n_heads, index_topk=release.index_topk)
+    schema = text_schema(cfg, load_dfly=load_dfly)
+    if load_dfly:
+        text += 87 if quant == "bf16" else 117
     inventory = expected_tensor_names(cfg, quantization=quant)
     assert len(schema) == text and len(inventory) == full
     tensors = {k: torch.zeros(v.shape, dtype=getattr(torch, v.dtype)) for k, v in schema.items()}
     for k in tensors:
         if k.endswith(".lookup_table"):
             tensors[k][120002] = 91804
+        if k.endswith("_scale_inv"):
+            tensors[k].fill_(1)
     tensors["lm_head.weight"][0, 0] = 3
     for k in inventory - schema.keys():
         tensors[k] = torch.ones(1)
@@ -121,7 +129,8 @@ def test_converter_and_owner(release, tiny, quant, full, text, tmp_path, monkeyp
     for module in ("convert_checkpoint", "hy_v4_flash_parameter_server"):
         monkeypatch.setattr(f"batchgen.models.hy.hy_v4_flash.{module}.load_serving_config", lambda _: cfg)
     dest = tmp_path / "converted"
-    manifest = convert_checkpoint(tmp_path, dest)
+    manifest = convert_checkpoint(tmp_path, dest, load_dfly=load_dfly)
+    assert manifest.load_dfly == load_dfly
     assert manifest.logical_record_count == len(schema)
     assert sum(manifest.deferred_counts.values()) == full-text
     with (dest / "release.bin").open("rb") as payload:
@@ -136,7 +145,9 @@ def test_converter_and_owner(release, tiny, quant, full, text, tmp_path, monkeyp
         def Init(self, *args):
             calls.append(args)
     monkeypatch.setattr("batchgen.models.hy.hy_v4_flash.hy_v4_flash_parameter_server.NativeParameterServer", Owner)
-    server = HyV4FlashParameterServer("hy4-a12b", tmp_path, dest, False, False)
+    name = "tencent/Hy4-flash" if quant == "bf16" else "tencent/Hy4-flash-FP8"
+    server = HyV4FlashParameterServer(name if load_dfly else "hy4-a12b", tmp_path, dest, False, False)
+    assert server.load_dfly == load_dfly
     assert server.Init() == server.Init()
     assert len(calls) == 1 and calls[0][2] == manifest.reservation_bytes
 
