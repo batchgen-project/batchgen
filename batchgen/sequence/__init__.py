@@ -1,12 +1,14 @@
 """Sequence metadata and exact page-size-aware decode reservations."""
 import itertools
+import math
 from dataclasses import dataclass
 from enum import Enum, IntEnum
 from typing import Dict, List, Optional, Set, Tuple
+
 import torch
-import math
 
 from batchgen.contracts.decode_step import DecodeAdmissionConfig
+from .multimodal import is_image_payload, media_identity
 
 
 def configure_page_buffers(
@@ -72,7 +74,8 @@ class SequenceEntry:
     __slots__ = (
         'uuid', 'global_idx', 'prompt_length', 'max_decode_length',
         'status', 'decoded_length', 'current_context_length',
-        'input_ids', 'decoded_tokens',
+        'input_ids', 'decoded_tokens', 'multimodal_inputs', 'token_types',
+        'media_digest', 'multimodal_input_ids',
         'kv_token_budget', 'assigned_rank', 'eos_reached', 'completion_delivered',
         # Prefix-grouped admission order, the default assignment; a wave on
         # prefix_rank_assignment_mode 'global_idx' leaves this unset.
@@ -87,7 +90,7 @@ class SequenceEntry:
         # trajectory book, so the re-entry must regroup there. None otherwise.
         'evicted_from_dp_group',
         # Exact GPU reservation tracking
-        'gpu_pages_allocated',
+        'gpu_pages_allocated', 'gpu_lookahead_pages',
         # Track whether this sequence has had its initial GPU reservation
         'had_initial_gpu_reservation',
         # Dynamic host KV reservation tracking
@@ -156,6 +159,11 @@ class SequenceEntry:
         global_idx: int,
         prompt_length: int,
         max_decode_length: int,
+        *,
+        multimodal_inputs: Optional[object] = None,
+        token_types: Optional[torch.Tensor] = None,
+        media_namespace: Optional[bytes] = None,
+        media_digest: Optional[str] = None,
     ):
         self.uuid = uuid
         self.global_idx = global_idx
@@ -165,6 +173,14 @@ class SequenceEntry:
         self.decoded_length = 0
         self.current_context_length = prompt_length
         self.input_ids: Optional[torch.Tensor] = None
+        self.multimodal_input_ids: Optional[torch.Tensor] = None
+        # Eviction can replay the prompt, so retain host media until completion.
+        if media_namespace is not None:
+            self.media_digest = media_namespace
+        else:
+            self.media_digest = media_digest or media_identity(multimodal_inputs, token_types)
+        self.multimodal_inputs = multimodal_inputs
+        self.token_types = token_types  # -1 for text, nonnegative for image tokens
         self.decoded_tokens: Optional[torch.Tensor] = None
         self.kv_token_budget: int = prompt_length + max_decode_length
         self.assigned_rank: Optional[int] = None
@@ -176,6 +192,9 @@ class SequenceEntry:
         # Exact mapped GPU page allocation
         # This is separate from host pages (which always hold full kv_token_budget)
         self.gpu_pages_allocated: int = 0
+        # Private tail reserved at the latest grant (or pending H2D load).
+        # The next write can consume it without another allocator call.
+        self.gpu_lookahead_pages: int = 0
 
         # Track whether this sequence has had its initial large GPU reservation
         # Reset to False when sequence goes ON_HOLD (GPU pages released)
@@ -239,7 +258,13 @@ class SequenceEntry:
     def log_event(self, event: int, rank: int, detail: str = "") -> None:
         """Log a lifespan event. No-op when BATCHGEN_SEQ_LIFESPAN is not set."""
         import logging
-        from batchgen.sequence.lifespan import ENABLED, MAX_EVENTS, SeqEvent, SeqEventRecord
+
+        from batchgen.sequence.lifespan import (
+            ENABLED,
+            MAX_EVENTS,
+            SeqEvent,
+            SeqEventRecord,
+        )
         if not ENABLED:
             return
         expected_ctx = self.original_prompt_length + self.decoded_length
@@ -450,9 +475,27 @@ class SequenceEntry:
                 f"is smaller than decoded_length={self.decoded_length}",
             )
 
+    @property
+    def image_digest(self):
+        """Compatibility name for the media identity retained after prefill."""
+        return self.media_digest
+
+    def release_multimodal(self):
+        self.multimodal_input_ids = None
+        self.multimodal_inputs = self.token_types = self.media_digest = None
+
     def status_transition(self, new_status: SequenceStatus) -> None:
         if new_status in self.VALID_TRANSITIONS[self.status]:
             self.status = new_status
+            if (
+                new_status == SequenceStatus.PREFILLED
+                and isinstance(self.media_digest, bytes)
+                and not is_image_payload(self.multimodal_inputs)
+            ):
+                # Model-owned media with a private nonce is consumed once.
+                self.multimodal_inputs = self.token_types = None
+            if new_status == SequenceStatus.COMPLETED:
+                self.release_multimodal()
         else:
             raise ValueError(
                 f"Invalid status transition from {self.status.name} to {new_status.name} "
@@ -501,6 +544,23 @@ class SequenceEntry:
         """
         self.had_initial_gpu_reservation = True
 
+    def get_reclaimable_gpu_pages(
+        self, *, max_step_tokens: int, crossing_reserve_pages: int,
+    ) -> int:
+        """Only unused lookahead can yield to another row's mandatory demand."""
+        if not self.gpu_lookahead_pages:
+            return 0
+        required = DecodeAdmissionConfig(
+            self.PAGE_SIZE, max_step_tokens, crossing_reserve_pages
+        ).additional_pages(self.current_context_length, 0, self.kv_token_budget)
+        return min(self.gpu_lookahead_pages, max(0, self.gpu_pages_allocated - required))
+
+    def record_gpu_lookahead(self, pages: int) -> None:
+        """Record a private reservation without making a pending load decode-ready."""
+        if type(pages) is not int or pages < 0:
+            raise ValueError("GPU lookahead must be a non-negative page count")
+        self.gpu_lookahead_pages = pages
+
     def get_gpu_page_headroom(self) -> int:
         """
         Get number of tokens we can decode before hitting GPU page limit.
@@ -539,6 +599,7 @@ class SequenceEntry:
         Also clears the initial-reservation lifecycle marker.
         """
         self.gpu_pages_allocated = 0
+        self.gpu_lookahead_pages = 0
         self.had_initial_gpu_reservation = False
 
     # ============ Resource-Scalar Lifecycle Methods ============
@@ -606,6 +667,7 @@ class SequenceEntry:
         the initial one.
         """
         self.gpu_pages_allocated = 0
+        self.gpu_lookahead_pages = 0
 
     def release_all_kv(self) -> None:
         """Zero every KV page/capacity counter once GPU and host pages are freed.
@@ -615,6 +677,7 @@ class SequenceEntry:
         half-state (KV gone, record kept).
         """
         self.gpu_pages_allocated = 0
+        self.gpu_lookahead_pages = 0
         self.host_pages_allocated = 0
         self.host_owned_pages = 0
         self.host_token_capacity = 0
@@ -1071,6 +1134,8 @@ class SequenceBatch:
         # (e.g., mmlu-0..mmlu-31).
         existing = self.sequences.get(sequence.uuid)
         if existing is not None:
+            if existing is not sequence:
+                existing.release_multimodal()
             self._status_index[existing.status].discard(sequence.uuid)
             if (existing.assigned_rank is not None
                     and existing.assigned_rank in self._rank_index):
@@ -1102,6 +1167,7 @@ class SequenceBatch:
         self._composition_epoch = next(_COMPOSITION_EPOCHS)
         seq = self.sequences.pop(uuid, None)
         if seq:
+            seq.release_multimodal()
             self._status_index[seq.status].discard(uuid)
             if seq.assigned_rank is not None and seq.assigned_rank in self._rank_index:
                 self._rank_index[seq.assigned_rank].discard(uuid)

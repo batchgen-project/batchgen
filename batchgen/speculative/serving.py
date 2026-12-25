@@ -1,26 +1,32 @@
 """Loaded speculative provider bound to serving-owned storage and DMA callbacks."""
 from __future__ import annotations
 
-from dataclasses import dataclass, fields, replace
 import json
 import logging
+import math
+from concurrent.futures import Future
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import torch
 
+from batchgen.contracts.spec_algorithm import CapturedHiddenStates, CaptureSpec
 from batchgen.models.glm.glm5.releases import speculative_model_algorithms
+from batchgen.models.model_identifiers import DEEPSEEK_V41_MODEL_TYPES
 from batchgen.ops.sampling import resolve_request_sampling_params
-
-from batchgen.contracts.spec_algorithm import CaptureSpec
 from batchgen.speculative.composition import (
-    AcceptedKVOffload, TargetVerifyAdapter, create_spec_algorithm,
-    create_spec_scheduling_policy, target_engine, validate_target,
+    AcceptedKVOffload,
+    TargetVerifyAdapter,
+    create_spec_algorithm,
+    create_spec_scheduling_policy,
     list_spec_algorithms,
+    target_engine,
+    validate_target,
 )
+from batchgen.speculative.serving_cache import serving_draft_cache
 from batchgen.speculative.spec_adapter import SpeculativeDecodeStepExecutor
 from batchgen.speculative.vanilla_adapter import DecodeTensorState
-from batchgen.speculative.serving_cache import serving_draft_cache
 
 MODULE_CONTRACT = {
     "purpose": "Load serving draft providers once and bind their target, host-history and retirement lifecycles.",
@@ -30,7 +36,9 @@ MODULE_CONTRACT = {
                             "ServingSpecRuntime.sequences"),
     "allowed_collaborators": (
         "batchgen.models.glm.glm5.releases",
+        "batchgen.models.model_identifiers",
         "batchgen.ops.sampling",
+        "batchgen.speculative.algorithms.dspark",
         "batchgen.contracts.spec_algorithm", "batchgen.speculative.composition", "batchgen.speculative.spec_adapter",
         "batchgen.speculative.vanilla_adapter", "batchgen.speculative.algorithms.eagle3",
         "batchgen.speculative.algorithms.dflash", "batchgen.speculative.algorithms.mtp",
@@ -41,6 +49,9 @@ MODULE_CONTRACT = {
 _MODELS = {
     "gpt-oss-120b": ("eagle3", "dflash"),
     **speculative_model_algorithms(),
+    **{alias.lower(): ("dspark",) for alias in DEEPSEEK_V41_MODEL_TYPES},
+    "hy4-flash": ("dfly",),
+    "hy4-flash-fp8": ("dfly",),
     "hy4-a49b": ("eagle3", "dflash", "dfly"),
     "hy4": ("eagle3", "dflash", "dfly"),
     "hy4-fp8": ("eagle3", "dflash", "dfly"),
@@ -63,19 +74,35 @@ class ServingSpecSettings:
     capture_layer_indices: tuple[int, ...]
     kda_checkpoint_budget_bytes: int = 0
 
+    def bind_target(self, target_config):
+        if self.algorithm != "dfly":
+            return self
+        cfg = native_config(self, target_config)
+        if self.num_tokens >= cfg.dfly_block_size:
+            raise ValueError("requested draft depth exceeds checkpoint capability")
+        return replace(self, capture_layer_indices=cfg.hidden_state_layers)
+
     @property
     def tap_retention(self):
         # Native weights may load after the first capture. Only providers that
         # can declare reduced storage before loading may opt out of history.
-        if self.algorithm == "dfly":
+        if self.algorithm == "dspark":
+            from batchgen.speculative.algorithms.dspark import DSparkAlgorithm
+            cap = DSparkAlgorithm.capture_capability(self.config)
+        elif self.algorithm == "dfly":
+            if not self.capture_layer_indices:
+                raise ValueError("bind DFly target before creating the tap store")
             from batchgen.speculative.algorithms.mtp import HyV4DflyAlgorithm
             cap = HyV4DflyAlgorithm.capture_capability(self.num_tokens, self.capture_layer_indices)
-            return dict(retain_hidden_history=cap.retains_hidden_history,
-                        retain_selection_history=cap.retains_selection_history)
-        return dict(retain_hidden_history=True, retain_selection_history=True)
+        else:
+            return dict(retain_hidden_history=True, retain_selection_history=True)
+        return dict(retain_hidden_history=cap.retains_hidden_history,
+                    retain_selection_history=cap.retains_selection_history)
 
     @property
     def capture_spec(self):
+        if self.algorithm == "dfly" and not self.capture_layer_indices:
+            raise ValueError("bind DFly target before requesting capture_spec")
         return (self.config.capture_spec if hasattr(self.config, "capture_spec")
                 else CaptureSpec(self.capture_layer_indices))
 
@@ -103,7 +130,8 @@ class ServingSpecPolicy:
 
 
 def resolve_serving_spec_settings(*, model_name, algorithm, draft_path, num_tokens,
-                                  kda_checkpoint_budget_bytes=0):
+                                  kda_checkpoint_budget_bytes=0, target_config=None,
+                                  kv_dtype=torch.bfloat16):
     if type(kda_checkpoint_budget_bytes) is not int or kda_checkpoint_budget_bytes < 0:
         raise ValueError("speculative_kda_checkpoint_budget_bytes must be a nonnegative integer")
     if algorithm is None:
@@ -112,7 +140,7 @@ def resolve_serving_spec_settings(*, model_name, algorithm, draft_path, num_toke
         return None
     if algorithm not in list_spec_algorithms():
         raise ValueError(f"unknown speculative algorithm: {algorithm}")
-    name = model_name.lower().rsplit("/", 1)[-1]
+    name = Path(model_name.strip()).name.lower()
     if name not in _MODELS or algorithm not in _MODELS[name]:
         raise ValueError(f"unsupported speculative model/algorithm: {model_name}/{algorithm}")
     if kda_checkpoint_budget_bytes and name not in ("kimi-k3.1", "kimi-k3.1-pro"):
@@ -130,8 +158,11 @@ def resolve_serving_spec_settings(*, model_name, algorithm, draft_path, num_toke
         weights_path = path / "model.safetensors" if path.is_dir() else path
         if not weights_path.is_file() or weights_path == config_path:
             raise ValueError("draft checkpoint weights must exist before worker startup")
+        from batchgen.speculative.algorithms.dflash import (
+            DFlash2Config,
+            DFlashConfig,
+        )
         from batchgen.speculative.algorithms.eagle3 import Eagle3Config
-        from batchgen.speculative.algorithms.dflash import DFlashConfig, DFlash2Config
         values = json.loads(config_path.read_text())
         values = values.get("speculative_config", values)
         cls = Eagle3Config
@@ -236,13 +267,52 @@ def resolve_serving_spec_settings(*, model_name, algorithm, draft_path, num_toke
     else:
         if draft_path is not None:
             raise ValueError("native speculative heads use the target checkpoint")
-        layers = (77,)
-    return ServingSpecSettings(model_name, algorithm, draft_path, num_tokens, config, layers,
-                               kda_checkpoint_budget_bytes)
+        if algorithm == "dspark":
+            from batchgen.speculative.algorithms.dspark import DSparkConfig
+            config = DSparkConfig()
+            if num_tokens > config.block_size:
+                raise ValueError("requested draft depth exceeds checkpoint capability")
+            layers = config.target_layer_ids
+        else:
+            from batchgen.speculative.algorithms.mtp import NativeMtpConfig
+            # MTP consumes the preceding target layer. DFly needs checkpoint metadata
+            # which the worker obtains from the model initializer before prefill.
+            layers = NativeMtpConfig.hidden_state_layers if algorithm == "mtp" else ()
+            if algorithm == "dfly":
+                _validate_dfly_kv(kv_dtype)
+    settings = ServingSpecSettings(model_name, algorithm, draft_path, num_tokens, config, layers,
+                                   kda_checkpoint_budget_bytes)
+    return settings if target_config is None else settings.bind_target(target_config)
+
+
+def _validate_dfly_kv(dtype):
+    if dtype not in (torch.bfloat16, "bf16", "bfloat16"):
+        raise ValueError(f"DFly requires unpacked BF16 target KV, got kv_dtype={dtype!r}")
+
+
+def _native_theta(target):
+    # Per-attention RoPE supersedes the inherited, generic model default.
+    params = getattr(target, "rope_parameters", None)
+    if getattr(target, "model_type", None) == "hy_v4_flash" or (
+        isinstance(params, dict) and "deepseek_sparse_attention" in params
+    ):
+        dsa = params.get("deepseek_sparse_attention") if isinstance(params, dict) else None
+        theta = dsa.get("rope_theta") if isinstance(dsa, dict) else None
+    else:
+        theta = getattr(target, "rope_theta", None)
+    if type(theta) not in (float, int) or not math.isfinite(theta) or theta <= 0:
+        raise ValueError("native rope_theta must be a finite positive number")
+    return theta
 
 
 def native_config(settings, target_config):
-    from batchgen.speculative.algorithms.mtp import NativeMtpConfig, HyV4DflyConfig
+    if settings.algorithm == "dspark":
+        from batchgen.speculative.algorithms.dspark import DSparkConfig
+        return settings.config or DSparkConfig()
+    from batchgen.speculative.algorithms.mtp import (
+        HyV4DflyConfig,
+        NativeMtpConfig,
+    )
     values = dict(
         hidden_size=target_config.hidden_size,
         intermediate_size=target_config.intermediate_size,
@@ -251,30 +321,140 @@ def native_config(settings, target_config):
         head_dim=target_config.kv_lora_rank + target_config.qk_rope_head_dim,
         vocab_size=target_config.vocab_size,
         rms_norm_eps=target_config.rms_norm_eps,
-        rope_theta=target_config.rope_theta,
+        rope_theta=_native_theta(target_config),
     )
     if settings.algorithm == "mtp":
         return NativeMtpConfig(**values, max_draft_k=settings.num_tokens)
-    declared = target_config.dfly_config
-    names = {f.name for f in fields(HyV4DflyConfig)}
+    _validate_dfly_kv(getattr(target_config, "kv_dtype", torch.bfloat16))
+    declared = getattr(target_config, "dfly_config", None)
+    if not isinstance(declared, dict) or not declared:
+        raise ValueError("DFly requires a nonempty dfly_config")
     for name in ("q_lora_rank", "kv_lora_rank", "qk_nope_head_dim",
                  "qk_rope_head_dim", "v_head_dim", "hc_mult"):
         values[name] = getattr(target_config, name)
-    # The released correction MLP has the target hidden width.
-    values["hidden_correction_intermediate_size"] = target_config.hidden_size
-    values.update({key: value for key, value in declared.items() if key in names})
+    for name in ("dfly_num_hidden_layers", "dfly_block_size"):
+        if name not in declared:
+            raise ValueError(f"missing {name}")
+    dfly_inter = declared.get("dfly_intermediate_size")
+    if dfly_inter is not None:
+        values["intermediate_size"] = dfly_inter
+    elif getattr(target_config, "model_type", None) == "hy_v4_flash":
+        # Official Hy4-flash / Hy4-flash-FP8 config.json omits dfly_intermediate_size
+        # while shipping dense DFly MLP projections of width 3 * hidden_size (9216 vs
+        # layer-0 dense intermediate_size=13824).
+        values["intermediate_size"] = 3 * target_config.hidden_size
+    for field in fields(HyV4DflyConfig):
+        if field.name.startswith("dfly_") and field.name in declared:
+            values[field.name] = declared[field.name]
+    depth = getattr(target_config, "num_hidden_layers", None)
+    if hasattr(target_config, "num_hidden_layers") and (type(depth) is not int or depth <= 0):
+        raise ValueError("invalid target num_hidden_layers")
     for key in ("dfly_target_kv_layers", "dfly_target_index_layer"):
-        if key in values:
-            values[key] = tuple(values[key])
+        layers = declared.get(key)
+        if not isinstance(layers, (list, tuple)) or not layers or any(
+            type(i) is not int or i < 0 or (depth is not None and i >= depth) for i in layers
+        ):
+            raise ValueError(f"invalid {key}")
+        values[key] = tuple(layers)
+    anchor = declared.get("dfly_anchor_layer", getattr(target_config, "dfly_anchor_layer",
+                                                        max(values["dfly_target_kv_layers"])))
+    taps = declared.get("hidden_state_layers", (anchor,))
+    if not isinstance(taps, (tuple, list)) or len(taps) != 1 or type(taps[0]) is not int or (
+        depth is not None and taps[0] >= depth
+    ):
+        raise ValueError("invalid DFly anchor layer")
+    if ("dfly_anchor_layer" in declared or hasattr(target_config, "dfly_anchor_layer")) and taps[0] != anchor:
+        raise ValueError("conflicting DFly anchor layers")
+    values["hidden_state_layers"] = tuple(taps)
+    hc_inter = declared.get("hidden_correction_intermediate_size")
+    if hc_inter is None:
+        hc_inter = getattr(target_config, "hidden_correction_intermediate_size", None)
+    values["hidden_correction_intermediate_size"] = (
+        target_config.hidden_size if hc_inter is None else hc_inter
+    )
+    topk = getattr(target_config, "index_topk", None)
+    if "dfly_target_index_topk" in declared and (
+        declared["dfly_target_index_topk"] is None or
+        (topk is not None and declared["dfly_target_index_topk"] != topk)
+    ):
+        raise ValueError("dfly_target_index_topk must match the shared target index_topk")
+    values.setdefault("dfly_target_index_topk", topk)
+    if hasattr(target_config, "sandwich_norm") and (
+        values.get("dfly_post_proj_norm", target_config.sandwich_norm) != target_config.sandwich_norm
+    ):
+        raise ValueError("conflicting DFly post_proj_norm and sandwich_norm")
+    values.setdefault("dfly_post_proj_norm", getattr(target_config, "sandwich_norm", False))
+    # A49B explicitly excludes every draft projection from target quantization.
+    precision = getattr(target_config, "quantization", None)
+    if getattr(target_config, "model_type", None) == "hy_v4_vl":
+        precision = "bf16"
+    if precision is not None and values.get("dfly_quantization", precision) != precision:
+        raise ValueError("conflicting DFly checkpoint quantization")
+    values.setdefault("dfly_quantization", precision)
     return HyV4DflyConfig(**values)
 
 
 def compact_state(state, permutation, *, batch_key, row_epochs):
     names = ("cache_seqlens", "remaining_budget", "row_finished_mask", "last_tokens")
+    taps = {k: v.index_select(0, permutation) for k, v in state.hidden_taps.items()}
+    if isinstance(state.hidden_taps, CapturedHiddenStates):
+        taps = CapturedHiddenStates(taps, capture_spec=state.hidden_taps.capture_spec)
     return replace(state, batch_key=batch_key, row_epochs=row_epochs,
                    **{name: getattr(state, name).index_select(0, permutation) for name in names},
                    eos_enabled=None if state.eos_enabled is None else state.eos_enabled.index_select(0, permutation),
-                   hidden_taps={k: v.index_select(0, permutation) for k, v in state.hidden_taps.items()})
+                   hidden_taps=taps)
+
+
+@dataclass(frozen=True)
+class _DSparkHostView:
+    """Translate accepted FP8 window prefixes to native single-token writes."""
+    host: object
+    owner: bool
+
+    def async_append_decode_kv_to_host_variable_count_batched_kernel(
+        self, *, entries, sequence_ids, raw_start_positions, token_counts,
+    ):
+        if not self.owner or not any(token_counts):
+            if not self.owner and entries:
+                raise ValueError("only the attention TP leader may offload DSpark KV")
+            task = Future()
+            task.set_result(None)
+            return task
+        if not entries:
+            raise ValueError("accepted DSpark tokens require window KV")
+        # The variable-count kernel requires BF16 for interleaved pages.
+        # The single-token batched kernel accepts native FP8 records. Give
+        # each accepted token a distinct (sequence, position) destination.
+        sample = entries[0][1]
+        width = sample.size(1)
+        rows, ids, starts = [], [], []
+        for row, (sid, start, count) in enumerate(zip(
+            sequence_ids, raw_start_positions, token_counts, strict=True
+        )):
+            if not 0 <= count <= width:
+                raise ValueError("invalid DSpark accepted prefix")
+            rows.extend(range(row * width, row * width + count))
+            ids.extend([sid] * count)
+            starts.extend(range(start, start + count))
+        indices = torch.tensor(rows, dtype=torch.long, device="cpu", pin_memory=sample.is_cuda)
+        indices = indices.to(sample.device, non_blocking=True)
+        packed = []
+        for layer, k, v in entries:
+            if (k.shape != (len(sequence_ids), width, 1, 528)
+                    or k.dtype != torch.float8_e4m3fn or v is not None):
+                raise ValueError("expected interleaved DSpark FP8 window records")
+            data = k.view(torch.uint8).flatten(0, 1).index_select(0, indices)
+            packed.append((layer, data.view(k.dtype).unsqueeze(1), None))
+        return self.host.async_append_decode_kv_to_host_batched_kernel(
+            entries=packed, sequence_ids=ids, sequence_lengths=starts)
+
+
+def dspark_host_append(append, control):
+    """Preserve the worker's task and event adapters around the FP8 host view."""
+    if not hasattr(append, "host"):
+        return append
+    owner = control is None or control.rank % control.tp_size == 0
+    return type(append)(_DSparkHostView(append.host, owner))
 
 
 class ServingSpecRuntime:
@@ -315,6 +495,8 @@ class ServingSpecRuntime:
                          "verification blocks beyond that budget use readonly recompute",
                          self.target_state_allocation_bytes)
         config = settings.config or native_config(settings, model.config)
+        if settings.algorithm == "dfly" and config.hidden_state_layers != settings.capture_layer_indices:
+            raise ValueError("DFly capture layers differ from target configuration")
         self.algorithm = create_spec_algorithm(settings.algorithm, cfg=config,
                                                max_cache_tokens=max_cache_tokens + settings.num_tokens)
         if settings.num_tokens > self.algorithm.capability.max_draft_k:
@@ -396,9 +578,13 @@ class ServingSpecRuntime:
             release()
 
     def bind_pools(self, *, primary, auxiliary, append, record_events, max_seqlen):
+        if self.settings.algorithm == "dfly":
+            _validate_dfly_kv(primary.config.kv_dtype)
         self.draft_token_budget = primary.config.num_pages * primary.config.page_size_tokens + self.draft_headroom_tokens
         if self.native_resources is not None:
             self.native_resources.configure_capacity(self.draft_token_budget)
+        if self.settings.algorithm == "dspark":
+            append = dspark_host_append(append, self.control)
         self.offload = AcceptedKVOffload(positions={}, append=append, record_events=record_events)
         self.contexts = self.contexts_factory(
             model=self.model, model_name=self.settings.model_name, primary=primary,
@@ -453,7 +639,8 @@ class ServingSpecRuntime:
         } if entries else {
             layer: torch.empty((0, 1, *((self.algorithm.cfg.hc_mult,) if
                                self.settings.algorithm == "dfly" and self.algorithm.cfg.dfly_enable_ihc else ()),
-                                self.algorithm.cfg.hidden_size), dtype=torch.bfloat16, device=self.device)
+                                self.settings.capture_spec.hidden_width or self.algorithm.cfg.hidden_size),
+                               dtype=torch.bfloat16, device=self.device)
             for layer in self.settings.capture_layer_indices
         }
         # Host context counts include the sampled anchor; KV prefixes exclude it.
@@ -468,7 +655,7 @@ class ServingSpecRuntime:
                          dtype=torch.int32, device=self.device),
             torch.tensor([seq.eos_reached or seq._rep_detected for seq in sequences], dtype=torch.bool, device=self.device),
             torch.tensor([entry.last_token for entry in entries], dtype=torch.int64, device=self.device),
-            taps, self.eos_token_ids,
+            CapturedHiddenStates(taps, capture_spec=self.settings.capture_spec), self.eos_token_ids,
             torch.tensor([not seq.ignore_eos for seq in sequences], dtype=torch.bool, device=self.device),
         )
         cap = self.algorithm.capability
@@ -529,7 +716,7 @@ class ServingSpecRuntime:
         target = TargetVerifyAdapter(verify=self.verify, metadata=self.contexts.metadata,
                                      capture_layer_indices=self.settings.capture_layer_indices,
                                      capture_spec=self.settings.capture_spec,
-                                     require_transaction=self.linear)
+                                     require_transaction=self.linear or self.settings.algorithm == "dspark")
         def forward(view, proposal):
             self.offload.begin(view)
             if self.control is None:
@@ -554,6 +741,10 @@ class ServingSpecRuntime:
         self.contexts.last_topk.clear()
         if self.control is not None:
             self.control.begin_step()
+            if self.settings.algorithm == "dspark":
+                # The three EP draft rounds precede verify's count binding.
+                width = self.algorithm.cfg.block_size
+                self.control.bind_tokens(len(self.executor.state.batch_key) * width, width=width)
 
     def stage_taps(self, view, accepted, verify):
         if self.control is not None:

@@ -63,7 +63,7 @@ they never advance a successful durability watermark.
 ## Algorithm providers
 
 The composition root exposes `create_spec_algorithm(name, cfg=...)` for `eagle3`,
-`dflash`, `mtp` and `dfly`. Registry discovery remains independent of PyTorch;
+`dflash`, `mtp`, `dfly` and `dspark`. Registry discovery remains independent of PyTorch;
 providers import lazily when constructed. Unknown names fail immediately. Pass
 an already loaded algorithm to `create_decode_step_executor`. Each algorithm
 honors the selected depth, including zero and empty batches. CPU tests use small
@@ -252,9 +252,11 @@ Greedy sampling selects tokens without constructing discarded probabilities.
 EAGLE-3 reduces its draft vocabulary directly to target IDs, preserving global
 argmax tie order even for an unsorted vocabulary map. Stochastic proposals retain
 the full scattered logits and proposal-distribution contract.
-GQA attention projects and attends the batch with one SDPA call, using native
-CUDA query precision and grouped query attention. CPU reference computation
-uses FP32 for BF16 inputs. Causal, sliding-window and per-row prefix masks are
+CUDA GQA processes the batch with one SDPA call at native query
+precision. CPU reference computation uses FP32 for BF16 inputs and tiles
+queries and KV groups when the score or KV element budget requires it.
+A batch that cannot fit one query for one group is rejected before conversion.
+Causal, sliding-window and per-row prefix masks are
 combined before SDPA; a fully masked query returns finite zeros. Non-causal
 block attention allows future keys within the block while applying the same
 window lower bound. Commit gathers each captured layer's accepted hidden states
@@ -313,3 +315,14 @@ each proposal on the preceding selected token. It returns the realized condition
 proposal distribution, including point masses for greedy rows, to rejection
 sampling. Only accepted target features become conditioning KV. Draft depth zero
 still verifies and commits the anchor through the same target transaction.
+
+## DSpark
+
+The eager CPU provider borrows global embedding and logit callables and binds
+the target's `mtp_state_dict` (three `mtp.*` stages). It concatenates pre-layer
+HC means in capture order. Prefill and resume seed a 128-position latent ring
+from the last window of target history. All five draft slots attend to one
+another and the ring, even when policy requests a shorter proposal. They never
+enter persistent state. Verification projects a separate K+1 buffer. Only the
+prefix selected by the final counts, including the anchor input, replaces ring
+slots. Eviction drops the sequence's ring.

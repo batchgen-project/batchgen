@@ -438,10 +438,12 @@ class Qwen_Initializer:
 
         return model_config
 
-    def Init(self):
+    def Init(self, weights_storage):
         self._config_pinned_model_weights()
-        self.core_engine = core_engine(self.engine_config, self.model_config)
-        self.core_engine.Init(self.model_weights, self.weight_copy_task)
+        self.core_engine = core_engine(
+            self.engine_config, self.model_config, weights_storage
+        )
+        self.core_engine.Init()
         self._prepare_model_skeleton()  # PyTorch model skeleton with weights removed.
         self._config_attn_module()
         self._config_expert_module()

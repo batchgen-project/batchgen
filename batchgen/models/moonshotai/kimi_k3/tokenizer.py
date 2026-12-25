@@ -77,7 +77,7 @@ loudly.
 The string seam, and why rendering is VERIFIED rather than scanned
 ------------------------------------------------------------------
 BatchGen serving carries token ids: the scheduler calls
-``apply_chat_template(tokenize=True)`` (``server/batch_scheduler.py``) and the
+``prepare_chat_inputs`` (``server/batch_scheduler.py``) and the
 worker receives those ids, so serving never takes the string path below. A
 direct caller of ``tokenize=False`` that re-encodes the string with
 :meth:`encode` does take it. Flattening to a string discards K3's per-segment
@@ -147,6 +147,8 @@ import torch
 
 from batchgen.config.base_tokenizer import BaseTokenizer
 from batchgen.config.tokenizer_registry import register_tokenizer
+
+from .config import K3_DEFAULT_MEDIA_PLACEHOLDER_TOKEN_ID
 
 logger = logging.getLogger(__name__)
 
@@ -255,6 +257,9 @@ END_OF_MSG_TOKEN = "<|end_of_msg|>"
 KIMI_K3_STRUCTURAL_MARKERS: FrozenSet[str] = frozenset({
     OPEN_TOKEN, CLOSE_TOKEN, SEP_TOKEN, END_OF_MSG_TOKEN,
 })
+
+# Only generated image segments can use these, never encode() or caller text.
+_MEDIA_MARKERS = frozenset(KIMI_K3_ADDED_TOKENS[i] for i in range(163602, 163606))
 
 #: ``encoding_k3.py:21``. The emitted prompt body advertises ``medium`` too, but
 #: the renderer rejects it -- an upstream inconsistency mirrored rather than
@@ -587,6 +592,9 @@ class KimiK3Tokenizer(BaseTokenizer):
             "bos_token_id": (model_config.get("bos_token_id"), KIMI_K3_BOS_TOKEN_ID),
             "eos_token_id": (model_config.get("eos_token_id"), KIMI_K3_EOS_TOKEN_ID),
             "pad_token_id": (model_config.get("pad_token_id"), KIMI_K3_PAD_TOKEN_ID),
+            "media_placeholder_token_id": (
+                model_config.get("media_placeholder_token_id"), K3_DEFAULT_MEDIA_PLACEHOLDER_TOKEN_ID
+            ),
         }
         bad = {k: got for k, (got, want) in expected.items() if got != want}
         if bad:
@@ -915,8 +923,8 @@ class KimiK3Tokenizer(BaseTokenizer):
         * Unknown or malformed roles raise; upstream's ``if/elif`` chain has no
           ``else``, so an unrecognised role renders as nothing and the turn
           disappears from the prompt.
-        * ``image_prompts`` and image content parts are rejected: K3's
-          multimodal path is unvalidated in BatchGen.
+        * ``image_prompts`` and image parts are rejected here. Only
+          ``prepare_chat_inputs`` binds generated media tokens to image tensors.
         * ``padding`` / ``truncation`` / ``max_length`` / ``return_tensors`` /
           ``return_dict`` are not implemented and reach ``**kwargs``, which
           raises. BatchGen never uses those shapes.
@@ -928,10 +936,9 @@ class KimiK3Tokenizer(BaseTokenizer):
             conversation). ``tokenize=True`` -> ``List[int]``
             (``List[List[int]]`` for a batched conversation).
         """
-        thinking = self._resolve_thinking(thinking, kwargs)
-        self._resolve_preserve_thinking(kwargs, thinking)
-        thinking_effort = self._resolve_thinking_effort(thinking_effort)
-        self._reject_unknown_template_kwargs(kwargs)
+        options = self._template_options(
+            tools=tools, thinking=thinking, thinking_effort=thinking_effort, **kwargs
+        )
 
         is_batched = self._is_batched_conversation(conversation)
         conversations = conversation if is_batched else [conversation]
@@ -945,12 +952,8 @@ class KimiK3Tokenizer(BaseTokenizer):
         for index, messages in enumerate(conversations):
             segments = self._build_chat_segments(
                 messages,
-                tools=tools,
                 add_generation_prompt=add_generation_prompt,
-                thinking=thinking,
-                image_prompts=None,
-                thinking_effort=thinking_effort,
-                **kwargs,
+                **options,
             )
             reference_ids = self._tokenizer._encode_chat_segments(segments)
             if tokenize:
@@ -966,7 +969,60 @@ class KimiK3Tokenizer(BaseTokenizer):
             return encoded if is_batched else encoded[0]
         return rendered if is_batched else rendered[0]
 
+    def prepare_chat_inputs(self, messages, *, add_generation_prompt=True, **kwargs):
+        """Return prompt IDs, optional CPU token types and prompt-relative images."""
+        options = self._template_options(**kwargs)
+        parts = self._validate_messages(messages, conversation_index=None, allow_images=True)
+        segments = self._build_chat_segments(
+            messages, add_generation_prompt=add_generation_prompt, **options
+        )
+        if not parts:
+            return self._tokenizer._encode_chat_segments(segments), None, None
+
+        from .assets.encoding_k3 import IMAGE_PLACEHOLDER
+        from .processor import KimiK3ImageProcessor
+
+        processor = KimiK3ImageProcessor()
+        images, ids = [], []
+        for segment in segments:
+            # Only explicit image parts have a trusted placeholder. Passing
+            # image_prompts to the renderer would also substitute literal
+            # placeholder spellings in user text and tool arguments.
+            if segment.allow_special and segment.text == IMAGE_PLACEHOLDER:
+                if len(images) >= len(parts):
+                    raise ValueError("Kimi-K3 rendered more image placeholders than images")
+                image = processor.load_image(parts[len(images)])
+                images.append(image)
+                prompt = processor.make_image_prompt(*image.size)
+                # The generic 25k-character text splitter can bisect a media
+                # pad. This bounded, generated segment contains only markers
+                # and the word 'image', so encode it at marker boundaries.
+                ids.extend(self._tokenizer.model.encode(prompt, allowed_special=_MEDIA_MARKERS))
+            else:
+                ids.extend(self._tokenizer._encode_text_piece(segment.text, segment.allow_special))
+        if len(images) != len(parts):
+            raise ValueError("Kimi-K3 rendered fewer image placeholders than images")
+        data = processor(images, input_ids=ids)
+        return ids, data.pop("token_types"), data
+
+    def process_multimodal(self, messages, *, add_generation_prompt=True, **kwargs):
+        """Expose the same expansion as a flat mapping of CPU prompt tensors."""
+        ids, types, data = self.prepare_chat_inputs(
+            messages, add_generation_prompt=add_generation_prompt, **kwargs
+        )
+        input_ids = torch.tensor(ids, dtype=torch.long, device="cpu")
+        if types is None:
+            types = torch.full_like(input_ids, -1)
+        return {"input_ids": input_ids, "token_types": types, **(data or {})}
+
     # ---- template policy helpers -------------------------------------- #
+
+    def _template_options(self, *, tools=None, thinking=_UNSET, thinking_effort=_UNSET, **kwargs):
+        thinking = self._resolve_thinking(thinking, kwargs)
+        self._resolve_preserve_thinking(kwargs, thinking)
+        thinking_effort = self._resolve_thinking_effort(thinking_effort)
+        self._reject_unknown_template_kwargs(kwargs)
+        return dict(tools=tools, thinking=thinking, thinking_effort=thinking_effort, **kwargs)
 
     @staticmethod
     def _resolve_thinking(thinking: Any, kwargs: Dict[str, Any]) -> bool:
@@ -1054,13 +1110,8 @@ class KimiK3Tokenizer(BaseTokenizer):
         """Absorbing unknown kwargs would silently change the prompt."""
         if "image_prompts" in kwargs:
             raise ValueError(
-                "Kimi-K3 apply_chat_template does not support image_prompts. "
-                "K3's multimodal path (media tokens 163602-163605, the "
-                "<|kimi_image_placeholder|> substitution in encoding_k3.py) is "
-                "unvalidated in BatchGen and untested against the checkpoint, "
-                "and image prompts are the one caller-supplied string the "
-                "renderer emits as allow_special. Refusing to render a "
-                "multimodal prompt rather than serve an unverified one."
+                "Kimi-K3 rejects caller-supplied image_prompts. Use image or "
+                "image_url parts with prepare_chat_inputs."
             )
         extra = set(kwargs) - KIMI_K3_SUPPORTED_TEMPLATE_KWARGS
         if extra:
@@ -1076,8 +1127,11 @@ class KimiK3Tokenizer(BaseTokenizer):
             )
 
     @staticmethod
-    def _validate_messages(messages: Any, *, conversation_index: Optional[int]) -> None:
+    def _validate_messages(
+        messages: Any, *, conversation_index: Optional[int], allow_images: bool = False,
+    ) -> List[dict]:
         """Close upstream's silent-drop paths in ``build_chat_segments``."""
+        images = []
         where = "" if conversation_index is None else f" in conversation[{conversation_index}]"
         if not isinstance(messages, list):
             raise TypeError(
@@ -1107,6 +1161,8 @@ class KimiK3Tokenizer(BaseTokenizer):
                     f"message disappears from the prompt silently."
                 )
             content = message.get("content")
+            if content is not None and not isinstance(content, (str, list, tuple)):
+                raise ValueError(f"Kimi-K3 message[{i}]{where} needs text or a list of parts")
             if isinstance(content, (list, tuple)):
                 for j, part in enumerate(content):
                     if not isinstance(part, dict) or "type" not in part:
@@ -1115,13 +1171,19 @@ class KimiK3Tokenizer(BaseTokenizer):
                             f"must be a dict with a 'type' key; "
                             f"build_chat_segments indexes part['type'] directly."
                         )
-                    if part["type"] in ("image", "image_url"):
+                    kind = part["type"]
+                    if kind in ("image", "image_url"):
+                        if not allow_images or role != "user":
+                            raise ValueError(
+                                "Kimi-K3 image parts require user messages and prepare_chat_inputs"
+                            )
+                        images.append(part)
+                    elif kind != "text" or not isinstance(part.get("text"), str):
                         raise ValueError(
-                            f"Kimi-K3 message[{i}]{where} content part [{j}] is "
-                            f"an image. K3's multimodal path is unvalidated in "
-                            f"BatchGen; refusing to render it rather than emit "
-                            f"an unverified <|kimi_image_placeholder|>."
+                            f"Unsupported or invalid Kimi-K3 content part {kind!r} "
+                            f"in message[{i}]{where} at index {j}"
                         )
+        return images
 
     def _assert_string_path_is_faithful(
         self,

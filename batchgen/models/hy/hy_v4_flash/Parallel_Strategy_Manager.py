@@ -11,17 +11,19 @@ from batchgen.contracts.parallel_declaration import (
     UnsupportedLayoutError, check_planned_server_layout,
 )
 from batchgen.contracts.phase_lifecycle import ExitMode
-from ..hy_v4.Parallel_Strategy_Manager import HyV4WorkerDiagnostics
-from ..hy_v4.hy_v4_parameter_server import _true_module_shapes
-from ..hy_v4.model import HyV4RotaryEmbedding
-from ..hy_v4.serving_attn import bind_absorbed_kv_weights
-from ..hy_v4.tp_weight_sharding import shard_hy4_attn_tensor
+from .diagnostics import HyV4WorkerDiagnostics
+from batchgen.runtime.utils import preserve_module_shapes
+from .layers import HyV4RotaryEmbedding
+from .mla import bind_absorbed_kv_weights
+from .tp_weight_sharding import shard_hy4_attn_tensor
 from .decode_cuda_graph import FlashDecodeGraphs
+from .expert_storage import ResidentExperts, WaveTiming, prepare_host_tensor, stream_buffers
 from .engram import hash_parameters
 from .hy_v4_flash_publication import text_schema
 from .model import HyV4FlashForCausalLM
 from .serving_attn import BlockFP8Linear
 from .serving_engram import MappedEmbedding, stack_carrier_weights
+from .vision import HyV4FlashVisionEncoder
 from .weights import _module_name
 from .wrappers import forward_packed
 
@@ -29,7 +31,8 @@ from .wrappers import forward_packed
 class FlashPhase:
     """One phase with head-sharded attention, local experts and host-owned Engram tables."""
 
-    def __init__(self, config, layout, rank, weights, device, tp_group, ep_group, resident_experts=None):
+    def __init__(self, config, layout, rank, weights, device, tp_group, ep_group,
+                 resident_experts=None, shared_skeleton=None):
         self.config, self.layout, self.rank = config, layout, rank
         tp = layout.attention.group_size
         ep = layout.moe.group_size
@@ -41,16 +44,29 @@ class FlashPhase:
             tp_group = None
         self.tp_group, self.ep_group = tp_group, ep_group
         self.device = torch.device(device)
+        self.vision = None
         self.streamed = layout.moe.residency == "streamed"
         self.expert_start = rank % ep * (config.n_routed_experts // ep)
-        self.embeddings = {}
-        self.experts = {} if resident_experts is None else resident_experts
-        with _true_module_shapes(), torch.device("meta"):
-            self.model = HyV4FlashForCausalLM(config).eval()
+        self._copy_stream = None
+        self._buffers = None
+        self._ready = None
+        self._consumed = None
+        self._used = [False, False]
+        self.experts = {}
+        self._timings = []
+        if shared_skeleton is None:
+            self.embeddings = {}
+            with preserve_module_shapes(), torch.device("meta"):
+                self.model = HyV4FlashForCausalLM(config).eval()
+        else:
+            self.model, self.embeddings = shared_skeleton
         schema = text_schema(config)
         scaled = {}
         modules = {}
         for name, entry in schema.items():
+            is_expert = ".mlp.experts." in name
+            if shared_skeleton is not None and not is_expert:
+                continue
             parent, _, leaf = name.rpartition(".")
             if parent not in modules:
                 modules[parent] = weights.get_weights(parent)
@@ -61,13 +77,13 @@ class FlashPhase:
             if ".multi_head_embedding.embedding.weight" in name:
                 self.embeddings[int(name.split(".")[2])] = MappedEmbedding(tensor, self.device)
                 continue
-            if ".mlp.experts." in name:
+            if is_expert:
                 if resident_experts is not None:
                     continue
                 count = config.n_routed_experts // ep
                 shard = tensor.narrow(0, self.expert_start, count)
                 i = int(name.split(".")[2])
-                self.experts.setdefault(i, {})[leaf] = shard if self.streamed else self._expert(leaf, shard)
+                self.experts.setdefault(i, {})[leaf] = prepare_host_tensor(leaf, shard, self.device)
                 continue
             if ".self_attn." in name:
                 suffix = name.split(".self_attn.", 1)[1]
@@ -91,6 +107,14 @@ class FlashPhase:
                     setattr(dest, key, value)
                 else:
                     setattr(dest, key, nn.Parameter(value, requires_grad=False))
+        self.resident = resident_experts
+        if not self.streamed:
+            if self.resident is None:
+                self.resident = ResidentExperts(self.experts, self.device)
+            self.experts = self.resident.views
+        if shared_skeleton is not None:
+            # Sharding and binding below modify the model in place.
+            return
         for parent, args in scaled.items():
             path, _, key = parent.rpartition(".")
             setattr(self.model.get_submodule(path), key, BlockFP8Linear(args["weight"], args["weight_scale_inv"]))
@@ -115,16 +139,52 @@ class FlashPhase:
                 self.embeddings[i] = (self.embeddings[i], gamma, torch.cat([p.weight for p in projections]),
                                       bias, stack_carrier_weights(eng), first, tp_group)
 
-        if self.streamed:
-            self._copy_stream = torch.cuda.Stream(device=self.device)
-            self._buffers = []
-            template = self.experts[config.first_k_dense_replace]
-            for _ in range(2):
-                self._buffers.append({k: torch.empty_like(v, device=self.device)
-                                      for k, v in template.items()})
+    def load_vision(self, weights):
+        """Replicate the tower once per prefill entry, outside the shared skeleton."""
+        with preserve_module_shapes(), torch.device("meta"):
+            tower = HyV4FlashVisionEncoder(self.config.vision_config)
+        modules, state = {}, {}
+        for key, expected in tower.state_dict().items():
+            parent, _, leaf = ("vit." + key).rpartition(".")
+            if parent not in modules:
+                modules[parent] = weights.get_weights(parent)
+            value = modules[parent][leaf]
+            if value.device.type != "cpu" or value.dtype != torch.bfloat16 or value.shape != expected.shape:
+                raise ValueError(f"Invalid published vision tensor vit.{key}")
+            state[key] = value.to(self.device, non_blocking=True)
+        tower.load_state_dict(state, assign=True)
+        self.vision = tower.requires_grad_(False).eval()
+
+    def ensure_stream_buffers(self):
+        if not self.streamed or self._buffers is not None:
+            return
+        template = self.experts[self.config.first_k_dense_replace]
+        if self.device.type == "cuda":
+            if self._copy_stream is None:
+                self._copy_stream = torch.cuda.Stream(device=self.device)
             self._ready = [torch.cuda.Event(), torch.cuda.Event()]
             self._consumed = [torch.cuda.Event(), torch.cuda.Event()]
-            self._used = [False, False]
+        self._buffers = stream_buffers(template, self.device)
+        if self._copy_stream is not None:
+            # Recycled storage can still have pending work on the allocating stream.
+            self._copy_stream.wait_stream(torch.cuda.current_stream(self.device))
+        self._used = [False, False]
+
+    def release_stream_buffers(self):
+        if not self.streamed or self._buffers is None:
+            return
+        # Drain both users of the double buffer at the phase boundary.
+        if self.device.type == "cuda":
+            torch.cuda.current_stream(self.device).synchronize()
+            if self._copy_stream is not None:
+                self._copy_stream.synchronize()
+        for wave in self._timings:
+            wave.report()
+        self._timings.clear()
+        self._buffers = None
+        self._ready = None
+        self._consumed = None
+        self._used = [False, False]
 
     @classmethod
     def alias(cls, source, layout):
@@ -134,7 +194,10 @@ class FlashPhase:
             raise ValueError("FlashPhase.alias requires identical attention and MoE layouts")
         if source.streamed:
             raise ValueError("FlashPhase.alias requires resident expert residency")
+        if not source.resident.arena.is_mapped:
+            raise RuntimeError("Cannot alias unmapped Flash experts")
         phase = cls.__new__(cls)
+        phase.resident = source.resident
         phase.config = source.config
         phase.layout = layout
         phase.rank = source.rank
@@ -146,10 +209,11 @@ class FlashPhase:
         phase.embeddings = source.embeddings
         phase.experts = source.experts
         phase.model = source.model
+        phase.vision = None
         return phase
 
     def _prefetch(self, i):
-        b = i % 2
+        b = i % len(self._buffers)
         if self._used[b]:
             self._copy_stream.wait_event(self._consumed[b])
         with torch.cuda.stream(self._copy_stream):
@@ -159,36 +223,44 @@ class FlashPhase:
                 self._buffers[b][name].copy_(tensor, non_blocking=True)
             self._ready[b].record(self._copy_stream)
 
-    def _expert(self, name, tensor):
-        return tensor.to(device=self.device, dtype=torch.float32 if name.endswith("_scale_inv") else tensor.dtype,
-                         non_blocking=True)
-
     @torch.inference_mode()
     def forward(self, input_ids, *, rows_per_rank, **state):
+        wave = None
+        if self.streamed:
+            self.ensure_stream_buffers()
+            while self._timings and self._timings[0].end.query():
+                self._timings.pop(0).report()
+            if self.device.type == "cuda":
+                wave = WaveTiming(torch.cuda.current_stream(self.device))
         tp = self.layout.attention.group_size
 
         @contextmanager
         def weights(i):
             tensors = self.experts[i]
             if self.streamed:
-                if i == self.config.first_k_dense_replace:
+                depth = len(self._buffers)
+                b = i % depth
+                if depth == 1 or i == self.config.first_k_dense_replace:
                     self._prefetch(i)
-                if i + 1 < self.config.num_hidden_layers:
+                if depth > 1 and i + 1 < self.config.num_hidden_layers:
                     self._prefetch(i + 1)
-                torch.cuda.current_stream(self.device).wait_event(self._ready[i % 2])
-                tensors = {k: v.float() if k.endswith("_scale_inv") else v
-                           for k, v in self._buffers[i % 2].items()}
+                wave.wait(self._ready[b])
+                tensors = self._buffers[b]
             try:
                 yield dict(ep_group=self.ep_group, tp_group=self.tp_group, tp_size=tp, tp_rank=self.rank % tp,
                        expert_start=self.expert_start, rows_per_rank=rows_per_rank,
                        experts=SimpleNamespace(**tensors))
             finally:
                 if self.streamed:
-                    self._consumed[i % 2].record(torch.cuda.current_stream(self.device))
-                    self._used[i % 2] = True
+                    self._consumed[b].record(torch.cuda.current_stream(self.device))
+                    self._used[b] = True
 
-        return forward_packed(self.model, input_ids, embeddings=self.embeddings, moe_weights=weights,
-                              decode=self.layout.phase == "decode", **state)
+        result = forward_packed(self.model, input_ids, embeddings=self.embeddings, moe_weights=weights,
+                              decode=self.layout.phase == "decode", vision=self.vision, **state)
+        if wave is not None:
+            wave.finish()
+            self._timings.append(wave)
+        return result
 
 
 def _layouts(phase):
@@ -203,9 +275,10 @@ def _layouts(phase):
 class HyV4FlashParallelStrategyManager(HyV4WorkerDiagnostics):
     SUPPORTED_LAYOUTS = {phase: _layouts(phase) for phase in ("prefill", "decode")}
     decode_prewarm_compiles_kernels = True
+    rank_token_counts_on_cpu = True
 
     def __init__(self, loaded_model_config=None, engine_config=None, model_config=None, core_engine=None,
-                 skeleton_state_dict=None, local_rank=0, global_rank=0, world_size=1):
+                 skeleton_state_dict=None, local_rank=0, global_rank=0, world_size=1, load_dfly=False):
         if engine_config is None or engine_config.Basic_Config.server_layout is None:
             raise NotImplementedError("hy_v4_flash requires a planner-resolved single-node layout")
         self.layout = engine_config.Basic_Config.server_layout
@@ -213,6 +286,8 @@ class HyV4FlashParallelStrategyManager(HyV4WorkerDiagnostics):
             raise ValueError("hy_v4_flash worker ranks disagree with the single-node layout")
         check_planned_server_layout(type(self), self.layout, world_size)
         self.server_layout = self.layout
+        if load_dfly and not getattr(loaded_model_config.parameter_server, "dfly_state_dict", None):
+            raise ValueError("Flash DFly requires published draft weights")
         self.config = loaded_model_config
         self.engine_config = engine_config
         self.core_engine = core_engine
@@ -223,6 +298,8 @@ class HyV4FlashParallelStrategyManager(HyV4WorkerDiagnostics):
         self._instances = {}
         self._active = None
         self._sealed = False
+        self._prefill_prewarmed = False
+        self._expert_arena = None
         self._rows_per_rank = 0
         self._decode_width = 0
         self._decode_state = None
@@ -238,23 +315,26 @@ class HyV4FlashParallelStrategyManager(HyV4WorkerDiagnostics):
         if phase not in ("prefill", "decode"):
             raise ValueError(f"Unknown hy_v4_flash phase {phase!r}")
         layout = getattr(self.layout, phase)
-        resident = None
-        if layout.moe.residency == RESIDENCY_RESIDENT:
-            for _, model in self._instances.values():
-                peer = model.phase
-                if (peer.layout.attention == layout.attention and peer.layout.moe == layout.moe
-                        and peer.layout.world_size == layout.world_size and not peer.streamed):
+        resident = shared_skeleton = None
+        for _, model in self._instances.values():
+            peer = model.phase
+            if peer.device != self.device or peer.layout.world_size != layout.world_size:
+                continue
+            same_attention = peer.layout.attention == layout.attention
+            if layout.moe.residency == RESIDENCY_RESIDENT and not peer.streamed and peer.layout.moe == layout.moe:
+                peer.resident.resume()
+                if same_attention:
                     return FlashPhase.alias(peer, layout)
-                if peer.layout.moe == layout.moe:
-                    resident = peer.experts
-                    break
-        return FlashPhase(self.config, layout, self.rank, weights, self.device,
-                          tp_group, ep_group, resident_experts=resident)
+                resident = peer.resident
+            if same_attention:
+                shared_skeleton = (peer.model, peer.embeddings)
+        return FlashPhase(self.config, layout, self.rank, weights, self.device, tp_group, ep_group,
+                          resident_experts=resident, shared_skeleton=shared_skeleton)
 
     def prewarm_decode(self, phase, state, bucket_inputs):
         if phase.layout != self.layout.decode:
             raise ValueError("Capture requires the planned decode layout")
-        self.graphs.capture(bucket_inputs, lambda **metadata: state.decode(phase, **metadata))
+        self.graphs.prepare(bucket_inputs, lambda **metadata: state.decode(phase, **metadata))
 
     def parallel_declaration(self, decode_graph_state=None):
         return self.layout.declaration(decode_graph_state or DecodeGraphDeclaration.off())
@@ -283,7 +363,7 @@ class HyV4FlashParallelStrategyManager(HyV4WorkerDiagnostics):
 
     def prefill_pool_layout(self):
         return dict(num_layers=self.config.num_hidden_layers, num_kv_heads=1,
-                    k_head_dim=self.config.compressed_kv_dim, v_head_dim=0,
+                    k_head_dim=self.engine_config.Device_Paged_KV_Config.k_head_dim, v_head_dim=0,
                     layer_map=tuple(range(self.config.num_hidden_layers)))
 
     def set_num_tokens_per_rank(self, num_tokens_per_rank):
@@ -348,6 +428,16 @@ class HyV4FlashParallelStrategyManager(HyV4WorkerDiagnostics):
             phase = self.build_phase(key.phase, self.config.parameter_server, *groups)
             existing = (key, FlashWorkerModel(self, phase))
             self._instances[key.phase] = existing
+        phase = existing[1].phase
+        if phase.resident is not None:
+            phase.resident.resume()
+            if key.phase == "decode":
+                self._expert_arena = phase.resident.arena
+        if key.phase == "prefill" and self.config.vision_config is not None:
+            phase.load_vision(self.config.parameter_server)
+        phase.ensure_stream_buffers()
+        if key.phase == "prefill" and not self._prefill_prewarmed and phase.device.type == "cuda":
+            self.prewarm_prefill(existing[1])
         self._active, self.model = key, existing[1]
         self.attn_tp_size = getattr(self.layout, key.phase).attention.group_size
         self.attn_tp_group = self.model.phase.tp_group
@@ -382,9 +472,19 @@ class HyV4FlashParallelStrategyManager(HyV4WorkerDiagnostics):
         if self._active == key:
             existing[1].finish_phase()
             self._active, self.model = None, None
+        if mode is ExitMode.RETIRE and key.phase == "decode":
+            existing[1].release_verify_graphs()
+            self.graphs.release()
+        existing[1].phase.vision = None
+        existing[1].phase.release_stream_buffers()
+        resident = existing[1].phase.resident
+        # A suspended alias may be retired while its peer is still executing.
+        if resident is not None and (self.model is None or self.model.phase.resident is not resident):
+            resident.suspend()
         if mode is ExitMode.RETIRE:
             del self._instances[key.phase]
             if key.phase == "decode":
+                self._expert_arena = None
                 self._decode_state = None
                 self.graphs = FlashDecodeGraphs()
 
@@ -394,7 +494,7 @@ class HyV4FlashParallelStrategyManager(HyV4WorkerDiagnostics):
 
     @property
     def decode_experts_resident(self):
-        return self._active is not None and self._active.phase == "decode"
+        return self._expert_arena is not None and self._expert_arena.is_mapped
 
     def prewarm_decode_graphs(self, gpu_manager, decode_buckets=None):
         if self._active is None or self._active.phase != "decode":
@@ -407,10 +507,40 @@ class HyV4FlashParallelStrategyManager(HyV4WorkerDiagnostics):
             raise ValueError("Flash graph ladder must cover the planned decode width")
         self.model.bind_decode_pool(gpu_manager, widths)
 
+    @torch.inference_mode()
+    def prewarm_prefill(self, worker):
+        """Exercise fresh and paged prefill without publishing a synthetic sequence."""
+        from .serving_compressed_indexer import PackedIndexPlan
+        from .wrappers import PagedFlashBatch
+
+        if self._sealed:
+            raise RuntimeError("Flash prefill prewarm after readiness")
+        phase = worker.phase
+        size = self.engine_config.Host_Paged_KV_Config.page_size
+        scratch = torch.empty((1, size, 1, worker.kv_width), device=self.device, dtype=worker.kv_dtype)
+        state = PagedFlashBatch(self.config, [scratch] * self.config.num_hidden_layers,
+                                (size + 255) // 256, 1, self.device)
+        plan = PackedIndexPlan([0], [0], [size], [list(range((size + 255) // 256))], self.device)
+        ids = torch.zeros(size, device=self.device, dtype=torch.long)
+        table = torch.zeros((1, 1), device=self.device, dtype=torch.int32)
+        cu = torch.tensor([0, size], device=self.device, dtype=torch.int32)
+        tp = phase.layout.attention.group_size
+        for dense in (True, False):
+            state.prefill(phase, plan, ids, table, plan.positions,
+                          rows_per_rank=(size + tp - 1) // tp,
+                          logit_rows=ids[-1:], dense_cu_seqlens=cu if dense else None,
+                          max_fresh_length=size if dense else None)
+        torch.cuda.current_stream(self.device).synchronize()
+        self._prefill_prewarmed = True
+
     def arm_late_compile_guard(self):
         graphs = self.engine_config.Basic_Config.enable_cuda_graphs
-        if self._decode_state is None or (graphs and self.graphs.manager is None):
+        decode = self._instances.get("decode")
+        has_verify = decode is not None and decode[1].has_captured_verify_graphs
+        if self._decode_state is None or (graphs and self.graphs.manager is None and not has_verify):
             raise RuntimeError("Flash decode has not been prewarmed before readiness")
+        if not self._prefill_prewarmed:
+            raise RuntimeError("Flash prefill has not been prewarmed before readiness")
         self._sealed = True
 
     def on_decode_step_metadata(self, cache_seqlens, index_topk):

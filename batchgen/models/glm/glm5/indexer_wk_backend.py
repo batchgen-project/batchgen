@@ -52,3 +52,28 @@ def glm5_indexer_wk_backend() -> str:
 def glm5_indexer_wk_is_deepgemm() -> bool:
     """True when the indexer wk projection runs on the DeepGEMM version."""
     return glm5_indexer_wk_backend() == "deepgemm"
+
+
+class Sm120IndexerBackend:
+    """GLM-5.3 WK and WQ-B projections over unquantized activations."""
+
+    def weights(self, weight, scale, *, query=False):
+        from types import SimpleNamespace
+
+        from batchgen_kernels.attention.dsa.indexer_projection import ReleasableWeights
+
+        n, k = weight.shape
+        return ReleasableWeights(SimpleNamespace(w_fp8=weight, w_scale=scale, N=n, K=k))
+
+    def scratch(self, rows, width, *, device):
+        import torch
+
+        # The shared graph interface slices these views by row. The SM120
+        # projection quantizes internally and needs no external storage.
+        return (torch.empty((rows, 0), device=device, dtype=torch.float8_e4m3fn),
+                torch.empty((rows, 0), device=device, dtype=torch.float32), None)
+
+    def project_out(self, hidden, weights, data, scales, descriptor, out, num_valid_tokens=None):
+        from .fp8_backend import sm120_linear
+
+        return sm120_linear(hidden, weights.w_fp8, weights.w_scale, out=out)

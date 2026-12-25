@@ -68,6 +68,7 @@ CONFIG_REGISTRY: Dict[str, Type["BaseModelConfig"]] = {}
 
 # Architecture name patterns for fallback detection
 ARCH_PATTERNS: Dict[str, str] = {
+    "DeepseekV41": "deepseek_v41",
     "DeepseekV4": "deepseek_v4",
     "DeepseekV3": "deepseek_v3",
     "DeepseekV2": "deepseek_v2",
@@ -209,6 +210,14 @@ def _import_model_configs():
         logger.error("Model config module for gpt_oss unavailable: %s", exc)
 
     try:
+        from batchgen.models.deepseek.deepseekv41_flash.config import (
+            DeepSeekV41FlashConfig,
+        )
+        CONFIG_REGISTRY["deepseek_v41"] = DeepSeekV41FlashConfig
+    except ImportError as exc:
+        logger.error("Model config module for deepseek_v41 unavailable: %s", exc)
+
+    try:
         from batchgen.models.deepseek.deepseekv4_flash import config as _  # noqa: F401
     except ImportError as exc:
         logger.error("Model config module for deepseek_v4 unavailable: %s", exc)
@@ -268,11 +277,15 @@ _import_model_configs()
 # each model family declares in its own package. Assembled here, once, so the
 # server validates a change against the full set.
 # ---------------------------------------------------------------------------
+from batchgen.contracts.server_debug_state import (  # noqa: E402
+    CORE_KEYS,
+    CORE_RETIRED,
+    Registry,
+)
 from batchgen.models.glm.glm5 import server_debug_keys as _glm5_debug_keys  # noqa: E402
 from batchgen.models.moonshotai.kimi_linear import (  # noqa: E402
     server_debug_keys as _kimi_linear_debug_keys,
 )
-from batchgen.contracts.server_debug_state import CORE_KEYS, CORE_RETIRED, Registry  # noqa: E402
 
 DEBUG_KEY_REGISTRY = Registry(
     CORE_KEYS + _glm5_debug_keys.DEBUG_KEYS + _kimi_linear_debug_keys.DEBUG_KEYS,

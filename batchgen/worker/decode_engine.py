@@ -331,18 +331,18 @@ from typing import TYPE_CHECKING, Any, Callable, List, Mapping, Optional, Tuple
 import torch
 import torch.distributed as dist
 
-from batchgen.sequence import lifespan
 from batchgen.cuda_graph.buckets import DecodeWidthExceedsGraphBucketError
 from batchgen.eventlog.counters import STEP_COUNTERS_INTERVAL_S, StepCounters
-from batchgen.sequence.lifespan import SeqEvent
 from batchgen.prefill.batch_order import local_indices_to_uuid_order
-from batchgen.sequence import SequenceEntry, SequenceStatus
+from batchgen.sequence import SequenceEntry, SequenceStatus, lifespan
+from batchgen.sequence.lifespan import SeqEvent
 from batchgen.worker.bounded_collective import (
     BoundedCollectiveShutdown,
     bounded_all_gather_object,
     bounded_barrier,
     make_wait_probe,
 )
+
 if TYPE_CHECKING:
     from batchgen.worker.decode_state import DecodeRuntimeState
     from batchgen.worker.phase_runtime import PhaseRuntime
@@ -352,10 +352,11 @@ if TYPE_CHECKING:
 from batchgen.worker import kda_lifecycle
 from batchgen.worker.admission.context import DecodePhaseContext
 from batchgen.worker.admission.plan import StatusEdge, update_batch_status
-from batchgen.worker.completion import CompletionContext, CompletionHandler, CompletionOutlet
-from batchgen.worker.protocols import DecodeRankSyncProtocol, DecodeWaveKVProtocol, KVPageBoundaryProtocol
-from batchgen.worker.sync import SyncContext
-from batchgen.worker.server_config import BATCHGEN_CB_DEBUG, BATCHGEN_MULTI_BATCH_DIAG
+from batchgen.worker.completion import (
+    CompletionContext,
+    CompletionHandler,
+    CompletionOutlet,
+)
 from batchgen.worker.decode_profile import (
     DecodeProfileCapture,
     open_torch_decode_profiler,
@@ -368,13 +369,26 @@ from batchgen.worker.deferred_readback import (
 )
 from batchgen.worker.gpu_residency import GpuResidencySet
 from batchgen.worker.indexing import IndexLookupRequest, IndexManager
-from batchgen.worker.sampling_residency import DecodeSamplingResidency, select_tokens as _select_tokens_impl
+from batchgen.worker.protocols import (
+    DecodeRankSyncProtocol,
+    DecodeWaveKVProtocol,
+    KVPageBoundaryProtocol,
+)
+from batchgen.worker.sampling_residency import DecodeSamplingResidency
+from batchgen.worker.sampling_residency import (
+    select_tokens as _select_tokens_impl,
+)
+from batchgen.worker.server_config import (
+    BATCHGEN_CB_DEBUG,
+    BATCHGEN_MULTI_BATCH_DIAG,
+)
 from batchgen.worker.step_timing import (
     FORWARD_EVENT_RING_SLOTS,
     ForwardEventRing,
     format_decode_step_split,
     new_decode_step_split,
 )
+from batchgen.worker.sync import SyncContext
 
 # ``_wait_decode_tokens``' two outcomes (single owner; the worker imports
 # them).  COMPLETED is exactly what ``synchronize()`` guarantees: the step's
@@ -1034,15 +1048,8 @@ def dispatch_page_boundary(
         )
         timing.finalize_load_ms = (time.perf_counter() - t0) * 1000
 
-        # Rebuild page table to include newly loaded sequences
-        if batch and gpu_manager is not None and gpu_manager.is_initialized:
-            rebuild_page_table_for_batch(batch, gpu_manager)
-            # Verify page table matches batch, fix if needed
-            post_finalize_slot_order = gpu_manager.page_table_slot_order
-            if post_finalize_slot_order is not None:
-                post_finalize_batch_global_ids = IndexManager.local_indices_to_global_seq_ids(indices, batch)
-                if post_finalize_slot_order != post_finalize_batch_global_ids:
-                    gpu_manager.rebuild_page_table(post_finalize_batch_global_ids)
+        # Planning reads sequence allocations, not replay slots. Publish the
+        # table once after growth, eviction and admission settle below.
 
     if not decode_uuids:
         timing.total_ms = (time.perf_counter() - boundary_start) * 1000
@@ -3485,14 +3492,13 @@ def make_step_wait_deadline(deps, step_id: int):
 
 
 def collect_step_control_flags(
-    deps, step_control, async_dma, gpu_manager, batch,
+    deps, step_control, async_dma, gpu_manager, sequences,
     pending_load_uuids, pending_async_task, force_host_boundary,
 ):
     """Snapshot host-side control state at the point a step vote is submitted."""
     from batchgen.contracts.decode_step import StepActionFlags
 
     async_dma.poll_retired_offloads()
-    sequences = [deps.global_batch.get_sequence(deps.seq_table.local_to_uuid[i]) for i in batch]
     admission_ready = step_control.admission_ready(
         deps.global_batch, deps.seq_table.uuid_to_local, gpu_manager.free_page_count_fast(),
     )
@@ -3637,8 +3643,11 @@ def run_decoupled_gpu_decode(
     deps.decode_state.bind_step_scheduler(step_control)
     from batchgen.worker.bounded_collective import BoundaryGatherShutdown
     try:
+        # Membership is fixed until the next bind. Keep references to the
+        # live entries so votes still observe retired tokens and completions.
+        _control_sequences = [deps.global_batch.get_sequence(deps.seq_table.local_to_uuid[i]) for i in batch]
         step_control.bind(
-            [deps.global_batch.get_sequence(deps.seq_table.local_to_uuid[i]) for i in batch],
+            _control_sequences,
             model_context_length=deps.completion_ctx.model_context_length,
             deadline_check=make_step_wait_deadline(deps, deps.decode_state.cumulative_decode_iterations),
             shutdown_probe=deps.rank_sync._cohort_shutdown_requested,
@@ -3709,10 +3718,9 @@ def run_decoupled_gpu_decode(
 
         _step_timer.mark("bookkeeping")
         # Every rank votes for this exact step, including ranks with no rows.
-        _control_sequences = [deps.global_batch.get_sequence(deps.seq_table.local_to_uuid[i]) for i in batch]
         if _pending_vote_step_id is None:
             _flags = collect_step_control_flags(deps,
-                step_control, async_dma, gpu_manager, batch,
+                step_control, async_dma, gpu_manager, _control_sequences,
                 pending_load_uuids, pending_async_task, force_host_boundary,
             )
             step_control.vote(deps.decode_state.cumulative_decode_iterations, _flags)
@@ -3893,8 +3901,9 @@ def run_decoupled_gpu_decode(
                 BoundaryGatherShutdown,
             )
             try:
+                _control_sequences = [deps.global_batch.get_sequence(deps.seq_table.local_to_uuid[i]) for i in batch]
                 step_control.bind(
-                    [deps.global_batch.get_sequence(deps.seq_table.local_to_uuid[i]) for i in batch],
+                    _control_sequences,
                     model_context_length=deps.completion_ctx.model_context_length,
                     deadline_check=_check_step_wait_deadline,
                     shutdown_probe=deps.rank_sync._cohort_shutdown_requested,
@@ -4020,7 +4029,7 @@ def run_decoupled_gpu_decode(
             # Overlap the next vote with this step's queued GPU work. Kimi must
             # retire its readback before snapshotting flags and the TP checksum.
             _next_flags = collect_step_control_flags(deps,
-                step_control, async_dma, gpu_manager, batch,
+                step_control, async_dma, gpu_manager, _control_sequences,
                 pending_load_uuids, pending_async_task, force_host_boundary,
             )
             step_control.vote(deps.decode_state.cumulative_decode_iterations + 1, _next_flags)

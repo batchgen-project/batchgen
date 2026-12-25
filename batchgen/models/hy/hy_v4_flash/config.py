@@ -25,6 +25,8 @@ from typing import Dict, Any, List, Optional
 
 from batchgen.config.model_config import BaseModelConfig
 
+from .vision import HyV4FlashVisionConfig
+
 logger = logging.getLogger(__name__)
 
 _HANDLED_IDENTITY_KEYS = {"model_type", "architectures"}
@@ -53,7 +55,7 @@ _REQUIRED_HF_KEYS = (
 )
 
 _VL_WRAPPER_IGNORE = {
-    "text_config", "vision_config", "processor_class", "spatial_merge_size",
+    "text_config", "processor_class", "spatial_merge_size",
     "image_token_id", "image_start_token_id", "image_end_token_id",
     "image_newline_token_id", "video_token_id", "video_start_token_id",
     "video_end_token_id", "vision_start_token_id",
@@ -61,10 +63,11 @@ _VL_WRAPPER_IGNORE = {
 
 _DFLY_KEYS = (
     "dfly_attn_causal", "dfly_block_size", "dfly_context_local_window",
-    "dfly_enable_hidden_correction", "dfly_enable_ihc", "dfly_mask_token_id",
-    "dfly_mlp_type", "dfly_mtp_fusion", "dfly_num_hidden_layers",
-    "dfly_target_index_layer", "dfly_target_index_topk",
-    "dfly_target_kv_layers",
+    "dfly_enable_hidden_correction", "dfly_enable_ihc", "dfly_intermediate_size",
+    "dfly_mask_token_id", "dfly_mlp_type", "dfly_mtp_fusion",
+    "dfly_num_hidden_layers", "dfly_target_index_layer",
+    "dfly_target_index_topk", "dfly_target_kv_layers",
+    "hidden_correction_intermediate_size",
 )
 
 # Flat checkpoint keys gathered verbatim into nested blocks on the rich
@@ -182,6 +185,8 @@ class HyV4FlashConfig(BaseModelConfig):
     quantization: str = "bf16"
     quantization_config: Optional[Dict[str, Any]] = None
 
+    vision_config: Optional[HyV4FlashVisionConfig] = None
+
     # ==================== Tokenizer ====================
     bos_token_id: Optional[int] = 120000
     eos_token_id: List[int] = field(default_factory=lambda: [120025])
@@ -237,6 +242,13 @@ class HyV4FlashConfig(BaseModelConfig):
 
         consumed = set(_HANDLED_IDENTITY_KEYS) | set(_VL_WRAPPER_IGNORE)
         kwargs: Dict[str, Any] = {}
+
+        consumed.add("vision_config")
+        if "vision_config" in hf_dict:
+            vision = HyV4FlashVisionConfig.from_hf(hf_dict["vision_config"])
+            if vision.out_hidden_size != hf["hidden_size"]:
+                raise ValueError("vision_config.out_hidden_size must match text hidden_size")
+            kwargs["vision_config"] = vision
 
         def put(name: str) -> None:
             consumed.add(name)
@@ -443,7 +455,7 @@ class HyV4FlashConfig(BaseModelConfig):
 
 
 def load_serving_config(directory):
-    """Validate the released dimensions used by the Hopper cache and projection kernels."""
+    """Validate the released dimensions used by the Hopper and SM120 cache and projection kernels."""
     from pathlib import Path
     config = HyV4FlashConfig.from_json(Path(directory) / "config.json")
     validate_serving_config(config)
@@ -467,7 +479,11 @@ def validate_serving_config(config):
     if dsa != [0, 1, *range(5, 42, 4)] or config.engram["layer_ids"] != [2, 12, 22, 32]:
         raise ValueError("hy_v4_flash DSA/Engram layer schedule mismatch")
     for name, required in (("deepseek_sparse_attention", 1e7), ("sliding_attention", 1e4)):
-        if config.rope_parameters[name]["rope_theta"] != required:
+        params = config.rope_parameters[name]
+        if config.vision_config is not None and (
+                params.get("mrope_interleaved") is not True or params.get("mrope_section") != [12, 10, 10]):
+            raise ValueError(f"hy_v4_flash {name} requires interleaved MRoPE [12, 10, 10]")
+        if params["rope_theta"] != required:
             raise ValueError(f"hy_v4_flash {name} requires rope_theta={required}")
     for name, value in dict(group_topk=512, candidate_topk=2048, compress_ratio=4).items():
         if config.compressed_indexer[name] != value:

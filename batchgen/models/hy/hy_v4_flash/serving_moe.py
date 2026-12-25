@@ -1,9 +1,10 @@
-"""Hopper grouped routed expert execution on the local latent-width expert shard."""
+"""Grouped routed expert execution on the local latent-width expert shard."""
 import torch
 import torch.distributed as dist
 
-from ..hy_v4.fused_ops import pack_router_tokens, unpack_router_tokens
-from ..hy_v4.moe_tp_reshard import all_gather_rows, scatter_rows
+from .fused_ops import pack_router_tokens, unpack_router_tokens
+from .moe_tp_reshard import all_gather_rows, scatter_rows
+from .serving_arch import is_sm120 as _is_sm120
 
 
 # Same maximum input rows as the BF16 grouped backend. EP all-gather can
@@ -124,7 +125,7 @@ def _grouped_fp8_contiguous(x, weights, ids, experts):
     w13, w2 = experts.gate_up_proj, experts.down_proj
     align = deepgemm_m_alignment()
     if align != 128:
-        raise ValueError(f"HY4 Flash planned Hopper grouped FP8 M alignment 128, got {align}")
+        raise ValueError(f"HY4 Flash planned Grouped FP8 M alignment 128, got {align}")
     e_local, h, n = w2.shape
     m, topk = ids.shape
     slots = ids.numel()
@@ -174,6 +175,10 @@ def _grouped_fp8(x, weights, ids, experts):
     if (w2.dtype != torch.float8_e4m3fn or experts.gate_up_proj_scale_inv.dtype != torch.float32
             or experts.down_proj_scale_inv.dtype != torch.float32):
         raise ValueError("Grouped Flash experts require E4M3 matrices and FP32 runtime scales")
+    if _is_sm120(x.device):
+        from batchgen_kernels.triton.sm120_fp8_moe import sm120_grouped_fp8_moe
+
+        return sm120_grouped_fp8_moe(x, weights, ids, experts)
     if x.is_cuda and len(x) <= MASKED_FP8_MAX_TOKENS:
         return _grouped_fp8_masked(x, weights, ids, experts)
     return _grouped_fp8_contiguous(x, weights, ids, experts)

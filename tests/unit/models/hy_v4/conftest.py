@@ -15,7 +15,6 @@ from batchgen.models.hy.hy_v4.weights import _target_name
 from .test_hy_v4_config import _fresh, _tiny_cfg
 
 _INDEX = "model.safetensors.index.json"
-_VIT = "vit.embeddings.position_embedding.weight"
 _DFLY = "model.dfly_layers.final_norm.weight"
 
 
@@ -46,6 +45,7 @@ def checkpoint(tmp_path):
     cfg.dfly_config["dfly_num_hidden_layers"] = 1
 
     hf = _fresh()
+    hf.pop("vision_config")
     attention_dims = (
         "hidden_size", "q_lora_rank", "kv_lora_rank", "qk_nope_head_dim", "qk_rope_head_dim",
         "v_head_dim", "num_attention_heads",
@@ -90,7 +90,7 @@ def _write_publication_checkpoint(directory, hf, *, full_depth):
     for i, name in enumerate(sorted(expected_tensor_names(config))):
         group, is_deferred = classify(name)
         if is_deferred:
-            if name in (_VIT, _DFLY):
+            if name == _DFLY:
                 shards[i % len(shards)][name] = torch.full((37,), -1)
             continue
         param = params[_target_name(name)]

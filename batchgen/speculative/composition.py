@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
-from typing import Callable
 from collections.abc import Mapping
 from types import SimpleNamespace
+from typing import Callable
 
 from batchgen.contracts.spec_algorithm import (
-    CaptureSpec, CapturedHiddenStates, SpecAlgorithm, SpecCapability,
-    SpecVerifyResult, UnsupportedSpecModelError,
+    CapturedHiddenStates,
+    CaptureSpec,
+    SpecAlgorithm,
+    SpecCapability,
+    SpecVerifyResult,
+    UnsupportedSpecModelError,
 )
 from batchgen.speculative.policy import AdaptiveSpecSchedulingPolicy
 
@@ -22,6 +26,7 @@ MODULE_CONTRACT = {
         "batchgen.contracts.spec_algorithm",
         "batchgen.speculative.policy",
         "batchgen.speculative.algorithms.dflash",
+        "batchgen.speculative.algorithms.dspark",
         "batchgen.speculative.algorithms.eagle3",
         "batchgen.speculative.algorithms.mtp",
         "batchgen.speculative.spec_adapter",
@@ -38,7 +43,10 @@ def _eagle3(**kwargs):
 
 def _dflash(**kwargs):
     from batchgen.speculative.algorithms.dflash import (
-        DFlashAlgorithm, DFlashConfig, DFlash2Algorithm, DFlash2Config,
+        DFlash2Algorithm,
+        DFlash2Config,
+        DFlashAlgorithm,
+        DFlashConfig,
     )
 
     cfg = kwargs.get("cfg")
@@ -53,6 +61,12 @@ def _dflash(**kwargs):
     elif cfg is not None and not isinstance(cfg, DFlashConfig):
         raise TypeError("unknown DFlash config architecture")
     return DFlashAlgorithm(**kwargs)
+
+
+def _dspark(**kwargs):
+    from batchgen.speculative.algorithms.dspark import DSparkAlgorithm
+
+    return DSparkAlgorithm(**kwargs)
 
 
 def _mtp(**kwargs):
@@ -70,6 +84,7 @@ def _dfly(**kwargs):
 _ALGORITHMS: dict[str, Callable[..., SpecAlgorithm]] = {
     "eagle3": _eagle3,
     "dflash": _dflash,
+    "dspark": _dspark,
     "mtp": _mtp,
     "dfly": _dfly,
 }
@@ -174,7 +189,7 @@ def compose_model_decode_executor(
         verify=verify, metadata=verify_metadata,
         capture_layer_indices=algorithm.capability.hidden_state_layers,
         capture_spec=algorithm.capability.capture_spec,
-        require_transaction=linear,
+        require_transaction=linear or algorithm_name == "dspark",
     )
 
     def forward(view, proposal):
@@ -261,7 +276,7 @@ class TargetVerifyAdapter:
             if self.require_transaction and (
                 transaction is None or not callable(getattr(transaction, "abort", None))
             ):
-                raise ValueError("KDA target must return a commit/abort transaction")
+                raise ValueError("stateful target must return a commit/abort transaction")
             if isinstance(result, tuple):
                 logits, taps = result
             else:

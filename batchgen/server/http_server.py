@@ -36,17 +36,33 @@ from typing import Callable, Optional
 
 import uvicorn
 import uvloop
-from uvicorn.main import STARTUP_FAILURE
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
+from uvicorn.main import STARTUP_FAILURE
 
-from batchgen.server.batch_scheduler import BatchScheduler, parse_batch_file
 from batchgen.config.model_registry import (
     CONFIG_REGISTRY,
     DEBUG_KEY_REGISTRY,
     detect_model_type_from_identifier,
 )
+from batchgen.contracts.deprecation import (
+    LEGACY_INFERENCE_ERROR_CODE,
+    LEGACY_INFERENCE_MESSAGE,
+)
+from batchgen.contracts.server_debug_state import (
+    ADMIN_ENDPOINT as DEBUG_STATE_ENDPOINT,
+)
+from batchgen.contracts.server_debug_state import DebugStateError
+from batchgen.eventlog.process import (
+    install_bounded_exit_finalizer,
+    last_recorded_exit_code,
+    normalize_exit_code,
+    normalize_failure_exit_code,
+    record_exit,
+)
+from batchgen.server.batch_scheduler import BatchScheduler, parse_batch_file
+from batchgen.server.health import ServerHealthState
 from batchgen.server.io_struct import (
     BatchObject,
     BatchStatus,
@@ -61,21 +77,8 @@ from batchgen.server.io_struct import (
     ListFilesResponse,
     ListModelsResponse,
     ModelObject,
-    build_batch_object_from_create_request,
     batchgen_debug_refusal,
-)
-from batchgen.contracts.server_debug_state import ADMIN_ENDPOINT as DEBUG_STATE_ENDPOINT, DebugStateError
-from batchgen.contracts.deprecation import (
-    LEGACY_INFERENCE_ERROR_CODE,
-    LEGACY_INFERENCE_MESSAGE,
-)
-from batchgen.server.health import ServerHealthState
-from batchgen.eventlog.process import (
-    record_exit,
-    last_recorded_exit_code,
-    install_bounded_exit_finalizer,
-    normalize_exit_code,
-    normalize_failure_exit_code,
+    build_batch_object_from_create_request,
 )
 from batchgen.server.restart_coordinator import PeerRestartError
 from batchgen.server.server_args import (
@@ -140,7 +143,9 @@ def _emit_shutdown_log(
 # Routes that read or change batch state. Only global rank 0, which runs on node
 # 0, reads the request queue, so a batch accepted by any other node's server is
 # stored and then never run. Turns and their sessions go the same way.
-_COORDINATOR_ONLY_PREFIXES = ("/v1/files", "/v1/batches", "/v1/turns", "/v1/sessions")
+_COORDINATOR_ONLY_PREFIXES = (
+    "/v1/files", "/v1/batches", "/v1/turns", "/v1/sessions", "/v1/chat/completions",
+)
 
 
 def coordinator_only_rejection(

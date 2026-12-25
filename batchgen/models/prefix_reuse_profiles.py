@@ -19,6 +19,13 @@ def build_default_prefix_reuse_catalog() -> PrefixReuseCatalog:
     return PrefixReuseCatalog(
         entries=(
             PrefixReuseSupportSpec(
+                "deepseek_v41",
+                "mla_latent",
+                requires_prefill_pool=True,
+                supports_resident_ep=False,
+                doc_label="DeepSeek-V4.1-Flash",
+            ),
+            PrefixReuseSupportSpec(
                 "gpt_oss",
                 "full_kv",
                 requires_prefill_pool=False,

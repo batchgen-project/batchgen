@@ -1440,9 +1440,13 @@ class HostPagedKVWorkerView : private LayerMapper {
                     "single-token append expects 1 token per sequence");
             }
             width = entry_width;
+            // ValidateKTensorShape already matched the element size and head
+            // dimensions to the host layout. Only MLA carries packed records.
             if (!required_width.has_value() && !geometry_.IsPageSplit() &&
-                entry.k_tensor.scalar_type() != torch::kBFloat16) {
-                throw std::invalid_argument("primary decode K must be BF16");
+                entry.k_tensor.scalar_type() != torch::kBFloat16 &&
+                (kHasVCache || entry.k_tensor.scalar_type() != torch::kUInt8)) {
+                throw std::invalid_argument(
+                    "primary decode K must be BF16 or packed uint8 (MLA only)");
             }
             if constexpr (kHasVCache) {
                 if (!required_width.has_value() && !entry.v_tensor.has_value()) {

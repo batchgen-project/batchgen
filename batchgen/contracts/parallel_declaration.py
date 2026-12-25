@@ -53,7 +53,7 @@ the bare ``none``.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional, Tuple
 
 SCHEME_DP = "dp"
@@ -408,6 +408,23 @@ class ServerLayout:
                 "a model either has a MoE in both phases or in neither"
             )
 
+    @property
+    def island_size(self) -> int:
+        """Ranks in the larger phase worker, shared across phase switches."""
+        return max(self.prefill.dp_worker_size, self.decode.dp_worker_size)
+
+    @property
+    def num_islands(self) -> int:
+        return self.prefill.world_size // self.island_size
+
+    @property
+    def cohort_layout(self) -> "ServerLayout":
+        """The same groups, numbered from zero in a cohort-local world."""
+        return ServerLayout(
+            replace(self.prefill, world_size=self.island_size),
+            replace(self.decode, world_size=self.island_size),
+        )
+
     def phase(self, phase: str) -> PhaseLayout:
         if phase not in LAYOUT_PHASES:
             raise ParallelDeclarationError(
@@ -477,6 +494,65 @@ def _is_fixed_group(group) -> bool:
 
 class UnsupportedLayoutError(ParallelDeclarationError):
     """The resolved layout is not one the model family implements."""
+
+
+def plan_island_layout(args) -> ServerLayout:
+    """Resolve launch widths before splitting a resident-decode deployment.
+
+    Omitted resident EP widths span the cohort. An explicit resident width
+    determines that cohort before applying the attention defaults. The model
+    still validates its local world and supported layouts at initialization.
+    """
+    world = args.world_size
+    if type(world) is not int or world <= 0:
+        raise UnsupportedLayoutError(f"invalid world_size={world}")
+    mode = getattr(args, "prefill_moe_mode", None)
+    if mode not in (None, "streamed", "resident_ep"):
+        raise UnsupportedLayoutError(f"invalid prefill_moe_mode={mode!r}")
+    streamed = mode != "resident_ep"
+
+    def width(name, default):
+        value = getattr(args, name, None)
+        if value is None:
+            return default
+        if type(value) is not int or value <= 0 or world % value:
+            raise UnsupportedLayoutError(f"{name}={value} must divide world_size={world}")
+        return value
+
+    pre_ep = width("prefill_moe_ep", None)
+    if streamed and pre_ep not in (None, 1):
+        raise UnsupportedLayoutError(f"streamed prefill requires prefill_moe_ep=1, got {pre_ep}")
+    dec_ep = width("decode_moe_ep", world if streamed else pre_ep or world)
+    pre_ep = 1 if streamed else pre_ep or dec_ep
+    pre_tp = width("prefill_attention_tp", None)
+    dec_tp = width("decode_attention_tp", dec_ep if streamed else pre_tp or 1)
+    pre_tp = pre_tp or (1 if streamed else dec_tp)
+    size = max(pre_ep, dec_ep, pre_tp, dec_tp)
+
+    def phase(name, tp, ep, stream):
+        if not stream and ep != size:
+            raise UnsupportedLayoutError(
+                f"{name}_moe_ep={ep} must equal island_size={size} "
+                f"(prefill_moe_ep={pre_ep}, decode_moe_ep={dec_ep}, "
+                f"prefill_attention_tp={pre_tp}, decode_attention_tp={dec_tp})"
+            )
+        if size % tp:
+            raise UnsupportedLayoutError(f"{name}_attention_tp={tp} must divide island_size={size}")
+        attention = ModuleParallelism(SCHEME_TP if tp > 1 else SCHEME_DP, RESIDENCY_RESIDENT, tp)
+        moe = (ModuleParallelism(SCHEME_DP, RESIDENCY_STREAMED) if stream
+               else ModuleParallelism(SCHEME_EP, RESIDENCY_RESIDENT, ep))
+        return PhaseLayout(name, attention, moe, world)
+
+    layout = ServerLayout(
+        phase(PHASE_PREFILL, pre_tp, pre_ep, streamed),
+        phase(PHASE_DECODE, dec_tp, dec_ep, False),
+    )
+    if layout.num_islands > 1:
+        if getattr(args, "nnodes", 1) != 1:
+            raise UnsupportedLayoutError(f"multi-island requires nnodes=1, got nnodes={args.nnodes}")
+        if getattr(args, "distributed_weight_config", None) is not None:
+            raise UnsupportedLayoutError("multi-island refuses distributed_weight_config")
+    return layout
 
 
 @dataclass(frozen=True)

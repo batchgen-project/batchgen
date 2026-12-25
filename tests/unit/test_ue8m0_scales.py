@@ -158,6 +158,7 @@ def test_uses_ue8m0_cpu_returns_false_without_cuda():
         ((9, 0), False),  # SM90: legacy FP32 scales
         ((10, 0), True),  # SM100
         ((10, 3), True),  # SM103
+        ((12, 0), True),  # SM120
     ],
 )
 def test_uses_ue8m0_known_cuda_architectures(monkeypatch, capability, expected):
@@ -165,7 +166,7 @@ def test_uses_ue8m0_known_cuda_architectures(monkeypatch, capability, expected):
     assert uses_ue8m0("cuda") is expected
 
 
-@pytest.mark.parametrize("capability", [(7, 0), (11, 0), (12, 0)])
+@pytest.mark.parametrize("capability", [(7, 0), (11, 0), (13, 0)])
 def test_uses_ue8m0_unknown_cuda_architecture_raises(monkeypatch, capability):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
     with pytest.raises(RuntimeError):

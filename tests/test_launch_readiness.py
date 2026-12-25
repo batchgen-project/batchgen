@@ -39,6 +39,7 @@ from batchgen.runtime.launch_readiness import (  # noqa: E402
     read_with_deadline,
     run_launch_readiness,
 )
+from batchgen.runtime import launch_readiness as readiness  # noqa: E402
 
 
 def _load_leaf_module(module_name):
@@ -475,13 +476,55 @@ def test_a_missing_launch_named_path_fails(tmp_path):
     assert "cannot be read" in result.evidence
 
 
-def test_a_converted_checkpoint_without_a_sidecar_fails(tmp_path):
+@pytest.mark.parametrize(
+    "files, expected",
+    [
+        (["model.safetensors.index.json"], "model.safetensors.index.json"),
+        (["b.safetensors", "a.safetensors"], "a.safetensors"),
+        (["a.safetensors", "model.safetensors.index.json"], "model.safetensors.index.json"),
+    ],
+)
+def test_raw_checkpoint_reads_index_or_first_shard(tmp_path, files, expected):
     converted = tmp_path / "converted"
     converted.mkdir()
-    result = probe(
-        LaunchTarget(model="m", converted_ckpt_dir=converted)
-    ).check_path_reads()
+    (tmp_path / "config.json").write_text("{}")
+    for name in files:
+        (tmp_path / name).write_bytes(b"{}")
+    target = LaunchTarget(
+        model="raw-ckpt-model",
+        cache_dir=tmp_path,
+        converted_ckpt_dir=converted,
+        requires_converted_ckpt=False,
+    )
+    result = probe(target).check_path_reads()
+    assert result.status == STATUS_OK
+    assert "config.json" in result.evidence
+    assert expected in result.evidence
+    assert all(name not in result.evidence for name in files if name != expected)
+
+
+def test_raw_checkpoint_without_index_or_shards_fails(tmp_path):
+    (tmp_path / "config.json").write_text("{}")
+    target = LaunchTarget(
+        model="raw-ckpt-model",
+        cache_dir=tmp_path,
+        requires_converted_ckpt=False,
+    )
+    result = probe(target).check_path_reads()
     assert result.status == STATUS_FAIL
+    assert str(tmp_path / "*.safetensors") in result.evidence
+
+
+@pytest.mark.parametrize("args", [{}, {"model": ""}, {"model": "DeepSeek-V3"}])
+def test_a_converted_checkpoint_without_a_sidecar_fails(tmp_path, args):
+    converted = tmp_path / "converted"
+    converted.mkdir()
+    target = LaunchTarget.from_server_args(
+        types.SimpleNamespace(converted_ckpt_dir=converted, **args)
+    )
+    result = probe(target).check_path_reads()
+    assert result.status == STATUS_FAIL
+    assert str(converted / "*.json") in result.evidence
 
 
 def test_a_stalled_store_read_fails_the_path_check(tmp_path):
@@ -514,14 +557,136 @@ def test_idle_gpus_pass():
     assert result.status == STATUS_OK
 
 
+def test_idle_query_names_the_gpu_of_every_process():
+    seen = []
+
+    def run(argv, timeout):
+        seen.append(tuple(argv))
+        return ""
+
+    probe(LaunchTarget(model="m"), run_nvidia_smi=run).check_gpu_idle()
+    assert seen == [(
+        "nvidia-smi",
+        "--query-compute-apps=gpu_uuid,pid,used_memory",
+        "--format=csv,noheader",
+    )]
+
+
 def test_resident_compute_processes_fail():
     result = probe(
         LaunchTarget(model="m"),
-        run_nvidia_smi=lambda argv, timeout: "41, 512 MiB\n77, 64 MiB\n",
+        run_nvidia_smi=lambda argv, timeout: (
+            "GPU-a, 41, 512 MiB\nGPU-b, 77, 64 MiB\n"
+        ),
         pid_visible=lambda pid: True,
     ).check_gpu_idle()
     assert result.status == STATUS_FAIL
     assert "2 compute process(es)" in result.evidence
+
+
+def test_a_whole_node_launch_judges_every_gpu():
+    """No target set: a process on any GPU of the host is contention."""
+    result = probe(
+        LaunchTarget(model="m"),
+        run_nvidia_smi=lambda argv, timeout: "GPU-other, 41, 512 MiB\n",
+        pid_visible=lambda pid: True,
+    ).check_gpu_idle()
+    assert result.status == STATUS_FAIL
+
+
+def test_a_sibling_lane_on_other_gpus_passes():
+    """P1-1: lane 0 starts (or restarts) while lane 1 serves on disjoint
+    GPUs of the same host; lane 1's processes are not this launch's."""
+    result = probe(
+        LaunchTarget(model="m", target_gpu_uuids=("GPU-a", "GPU-b")),
+        run_nvidia_smi=lambda argv, timeout: (
+            "GPU-c, 41, 70000 MiB\nGPU-d, 42, 70000 MiB\n"
+        ),
+        pid_visible=lambda pid: True,
+    ).check_gpu_idle()
+    assert result.status == STATUS_OK
+    assert "GPU-a, GPU-b" in result.evidence
+    assert "2 compute process(es) on other GPUs" in result.evidence
+
+
+def test_a_process_on_a_target_gpu_fails_beside_a_sibling_lane():
+    result = probe(
+        LaunchTarget(model="m", target_gpu_uuids=("GPU-a", "GPU-b")),
+        run_nvidia_smi=lambda argv, timeout: (
+            "GPU-c, 41, 70000 MiB\nGPU-b, 99, 512 MiB\n"
+        ),
+        pid_visible=lambda pid: True,
+    ).check_gpu_idle()
+    assert result.status == STATUS_FAIL
+    assert "1 compute process(es) still hold target GPU(s) GPU-a, GPU-b" in result.evidence
+    assert "GPU-b, 99" in result.evidence
+    assert "GPU-c, 41" not in result.evidence
+
+
+def test_a_foreign_context_on_a_target_gpu_only_warns():
+    result = probe(
+        LaunchTarget(model="m", target_gpu_uuids=("GPU-a",)),
+        run_nvidia_smi=lambda argv, timeout: "GPU-a, 191475, 474 MiB\n",
+        pid_visible=lambda pid: False,
+    ).check_gpu_idle()
+    assert result.status == STATUS_WARN
+    assert "474 MiB" in result.evidence
+
+
+def test_an_unattributable_row_is_judged_even_with_targets():
+    """A row whose GPU cannot be read is kept: judging it is the safe side."""
+    result = probe(
+        LaunchTarget(model="m", target_gpu_uuids=("GPU-a",)),
+        run_nvidia_smi=lambda argv, timeout: "[N/A], 41, 512 MiB\n",
+        pid_visible=lambda pid: True,
+    ).check_gpu_idle()
+    assert result.status == STATUS_FAIL
+
+
+def test_target_gpu_uuids_must_not_be_empty():
+    with pytest.raises(ValueError):
+        LaunchTarget(model="m", target_gpu_uuids=())
+    with pytest.raises(ValueError):
+        LaunchTarget(model="m", target_gpu_uuids=("GPU-a", " "))
+
+
+@pytest.mark.parametrize(
+    ("visible", "expected"),
+    [
+        ("GPU-a,GPU-b", ("GPU-a", "GPU-b")),
+        (" GPU-a , GPU-b ", ("GPU-a", "GPU-b")),
+        ("0,1", None),
+        ("GPU-a,1", None),
+        ("MIG-x", None),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_from_server_args_takes_target_gpus_from_cuda_visible_devices(
+    visible, expected
+):
+    environ = {} if visible is None else {"CUDA_VISIBLE_DEVICES": visible}
+    target = LaunchTarget.from_server_args(
+        types.SimpleNamespace(model="m"), environ=environ
+    )
+    assert target.target_gpu_uuids == expected
+
+
+def test_cli_gpu_uuid_scopes_the_probe(monkeypatch):
+    captured = {}
+
+    def fake_probe(target, **kwargs):
+        captured["target"] = target
+        return readiness.LaunchReadinessReport(())
+
+    monkeypatch.setattr(readiness, "probe_launch_readiness", fake_probe)
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    assert readiness.main(
+        ["--model", "m", "--gpu-uuid", "GPU-a", "--gpu-uuid", "GPU-b"]
+    ) == 0
+    assert captured["target"].target_gpu_uuids == ("GPU-a", "GPU-b")
+    assert readiness.main(["--model", "m"]) == 0
+    assert captured["target"].target_gpu_uuids is None
 
 
 def test_contexts_outside_this_pid_namespace_only_warn():
@@ -530,7 +695,9 @@ def test_contexts_outside_this_pid_namespace_only_warn():
     they cost memory headroom, not the launch."""
     result = probe(
         LaunchTarget(model="m"),
-        run_nvidia_smi=lambda argv, timeout: "191475, 474 MiB\n191476, 474 MiB\n",
+        run_nvidia_smi=lambda argv, timeout: (
+            "GPU-a, 191475, 474 MiB\nGPU-a, 191476, 474 MiB\n"
+        ),
         pid_visible=lambda pid: False,
     ).check_gpu_idle()
     assert result.status == STATUS_WARN
@@ -541,7 +708,9 @@ def test_contexts_outside_this_pid_namespace_only_warn():
 def test_a_visible_process_fails_even_beside_foreign_contexts():
     result = probe(
         LaunchTarget(model="m"),
-        run_nvidia_smi=lambda argv, timeout: "41, 512 MiB\n191475, 474 MiB\n",
+        run_nvidia_smi=lambda argv, timeout: (
+            "GPU-a, 41, 512 MiB\nGPU-b, 191475, 474 MiB\n"
+        ),
         pid_visible=lambda pid: pid == 41,
     ).check_gpu_idle()
     assert result.status == STATUS_FAIL

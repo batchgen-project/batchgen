@@ -56,6 +56,7 @@ def _state(*, rank=0, completed=False, decoded=10, extra_gpu=0, gpu_pages=4,
         "needs_host_growth": growth > 0,
         "host_growth_pages": growth,
         "current_context_length": 100,
+        "kv_token_budget": 4096,
         "host_token_capacity": 4096,
     }
 
@@ -69,7 +70,11 @@ def _decide(state, *, gpu_free, host_free=None, candidates=None, evict=False):
     return BoundaryHandler.compute_decisions(BoundaryDecisionRequest(
         decode_uuids=tuple(uuids),
         global_seq_state=state,
-        global_candidate_info=candidates or {},
+        global_candidate_info={
+            u: {"current_context_length": (info["pages_needed"] - 1) * 64,
+                "kv_token_budget": 4096, **info}
+            for u, info in (candidates or {}).items()
+        },
         per_rank_free=(gpu_free,),
         chunk_size=64,
         per_node_host_stats=stats,
@@ -480,7 +485,10 @@ def test_only_the_group_mirror_sits_inside_the_carry_out_step():
         return [start < c.lineno < end for c in _calls(_BOUNDARY, name)]
 
     assert inside("_mirror_group_host_page_tables") == [True]
-    assert inside("rebuild_page_table_for_batch") == [False, False, False]
+    # Final publication and the exceptional order correction only. No
+    # intermediate publication of a batch that planning can still change.
+    rebuilds = _calls(_BOUNDARY, "rebuild_page_table_for_batch")
+    assert len(rebuilds) == 2 and all(c.lineno > end for c in rebuilds)
     assert inside("check_host_kv_watermark_trigger") == [False]
 
 

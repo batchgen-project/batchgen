@@ -34,6 +34,7 @@ MODULE_CONTRACT = {
         "batchgen.prefix_reuse.wave_plan",
         "batchgen.worker.state.query_slots",
         "batchgen.sequence",
+        "batchgen.sequence.multimodal",
         "batchgen.worker.token_logprobs",
     ),
     "reads": (
@@ -65,6 +66,7 @@ MODULE_CONTRACT = {
         "seq.prompt_length",
         "seqs[].decode_dp_group",
         "seqs[].evicted_from_dp_group",
+        "seqs[].image_digest",
         "seqs[].prompt_length",
         "seqs[].status",
         "seqs[].uuid",
@@ -80,30 +82,32 @@ MODULE_CONTRACT = {
     ),
 }
 
-from dataclasses import dataclass
 import hashlib
 import logging
 import os
 import time
+from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
 
 from batchgen.sequence import SequenceEntry, SequenceStatus
+from batchgen.sequence.multimodal import digest_bytes, planning_tokens
 
 
 def admitted_prompt_ids(entry: dict) -> torch.Tensor:
-    """Return one admission entry's prompt token ids as a shared CPU int32 tensor."""
+    """Return one admission entry's prompt token ids as a shared CPU tensor."""
     token_ids = entry.get("input_ids")
+    allowed = (np.int32, np.int64) if entry.get("multimodal_inputs") is not None else (np.int32,)
     if not (
         isinstance(token_ids, np.ndarray)
         and token_ids.ndim == 1
-        and token_ids.dtype == np.int32
+        and token_ids.dtype in allowed
     ):
         raise TypeError(
             f"admission entry {entry.get('request_id')!r}: input_ids must be a "
-            f"1-D int32 numpy array, got {type(token_ids).__name__}"
+            f"1-D {'/'.join(d.__name__ for d in allowed)} numpy array, got {type(token_ids).__name__}"
             + (
                 f" of shape {token_ids.shape} and dtype {token_ids.dtype}"
                 if isinstance(token_ids, np.ndarray) else ""
@@ -259,12 +263,21 @@ class IntakePolicy:
             global_idx = start_idx + i
             max_dec = int(entry["max_tokens"])
             prompt_ids.append(admitted_prompt_ids(entry))
+            # The idle worker loop can retain its last admission message.
+            # Transfer image ownership so terminal release also frees that batch.
             new_seq = SequenceEntry(
                 uuid=entry["request_id"],
                 global_idx=global_idx,
                 prompt_length=0,
                 max_decode_length=max_dec,
+                multimodal_inputs=entry.pop("multimodal_inputs", None),
+                token_types=entry.pop("token_types", None),
+                media_namespace=entry.get("media_namespace"),
+                media_digest=entry.get("media_digest"),
             )
+            if prompt_ids[-1].dtype == torch.int64:
+                new_seq.multimodal_input_ids = prompt_ids[-1]
+                del entry["input_ids"]
             new_seq.batch_id = entry.get("batch_id")
             new_seq.priority = entry.get("priority", 0)
             new_seq.sampling_params = entry.get("sampling_params")
@@ -546,7 +559,7 @@ class IntakePolicy:
             fixed.append((int(seq.decode_dp_group), pinned_load(seq)))
 
         prompts = [
-            resolved_tokens(seq, length=seq.prompt_length).tolist()
+            planning_tokens(seq, resolved_tokens(seq, length=seq.prompt_length).tolist())
             for seq in queued
         ]
         packed = iter(pack_groups_for_sharing(
@@ -602,6 +615,8 @@ class IntakePolicy:
             hasher.update(
                 resolved_tokens(seq, length=seq.prompt_length).numpy().tobytes()
             )
+            if identity := digest_bytes(seq):
+                hasher.update(identity)
             hasher.update(int(seq.prompt_length).to_bytes(8, "little"))
         for fixed_rank, load in fixed:
             hasher.update(f"{fixed_rank}:{load:.9e};".encode())
@@ -670,10 +685,18 @@ class IntakePolicy:
         dist_module: Any = None,
     ) -> None:
         """Keep prompts sharing a prefix on one DP rank."""
+        if current_wave and rank_ctx is not None and rank_ctx.decode_group_size > 1:
+            raise RuntimeError(
+                "Pure-DP wave rank reassignment (current_wave=True) is invalid "
+                "under replicated TP-G ownership (decode_group_size > 1)"
+            )
+
         from batchgen.prefix_reuse.wave_plan import assign_ranks_for_sharing
 
         if release_slot is None:
-            from batchgen.worker.state.query_slots import release_query_book_slot as release_slot
+            from batchgen.worker.state.query_slots import (
+                release_query_book_slot as release_slot,
+            )
 
         resolved_pool = pool if pool is not None else ctx.pool
         resolved_rank = rank_ctx.rank if rank_ctx is not None else ctx.rank
@@ -751,7 +774,7 @@ class IntakePolicy:
                     queued.append(seq)
             seqs = queued
             prompts = [
-                resolved_tokens(seq, length=seq.prompt_length).tolist()
+                planning_tokens(seq, resolved_tokens(seq, length=seq.prompt_length).tolist())
                 for seq in seqs
             ]
             packing = pack_wave_ranks(
@@ -783,7 +806,7 @@ class IntakePolicy:
                         continue
                     loads[seq.assigned_rank] += int(getattr(seq, "prompt_length", 0) or 0)
             ranks = assign_ranks_for_sharing(
-                [resolved_tokens(seq, length=seq.prompt_length).tolist() for seq in seqs],
+                [planning_tokens(seq, resolved_tokens(seq, length=seq.prompt_length).tolist()) for seq in seqs],
                 world_size=resolved_world_size,
                 block_tokens=resolved_page_tokens,
                 initial_loads=loads,

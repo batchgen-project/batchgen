@@ -18,7 +18,11 @@ from batchgen.kv_cache.host_kv_mananger_config import (  # noqa: E402
 from batchgen.models.glm.glm5.dsa_schedule import dsa_layer_skips_topk  # noqa: E402
 from batchgen.models.kv_profiles import (  # noqa: E402
     GLM5_2_INDEXER_LAYER_MAP as _GLM5_2_INDEXER_LAYER_MAP,
+)
+from batchgen.models.kv_profiles import (
     GLM5_2_INDEXER_LOGICAL_LAYERS as _GLM5_2_INDEXER_LOGICAL_LAYERS,
+)
+from batchgen.models.kv_profiles import (
     ensure_default_kv_catalog,
 )
 
@@ -76,31 +80,20 @@ def test_aux_gpu_config_threads_layer_map():
 
 
 def test_aux_layers_with_slots_gating_logic():
-    # Mirror of BatchGenWorker._aux_layers_with_slots without constructing a
-    # worker: the gate drops appends for unmapped layers and passes mapped
-    # ones through.
-    from batchgen.worker.engine.batchgen_worker import BatchGenWorker
+    from batchgen.worker.kv_capacity_engine import KVCapacityEngine
+    from batchgen.worker.kv_capacity_state import KVCapacityState
 
-    worker = object.__new__(BatchGenWorker)
-    worker.gpu_paged_kv_cache_manager = types.SimpleNamespace(
-        auxiliary=types.SimpleNamespace(
-            config=types.SimpleNamespace(
-                logical_to_physical_layer=list(_GLM5_2_INDEXER_LAYER_MAP)
-            )
-        )
-    )
-    valid = BatchGenWorker._aux_layers_with_slots(worker)
-    assert valid == frozenset(_GLM5_2_INDEXER_LOGICAL_LAYERS)
-    # Unmapped pools (map None) gate nothing.
-    worker2 = object.__new__(BatchGenWorker)
-    worker2.gpu_paged_kv_cache_manager = types.SimpleNamespace(
-        auxiliary=types.SimpleNamespace(
-            config=types.SimpleNamespace(logical_to_physical_layer=None)
-        )
-    )
-    assert BatchGenWorker._aux_layers_with_slots(worker2) is None
-    # Uninitialized aux: None and NOT cached.
-    worker3 = object.__new__(BatchGenWorker)
-    worker3.gpu_paged_kv_cache_manager = None
-    assert BatchGenWorker._aux_layers_with_slots(worker3) is None
-    assert getattr(worker3, "_aux_layers_with_slots_cache", False) is False
+    def engine(layer_map):
+        state = KVCapacityState()
+        config = types.SimpleNamespace(logical_to_physical_layer=layer_map)
+        auxiliary = types.SimpleNamespace(config=config)
+        state.update_gpu_pool_state(manager=types.SimpleNamespace(auxiliary=auxiliary))
+        return KVCapacityEngine(state)
+
+    mapped = engine(list(_GLM5_2_INDEXER_LAYER_MAP))
+    assert mapped._aux_layers_with_slots() == frozenset(_GLM5_2_INDEXER_LOGICAL_LAYERS)
+    assert engine(None)._aux_layers_with_slots() is None
+    # An uninitialized pool must not poison the cache for later calls.
+    empty = KVCapacityEngine(KVCapacityState())
+    assert empty._aux_layers_with_slots() is None
+    assert empty.kv_state.aux_layers_with_slots_cache is False

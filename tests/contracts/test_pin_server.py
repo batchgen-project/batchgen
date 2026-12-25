@@ -190,6 +190,7 @@ PINS = {
                 "user",
                 "reasoning_effort",
                 "tools",
+                "response_format",
                 "thinking",
                 "enable_thinking",
                 "clear_thinking",
@@ -233,8 +234,10 @@ PINS = {
                 "tool_calls",
             ],
             "members": {},
-            "public_methods": [],
-            "methods": {},
+            "public_methods": ["validate_content"],
+            "methods": {
+                "validate_content": {"params": ["cls", "content"], "returns": None},
+            },
         },
         "CloseSessionRequest": {
             "kind": "class",

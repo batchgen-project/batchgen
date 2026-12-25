@@ -65,6 +65,8 @@ class Parameter_Server {
     // the shared-memory logger of the allocations it owns.
     Parameter_Server(const std::string& log_level, bool enable_hugetlbfs,
                      bool enable_thp = false);
+    Parameter_Server(const std::string& log_level, bool enable_hugetlbfs,
+                     bool enable_thp, const std::vector<int>& allowed_numa_nodes);
     ~Parameter_Server();
     void Init(std::string& shm_name, std::string& tensor_meta_shm_name,
               int64_t byte_size, std::string& model_weights_path,
@@ -104,6 +106,7 @@ class Parameter_Server {
     std::unordered_map<std::string, torch::Tensor> skeleton_state_dict_;
     bool enable_hugetlbfs;
     bool enable_thp_ = false;
+    std::vector<int> allowed_numa_nodes_;
     int weights_memfd_fd_ = -1;
     int tensor_meta_memfd_fd_ = -1;
     void _load_cus_format_file_to_host_mem(

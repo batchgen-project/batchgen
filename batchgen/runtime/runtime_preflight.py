@@ -34,7 +34,10 @@ MODULE_CONTRACT = {
 
 import torch
 
-from batchgen.runtime.kernel_compat import check_flashinfer_version, check_kernels_version
+from batchgen.runtime.kernel_compat import (
+    check_flashinfer_version,
+    check_kernels_version,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +115,11 @@ class RuntimeContract:
     require_deepgemm: bool = False
     deepgemm_symbols: tuple[str, ...] = ()
     blackwell: RuntimeContract | None = None
+    sm120: RuntimeContract | None = None
+    capabilities: tuple[tuple[int, int], ...] = ()
+    # An explicit device list also forbids selecting the default contract
+    # when CUDA is absent or no specialization exists for the device.
+    supported_capabilities: tuple[tuple[int, int], ...] | None = None
 
 
 _COMMON_EXTENSIONS = (
@@ -223,6 +231,17 @@ _SM103A_EXTENSIONS = (
     )
 )
 
+_SM120_DSA_MODULES = (
+    "batchgen_kernels.triton.sm120_sparse_mla",
+    "batchgen_kernels.triton.sm120_mqa_logits",
+)
+_SM120_FP8_DSA_MODULES = (
+    "flashinfer",
+    "libucx",
+    "batchgen_kernels.triton.sm120_fp8_gemm",
+    "batchgen_kernels.triton.sm120_fp8_moe",
+) + _SM120_DSA_MODULES
+
 # These are exact model-type contracts, not family-wide fallback rules.  A new
 # model type must be added here before it can enter the production server path.
 _CONTRACTS: dict[str, RuntimeContract] = {
@@ -280,6 +299,24 @@ _CONTRACTS: dict[str, RuntimeContract] = {
                          "fp8_gemm_nt", "m_grouped_fp8_gemm_nt_contiguous",
                          "get_m_alignment_for_contiguous_layout"),
         ),
+        capabilities=((9, 0), (10, 0), (10, 3), (12, 0)),
+        sm120=RuntimeContract(
+            modules=_SM120_FP8_DSA_MODULES,
+            extensions=(
+                _BLACKWELL_COMMON_EXTENSIONS + _DSA_PAGE_SPLIT_INDEXER_EXTENSIONS
+                + _ext(
+                    "attention._C_add_rmsnorm_fp8_quant",
+                    "attention._C_fast_hadamard_transform",
+                    "attention._C_fused_rope_hadamard",
+                    "attention._C_fused_q_split",
+                    "moe._C_fp8_blockwise_ops",
+                    "moe._C_routing",
+                    "moe._C_dispatch_scatter_3d",
+                    "common._C_spin_delay",
+                )
+            ),
+            require_deepgemm=False,
+        ),
     ),
     "deepseek_v2": RuntimeContract(
         modules=("flash_attn", "libucx"),
@@ -291,6 +328,19 @@ _CONTRACTS: dict[str, RuntimeContract] = {
             "common._C_mgn_ops", "moe._C_fused_moe_token_permutation"
         ),
         hopper_extensions=_ext("attention._C_fused_q_split"),
+    ),
+    "deepseek_v41": RuntimeContract(
+        capabilities=((9, 0), (10, 0), (12, 0)),
+        modules=("libucx",),
+        extensions=_ext("moe._C_marlin_grouped_gemm"),
+        blackwell=RuntimeContract(
+            modules=("flashinfer", "libucx"),
+            extensions=_ext("moe._C_marlin_grouped_gemm"),
+        ),
+        sm120=RuntimeContract(
+            modules=("flashinfer", "libucx"),
+            extensions=_ext("moe._C_marlin_grouped_gemm"),
+        ),
     ),
     "deepseek_v4": RuntimeContract(
         modules=("flash_attn", "libucx"),
@@ -330,6 +380,15 @@ _CONTRACTS: dict[str, RuntimeContract] = {
         extensions=_KDA_EXTENSIONS + _DSA_PAGE_SPLIT_INDEXER_EXTENSIONS,
         hopper_extensions=_KDA_HOPPER_EXTENSIONS,
         require_deepgemm=True,
+        capabilities=((9, 0), (10, 0), (10, 3), (12, 0)),
+        sm120=RuntimeContract(
+            modules=("flashinfer", "libucx") + _SM120_DSA_MODULES,
+            extensions=(
+                _BLACKWELL_COMMON_EXTENSIONS + _ext("conv1d._C_causal_conv1d")
+                + _DSA_PAGE_SPLIT_INDEXER_EXTENSIONS
+            ),
+            require_deepgemm=False,
+        ),
     ),
     "kimi_k25": RuntimeContract(
         modules=("flash_attn", "libucx"),
@@ -363,21 +422,49 @@ _CONTRACTS: dict[str, RuntimeContract] = {
             require_deepgemm=True,
             deepgemm_symbols=("fp8_paged_mqa_logits", "get_paged_mqa_logits_metadata"),
         ),
+        capabilities=((9, 0), (10, 0), (10, 3), (12, 0)),
+        sm120=RuntimeContract(
+            modules=_SM120_FP8_DSA_MODULES,
+            extensions=(
+                _BLACKWELL_COMMON_EXTENSIONS + _DSA_PAGE_SPLIT_INDEXER_EXTENSIONS
+                + _ext("common._C_mgn_ops")
+            ),
+            require_deepgemm=False,
+        ),
     ),
     # Flash serving uses FA3, DeepGEMM page-split indexer scoring, and fused
     # RMSNorm just like A49B. Require its model package explicitly so a partial
     # install fails before worker startup.
     "hy_v4_flash": RuntimeContract(
+        supported_capabilities=((9, 0), (12, 0)),
         modules=(
             "flash_attn_interface",
             "libucx",
             "batchgen.models.hy.hy_v4_flash.config",
+            # Packed MLA reads and writes use the same Triton module on Hopper.
+            "batchgen_kernels.triton.sm120_sparse_mla",
         ),
         extensions=(
             _COMMON_EXTENSIONS + _DSA_PAGE_SPLIT_INDEXER_EXTENSIONS
             + _ext("common._C_mgn_ops")
         ),
         require_deepgemm=True,
+        sm120=RuntimeContract(
+            modules=(
+                "batchgen_kernels.triton.sm120_fp8_gemm",
+                "batchgen_kernels.triton.sm120_fp8_moe",
+                "batchgen_kernels.triton.sm120_sparse_mla",
+                "batchgen_kernels.triton.sm120_compressed_indexer",
+                "flashinfer",
+                "libucx",
+                "batchgen.models.hy.hy_v4_flash.config",
+            ),
+            extensions=(
+                _BLACKWELL_COMMON_EXTENSIONS + _DSA_PAGE_SPLIT_INDEXER_EXTENSIONS
+                + _ext("common._C_mgn_ops")
+            ),
+            require_deepgemm=False,
+        ),
     ),
 }
 
@@ -426,6 +513,13 @@ _BLACKWELL_CONTRACTS = {
 }
 
 
+_SM120_CONTRACTS = {
+    model_type: contract.sm120
+    for model_type, contract in _CONTRACTS.items()
+    if contract.sm120 is not None
+}
+
+
 def _detect_runtime_capability() -> tuple[tuple[int, int], int | None]:
     """Return one capability snapshot for backend and contract selection."""
     if not torch.cuda.is_available():
@@ -443,6 +537,8 @@ def _decode_backend_for_capability(
         return "wgmma" if sm_count == 78 else "fa3"
     if capability[0] == 10:
         return "flashmla"
+    if capability == (12, 0):
+        return "sm120"
     raise RuntimePreflightError(
         f"unsupported CUDA compute capability {capability}; no decode backend"
     )
@@ -452,9 +548,25 @@ def _contract_for_capability(
     model_type: str, capability: tuple[int, int]
 ) -> RuntimeContract:
     """Select the exact model contract from the one capability snapshot."""
+    contract = _CONTRACTS[model_type]
+    if contract.capabilities and capability not in contract.capabilities:
+        raise RuntimePreflightError(f"{model_type} unsupported capability {capability}")
+    allowed = contract.supported_capabilities
+    if allowed is not None and capability not in allowed:
+        supported = ", ".join(f"sm{major}{minor}" for major, minor in allowed)
+        raise RuntimePreflightError(
+            f"{model_type} support for sm{capability[0]}{capability[1]} "
+            f"is not yet implemented; supported architectures: {supported}"
+        )
+    if capability == (12, 0):
+        if model_type in _SM120_CONTRACTS:
+            return _SM120_CONTRACTS[model_type]
+        raise RuntimePreflightError(
+            f"model type {model_type!r} has no declared sm_120 runtime contract"
+        )
     if capability[0] == 10 and model_type in _BLACKWELL_CONTRACTS:
         return _BLACKWELL_CONTRACTS[model_type]
-    return _CONTRACTS[model_type]
+    return contract
 
 
 def _site_roots() -> tuple[Path, ...]:
@@ -583,7 +695,7 @@ def _check_core_engine() -> None:
 
 # Pinned Torch per CUDA channel. Keep in sync with the check in
 # scripts/build_source_runtime.sh.
-_TORCH_PINS = {"cu128": "2.9.0", "cu130": "2.13.0", "cu132": "2.15.0"}
+_TORCH_PINS = {"cu128": ("2.9.0",), "cu130": ("2.13.0", "2.14."), "cu132": ("2.15.0",)}
 
 
 def _check_torch() -> None:
@@ -596,8 +708,9 @@ def _check_torch() -> None:
             f"expected one of {sorted(_TORCH_PINS)}"
         )
     if not version.startswith(pinned):
+        expected = " or ".join(p + "x" if p.endswith(".") else p for p in pinned)
         raise RuntimePreflightError(
-            f"Torch {version!r} is unsupported; expected {pinned} for "
+            f"Torch {version!r} is unsupported; expected {expected} for "
             f"{expected_channel} with the pinned CUDA ABI"
         )
     expected_cuda = (
@@ -725,6 +838,8 @@ def run_runtime_preflight(server_args: object) -> str:
     model_type = _resolve_model_type(model)
     capability, sm_count = _detect_runtime_capability()
     contract = _contract_for_capability(model_type, capability)
+    if sm_count is None and _CONTRACTS[model_type].supported_capabilities is not None:
+        raise RuntimePreflightError(f"{model_type} requires a detected CUDA device")
     decode_backend = _decode_backend_for_capability(capability, sm_count)
     _check_tokenizer(model)
 

@@ -287,7 +287,7 @@ _warned_mxfp4_v2 = False
 _warned_mxfp4_v3 = False
 
 # v2 variant -> (TM 16-row m-blocks per CTA, TN 16-column n-blocks per CTA).
-MXFP4_V2_VARIANTS = {0: (1, 16), 1: (2, 16), 2: (2, 8)}
+MXFP4_V2_VARIANTS = {0: (1, 16), 1: (2, 16), 2: (2, 8), 3: (1, 8), 4: (1, 4), 5: (1, 8)}
 # The v2 kernels fold the E2M1 2^126 rebias into the scale (bf16 2^(e-1));
 # byte 129 would reach the bf16 Inf/NaN exponent.
 MXFP4_V2_MAX_SCALE_BYTE = 128
@@ -531,12 +531,12 @@ def check_mxfp4_scales_v2_compatible(scales: torch.Tensor) -> None:
 
 
 def _check_v2_variant(variant: int, prob_n: int):
-    if variant not in MXFP4_V2_VARIANTS:
+    if type(variant) is not int or variant not in MXFP4_V2_VARIANTS:
         raise ValueError(
             f"mxfp4 v2 variant must be one of {sorted(MXFP4_V2_VARIANTS)}, "
             f"got {variant}")
     tn = MXFP4_V2_VARIANTS[variant][1]
-    if prob_n % (16 * tn) != 0:
+    if prob_n <= 0 or prob_n % (16 * tn) != 0:
         raise ValueError(
             f"mxfp4 v2 variant {variant}: prob_n={prob_n} not a multiple of "
             f"{16 * tn}")
@@ -604,6 +604,119 @@ def marlin_grouped_stage1_fused_mxfp4_situ_v2(
     )
 
 
+def marlin_mxfp4_v2_launch_config(variant: int, fused: bool = False):
+    """Mirror the CUDA Layout for CPU planning. fused means two-pass SiTU."""
+    _check_v2_variant(variant, 256)
+    tm, tn = MXFP4_V2_VARIANTS[variant]
+    threads = 128 if tn == 4 else 256
+    budget = (56 if variant in (4, 5) else 112) * 1024
+    staging = (2 * tn + 1) * 16 * tm
+    for stages in range(8, 2, -1):
+        b = max(stages * 64 * tn, 4 * threads, staging)
+        size = 16 * (b + stages * (4 * tn + 256 * tm) + (staging if fused else 0))
+        if size <= budget:
+            return stages, size
+    raise ValueError("Marlin tile exceeds shared memory budget")
+
+
+def _check_v2_split(A, split_k, partials, n, k, experts, matrices):
+    if type(split_k) is not int or not 1 <= split_k <= k // 128:
+        raise ValueError("split_k must be between 1 and K // 128")
+    if split_k == 1:
+        if partials is not None:
+            raise ValueError("partials require split_k > 1")
+        return
+    if (A.ndim != 2 or not len(A) or experts != matrices or partials is None
+            or partials.shape != (split_k, len(A), n) or partials.device != A.device
+            or partials.dtype != torch.float32 or not partials.is_contiguous()
+            or partials.storage_offset() % 2):
+        raise ValueError("expected one matrix per expert and aligned FP32 [split_k, capacity, N]")
+
+
+def _reduce_output(partials, total_live, fused):
+    if (partials.ndim != 3 or partials.size(0) < 2 or min(partials.shape) <= 0
+            or partials.dtype != torch.float32 or not partials.is_cuda
+            or not partials.is_contiguous() or (fused and partials.size(2) % 2)
+            or total_live.dtype != torch.int32 or total_live.numel() != 1
+            or total_live.device != partials.device):
+        raise ValueError("expected CUDA FP32 split partials and colocated int32 live count")
+    _, capacity, n = partials.shape
+    return partials.new_empty((capacity, n // 2 if fused else n), dtype=torch.bfloat16)
+
+
+def marlin_v2_splitk_reduce_bf16(partials, total_live):
+    """Sum in split order. Rows after total_live are undefined."""
+    out = _reduce_output(partials, total_live, False)
+    _load_module().marlin_v2_splitk_reduce_bf16(partials, total_live, out)
+    return out
+
+
+def marlin_v2_splitk_reduce_swiglu_clamp(partials, total_live, slots, routes, round_fp8=False):
+    """slots maps each flattened route to its grouped output row."""
+    out = _reduce_output(partials, total_live, True)
+    if (slots.shape != (len(out),) or slots.dtype != torch.int64
+            or routes.ndim != 2 or routes.numel() != len(out) or routes.dtype != torch.float32
+            or any(t.device != out.device or not t.is_contiguous() for t in (slots, routes))):
+        raise ValueError("expected colocated int64 slots and FP32 [tokens, top_k] routes")
+    if round_fp8 and out.size(1) % 32:
+        raise ValueError("FP8 requires group-32 width")
+    _load_module().marlin_v2_splitk_reduce_swiglu_clamp(
+        partials, total_live, out, slots, routes, round_fp8)
+    return out
+
+
+def _sm90_module(x, *others):
+    if not x.is_cuda or any(
+        t.device != x.device or not t.is_contiguous() for t in (x, *others)
+    ):
+        raise ValueError("expected contiguous tensors on one CUDA device")
+    mod = _load_module()
+    if mod is None:
+        raise RuntimeError("SM90 GEMV requires the Marlin grouped extension")
+    return mod
+
+
+def _check_sm90_gemv(a_q, a_s, w, w_s):
+    if a_q.ndim != 2 or w.ndim != 2:
+        raise ValueError("expected [M,K] activation and matrix weights")
+    m, k = a_q.shape
+    n = w.size(-2)
+    if not k or not n or k % 32 or n % 32 or w.size(-1) != k:
+        raise ValueError("expected matching group-32 K and N divisible by 32")
+    if a_s.shape != (m, k // 32) or w_s.shape != (n // 32, k // 32):
+        raise ValueError("invalid group-32 activation or weight scales")
+    fp8 = (torch.float8_e4m3fn, torch.uint8)
+    if a_q.dtype not in fp8 or w.dtype not in fp8:
+        raise TypeError("expected E4M3FN bytes")
+    if any(s.dtype not in (torch.uint8, torch.float8_e8m0fnu) for s in (a_s, w_s)):
+        raise TypeError("expected UE8M0 scales")
+
+
+def dsv41_sm90_mxfp8_gemv(a_q, a_s, w, w_s, out=None):
+    """Compute BF16 [M,N] with a shared scale per 32x32 weight block."""
+    _check_sm90_gemv(a_q, a_s, w, w_s)
+    return _sm90_module(a_q, a_s, w, w_s).dsv41_sm90_mxfp8_gemv(a_q, a_s, w, w_s, out)
+
+
+def marlin_v2_compact_active_experts(expert_counts: torch.Tensor):
+    """Return ascending positive-count expert IDs (unused tail undefined) and device count."""
+    _check_counts("expert_counts", expert_counts, expert_counts.numel())
+    if expert_counts.ndim != 1 or not expert_counts.is_contiguous():
+        raise ValueError("expected contiguous expert_counts [E]")
+    return _load_module().marlin_v2_compact_active_experts(expert_counts)
+
+
+def _check_v2_active(A, experts, matrices, active_experts, active_count):
+    if active_experts is None and active_count is None:
+        return
+    if active_experts is None or active_count is None or experts != matrices:
+        raise ValueError("provide both active vectors and one matrix per expert")
+    for t, length in ((active_experts, experts), (active_count, 1)):
+        if (t.shape != (length,) or t.dtype != torch.int32 or t.device != A.device
+                or not t.is_contiguous()):
+            raise ValueError("expected colocated contiguous int32 active vectors [E] and [1]")
+
+
 def marlin_grouped_m16_mxfp4_v2(
     A: torch.Tensor,
     B_ptrs: torch.Tensor,
@@ -620,30 +733,52 @@ def marlin_grouped_m16_mxfp4_v2(
     max_m_tiles: int,
     *,
     variant: int = 2,
+    split_k: int = 1,
+    partials: torch.Tensor | None = None,
+    active_experts: torch.Tensor | None = None,
+    active_count: torch.Tensor | None = None,
+    output: torch.Tensor | None = None,
 ) -> None:
     """K3 MXFP4 grouped GEMM v2 (S3 down projection / standalone): same
     contract and checks as marlin_grouped_m16_mxfp4, plus `variant`.
+    Split-K writes grouped FP32 partials instead of dereferencing C_ptrs.
+    With one matrix per expert, output can replace C_ptrs for unsplit writes.
     max_m_tiles is accepted for interchangeability but does not limit rows.
     Scale bytes must be <= 128 (check_mxfp4_scales_v2_compatible)."""
+    if output is not None:
+        if partials is not None or split_k != 1:
+            raise ValueError("output requires split_k=1 and no partials")
+        if (num_matrices != num_experts or output.device != A.device
+                or output.dtype != torch.bfloat16 or output.shape != (A.size(0), prob_n)
+                or not output.is_contiguous() or output.data_ptr() % 16):
+            raise ValueError("expected one matrix per expert and aligned BF16 output [capacity, N]")
     _require_mxfp4_kernels(2)
     _check_activation("A", A, prob_k)
     E = int(num_experts)
     _check_counts("expert_counts", expert_counts, E)
     _check_counts("expert_starts", expert_starts, E)
     _check_ptr_array("B_ptrs", B_ptrs, num_matrices)
-    _check_ptr_array("C_ptrs", C_ptrs, num_matrices)
+    _check_v2_split(A, split_k, partials, prob_n, prob_k, E, num_matrices)
+    _check_v2_active(A, E, num_matrices, active_experts, active_count)
+    if split_k == 1 and output is None:
+        _check_ptr_array("C_ptrs", C_ptrs, num_matrices)
     _check_ptr_array("scales_ptrs", scales_ptrs, num_matrices)
     _check_m16_shapes(prob_n, prob_k)
     if n_tiles != prob_n // 256:
         raise ValueError(f"n_tiles={n_tiles} != prob_n//256={prob_n // 256}")
     _check_v2_variant(variant, prob_n)
 
+    extra = (split_k, partials) if split_k > 1 else ()
+    if output is not None:
+        extra = (split_k, partials, active_experts, active_count, output)
+    elif active_count is not None:
+        extra = (split_k, partials, active_experts, active_count)
     mod = _load_module()
     mod.grouped_marlin_gemm_m16_mxfp4_v2(
         A, B_ptrs, C_ptrs, scales_ptrs,
         expert_starts, expert_counts,
         E, prob_n, prob_k, workspace, num_matrices, n_tiles, max_m_tiles,
-        variant,
+        variant, *extra,
     )
 
 

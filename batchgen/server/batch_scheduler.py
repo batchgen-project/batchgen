@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 MODULE_CONTRACT = {
-    "purpose": 'Server-side batch and turn scheduling loop bridging intake/scheduling pools, storage, and worker manager.',
+    "purpose": 'Schedule batches and turns, including ordered, capability-based prompt preparation.',
     "state_lifetime": 'process',
     "owned_mutable_state": (
         "BatchScheduler._task",
         "BatchScheduler._stopped",
         "BatchScheduler._intake_pool",
+        "BatchScheduler._island_router",
+        "BatchScheduler._deployments",
+        "BatchScheduler._capacities",
         "BatchScheduler._scheduling_pool",
         "BatchScheduler._turn_waiters",
         "BatchScheduler._detached_turns",
@@ -16,8 +19,11 @@ MODULE_CONTRACT = {
     ),
     "allowed_collaborators": (
         'batchgen.config.tokenizer_registry',
+        'batchgen.sequence.multimodal',
+        'batchgen.sequence.video',
         'batchgen.server.agent_sessions',
         'batchgen.server.intake_pool',
+        'batchgen.server.island_router',
         'batchgen.server.io_struct',
         'batchgen.server.scheduling_pool',
         'batchgen.server.server_args',
@@ -35,11 +41,14 @@ import os
 import threading
 import time
 import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
 from batchgen.server.agent_sessions import TurnError
+from batchgen.server.intake_pool import IntakeEntry, IntakePool, Priority
 from batchgen.server.io_struct import (
     BatchEndpoint,
     BatchObject,
@@ -56,7 +65,7 @@ from batchgen.server.io_struct import (
     ToolCallFunction,
     batchgen_debug_refusal,
 )
-from batchgen.server.intake_pool import IntakeEntry, IntakePool, Priority
+from batchgen.server.island_router import IslandRouter, startup_transient_contract
 from batchgen.server.scheduling_pool import SchedulingPool
 from batchgen.server.server_args import ServerArgs
 from batchgen.server.storage import StorageManager
@@ -162,6 +171,9 @@ _PROMPT_BUILD_THREADS = max(1, min(8, os.cpu_count() or 1))
 # A batch is split into this many contiguous chunks per thread, so a slow
 # chunk does not leave the other threads idle while it finishes.
 _PROMPT_BUILD_CHUNKS_PER_THREAD = 4
+# A native batch encoder can parallelize internally. Bound the number of
+# potentially long prompts materialized together in a single invocation.
+_CHAT_BATCH_SIZE = 64
 
 
 def prompt_ids_array(token_ids: Any) -> np.ndarray:
@@ -190,6 +202,146 @@ def prompt_ids_array(token_ids: Any) -> np.ndarray:
             f"[{array.min()}, {array.max()}]"
         )
     return np.ascontiguousarray(array, dtype=np.int32)
+
+
+@dataclass(frozen=True)
+class _MultimodalPrompt:
+    input_ids: np.ndarray
+    token_types: Any
+    multimodal_inputs: Any
+    media_digest: Optional[str] = None
+
+    def __len__(self):
+        return len(self.input_ids)
+
+
+def _prompt_fields(prompt):
+    if isinstance(prompt, _MultimodalPrompt):
+        fields = {
+            "input_ids": prompt.input_ids,
+            "token_types": prompt.token_types,
+            "multimodal_inputs": prompt.multimodal_inputs,
+        }
+        if prompt.media_digest is not None:
+            fields["media_digest"] = prompt.media_digest
+        return fields
+    return {"input_ids": prompt}
+
+
+def _prepare_media(messages):
+    """Keep request objects reusable and record media in prompt order."""
+    videos, media_types = [], []
+
+    def prepare(part):
+        kind = part.get("type")
+        if kind == "tool_result":
+            return dict(part, content=content(part.get("content")))
+        if kind in ("video", "video_url"):
+            from batchgen.sequence.video import decode_video, parse_video_source
+
+            video = decode_video(*parse_video_source(part))
+            videos.append(video)
+            media_types.append(1)
+            return {"type": "video", "video": video.frames, "video_metadata": video}
+        if kind in ("image", "image_url"):
+            media_types.append(0)
+        elif kind != "text":
+            raise ValueError(f"Unsupported multimodal part: {kind}")
+        return part
+
+    def content(value):
+        return [prepare(part) for part in value] if isinstance(value, list) else value
+
+    prepared = [dict(m, content=content(m["content"])) if "content" in m else m for m in messages]
+    return prepared, media_types, videos
+
+
+def _processor_output(result, model, media_types, videos):
+    import torch
+
+    if isinstance(result, Mapping):
+        inputs = dict(result)
+        ids, types = inputs.pop("input_ids"), inputs.pop("token_types")
+    else:
+        ids, types, inputs = result
+    if isinstance(ids, torch.Tensor):
+        if ids.device.type != "cpu" or ids.dtype != torch.int64:
+            raise ValueError(f"{model}: expected CPU int64 input_ids tensor")
+        ids = ids.numpy()
+    if types is not None and (
+        not isinstance(types, torch.Tensor) or types.device.type != "cpu" or types.dtype != torch.long
+    ):
+        raise ValueError(f"{model}: expected CPU int64 token_types tensor")
+    if media_types and (types is None or not inputs):
+        raise ValueError(f"Tokenizer for {model} did not prepare multimodal content")
+    if media_types and ((types < -1).any() or (types >= 0).sum() < len(media_types)):
+        raise ValueError("Expected token_types to mark each media item")
+    if isinstance(inputs, Mapping):
+        inputs = dict(inputs)
+        for key in ("pixel_values", "grid_thw"):
+            tensor = inputs.get(key)
+            dtypes = (torch.bfloat16, torch.float32) if key == "pixel_values" else (torch.int64,)
+            if (
+                not isinstance(tensor, torch.Tensor)
+                or tensor.device.type != "cpu"
+                or not tensor.numel()
+                or tensor.dtype not in dtypes
+            ):
+                raise ValueError(f"{model}: expected nonempty CPU {key} tensor with dtype in {dtypes}")
+        if inputs["grid_thw"].shape != (len(media_types), 3):
+            raise ValueError("Expected one grid_thw triple per media item")
+        if "mrope_delta" in inputs and torch.as_tensor(inputs["mrope_delta"]).device.type != "cpu":
+            raise ValueError(f"{model}: mrope_delta must be on the host")
+        inputs["media_types"] = media_types
+        if videos:
+            digests = [video.source_digest for video in videos]
+            inputs.setdefault("source_digests", digests)
+            inputs.update(
+                video_digests=digests,
+                frame_indices=[video.frame_indices for video in videos],
+                timestamps_sec=[video.timestamps_sec for video in videos],
+                sample_fps=[video.sample_fps for video in videos],
+                source_fps=[video.source_fps for video in videos],
+            )
+    elif videos:
+        raise ValueError("Expected a multimodal mapping for video inputs")
+    return ids, types, inputs
+
+
+def _process_images(tokenizer, messages, model, image_count, template_kwargs):
+    """The tokenizer declares image support by exposing process_multimodal."""
+    process = getattr(tokenizer, "process_multimodal", None)
+    if not callable(process):
+        raise ValueError(f"Model {model!r} does not support multimodal image inputs")
+
+    import torch
+
+    with torch.no_grad():
+        inputs = dict(process(messages, add_generation_prompt=True, **template_kwargs))
+    for key in ("input_ids", "token_types", "pixel_values", "grid_thw"):
+        tensor = inputs.get(key)
+        dtypes = (torch.bfloat16, torch.float32) if key == "pixel_values" else (torch.int64,)
+        if (not isinstance(tensor, torch.Tensor) or tensor.device.type != "cpu"
+                or tensor.dtype not in dtypes):
+            raise ValueError(f"{model}: expected CPU {key} tensor with dtype in {dtypes}")
+    ids = inputs.pop("input_ids").numpy()
+    types = inputs.pop("token_types")
+    if ids.ndim != 1 or not ids.size or types.shape != ids.shape:
+        raise ValueError(f"{model}: expected aligned, nonempty flat input_ids and token_types")
+    if ids.min() < 0 or ids.max() > _INT32_MAX:
+        raise ValueError(f"{model}: input_ids outside [0, {_INT32_MAX}]")
+    if (types < -1).any() or (types >= 0).sum().item() < image_count:
+        raise ValueError(f"{model}: token_types must mark image tokens and use -1 for text")
+    if "mrope_delta" in inputs and torch.as_tensor(inputs["mrope_delta"]).device.type != "cpu":
+        raise ValueError(f"{model}: mrope_delta must be on the host")
+    grid = inputs["grid_thw"]
+    pixels = inputs["pixel_values"]
+    if grid.shape != (image_count, 3) or (grid <= 0).any():
+        raise ValueError(f"{model}: expected a positive grid_thw triple per image")
+    patches = sum(math.prod(row) for row in grid.tolist())
+    if pixels.ndim < 2 or not pixels.numel() or len(pixels) not in (image_count, patches):
+        raise ValueError(f"{model}: pixel_values must contain one row per image or patch")
+    return _MultimodalPrompt(np.ascontiguousarray(ids), types, inputs)
 
 
 def tokenizer_family_mismatch(
@@ -357,6 +509,7 @@ class BatchScheduler:
     # more: the pump forwards one and exits. ``None`` (end-of-stream) is
     # terminal too. Every other item, including a per-request completion that
     # carries an ``error``, keeps the pump reading.
+    _num_islands = 1
     _PUMP_TERMINAL_TYPES = frozenset({"pool_shutdown", "channel_error"})
 
     def __init__(
@@ -378,14 +531,25 @@ class BatchScheduler:
         self._pool_mode = True
         self._max_intake_capacity = getattr(server_args, 'max_intake_capacity', 1_000_000)
         self._batch_timeout = 86400  # 24h default, matches completion_window
-        self._intake_pool = IntakePool(max_capacity=self._max_intake_capacity)
+        self._num_islands = getattr(worker, "num_islands", 1)
+        self._island_router = IslandRouter() if self._num_islands > 1 else None
+        self._deployments: Dict[int, dict] = {}
+        self._capacities: Dict[int, dict] = {}
+        self._intake_pool = IntakePool(
+            max_capacity=self._max_intake_capacity,
+            # 256 tokens (4 x 64-token KV pages) clears standard chat/system
+            # headers so unrelated prompts never collapse into one sticky group
+            # while genuine shared-prefix cohorts still group cleanly.
+            prefix_block_size=256 if self._island_router else 0,
+        )
         self._scheduling_pool = SchedulingPool(capacity=0)
         self._trajectory_pool_info: Optional[Dict[str, Any]] = None
         self.max_model_len: Optional[int] = None
         # Published with max_model_len by the same worker message; report-only.
         self.startup_transient: Optional[List[StartupTransientObject]] = None
         self._deployment_ready = asyncio.Event()
-        self._pool_initialized = False  # First batch triggers worker init
+        # Multi-island startup already broadcast init to obtain all capacities.
+        self._pool_initialized = self._num_islands > 1
         self._completion_listener_task: Optional[asyncio.Task] = None
         self._drain_task: Optional[asyncio.Task] = None
         # Completion delivery is generation-scoped: one daemon pump thread per
@@ -500,6 +664,9 @@ class BatchScheduler:
         self.max_model_len = None
         self.startup_transient = None
         self._deployment_ready.clear()
+        self._trajectory_pool_info = None
+        self._deployments.clear()
+        self._capacities.clear()
 
     def resume(self) -> None:
         self._quiesced.clear()
@@ -521,6 +688,9 @@ class BatchScheduler:
         # this generation can ever complete.  This runs on the restart's
         # thread, not the scheduler loop, so the task side is scheduled
         # through the loop.
+        # Clear any late snapshots from the retiring generation before
+        # accepting the new queue's first item.
+        self._call_on_loop(self._clear_deployment, "reset generation capacity")
         self._start_completion_pump()
         loop = self._loop
         if loop is None or not loop.is_running():
@@ -661,6 +831,11 @@ class BatchScheduler:
                         {"type": "channel_error", "error": str(exc)},
                     )
                     break
+                if (self._num_islands > 1 and isinstance(item, dict)
+                        and item.get("generation") != self.worker.response_generation):
+                    logger.warning("[POOL] Dropping stale island response from generation %s",
+                                   item.get("generation"))
+                    continue
                 terminal = item is None or (
                     isinstance(item, dict)
                     and item.get("type") in self._PUMP_TERMINAL_TYPES
@@ -805,7 +980,7 @@ class BatchScheduler:
         self, batch_id: str, batch: Any, input_path: Any,
     ) -> Optional[
         Tuple[
-            List[BatchRequestItem], List[Optional[np.ndarray]],
+            List[BatchRequestItem], List[Optional[np.ndarray | _MultimodalPrompt]],
             List[Optional[int]], List[Dict[str, Any]], Dict[int, str],
         ]
     ]:
@@ -857,8 +1032,8 @@ class BatchScheduler:
         )
 
     def _build_prompt(
-        self, request: BatchRequestItem, tokenizer: Any,
-    ) -> Tuple[Optional[np.ndarray], Optional[str]]:
+        self, request: BatchRequestItem, tokenizer: Any, *, prepared_chat=None,
+    ) -> Tuple[Optional[np.ndarray | _MultimodalPrompt], Optional[str]]:
         """One request's (prompt ids, None), or (None, reason) if it is rejected.
 
         The one prompt construction of both the batch path and the turn path.
@@ -867,7 +1042,7 @@ class BatchScheduler:
         batch path runs it on worker threads.
         """
         try:
-            return self._construct_prompt(request, tokenizer), None
+            return self._construct_prompt(request, tokenizer, prepared_chat=prepared_chat), None
         except ValueError as exc:
             return None, f"{type(exc).__name__}: {exc}"
 
@@ -884,7 +1059,7 @@ class BatchScheduler:
 
     async def _build_prompts(
         self, requests: List[BatchRequestItem], tokenizer: Any,
-    ) -> List[Tuple[Optional[np.ndarray], Optional[str]]]:
+    ) -> List[Tuple[Optional[np.ndarray | _MultimodalPrompt], Optional[str]]]:
         """Every request's _build_prompt result, in request order.
 
         Runs on the bounded prompt-build pool in contiguous chunks, so the
@@ -895,6 +1070,13 @@ class BatchScheduler:
             return []
         loop = asyncio.get_running_loop()
         executor = self._prompt_build_executor()
+        prepare_batch = getattr(tokenizer, "prepare_chat_inputs_batch", None)
+        if callable(prepare_batch) and any(
+            isinstance(request.body, ChatCompletionRequest) for request in requests
+        ):
+            return await loop.run_in_executor(
+                executor, self._build_chat_batches, requests, tokenizer, prepare_batch
+            )
         chunks = _PROMPT_BUILD_THREADS * _PROMPT_BUILD_CHUNKS_PER_THREAD
         size = -(-len(requests) // chunks)
 
@@ -907,13 +1089,81 @@ class BatchScheduler:
         ))
         return [result for part in parts for result in part]
 
+    def _build_chat_batches(self, requests: List[BatchRequestItem], tokenizer: Any, prepare_batch):
+        """One (ids, types, inputs) triple per conversation, in input order."""
+        groups = {}
+        results = {}
+
+        def flush(rows, key):
+            # Recreate the JSON options so a tokenizer mutating nested tool
+            # schemas cannot alter the original requests during a retry.
+            kwargs = json.loads(key)
+            try:
+                outputs = prepare_batch(
+                    [messages for _, messages, _, _ in rows],
+                    add_generation_prompt=True, **kwargs,
+                )
+            except ValueError as exc:
+                # Only the single-request hook can identify which row failed
+                # and attach the usual custom_id and rejection reason.
+                if not callable(getattr(tokenizer, "prepare_chat_inputs", None)):
+                    raise TypeError(
+                        "prepare_chat_inputs_batch requires prepare_chat_inputs for per-request retry"
+                    ) from exc
+                logger.warning(
+                    "Batch chat preparation raised ValueError; retrying %d requests individually",
+                    len(rows),
+                )
+                for index, _, _, _ in rows:
+                    results[index] = self._build_prompt(requests[index], tokenizer)
+                return
+            if len(outputs) != len(rows):
+                raise RuntimeError(
+                    f"prepare_chat_inputs_batch returned {len(outputs)} results for {len(rows)} prompts"
+                )
+            for (index, messages, media_types, videos), output in zip(rows, outputs, strict=True):
+                if not isinstance(output, (tuple, list)) or len(output) != 3:
+                    raise TypeError("Expected a batch chat result of (ids, types, inputs)")
+                results[index] = self._build_prompt(
+                    requests[index], tokenizer, prepared_chat=(messages, (output, media_types, videos)),
+                )
+
+        for index, request in enumerate(requests):
+            body = request.body
+            if not isinstance(body, ChatCompletionRequest):
+                results[index] = self._build_prompt(request, tokenizer)
+                continue
+            try:
+                messages, kwargs = body._template_inputs(prepare_inputs=True)
+            except ValueError as exc:
+                results[index] = None, f"{type(exc).__name__}: {exc}"
+                continue
+            try:
+                messages, media_types, videos = _prepare_media(messages)
+            except Exception as exc:
+                results[index] = None, (
+                    f"ValueError: request {request.custom_id!r}: the chat template rejected "
+                    f"this conversation: {type(exc).__name__}: {exc}"
+                )
+                continue
+            # Tool and schema key order can affect the rendered token stream.
+            key = json.dumps(kwargs, ensure_ascii=False, separators=(",", ":"))
+            rows = groups.setdefault(key, [])
+            rows.append((index, messages, media_types, videos))
+            if len(rows) == _CHAT_BATCH_SIZE:
+                flush(rows, key)
+                del groups[key]
+        for key, rows in groups.items():
+            flush(rows, key)
+        return [results[i] for i in range(len(requests))]
+
     def _convert_requests_to_worker_inputs(
         self,
         requests: List[BatchRequestItem],
-        built: List[Tuple[Optional[np.ndarray], Optional[str]]],
+        built: List[Tuple[Optional[np.ndarray | _MultimodalPrompt], Optional[str]]],
         batch=None,
     ) -> Tuple[
-        List[Optional[np.ndarray]], List[Optional[int]], List[Dict[str, Any]],
+        List[Optional[np.ndarray | _MultimodalPrompt]], List[Optional[int]], List[Dict[str, Any]],
         Dict[int, str],
     ]:
         """Convert batch requests to worker inputs with per-request sampling params.
@@ -932,7 +1182,7 @@ class BatchScheduler:
             A rejected request's prompt is None; it fails on its own and
             never reaches a worker.
         """
-        prompts: List[Optional[np.ndarray]] = []
+        prompts: List[Optional[np.ndarray | _MultimodalPrompt]] = []
         per_request_max_tokens: List[Optional[int]] = []
         sampling_params: List[Dict[str, Any]] = []
         rejections: Dict[int, str] = {}
@@ -1000,12 +1250,12 @@ class BatchScheduler:
         return prompts, per_request_max_tokens, sampling_params, rejections
 
     def _construct_prompt(
-        self, request: BatchRequestItem, tokenizer: Any,
-    ) -> np.ndarray:
+        self, request: BatchRequestItem, tokenizer: Any, *, prepared_chat=None,
+    ) -> np.ndarray | _MultimodalPrompt:
         """The prompt token ids for one request; ValueError rejects the request.
 
-        Token ids are the only prompt representation sent to the worker. A
-        chat request takes the ids the chat template defines
+        A chat request uses the tokenizer's preparation hook when available.
+        Otherwise it takes the ids the chat template defines
         (``apply_chat_template(tokenize=True)``); rendering to text and
         re-encoding is not the identity for templates defined on token
         segments. A completion request's text is encoded exactly as the
@@ -1013,49 +1263,30 @@ class BatchScheduler:
         """
         body = request.body
         if isinstance(body, ChatCompletionRequest):
-            model_lower = body.model.lower()
-            if "glm-5.3" in model_lower:
-                if body.enable_thinking is False or body.thinking is False:
-                    raise ValueError(
-                        "GLM-5.3 does not support enable_thinking=false; "
-                        "use reasoning_effort=low/high/max with thinking enabled."
-                    )
-                if body.reasoning_effort == "medium":
-                    raise ValueError(
-                        "GLM-5.3 reasoning_effort must be low, high, or max; "
-                        "medium is unsupported."
-                    )
-            # Inject reasoning_effort into system message for GPT-OSS models
-            messages = self._inject_reasoning_effort(
-                [m.dict(exclude_none=True) for m in body.messages],
-                body.model,
-                body.reasoning_effort,
-            )
-            # Forward extra kwargs (thinking, tools) to chat template.
-            # The GLM-5 / SGLang convention is `enable_thinking`; older
-            # callers may send `thinking`. Prefer `enable_thinking` when
-            # both are set, and forward BOTH names so templates written
-            # against either convention work.
-            template_kwargs = {}
-            thinking_val = (
-                body.enable_thinking
-                if body.enable_thinking is not None
-                else body.thinking
-            )
-            if thinking_val is not None:
-                template_kwargs["enable_thinking"] = thinking_val
-                template_kwargs["thinking"] = thinking_val
-            if body.tools is not None:
-                template_kwargs["tools"] = body.tools
-            if body.reasoning_effort is not None and "glm-5.3" in model_lower:
-                template_kwargs["reasoning_effort"] = body.reasoning_effort
-            if body.clear_thinking is not None:
-                template_kwargs["clear_thinking"] = body.clear_thinking
-            if body.preserve_thinking is not None:
-                template_kwargs["preserve_thinking"] = body.preserve_thinking
+            if prepared_chat is None:
+                messages, template_kwargs = body._template_inputs(
+                    prepare_inputs=callable(getattr(tokenizer, "prepare_chat_inputs", None))
+                )
+                prepared = None
+            else:
+                messages, prepared = prepared_chat
+                template_kwargs = {}
             try:
-                token_ids = self._chat_prompt_ids(
-                    messages, body.model, tokenizer, **template_kwargs
+                if prepared is None and not callable(getattr(tokenizer, "prepare_chat_inputs", None)):
+                    has_video = any(
+                        part.get("type") in ("video", "video_url")
+                        for message in messages if isinstance(message.get("content"), list)
+                        for part in message["content"]
+                    )
+                    image_count = sum(
+                        part.get("type") in ("image", "image_url")
+                        for message in messages if isinstance(message.get("content"), list)
+                        for part in message["content"]
+                    )
+                    if image_count and not has_video:
+                        return _process_images(tokenizer, messages, body.model, image_count, template_kwargs)
+                token_ids, types, inputs = self._chat_prompt_ids(
+                    messages, body.model, tokenizer, prepared=prepared, **template_kwargs
                 )
             except Exception as exc:
                 # Attach the custom_id: the request fails with this reason,
@@ -1065,7 +1296,15 @@ class BatchScheduler:
                     f"request {custom_id!r}: the chat template rejected "
                     f"this conversation: {type(exc).__name__}: {exc}"
                 ) from exc
-            return prompt_ids_array(token_ids)
+            ids = prompt_ids_array(token_ids)
+            if types is not None and tuple(types.shape) != ids.shape:
+                raise ValueError("Expected one token type per prompt token")
+            if inputs is not None or types is not None:
+                from batchgen.sequence.multimodal import media_identity
+
+                digest = media_identity(inputs, types)
+                return _MultimodalPrompt(ids, types, inputs, digest)
+            return ids
         if isinstance(body, CompletionRequest):
             encoded = tokenizer(
                 [completion_prompt_to_text(body.prompt)],
@@ -1078,57 +1317,35 @@ class BatchScheduler:
             return prompt_ids_array(token_ids)
         raise ValueError("Unsupported request body type")
 
-    def _inject_reasoning_effort(
-        self,
-        messages: List[dict],
-        model: str,
-        reasoning_effort: Optional[str],
-    ) -> List[dict]:
-        """Inject reasoning_effort into system message for GPT-OSS models.
-
-        GPT-OSS models use the Harmony response format where reasoning effort
-        is specified in the system message as "Reasoning: {low|medium|high}".
-        This follows the OpenAI reference implementation.
-        """
-        # Only apply to GPT-OSS models
-        if "gpt-oss" not in model.lower():
-            return messages
-        # If no reasoning_effort specified, use default (low per OpenAI)
-        if reasoning_effort is None:
-            reasoning_effort = "low"
-
-        # Find system message and prepend reasoning effort
-        modified = []
-        system_found = False
-        for msg in messages:
-            if msg.get("role") == "system" and not system_found:
-                # Prepend reasoning effort to system content
-                original_content = msg.get("content", "")
-                new_content = f"Reasoning: {reasoning_effort}\n{original_content}"
-                modified.append({**msg, "content": new_content})
-                system_found = True
-            else:
-                modified.append(msg)
-
-        # If no system message exists, insert one at the beginning
-        if not system_found:
-            modified.insert(0, {
-                "role": "system",
-                "content": f"Reasoning: {reasoning_effort}",
-            })
-
-        return modified
-
     def _chat_prompt_ids(
-        self, messages: List[dict], model: str, tokenizer: Any, **kwargs,
-    ) -> Any:
+        self, messages: List[dict], model: str, tokenizer: Any, *, prepared=None, **kwargs,
+    ) -> tuple[Any, Any, Any]:
+        """Return token IDs, optional 1-D CPU token types and model-owned media."""
+        if prepared is not None:
+            if isinstance(prepared, tuple) and len(prepared) == 3 and isinstance(prepared[1], list):
+                result, media_types, videos = prepared
+                return _processor_output(result, model, media_types, videos)
+            ids, types, inputs = prepared
+            return ids, types, inputs
+        media_types, videos = [], []
+        if any(isinstance(message.get("content"), list) for message in messages):
+            messages, media_types, videos = _prepare_media(messages)
+        prepare = getattr(tokenizer, "prepare_chat_inputs", None)
+        if media_types and not callable(prepare):
+            prepare = getattr(tokenizer, "process_multimodal", None)
+        if callable(prepare):
+            result = prepare(messages, add_generation_prompt=True, **kwargs)
+            return _processor_output(result, model, media_types, videos)
+        if media_types:
+            raise ValueError(f"Tokenizer for {model} does not support multimodal chat inputs")
         if not hasattr(tokenizer, "apply_chat_template"):
             raise RuntimeError(
                 f"Tokenizer for {model} does not support apply_chat_template"
             )
-        return tokenizer.apply_chat_template(
+        ids = tokenizer.apply_chat_template(
             messages, tokenize=True, add_generation_prompt=True, **kwargs
         )
+        return ids, None, None
 
     def _parse_output(
         self,
@@ -1305,7 +1522,7 @@ class BatchScheduler:
             request_id=turn_id,
             batch_id=turn_id,
             raw_request={
-                "input_ids": prompts[0],
+                **_prompt_fields(prompts[0]),
                 "max_tokens": max_tokens[0],
                 "priority": 0,
                 "sampling_params": sampling_params[0],
@@ -1510,7 +1727,7 @@ class BatchScheduler:
         batch_id: str,
         batch: Any,
         requests: List[BatchRequestItem],
-        prompts: List[Optional[np.ndarray]],
+        prompts: List[Optional[np.ndarray | _MultimodalPrompt]],
         per_request_max_tokens: List[Optional[int]],
         sampling_params: List[Dict[str, Any]],
         rejections: Optional[Dict[int, str]] = None,
@@ -1563,7 +1780,7 @@ class BatchScheduler:
                 request_id=request_ids[idx],
                 batch_id=batch_id,
                 raw_request={
-                    "input_ids": prompts[idx],
+                    **_prompt_fields(prompts[idx]),
                     "max_tokens": per_request_max_tokens[idx],
                     "priority": 0,  # TODO: support per-batch priority from API
                     "sampling_params": sampling_params[idx] if sampling_params else {},
@@ -1786,10 +2003,26 @@ class BatchScheduler:
                 await asyncio.sleep(0)
                 continue
 
-            # Build admission message from drained entries
-            admit_entries = []
-            for entry in drained:
-                slot = self._scheduling_pool.allocate_slot(entry.request_id)
+            # Reserve the complete routing plan before publishing any admit.
+            # An enqueue failure is fatal and clears the generation's ledger.
+            if self._island_router is None:
+                plan = [(0, entry) for entry in drained]
+                queues = [self.worker.request_queue]
+            else:
+                plan = self._island_router.route(
+                    drained, *self._scheduling_pool.island_loads()
+                )
+                queues = self.worker.request_queues
+            admissions: Dict[int, list] = {}
+            for island_id, entry in plan:
+                if self._island_router is None:
+                    self._scheduling_pool.allocate_slot(entry.request_id)
+                else:
+                    self._scheduling_pool.allocate_slot(
+                        entry.request_id, island_id=island_id,
+                        prompt_tokens=len(entry.raw_request["input_ids"]),
+                    )
+                admit_entries = admissions.setdefault(island_id, [])
                 admit_entries.append({
                     "request_id": entry.request_id,
                     "input_ids": entry.raw_request["input_ids"],
@@ -1803,21 +2036,33 @@ class BatchScheduler:
                     "session_id": entry.raw_request.get("session_id"),
                     "parent_session_id": entry.raw_request.get("parent_session_id"),
                 })
+                if "multimodal_inputs" in entry.raw_request or "token_types" in entry.raw_request:
+                    admit_entries[-1].update(
+                        multimodal_inputs=entry.raw_request.get("multimodal_inputs"),
+                        media_digest=entry.raw_request.get("media_digest"),
+                        token_types=entry.raw_request.get("token_types"),
+                    )
 
-            admission_msg = {
-                "type": "admit",
-                "entries": admit_entries,
-            }
+                    # Opaque model media has no portable content key. Give all
+                    # ranks the same private namespace for this admission.
+                    if (
+                        entry.raw_request.get("media_digest") is None
+                        and entry.raw_request.get("multimodal_inputs") is not None
+                        and entry.raw_request["input_ids"].dtype == np.int32
+                    ):
+                        admit_entries[-1]["media_namespace"] = uuid.uuid4().bytes
             if self._quiesced.is_set():
-                # The entries were selected before quiesce. Put them back so
-                # upstream work survives; no worker message is sent.
                 for entry in reversed(drained):
-                    self._intake_pool.requeue(entry)
-                for entry in drained:
                     self._scheduling_pool.free_slot(entry.request_id)
+                    self._intake_pool.requeue(entry)
+                del admissions, admit_entries, drained, entry
                 await asyncio.sleep(0)
                 continue
-            self.worker.request_queue.put(admission_msg)
+            for island_id, entries in admissions.items():
+                queues[island_id].put({"type": "admit", "entries": entries})
+            if self._island_router is not None:
+                for island_id, entry in plan:
+                    self._island_router.record(entry, island_id)
             if self._turn_waiters:
                 sent_at = time.time()
                 for entry in drained:
@@ -1825,11 +2070,13 @@ class BatchScheduler:
                     if waiter is not None:
                         waiter.timing["admit_sent_at"] = sent_at
             logger.info(
-                f"[POOL] Drained {len(admit_entries)} entries to worker "
+                f"[POOL] Drained {len(drained)} entries to worker "
                 f"(intake remaining: {self._intake_pool.size()}, "
                 f"scheduling active: {self._scheduling_pool.num_active_slots()}, "
                 f"free={self._scheduling_pool.num_free_slots()})"
             )
+            # The drain coroutine can idle indefinitely after this message.
+            del admissions, entries, admit_entries, plan, drained, entry
 
         logger.info("[POOL] Intake drain task stopped")
 
@@ -1956,9 +2203,21 @@ class BatchScheduler:
                         # result (e.g. context_length_exceeded); it is routed
                         # like any other and written as an error item.
                         try:
-                            self._scheduling_pool.free_slot(request_id)
+                            if self._num_islands > 1:
+                                self._scheduling_pool.free_slot(
+                                    request_id, island_id=result["island_id"]
+                                )
+                            else:
+                                self._scheduling_pool.free_slot(request_id)
+                        except ValueError:
+                            if self._num_islands == 1:
+                                raise
+                            self._fail_on_unknown_item(generation, result)
+                            continue
                         except KeyError:
-                            pass
+                            if self._num_islands > 1:
+                                logger.warning("[POOL] Dropping uncommitted completion %s", request_id)
+                                continue
                         # DIAG: Periodic slot status after completions
                         if not hasattr(self, '_completion_count'):
                             self._completion_count = 0
@@ -2010,6 +2269,8 @@ class BatchScheduler:
                             "[POOL] Completion listener fatal error: %s", error
                         )
                         self._fail_all_active_batches(f"Worker error: {error}")
+                        if self._num_islands > 1:
+                            self.worker.report_worker_fatal(f"Worker error: {error}", persisted=True)
                         continue
                     elif msg_type == "pool_shutdown":
                         error = result.get("error")
@@ -2024,35 +2285,11 @@ class BatchScheduler:
                             logger.info("[POOL] Worker shutdown signal received")
                         continue
                     elif msg_type == "deployment_capacity":
-                        transients = result["startup_transient"]
-                        if not isinstance(transients, list) or not transients:
-                            raise ValueError("worker published invalid startup_transient")
-                        transients = [
-                            StartupTransientObject.model_validate(item)
-                            for item in transients
-                        ]
-                        max_model_len = int(result["max_model_len"])
-                        if max_model_len < 2:
-                            raise ValueError("worker published invalid max_model_len")
-                        # What the generation runs is recorded (and logged)
-                        # before the deployment is ready, so it precedes every
-                        # request the generation serves.
-                        self.worker.record_code_identity(
-                            int(result["cohort"]), result["code_identity"]
-                        )
-                        # So is what it serves with: the [SERVER_CONFIG] line
-                        # of this generation and node.
-                        self.worker.record_server_config(
-                            int(result["cohort"]), result["server_config"]
-                        )
-                        self.max_model_len = max_model_len
-                        self.startup_transient = transients
-                        self._deployment_ready.set()
+                        if self._num_islands > 1:
+                            self._accept_island_snapshot(generation, result)
+                            continue
+                        self._publish_deployment(result)
                     elif msg_type == "trajectory_pool_capacity":
-                        # ``total_capacity`` is immutable token-pool capacity and
-                        # sizes SchedulingPool.  ``free_reservations`` changes on
-                        # bind/release and is status/admission telemetry only; it
-                        # must never resize the scheduler's slot list.
                         if (
                             result.get("capacity_semantics_version") != 1
                             or "total_capacity" not in result
@@ -2067,27 +2304,15 @@ class BatchScheduler:
                             self._fail_all_active_batches(reason)
                             self.worker.report_worker_fatal(reason)
                             continue
+                        if self._num_islands > 1:
+                            self._accept_island_snapshot(generation, result)
+                            continue
                         total_capacity = int(result["total_capacity"])
-                        if total_capacity != self._scheduling_pool.capacity:
-                            if self._scheduling_pool.num_active_slots():
-                                logger.error(
-                                    "[POOL] Ignoring total capacity change while requests are active: "
-                                    "old=%s new=%s active=%s",
-                                    self._scheduling_pool.capacity,
-                                    total_capacity,
-                                    self._scheduling_pool.num_active_slots(),
-                                )
-                            else:
-                                self._scheduling_pool.set_capacity(total_capacity)
+                        if (self._trajectory_pool_info is None
+                                and total_capacity != self._scheduling_pool.capacity):
+                            self._scheduling_pool.set_capacity(total_capacity)
                         self._trajectory_pool_info = dict(result)
-                        logger.info(
-                            "[POOL] Token pool capacity published: total_sequences=%s "
-                            "free_reservations=%s free_pages=%s page_tokens=%s",
-                            total_capacity,
-                            result.get("free_reservations"),
-                            result.get("free_pages"),
-                            result.get("page_tokens"),
-                        )
+                        self._trajectory_pool_info["total_capacity"] = self._scheduling_pool.capacity
                     else:
                         self._fail_on_unknown_item(generation, result)
                 else:
@@ -2101,6 +2326,77 @@ class BatchScheduler:
                 )
 
         logger.info("[POOL] Completion listener stopped")
+
+    def _accept_island_snapshot(self, generation: int, result: dict) -> None:
+        try:
+            self._record_island_snapshot(result)
+        except (KeyError, TypeError, ValueError) as error:
+            logger.error("[POOL] Invalid island publication: %s", error)
+            self._fail_on_unknown_item(generation, result)
+
+    def _record_island_snapshot(self, result: dict) -> None:
+        """Collect both leader reports in either order. Only the first sizes slots."""
+        island_id = result["island_id"]
+        if not 0 <= island_id < self._num_islands or result["local_rank"] != 0:
+            raise ValueError("capacity publication from unknown island or non-leader")
+        if result["type"] == "deployment_capacity":
+            self._deployments[island_id] = result
+        else:
+            if type(result["total_capacity"]) is not int or result["total_capacity"] <= 0:
+                raise ValueError("invalid island trajectory pool capacity")
+            previous = self._capacities.get(island_id)
+            if previous and previous["total_capacity"] != result["total_capacity"]:
+                logger.warning("[POOL] Ignoring changed total capacity for island %s", island_id)
+                return
+            self._capacities[island_id] = result
+        if len(self._capacities) != self._num_islands:
+            return
+        snapshots = [self._capacities[i] for i in range(self._num_islands)]
+        capacities = tuple(int(item["total_capacity"]) for item in snapshots)
+        self._trajectory_pool_info = {
+            "capacity_semantics_version": 1,
+            "total_capacity": sum(capacities),
+            "islands": snapshots,
+        }
+        if self._deployment_ready.is_set() or len(self._deployments) != self._num_islands:
+            return
+        leader = self._deployments[0]
+        leader_transient = startup_transient_contract(leader["startup_transient"])
+        for report in self._deployments.values():
+            for key in ("max_model_len", "code_identity", "cohort"):
+                if report[key] != leader[key]:
+                    raise ValueError(f"inconsistent island deployment field {key}")
+            if startup_transient_contract(report["startup_transient"]) != leader_transient:
+                raise ValueError("inconsistent island deployment field startup_transient")
+        self._scheduling_pool.set_island_capacities(capacities)
+        self._publish_deployment(leader)
+
+    def _publish_deployment(self, result: dict) -> None:
+        transients = result["startup_transient"]
+        if not isinstance(transients, list) or not transients:
+            raise ValueError("worker published invalid startup_transient")
+        transients = [
+            StartupTransientObject.model_validate(item)
+            for item in transients
+        ]
+        max_model_len = int(result["max_model_len"])
+        if max_model_len < 2:
+            raise ValueError("worker published invalid max_model_len")
+        # What the generation runs is recorded (and logged)
+        # before the deployment is ready, so it precedes every
+        # request the generation serves.
+        self.worker.record_code_identity(
+            int(result["cohort"]), result["code_identity"]
+        )
+        # In multi-island mode the readiness consumer has already logged
+        # each island leader with its own island_id.
+        if self._num_islands == 1:
+            self.worker.record_server_config(
+                int(result["cohort"]), result["server_config"]
+            )
+        self.max_model_len = max_model_len
+        self.startup_transient = transients
+        self._deployment_ready.set()
 
     def _fail_on_unknown_item(self, generation: int, item: Any) -> None:
         """Fail the live generation on a response item outside the protocol.

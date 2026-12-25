@@ -43,6 +43,18 @@ def test_from_hf_resolves_release_config():
     assert len(cfg.dfly_config) == 12
 
 
+def test_vision_contract():
+    hf = _fresh()
+    cfg = HyV4Config.from_hf(hf)
+    assert cfg.vision_config.num_hidden_layers == 40
+    assert cfg.vision_config.out_hidden_size == cfg.hidden_size
+    hf["text_config"]["rope_parameters"]["mrope_interleaved"] = False
+    with pytest.raises(ValueError, match="interleaved MRoPE"):
+        HyV4Config.from_hf(hf)
+    hf.pop("vision_config")
+    assert HyV4Config.from_hf(hf).vision_config is None
+
+
 def test_missing_required_key_raises():
     hf = _fresh()
     hf["text_config"].pop("indexer_types")
@@ -108,11 +120,8 @@ def test_dispatch_exact_names_resolve_and_stub_refuses():
 @pytest.mark.parametrize("name", ("tencent/Hy4-flash", "tencent/Hy4-Flash",
                      "tencent/Hy4-flash-FP8", "hy4-a12b", "hy_v4_flash"))
 def test_flash_never_matches_a49b_entry(name):
-    from batchgen.models.hy.hy_v4_flash.hy_v4_flash_initializer import HyV4FlashInitializer
-    from batchgen.models.hy.hy_v4_flash.Parallel_Strategy_Manager import HyV4FlashParallelStrategyManager
-
-    assert get_initializer(name) is HyV4FlashInitializer
-    assert get_parallel_strategy_manager(name) is HyV4FlashParallelStrategyManager
+    assert get_initializer(name).__name__ == "HyV4FlashInitializer"
+    assert get_parallel_strategy_manager(name).__name__ == "HyV4FlashParallelStrategyManager"
 
 
 def test_weight_map_full_partition():
@@ -123,13 +132,15 @@ def test_weight_map_full_partition():
     assert len(names) == 2710  # release checkpoint tensor count
     assert audit(names, cfg) == []
     deferred = {n for n in names if classify(n)[1]}
-    assert all(n.startswith(("vit.", "model.dfly_layers.")) for n in deferred)
+    assert all(n.startswith("model.dfly_layers.") for n in deferred)
     with pytest.raises(ValueError, match="unknown checkpoint tensor"):
         classify("model.layers.0.self_attn.mystery.weight")
 
 
 def _tiny_cfg():
-    cfg = HyV4Config.from_hf(_fresh())
+    hf = _fresh()
+    hf.pop("vision_config")
+    cfg = HyV4Config.from_hf(hf)
     cfg.hidden_size = 64
     cfg.q_lora_rank = 32
     cfg.kv_lora_rank = 16
@@ -364,7 +375,7 @@ def test_weight_loader_round_trip():
     params = dict(model.named_parameters())
 
     # Build a synthetic checkpoint under REAL names from the executable spec
-    # (vit comes along; dfly off via empty dfly_config).
+    # (text-only, dfly off via empty dfly_config).
     shapes = {
         "model.embed_tokens.weight": (cfg.vocab_size, cfg.hidden_size),
         "model.norm.weight": (cfg.hidden_size,),
@@ -376,9 +387,6 @@ def test_weight_loader_round_trip():
     }
     ckpt = {}
     for name in expected_tensor_names(cfg):
-        if name.startswith("vit."):
-            ckpt[name] = torch.zeros(1)  # deferred; shape irrelevant
-            continue
         if name in shapes:
             ckpt[name] = torch.randn(shapes[name])
             continue
@@ -393,7 +401,7 @@ def test_weight_loader_round_trip():
 
     loaded, deferred = load_eager_state(model, ckpt)
     assert loaded + len(deferred) == len(ckpt)
-    assert all(n.startswith("vit.") or ".indexer." in n for n in deferred)
+    assert all(".indexer." in n for n in deferred)
     # spot-check round trips incl. the renamed carriers and fused experts
     assert torch.allclose(
         params["model.layers.0.hc_attn_layer.hc_fn.weight"].float(),

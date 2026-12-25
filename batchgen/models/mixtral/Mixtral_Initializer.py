@@ -618,21 +618,12 @@ class Mixtral_Initializer:
         )
         logging.info(f"Model skeleton size: {model_skeletion_byte_size:.2f} GB")
 
-    def Init(self):
+    def Init(self, weights_storage):
         self._parse_state_dict()
-        self.core_engine = core_engine(self.engine_config, self.model_config)
-        if "8x7B" in self.huggingface_ckpt_name:
-            param_byte_size = 48 * 1024 * 1024 * 1024 * 2
-        elif "8x22B" in self.huggingface_ckpt_name:
-            param_byte_size = 143 * 1024 * 1024 * 1024 * 2
-        else:
-            raise ValueError("Model not supported yet")
-        self.core_engine.Init(
-            self.shm_name,
-            self.tensor_meta_shm_name,
-            param_byte_size,
-            self.weight_copy_task,
+        self.core_engine = core_engine(
+            self.engine_config, self.model_config, weights_storage
         )
+        self.core_engine.Init()
         self._load_model_skeleton()
         self._config_attn_module()
         self._config_expert_module()

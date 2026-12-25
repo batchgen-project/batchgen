@@ -3,15 +3,15 @@
 ``_jit_registry.get_registry()`` resolves build flags from the active CUDA
 capability at import time. These tests load the module fresh under a mocked
 ``torch.cuda`` for each supported capability — Hopper (9, 0) and Blackwell
-(10, 0) / (10, 3) — and pin the architecture declarations:
+(10, 0) / (10, 3) / (12, 0) — and pin the architecture declarations:
 
 * genuine Hopper-only kernels (wgmma.* / Hopper-TMA SASS) keep the fixed
   ``arch=compute_90a,code=sm_90a`` gencode on every device, never retargeted;
 * architecture-generic extensions compile exactly the active capability,
-  mirroring setup.py's BUILD_ARCH lanes (sm90a / sm100 / sm103a), and the
+  mirroring setup.py's BUILD_ARCH lanes (sm90a / sm100 / sm103a / sm120), and the
   generic/Hopper-only split matches setup.py's ``_SM103A_GENERIC_NAMES``;
 * the Marlin grouped GEMM carries ``-DBATCHGEN_DISABLE_MARLIN_V3`` on
-  Blackwell only, mirroring setup.py's ``_clone_for_sm103a``;
+  Blackwell only, mirroring setup.py's ``_clone_for_blackwell``;
 * every flag list declares an explicit gencode (SASS-only: no PTX embed,
   no ``-arch=`` shorthand);
 * an unsupported capability fails fast at import.
@@ -36,12 +36,14 @@ _SETUP_PATH = _KERNELS_ROOT / "setup.py"
 HOPPER = (9, 0)
 SM100 = (10, 0)
 SM103 = (10, 3)
-SUPPORTED = (HOPPER, SM100, SM103)
+SM120 = (12, 0)
+SUPPORTED = (HOPPER, SM100, SM103, SM120)
 
 SM90A_TARGET = "arch=compute_90a,code=sm_90a"
 EXPECTED_TARGET = {
     HOPPER: SM90A_TARGET,
     SM100: "arch=compute_100,code=sm_100",
+    SM120: "arch=compute_120,code=sm_120",
     SM103: "arch=compute_103,code=sm_103",
 }
 
@@ -184,7 +186,7 @@ def test_every_flag_list_declares_an_explicit_gencode(capability):
 
 def test_marlin_v3_macro_is_disabled_on_blackwell_only():
     assert MARLIN_V3_MACRO not in _registry(HOPPER)[MARLIN]["nvcc_flags"]
-    for capability in (SM100, SM103):
+    for capability in (SM100, SM103, SM120):
         flags = _registry(capability)[MARLIN]["nvcc_flags"]
         assert flags.count(MARLIN_V3_MACRO) == 1, (capability, flags)
 
@@ -205,7 +207,7 @@ def test_no_ptx_embeds_and_no_arch_shorthand(capability):
             assert not flag.startswith("-arch"), (name, flag)
 
 
-@pytest.mark.parametrize("capability", [(8, 0), (8, 9), (10, 1), (12, 0)])
+@pytest.mark.parametrize("capability", [(8, 0), (8, 9), (10, 1), (12, 1)])
 def test_unsupported_capabilities_fail_fast_at_import(capability):
     with pytest.raises(RuntimeError, match="Unsupported CUDA compute capability"):
         _load_registry_module(capability)

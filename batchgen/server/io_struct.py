@@ -8,16 +8,18 @@ request/response shapes for batch execution, file management, and worker input.
 from __future__ import annotations
 
 MODULE_CONTRACT = {
-    "purpose": 'Pydantic HTTP request/response schemas and batch object builders for the server API.',
+    "purpose": 'HTTP request/response schemas, chat request normalization and batch object builders.',
     "state_lifetime": 'stateless',
     "owned_mutable_state": (),
-    "allowed_collaborators": (),
+    "allowed_collaborators": ("batchgen.sequence.video",),
 }
 
+import base64
 import logging
+import re
 from datetime import datetime
 from enum import Enum
-from typing import Any, Dict, List, Literal, Optional, Union
+from typing import Annotated, Any, Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel, Field, root_validator, validator
 
@@ -26,13 +28,86 @@ from batchgen.contracts.server_debug_state import request_field_refusal
 logger = logging.getLogger(__name__)
 
 
+def _is_inline_image_data_url(url: str) -> bool:
+    header, _, payload = url.partition(",")
+    if not re.fullmatch(r"data:image/[a-zA-Z0-9.+-]+;base64", header):
+        return False
+    try:
+        return bool(base64.b64decode(payload, validate=True))
+    except ValueError:
+        return False
+
+
+def _validate_image(part):
+    """Check every source field before any model-owned image loader runs."""
+    if part["type"] == "image_url":
+        source = part.get("image_url")
+        url = source.get("url") if isinstance(source, dict) else source
+        if isinstance(url, str) and _is_inline_image_data_url(url):
+            return
+        raise ValueError("Expected an inline base64 image data URL")
+
+    keys = [key for key in ("image", "url", "source", "data") if key in part]
+    if len(keys) != 1:
+        raise ValueError("Expected exactly one inline image source")
+    key, = keys
+    source = part[key]
+    if key == "source":
+        if not isinstance(source, dict) or ("url" in source) == ("data" in source):
+            raise ValueError("Invalid image source")
+        key = "url" if "url" in source else "data"
+        source = source[key]
+    if key == "data" and isinstance(source, str) and base64.b64decode(source, validate=True):
+        return
+    if key in ("image", "data") and isinstance(source, bytes) and source:
+        return
+    if key == "image" and source is not None and not isinstance(source, str):
+        from PIL import Image
+
+        if isinstance(source, Image.Image):
+            return
+    if isinstance(source, str):
+        if _is_inline_image_data_url(source):
+            return
+        if key == "image" and source and not source.startswith(("http://", "https://", "file://", "/")):
+            return
+    raise ValueError("Expected an inline base64 image data URL")
+
+
+def _validate_content(content):
+    if isinstance(content, str):
+        return
+    if not isinstance(content, list):
+        raise ValueError("Expected text or a list of content parts")
+    for part in content:
+        kind = part.get("type") if isinstance(part, dict) else None
+        if kind == "text" and isinstance(part.get("text"), str):
+            continue
+        if kind == "tool_result":
+            _validate_content(part.get("content"))
+        elif kind in ("image", "image_url"):
+            _validate_image(part)
+        elif kind in ("video", "video_url"):
+            from batchgen.sequence.video import parse_video_source
+
+            parse_video_source(part)
+        else:
+            raise ValueError(f"Unsupported or malformed chat content part: {kind}")
+
+
 class ChatMessage(BaseModel):
     role: Literal["system", "user", "assistant", "tool"]
-    content: Optional[str] = None
+    content: Optional[Union[str, List[Dict[str, Any]]]] = None
     reasoning_content: Optional[str] = None
     name: Optional[str] = None
     tool_call_id: Optional[str] = None
     tool_calls: Optional[List[Dict[str, Any]]] = None
+
+    @validator("content")
+    def validate_content(cls, content):
+        if content is not None:
+            _validate_content(content)
+        return content
 
 
 class ChatCompletionRequest(BaseModel):
@@ -60,15 +135,19 @@ class ChatCompletionRequest(BaseModel):
     user: Optional[str] = None
     # GPT-OSS and GLM-5.3 reasoning effort control. GLM-5.3 uses low/high/max;
     # medium remains accepted for GPT-OSS compatibility and is rejected by the
-    # GLM-5.3 scheduler path with a model-specific error.
-    reasoning_effort: Optional[Literal["low", "medium", "high", "max"]] = Field(
+    # GLM-5.3 request normalization with a model-specific error.
+    reasoning_effort: Optional[Union[
+        Literal["low", "medium", "high", "max"],
+        Annotated[int, Field(strict=True, ge=1, le=100)],
+    ]] = Field(
         default=None,
-        description="Reasoning effort level (GPT-OSS: low/medium/high; GLM-5.3: low/high/max)",
+        description="Model-specific reasoning effort level or integer from 1 to 100",
     )
     tools: Optional[List[Dict[str, Any]]] = Field(
         default=None,
         description="List of tools the model may call (OpenAI function-calling format)",
     )
+    response_format: Optional[Dict[str, Any]] = None
     thinking: Optional[bool] = Field(
         default=None,
         description="Enable/disable thinking mode (None = model default)",
@@ -94,6 +173,52 @@ class ChatCompletionRequest(BaseModel):
         default=False,
         description="If true, EOS and stop tokens do not end generation; max tokens and the context limit still do.",
     )
+
+    def _template_inputs(self, *, prepare_inputs: bool) -> tuple[list[dict], dict]:
+        """Normalize request controls once for both single and batched chat."""
+        uses_effort_template = "glm-5.3" in self.model.lower()
+        if uses_effort_template:
+            if self.enable_thinking is False or self.thinking is False:
+                raise ValueError(
+                    "GLM-5.3 does not support enable_thinking=false; "
+                    "use reasoning_effort=low/high/max with thinking enabled."
+                )
+            if self.reasoning_effort == "medium":
+                raise ValueError(
+                    "GLM-5.3 reasoning_effort must be low, high, or max; "
+                    "medium is unsupported."
+                )
+        messages = [m.model_dump(exclude_none=True) for m in self.messages]
+        if "gpt-oss" in self.model.lower():
+            # Harmony encodes effort in the first system message. Work on
+            # the copied messages so a chunk retry never injects it twice.
+            effort = self.reasoning_effort if self.reasoning_effort is not None else "low"
+            header = f"Reasoning: {effort}"
+            for message in messages:
+                if message["role"] == "system":
+                    content = message.get("content")
+                    prefix = header + "\n"
+                    message["content"] = (
+                        [{"type": "text", "text": prefix}, *content]
+                        if isinstance(content, list) else prefix + (content or "")
+                    )
+                    break
+            else:
+                messages.insert(0, {"role": "system", "content": header})
+        options = {}
+        thinking = self.enable_thinking if self.enable_thinking is not None else self.thinking
+        if thinking is not None:
+            options.update(enable_thinking=thinking, thinking=thinking)
+        for name in ("tools", "clear_thinking", "preserve_thinking"):
+            value = getattr(self, name)
+            if value is not None:
+                options[name] = value
+        # Keep the legacy template-only argument list unchanged.
+        if prepare_inputs and self.response_format is not None:
+            options["response_format"] = self.response_format
+        if self.reasoning_effort is not None and (prepare_inputs or uses_effort_template):
+            options["reasoning_effort"] = self.reasoning_effort
+        return messages, options
 
     @validator("stream")
     def validate_stream(cls, value: Optional[bool]) -> Optional[bool]:

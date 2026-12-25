@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import re
 import socket
 import subprocess
@@ -43,7 +44,10 @@ MODULE_CONTRACT = {
     "purpose": "Run bounded cold-start node readiness gates before allocating ports, SHM, or GPUs.",
     "state_lifetime": "stateless",
     "owned_mutable_state": (),
-    "allowed_collaborators": ("batchgen.server.weight_store_staging",),
+    "allowed_collaborators": (
+        "batchgen.server.server_args",
+        "batchgen.server.weight_store_staging",
+    ),
 }
 
 STATUS_OK = "ok"
@@ -211,16 +215,47 @@ class LaunchTarget:
     nnodes: int = 1
     node_rank: int = 0
     world_size: int = 1
+    requires_converted_ckpt: bool = True
+    #: The GPUs this launch takes, by UUID. ``None`` is a whole-node launch:
+    #: every GPU of the host is judged. A set (a shared-mode lane, or any
+    #: launch whose ``CUDA_VISIBLE_DEVICES`` names GPUs by UUID) judges only
+    #: those GPUs, so a sibling lane serving on other GPUs of the same host
+    #: neither blocks this launch nor its rolling restart.
+    target_gpu_uuids: Optional[Tuple[str, ...]] = None
+
+    def __post_init__(self) -> None:
+        if self.target_gpu_uuids is not None:
+            uuids = tuple(str(uuid).strip() for uuid in self.target_gpu_uuids)
+            if not uuids or any(not uuid for uuid in uuids):
+                raise ValueError(
+                    "target_gpu_uuids must name at least one GPU UUID, or be "
+                    "None for a whole-node launch"
+                )
+            self.target_gpu_uuids = uuids
 
     @classmethod
-    def from_server_args(cls, server_args: Any) -> "LaunchTarget":
+    def from_server_args(
+        cls, server_args: Any, environ: Optional[Dict[str, str]] = None
+    ) -> "LaunchTarget":
         """The same target the server itself is about to start with."""
 
         def _path(value: Any) -> Optional[Path]:
             return None if value is None else Path(str(value))
 
+        model = str(getattr(server_args, "model", "") or "")
+        requires_converted_ckpt = True
+        if model:
+            from batchgen.server.server_args import (
+                get_model_launch_capabilities,
+            )
+
+            requires_converted_ckpt = get_model_launch_capabilities(
+                model
+            ).requires_converted_ckpt
+
         return cls(
-            model=str(getattr(server_args, "model", "")),
+            model=model,
+            requires_converted_ckpt=requires_converted_ckpt,
             distributed_weight_config=_path(
                 getattr(server_args, "distributed_weight_config", None)
             ),
@@ -236,6 +271,11 @@ class LaunchTarget:
             nnodes=int(getattr(server_args, "nnodes", 1) or 1),
             node_rank=int(getattr(server_args, "node_rank", 0) or 0),
             world_size=int(getattr(server_args, "world_size", 1) or 1),
+            target_gpu_uuids=(
+                tuple(server_args.gpu_uuids)
+                if getattr(server_args, "gpu_uuids", None)
+                else visible_gpu_uuids(os.environ if environ is None else environ)
+            ),
         )
 
     def effective_converted_ckpt_dir(self) -> Optional[Path]:
@@ -246,6 +286,26 @@ class LaunchTarget:
         if self.cache_dir is not None:
             return self.cache_dir / "converted_ckpt"
         return None
+
+
+def visible_gpu_uuids(environ: Dict[str, str]) -> Optional[Tuple[str, ...]]:
+    """The GPUs ``CUDA_VISIBLE_DEVICES`` names, when it names them by UUID.
+
+    A shared-mode lane always does (its lease requires the lease's UUIDs in
+    ``CUDA_VISIBLE_DEVICES`` order). Ordinals, MIG instances or an unset
+    variable return ``None``: the readiness gate then judges every GPU of the
+    host, which is the conservative direction for a launch whose GPUs it
+    cannot name exactly.
+    """
+
+    entries = tuple(
+        item.strip()
+        for item in environ.get("CUDA_VISIBLE_DEVICES", "").split(",")
+        if item.strip()
+    )
+    if entries and all(entry.startswith("GPU-") for entry in entries):
+        return entries
+    return None
 
 
 # --------------------------------------------------------------------------- #
@@ -626,7 +686,23 @@ class LaunchReadinessProbe:
         if target.cache_dir is not None:
             probes.append(("model config", target.cache_dir / "config.json", 1 << 16))
         converted = target.effective_converted_ckpt_dir()
-        if converted is not None:
+        if not target.requires_converted_ckpt:
+            if target.cache_dir is not None:
+                index = target.cache_dir / "model.safetensors.index.json"
+                missing = target.cache_dir / "*.safetensors"
+                try:
+                    checkpoint = index if index.exists() else min(
+                        target.cache_dir.glob("*.safetensors"), default=missing
+                    )
+                except OSError as error:
+                    logger.warning(
+                        "Failed to inspect raw checkpoint directory %s: %s",
+                        target.cache_dir,
+                        error,
+                    )
+                    checkpoint = missing
+                probes.append(("raw checkpoint", checkpoint, 1 << 16))
+        elif converted is not None:
             sidecars: Sequence[Path] = ()
             try:
                 sidecars = sorted(converted.glob("*.json"))
@@ -683,7 +759,7 @@ class LaunchReadinessProbe:
         name = "gpu-idle"
         argv = (
             "nvidia-smi",
-            "--query-compute-apps=pid,used_memory",
+            "--query-compute-apps=gpu_uuid,pid,used_memory",
             "--format=csv,noheader",
         )
         try:
@@ -710,6 +786,35 @@ class LaunchReadinessProbe:
                 f"processes are not pre-judged: {(error.stderr or '').strip()}",
             )
         processes = [line.strip() for line in output.splitlines() if line.strip()]
+        targets = self.target.target_gpu_uuids
+        scope = (
+            "these GPUs"
+            if targets is None
+            else f"target GPU(s) {', '.join(targets)}"
+        )
+        # Each row is "<gpu_uuid>, <pid>, <used_memory>". A launch that names
+        # its GPUs judges only the processes on them: a sibling lane serving
+        # on another GPU of this host is neither contention nor a reason to
+        # refuse. A row that cannot be attributed to a GPU is kept, because
+        # judging it is the safe direction.
+        sibling = 0
+        scoped = []
+        for line in processes:
+            gpu_uuid = line.split(",", 1)[0].strip()
+            if (
+                targets is not None
+                and gpu_uuid.startswith("GPU-")
+                and gpu_uuid not in targets
+            ):
+                sibling += 1
+                continue
+            scoped.append(line)
+        sibling_note = (
+            f"; {sibling} compute process(es) on other GPUs of this host are "
+            "outside this launch and were not judged"
+            if sibling
+            else ""
+        )
         # nvidia-smi reports host PIDs. A PID visible in this PID namespace is
         # a live process this launch would contend with: refuse. One that is
         # not visible belongs to another container or is a context the driver
@@ -717,29 +822,32 @@ class LaunchReadinessProbe:
         # here and runs no work, so it only costs the memory it still holds:
         # warn with that footprint instead of refusing every launch on the node.
         local, foreign = [], []
-        for line in processes:
-            pid_text = line.split(",", 1)[0].strip()
+        for line in scoped:
+            fields = [field.strip() for field in line.split(",")]
+            pid_text = fields[1] if len(fields) >= 3 else fields[0]
             visible = pid_text.isdigit() and self._pid_visible(int(pid_text))
             (local if visible else foreign).append(line)
         if local:
             return CheckResult(
                 name,
                 STATUS_FAIL,
-                f"{len(local)} compute process(es) still hold these GPUs "
+                f"{len(local)} compute process(es) still hold {scope} "
                 f"({'; '.join(local)}); a launch would contend with them "
-                "for memory and SMs",
+                f"for memory and SMs{sibling_note}",
             )
         if foreign:
             return CheckResult(
                 name,
                 STATUS_WARN,
-                f"{len(foreign)} GPU context(s) are held by processes outside "
-                f"this PID namespace ({'; '.join(foreign)}): another "
-                "container's work or contexts not yet reclaimed; their memory "
-                "is unavailable to this launch, so leave headroom in "
-                "--gpu-memory-frac",
+                f"{len(foreign)} GPU context(s) on {scope} are held by "
+                f"processes outside this PID namespace ({'; '.join(foreign)}): "
+                "another container's work or contexts not yet reclaimed; their "
+                "memory is unavailable to this launch, so leave headroom in "
+                f"--gpu-memory-frac{sibling_note}",
             )
-        return CheckResult(name, STATUS_OK, "no compute process holds these GPUs")
+        return CheckResult(
+            name, STATUS_OK, f"no compute process holds {scope}{sibling_note}"
+        )
 
     # -- 7. the store this launch maps --------------------------------------
 
@@ -856,6 +964,17 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--node-rank", type=int, default=0)
     parser.add_argument("--world-size", type=int, default=1)
     parser.add_argument(
+        "--gpu-uuid",
+        action="append",
+        default=None,
+        dest="gpu_uuids",
+        help=(
+            "A GPU this launch takes, by UUID (repeatable). Only processes on "
+            "these GPUs are judged; default: the UUIDs CUDA_VISIBLE_DEVICES "
+            "names, else every GPU of the host"
+        ),
+    )
+    parser.add_argument(
         "--fast-init",
         action="store_true",
         help="Judge the huge-page gates --fast-init depends on",
@@ -875,20 +994,7 @@ def _build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[List[str]] = None) -> int:
     args = _build_parser().parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    target = LaunchTarget(
-        model=args.model,
-        distributed_weight_config=args.distributed_weight_config,
-        listen_port=args.listen_port,
-        cache_dir=args.cache_dir,
-        converted_ckpt_dir=args.converted_ckpt_dir,
-        fast_init=args.fast_init,
-        dist_init_addr=args.dist_init_addr,
-        restart_control_addr=args.restart_control_addr,
-        pynccl_port_base=args.pynccl_port_base,
-        nnodes=args.nnodes,
-        node_rank=args.node_rank,
-        world_size=args.world_size,
-    )
+    target = LaunchTarget.from_server_args(args)
     report = probe_launch_readiness(target, read_deadline_s=args.read_deadline_s)
     if args.json:
         sys.stdout.write(json.dumps(report.to_json(), indent=2) + "\n")
@@ -916,4 +1022,5 @@ __all__ = [
     "probe_launch_readiness",
     "read_with_deadline",
     "run_launch_readiness",
+    "visible_gpu_uuids",
 ]

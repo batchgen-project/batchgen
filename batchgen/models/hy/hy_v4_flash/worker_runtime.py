@@ -1,4 +1,5 @@
 """Worker-facing Flash prefill, decode and sequence-state handoff."""
+from functools import partial
 from types import SimpleNamespace
 
 import torch
@@ -6,8 +7,11 @@ from torch import nn
 from torch.nn import functional as F
 
 from batchgen.models.wrappers.attention import AttnWrapperBase
-from .decode_cuda_graph import DECODE_REGIMES
+from .decode_cuda_graph import DECODE_REGIMES, FlashVerifySegment, HyV4FlashCudaGraphAdapter
+from .layers import project_lm_head
+from .serving_dfly import HyV4FlashDflySpec, required_group_pages
 from .host_prefix import FlashHostPages
+from .serving_attn import kv_storage_layout
 from .serving_compressed_indexer import PackedIndexPlan
 from .wrappers import PagedFlashBatch
 
@@ -32,6 +36,11 @@ class FlashWorkerModel(nn.Module):
         self.network = phase.model
         self.config = phase.config
         self.device = phase.device
+        basic_cfg = getattr(getattr(manager, "engine_config", None), "Basic_Config", None)
+        kv_dtype_name = getattr(basic_cfg, "kv_dtype", None) or "bfloat16"
+        self.kv_width, self.kv_dtype = kv_storage_layout(self.config, kv_dtype_name)
+        self._verify_graphs = {}
+        self._pending_verify = None
         self.bound = {}
         self.shared_group_pages = {}
         self.widths = ()
@@ -49,6 +58,9 @@ class FlashWorkerModel(nn.Module):
         self._hpage_ring = 0
         self._slots_pin = None
         self._invalidate_step_caches()
+
+    def get_cuda_graph_adapter(self):
+        return HyV4FlashCudaGraphAdapter()
 
     def _ensure_meta_buffers(self, cap):
         if self._slots_pin is not None and self._slots_pin.size(1) >= cap:
@@ -91,15 +103,24 @@ class FlashWorkerModel(nn.Module):
         if self.owner.host_pages is None:
             layers = [i for i, kind in enumerate(self.config.layer_types)
                       if kind == "deepseek_sparse_attention"]
-            # Every physical page has the same contiguous BF16 MLA geometry.
-            page_bytes = view.k_page_ptr(0, 1) - view.k_page_ptr(0, 0)
-            token_bytes = self.config.compressed_kv_dim * 2
-            if page_bytes % token_bytes:
-                raise ValueError("Invalid host MLA page stride")
+            pages = view.get_stats().num_total_pages
+            page_tokens = self.owner.engine_config.Host_Paged_KV_Config.page_size
+            if pages <= 0 or page_tokens <= 0:
+                raise ValueError("Flash requires positive host KV capacity and page size")
+            # MLA has no V region. Each layer owns all its contiguous K pages.
+            # Page 0 exists even when the host budget fits only one page.
+            stride = view.k_page_ptr(1, 0) - view.k_page_ptr(0, 0)
+            expected = pages * page_tokens * self.kv_width * self.kv_dtype.itemsize
+            if stride != expected:
+                raise ValueError(f"Invalid host MLA layer stride {stride}, expected {expected} bytes")
+            memfd_identity = (
+                self.owner.engine_config.Basic_Config.flash_host_pages_memfd_identity
+                or getattr(self.owner.core_engine, "flash_host_pages_memfd_identity", None)
+            )
             self.owner.host_pages = FlashHostPages.create(
-                view.get_stats().num_total_pages, page_bytes // token_bytes, layers,
-                self.owner.world_size, self.owner.rank)
-        if not hasattr(self.owner.host_pages, "address"):
+                pages, page_tokens, layers, self.owner.world_size, self.owner.rank,
+                memfd_identity=memfd_identity)
+        if self.device.type == "cuda" and not hasattr(self.owner.host_pages, "address"):
             self.owner.host_pages.map_device(self.device)
         return view, self.owner.host_pages
 
@@ -122,7 +143,9 @@ class FlashWorkerModel(nn.Module):
                 raise RuntimeError("Flash decode requires the planned distributed world before prewarm")
             self.decode_gloo = dist.new_group(backend="gloo")
             self.step_maxima = torch.empty(2, dtype=torch.int64, device="cpu")
-        self._host()
+        _, host = self._host()
+        if kv[0].dtype != self.kv_dtype or (host is not None and kv[0].size(1) != host.page_tokens):
+            raise ValueError("Flash decode KV pool disagrees with host MLA geometry")
         cap = widths[-1]
         table = primary.get_cuda_graph_page_table_storage()
         page_size = int(primary.config.page_size_tokens)
@@ -134,8 +157,8 @@ class FlashWorkerModel(nn.Module):
         state = PagedFlashBatch(self.config, kv, pages, cap, self.device)
         state.host_arena = self.owner.host_pages
         state.decode_kv_staging = torch.empty(
-            (self.config.num_hidden_layers, cap, self.config.compressed_kv_dim),
-            dtype=torch.bfloat16, device=self.device,
+            (self.config.num_hidden_layers, cap, self.kv_width),
+            dtype=self.kv_dtype, device=self.device,
         )
         self._ensure_meta_buffers(cap)
         self.group_table = torch.zeros((cap, group_cols), dtype=torch.int32, device=self.device)
@@ -241,6 +264,9 @@ class FlashWorkerModel(nn.Module):
             return
         if self.device.type == "cuda":
             torch.cuda.current_stream(self.device).synchronize()
+        self._drop_rows(dropped)
+
+    def _drop_rows(self, dropped):
         for sid in dropped:
             seq = self.bound.pop(sid)
             self._release_seq_pages(seq)
@@ -259,6 +285,11 @@ class FlashWorkerModel(nn.Module):
         host_tables = view.build_page_table([sid for _, sid in fresh])
         if self.seq_lengths is None or len(self.seq_lengths) < self.widths[-1]:
             self.seq_lengths = torch.zeros(self.widths[-1], dtype=torch.int32, device=self.device)
+        # Replace even a zero delta on slot reuse. Graphs retain this tensor's address.
+        deltas = [int(host.mrope_position_delta[pages[0]]) if positions[row] else 0
+                  for (row, _), pages in zip(fresh, host_tables, strict=True)]
+        self.state.mrope_position_delta[free_slots[:len(fresh)]] = torch.tensor(
+            deltas, dtype=torch.int32, device=self.device)
         if self.device.type == "cuda" and hasattr(host, "address"):
             fresh_host_tables = []
             fresh_group_tables = []
@@ -266,7 +297,8 @@ class FlashWorkerModel(nn.Module):
             fresh_slots = []
             for slot, (row, sid), pages in zip(free_slots, fresh, host_tables):
                 length = int(positions[row])
-                seq = SimpleNamespace(slot=slot, start=length, length=length, pages=[], shared_keys=[])
+                seq = SimpleNamespace(slot=slot, start=length, reservation=length,
+                                      length=self.seq_lengths[slot], pages=[], shared_keys=[])
                 restore_gpages = self._allocate_restored_groups(seq, pages, length, host.page_tokens)
                 self.seq_lengths[slot] = length
                 self.bound[sid] = seq
@@ -281,7 +313,8 @@ class FlashWorkerModel(nn.Module):
         else:
             for slot, (row, sid), pages in zip(free_slots, fresh, host_tables):
                 length = int(positions[row])
-                seq = SimpleNamespace(slot=slot, start=length, length=length, pages=[], shared_keys=[])
+                seq = SimpleNamespace(slot=slot, start=length, reservation=length,
+                                      length=self.seq_lengths[slot], pages=[], shared_keys=[])
                 saved = host.load(pages, length) if length else None
                 self._allocate_restored_groups(seq, pages, length, host.page_tokens)
                 if saved is not None:
@@ -293,6 +326,7 @@ class FlashWorkerModel(nn.Module):
 
     def finish_phase(self):
         if self.phase.layout.phase == "prefill":
+            self.phase.release_stream_buffers()
             if self.device.type == "cuda":
                 torch.cuda.empty_cache()
             return
@@ -342,11 +376,21 @@ class FlashWorkerModel(nn.Module):
     def _decode(self, ids, positions, sids, max_seqlen):
         if not self.widths:
             raise RuntimeError("Flash decode was not prewarmed")
+        n = len(ids)
+        width, regime = self._decode_shape(n, max_seqlen)
+        inputs, pending = self.prepare_decode_step(ids, positions, sids, width)
+        if self.owner.engine_config.Basic_Config.enable_cuda_graphs:
+            out = self.owner.graphs.replay(regime=regime, **inputs)
+        else:
+            out = self.state.decode(self.phase, regime=regime, **inputs)
+        self.finish_decode_step(*pending)
+        return out[:n].unsqueeze(1)
+
+    def prepare_decode_step(self, ids, positions, sids, width):
         if len(ids) != len(sids) or any(sid not in self.bound for sid in sids):
             raise RuntimeError("Flash decode received a sequence without restored admission state")
         n = len(ids)
         self._ensure_meta_buffers(self.widths[-1])
-        width, regime = self._decode_shape(n, max_seqlen)
         pad = width - n
         rows = [self.bound[s] for s in sids]
         view, host = self._host()
@@ -356,8 +400,8 @@ class FlashWorkerModel(nn.Module):
         elif (self._cached_host_table_sids == sids_key
               and self._cached_host_table is not None
               and not any(
-                  (seq.length % host.page_tokens == 0 or seq.length // host.page_tokens >= len(pages))
-                  and getattr(seq, "checked_host_cap", None) != seq.length
+                  (seq.reservation % host.page_tokens == 0 or seq.reservation // host.page_tokens >= len(pages))
+                  and getattr(seq, "checked_host_cap", None) != seq.reservation
                   for seq, pages in zip(rows, self._cached_host_table, strict=True)
               )):
             host_table = self._cached_host_table
@@ -367,13 +411,13 @@ class FlashWorkerModel(nn.Module):
             self._cached_host_table = host_table
             for seq, pages in zip(rows, host_table, strict=True):
                 cap_tokens = len(pages) * host.page_tokens
-                seq.checked_host_cap = seq.length if seq.length >= cap_tokens else None
+                seq.checked_host_cap = seq.reservation if seq.reservation >= cap_tokens else None
         host_pages = []
         for seq, pages in zip(rows, host_table, strict=True):
             max_tokens = len(pages) * host.page_tokens
             if max_tokens > 0:
-                self._allocate_groups(seq, min(seq.length + 1, max_tokens))
-            page_idx = seq.length // host.page_tokens
+                self._allocate_groups(seq, min(seq.reservation + 1, max_tokens))
+            page_idx = seq.reservation // host.page_tokens
             host_pages.append(pages[page_idx] if page_idx < len(pages) else -1)
         slots_tuple = tuple(s.slot for s in rows)
         if slots_tuple != self._cached_slots_key:
@@ -430,15 +474,16 @@ class FlashWorkerModel(nn.Module):
             group_table=F.pad(self.group_table[slots], (0, 0, 0, pad)),
             kv_slots=F.pad(eff_kv_slots, (0, pad), value=-1),
             stage_kv_slots=F.pad(physical.int(), (0, pad), value=-1))
-        if self.owner.engine_config.Basic_Config.enable_cuda_graphs:
-            out = self.owner.graphs.replay(regime=regime, **inputs)
-        else:
-            out = self.state.decode(self.phase, regime=regime, **inputs)
+        return inputs, (n, slots, live, position, expected, rows, host_table, host, physical)
+
+    def finish_decode_step(self, n, slots, live, position, expected, rows, host_table, host, physical):
         if n:
+            # seq.length is a view of this device counter. The CPU cursor
+            # only reserves capacity until the next retirement boundary.
             self.seq_lengths[slots] = torch.where(live, position + 1, expected)
             for seq, pages in zip(rows, host_table, strict=True):
-                if seq.length < len(pages) * host.page_tokens:
-                    seq.length += 1
+                if seq.reservation < len(pages) * host.page_tokens:
+                    seq.reservation += 1
             callback = AttnWrapperBase.current_phase_state().kv_append_callback
             if callback is not None:
                 staging = getattr(self.state, "decode_kv_staging", None)
@@ -448,11 +493,10 @@ class FlashWorkerModel(nn.Module):
                         callback(i, step_kv[i].reshape(n, 1, 1, -1), None)
                 else:
                     for i, cache in enumerate(self.state.kv_stores):
-                        callback(i, cache.view(-1, self.config.compressed_kv_dim)[physical.long()]
+                        callback(i, cache.view(-1, self.kv_width)[physical.long()]
                                  .reshape(n, 1, 1, -1), None)
         elif self.bound:
             self.retire_decode_rows(())
-        return out[:n].unsqueeze(1)
 
     def empty_prefill(self, rows_per_rank):
         # Other DP groups still execute every resident MoE collective.
@@ -465,12 +509,14 @@ class FlashWorkerModel(nn.Module):
                            tp_size=tp, tp_rank=self.owner.rank % tp, expert_start=self.phase.expert_start,
                            rows_per_rank=rows_per_rank, experts=SimpleNamespace(**self.phase.experts[i]))
 
-    def run_prefill_model_pass(self, input_ids, tail_rows, *, layer_probe=None):
+    def run_prefill_model_pass(self, input_ids, tail_rows, *, layer_probe=None,
+                               multimodal_inputs=None, token_types=None):
         ps = AttnWrapperBase.current_phase_state()
         return self._prefill(input_ids, tail_rows, list(ps.prepack_seq_lengths), ps.prepack_cu_seqlens,
-                             ps.prefill_pool_batch, ps, layer_probe)
+                             ps.prefill_pool_batch, ps, layer_probe, multimodal_inputs, token_types)
 
-    def _prefill(self, input_ids, tail_rows, counts, cu, rows, ps, layer_probe=None):
+    def _prefill(self, input_ids, tail_rows, counts, cu, rows, ps, layer_probe=None,
+                 multimodal_inputs=None, token_types=None):
         sids = list(ps.cur_batch)
         if sum(counts) != input_ids.numel() or len(counts) != len(sids):
             raise ValueError("Packed Flash metadata disagrees with the token batch")
@@ -495,11 +541,14 @@ class FlashWorkerModel(nn.Module):
                 runs.append(list(range(next_kv, next_kv + size)) + [0] * (cols - size))
                 next_kv += size
             table = _device_rows(runs, self.device)
-            scratch = torch.empty((next_kv, host.page_tokens, 1, self.config.compressed_kv_dim), dtype=torch.bfloat16, device=self.device)
+            scratch = torch.empty((next_kv, host.page_tokens, 1, self.kv_width),
+                                  dtype=self.kv_dtype, device=self.device)
             kv = [scratch] * self.config.num_hidden_layers
         else:
             table = rows.page_table
             kv = list(ps.prefill_pool.k)
+        if kv[0].dtype != self.kv_dtype or kv[0].size(1) != host.page_tokens:
+            raise ValueError("Flash prefill KV pool disagrees with host MLA geometry")
         state = PagedFlashBatch(self.config, kv, next_page, len(sids), self.device)
         in_chunk_segments = {}
         if rows is not None:
@@ -583,11 +632,10 @@ class FlashWorkerModel(nn.Module):
             tail_rows = torch.empty(0, dtype=torch.long, device=self.device)
         offsets = ps.prefill_pool_row_starts if rows is not None else [0]*len(sids)
         leader = self.owner.rank % tp == 0
-        dense = rows is None and max(counts) <= self.config.sliding_window
 
         def offload(layer, cache):
             AttnWrapperBase.retire_pending_prefill_offloads_before_layer(layer)
-            packed = cache.view(-1, self.config.compressed_kv_dim)[physical.long()]
+            packed = cache.view(-1, self.kv_width)[physical.long()]
             for i, chunk in enumerate(packed.split(counts)):
                 payload = chunk.view(1, counts[i], 1, -1)
                 task = view.async_offload_layer_kv_range_to_host(
@@ -598,9 +646,14 @@ class FlashWorkerModel(nn.Module):
 
         logits = state.prefill(self.phase, plan, input_ids, table, physical, rows_per_rank=ntp,
                                logit_rows=tail_rows, offload=offload if leader else None,
-                               dense_cu_seqlens=cu if dense else None,
-                               max_fresh_length=max(counts) if dense else None, layer_probe=layer_probe)
+                               dense_cu_seqlens=cu if rows is None else None,
+                               max_fresh_length=max(counts) if rows is None else None, layer_probe=layer_probe,
+                               multimodal_inputs=multimodal_inputs, token_types=token_types,
+                               **getattr(self, "_flash_prefill_capture", {}))
         if self.owner.rank % tp == 0:
+            for i, pages in enumerate(host_tables):
+                payload = None if multimodal_inputs is None else multimodal_inputs[i]
+                host.mrope_position_delta[pages[0]] = 0 if payload is None else payload["mrope_position_delta"]
             if from_host is None:
                 from_host = list(input_ids.detach().cpu().split(counts))
             if self.device.type == "cuda" and hasattr(host, "address"):
@@ -617,7 +670,8 @@ class FlashWorkerModel(nn.Module):
             torch.distributed.barrier(group=self.phase.tp_group)
         return logits
 
-    def forward(self, input_ids, attention_mask=None, position_ids=None, use_cache=False):
+    def forward(self, input_ids, attention_mask=None, position_ids=None, use_cache=False,
+                multimodal_inputs=None, token_types=None):
         ps = AttnWrapperBase.current_phase_state()
         if self.phase.layout.phase != "decode":
             if attention_mask is None or attention_mask.shape != input_ids.shape:
@@ -628,7 +682,193 @@ class FlashWorkerModel(nn.Module):
             if any(n <= 0 for n in counts):
                 raise ValueError("Flash padded prefill received an empty prompt")
             cu = F.pad(lengths.cumsum(0, dtype=torch.int32), (1, 0))
-            logits = self._prefill(input_ids[mask], cu[1:].long()-1, counts, cu, None, ps)
+            logits = self._prefill(input_ids[mask], cu[1:].long()-1, counts, cu, None, ps,
+                                   multimodal_inputs=multimodal_inputs,
+                                   token_types=None if token_types is None else token_types[mask])
             return SimpleNamespace(logits=logits.unsqueeze(1))
         logits = self._decode(input_ids.reshape(-1).long(), ps.position_ids, list(ps.cur_batch), ps.max_seqlen)
         return SimpleNamespace(logits=logits)
+
+    @property
+    def embed_tokens(self):
+        return self.model.embed_tokens
+
+    def lm_head(self, hidden):
+        return project_lm_head(self.network.lm_head, hidden, enable_fp32=True)
+
+    def greedy_lm_head(self, hidden):
+        return self.lm_head(hidden).argmax(-1)
+
+    has_linear_attention_state = False
+
+    @property
+    def dfly_config(self):
+        return self.config.dfly_config
+
+    @property
+    def dfly_state_dict(self):
+        return self.owner.config.parameter_server.dfly_state_dict
+
+    def get_spec_target_interface(self):
+        HyV4FlashDflySpec.validate_config(self.config)
+        if self.kv_dtype != torch.bfloat16:
+            raise ValueError("Flash DFly requires BF16 primary KV")
+        return self
+
+    @property
+    def has_captured_verify_graphs(self):
+        return bool(self._verify_graphs)
+
+    def release_verify_graphs(self):
+        self._pending_verify = None
+        self._verify_graphs.clear()
+
+    @torch.inference_mode()
+    def prewarm_verify_graphs(self, *, primary, auxiliary, max_seqlen, width, max_batch, capture_spec):
+        if (not 1 <= width <= 6 or tuple(capture_spec.target_layer_ids) != (41,)
+                or primary is not self.kv_manager or primary.config.page_size_tokens != 64
+                or self.kv_dtype != torch.bfloat16 or not self.widths):
+            raise ValueError("Invalid Flash DFly verify geometry or unbound decode pool")
+        if self.state.host_arena.page_tokens != 64:
+            raise ValueError("Flash DFly requires 64-token host pages")
+        self._verify_regime = "sparse" if max_seqlen > self.config.index_topk else "dense"
+        cols = primary.get_cuda_graph_page_table_storage().size(1)
+
+        def examples(batch):
+            row = torch.zeros(batch, device=self.device, dtype=torch.int32)
+            ids = row.new_zeros((batch, 6), dtype=torch.long)
+            return dict(input_ids=ids, prev_lens=row, slots=row - 1, state_slots=row - 1,
+                        block_table=row.new_zeros((batch, cols)),
+                        group_table=row.new_zeros((batch, self.group_table.size(1))),
+                        kv_slots=torch.full_like(ids, -1, dtype=torch.int32))
+
+        def warm_commit(inputs, view):
+            # No live slots. Compile the masked writes before readiness, outside capture.
+            leader = self.owner.rank % self.phase.layout.attention.group_size == 0
+            self.state.commit_speculative_verify(
+                inputs["prev_lens"], input_ids=inputs["input_ids"], view=view, slots=inputs["slots"],
+                group_table=inputs["group_table"], host_arena=self.state.host_arena if leader else None,
+                host_page_table=inputs["block_table"])
+
+        self._verify_graphs = HyV4FlashCudaGraphAdapter.capture_verify_ladder(
+            self, self.widths, examples, partial(self.state.verify, self.phase, regime=self._verify_regime),
+            capture=self.owner.engine_config.Basic_Config.enable_cuda_graphs, warm_commit=warm_commit)
+        return self.has_captured_verify_graphs
+
+    def bind_speculative_rows(self, sids, lengths):
+        # Slot reuse and restore are ordered after the previous commit on the same stream.
+        active = set(sids)
+        self._drop_rows([sid for sid in self.bound if sid not in active])
+        self.restore_decode_rows(sids, lengths)
+        for sid, length in zip(sids, lengths, strict=True):
+            self.bound[sid].reservation = length
+
+    def _verify_inputs(self, ids, sids, lengths, valid, primary, bucket):
+        n, width = ids.shape
+        pad = bucket - n
+        rows = [self.bound[sid] for sid in sids]
+        view, host = self._host()
+        tables = view.build_page_table(sids) if n else []
+        cols = primary.get_cuda_graph_page_table_storage().size(1)
+        # The host table is slot-indexed and may extend independently of
+        # GPU pages. Reuse it while the batch and its page leases are stable.
+        key = tuple((seq.slot, tuple(pages)) for seq, pages in zip(rows, tables, strict=True))
+        if getattr(self, "_verify_host_key", None) != key:
+            host_table = [[-1] * cols for _ in range(self.widths[-1])]
+            for slot, pages in key:
+                host_table[slot][:min(cols, len(pages))] = pages[:cols]
+            self._verify_host_table = _device_rows(host_table, self.device)
+            self._verify_state_slots = _device_rows([seq.slot for seq in rows], self.device)
+            self._verify_host_key = key
+        for seq, pages in zip(rows, tables, strict=True):
+            capacity = min(cols, len(pages)) * 64
+            end = min(seq.reservation + 6, capacity)
+            need = required_group_pages(seq.reservation, verify_width=6)
+            if need > len(seq.pages):
+                self._allocate_groups(seq, end)
+            seq.reservation = end
+        state_slots = self._verify_state_slots
+        if n:
+            block = primary.get_cuda_graph_page_table().index_select(
+                0, primary.page_table_slot_index_tensor.long()).int()
+        else:
+            block = state_slots.new_empty((0, cols))
+        torch._assert_async(((valid == 0) | (self.seq_lengths[state_slots.long()] == lengths)).all(),
+                            "Flash DFly prefix differs from committed state")
+        steps = torch.arange(6, device=self.device)
+        pos = lengths[:, None] + steps
+        live = steps < valid[:, None]
+        torch._assert_async(((valid >= 0) & (valid <= width)).all(), "Invalid Flash write widths")
+        pages = block.gather(1, torch.where(live, pos // 64, 0).long())
+        torch._assert_async(((pages >= 0) | ~live).all(), "Missing Flash verify KV page")
+        physical = torch.where(live, pages * 64 + pos % 64, -1).int()
+        slots = torch.arange(n, dtype=torch.int32, device=self.device)
+        inputs = dict(input_ids=F.pad(ids.long(), (0, 6-width, 0, pad)),
+                      prev_lens=F.pad(lengths.int(), (0, pad)),
+                      slots=F.pad(slots, (0, pad), value=-1),
+                      state_slots=F.pad(state_slots, (0, pad), value=-1),
+                      block_table=F.pad(block, (0, 0, 0, pad)),
+                      group_table=F.pad(self.group_table[state_slots.long()], (0, 0, 0, pad)),
+                      kv_slots=F.pad(physical, (0, 0, 0, pad), value=-1))
+        return inputs, host, self._verify_host_table
+
+    @torch.inference_mode()
+    def verify_forward(self, *, input_ids, capture_layer_indices, prefix_lengths, valid_token_widths,
+                       sequence_ids, verify_context, kv_capture, capture_collapse_ihc):
+        if self._pending_verify is not None:
+            raise RuntimeError("Previous Flash verify transaction is still pending")
+        n, width = input_ids.shape
+        if (tuple(capture_layer_indices) != (41,) or not 1 <= width <= 6
+                or verify_context.primary is not self.kv_manager):
+            raise ValueError("Invalid Flash DFly verify request")
+        # Spec control supplies the global row maximum before EP collectives.
+        _, maximum = getattr(self, "_spec_verify_counts", ((), None))
+        bucket = next((b for b in self.widths if b >= max(n, maximum or 0)), None)
+        if bucket is None:
+            raise ValueError("Flash verify exceeds decode capacity")
+        inputs, host, host_table = self._verify_inputs(
+            input_ids, sequence_ids, prefix_lengths, valid_token_widths, verify_context.primary, bucket)
+        if self.owner.engine_config.Basic_Config.enable_cuda_graphs:
+            result = FlashVerifySegment.replay(self._verify_graphs[bucket], bucket, inputs)
+        else:
+            result = self.state.verify(self.phase, regime=self._verify_regime, **inputs)
+        logits, taps, selections, view = result
+
+        def active(tensor):
+            return tensor.unflatten(0, (bucket, 6))[:n, :width]
+
+        hidden = taps[41]
+        if capture_collapse_ihc:
+            hidden = self.model.hc_head(hidden)
+        verify_context.last_topk.update({i: active(x) for i, x in selections.items()})
+        # Retirement can lag the next replay. Preserve each layer's MLA payload.
+        physical = inputs["kv_slots"][:n, :width].clamp_min(0).long()
+        for i, cache in enumerate(self.state.kv_stores):
+            kv_capture(i, cache.view(-1, 1, self.kv_width)[physical])
+        token = object()
+        self._pending_verify = (token, inputs, view, host, host_table, valid_token_widths)
+        return SimpleNamespace(logits=active(logits), captured_hidden_states={41: active(hidden)},
+                               commit=partial(self.commit_speculative_verify, token=token),
+                               abort=partial(self._abort_verify, token))
+
+    def _abort_verify(self, token):
+        if self._pending_verify is not None and self._pending_verify[0] is token:
+            self._pending_verify = None
+
+    @torch.inference_mode()
+    def commit_speculative_verify(self, accepted_counts, *, token=None):
+        if self._pending_verify is None or (token is not None and token is not self._pending_verify[0]):
+            raise RuntimeError("No matching Flash verify transaction")
+        _, inputs, view, host, table, valid = self._pending_verify
+        if accepted_counts.shape != valid.shape:
+            raise ValueError("Flash acceptance must contain one count per row")
+        torch._assert_async((accepted_counts <= valid).all(), "Acceptance exceeds Flash verify writes")
+        n = len(valid)
+        counts = F.pad(accepted_counts, (0, len(view.slots) - n))
+        leader = self.owner.rank % self.phase.layout.attention.group_size == 0
+        self.state.commit_speculative_verify(
+            counts, input_ids=inputs["input_ids"], view=view, slots=inputs["slots"],
+            group_table=inputs["group_table"], host_arena=host if leader else None, host_page_table=table)
+        slots = view.slots[:n]
+        self.seq_lengths[slots] = (view.prev_lens[:n] + accepted_counts).int()
+        self._pending_verify = None

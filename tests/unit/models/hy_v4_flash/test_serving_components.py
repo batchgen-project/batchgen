@@ -13,7 +13,7 @@ from batchgen.models.hy.hy_v4_flash.decode_cuda_graph import FlashDecodeGraphs
 from batchgen.models.hy.hy_v4_flash.engram import hash_tokens, hash_parameters
 from batchgen.models.hy.hy_v4_flash.hy_v4_flash_initializer import cache_bytes, plan_layout, HyV4FlashInitializer
 from batchgen.models.hy.hy_v4_flash.hy_v4_flash_parameter_server import HyV4FlashParameterServer
-from batchgen.models.hy.hy_v4_flash.hy_v4_flash_publication import text_schema
+from batchgen.models.hy.hy_v4_flash.hy_v4_flash_publication import text_schema, vision_schema
 from batchgen.models.hy.hy_v4_flash.serving_attn import BlockFP8Linear
 from batchgen.models.hy.hy_v4_flash.serving_compressed_indexer import (
     chunk_addresses, IndexTailState, select_rows, update_pool,
@@ -33,7 +33,11 @@ def test_release_bytes(release, quant, total, tmp_path, monkeypatch):
     cfg = replace(release, quantization=quant, quantization_config=(
         dict(weight_block_size=[128, 128], activation_scheme="dynamic", fmt="e4m3") if quant == "fp8" else None))
     monkeypatch.setattr(HyV4FlashConfig, "from_json", lambda _: cfg)
-    init = HyV4FlashInitializer(SimpleNamespace(world_size=8, cache_dir=tmp_path))
+    init = HyV4FlashInitializer(SimpleNamespace(gpu_arch="hopper", world_size=8, cache_dir=tmp_path))
+    assert init.engine_config.Basic_Config.enable_cuda_graphs is False
+    assert init.engine_config.EP_Config.num_local_expert_per_layer == (
+        cfg.n_routed_experts // init.server_layout.decode.moe.group_size
+    )
     assert init.engram_table_bytes == 126721231872
     assert init.transformer_bytes == total - init.engram_table_bytes
     cache = cache_bytes(cfg, kv_pages=3, page_tokens=64, index_pages=2, slots=5)
@@ -41,13 +45,45 @@ def test_release_bytes(release, quant, total, tmp_path, monkeypatch):
     assert cache.pooled_index == 2 * 64 * 12 * 132
     assert cache.index_ring == 12 * 5 * 4 * 131 * 4
     assert cache.raw_history == 5 * 2 * 8
+    assert cache.mrope_delta == 5 * 4
+
+
+def test_bf16_host_budget_matches_text_only(release, tmp_path):
+    from collections import Counter
+    from math import prod
+    from batchgen.models.host_weight_budgets import (
+        MODEL_BYTE_SIZES, UnknownModelByteSizeError, get_model_byte_size,
+    )
+    from batchgen.models.hy.hy_v4_flash.manifest import Extent, PublicationManifest, Shard
+
+    schema = text_schema(replace(release, quantization="bf16", quantization_config=None))
+    elements = Counter()
+    for tensor in schema.values():
+        elements[tensor.dtype] += prod(tensor.shape)
+    assert elements == {"bfloat16": 218_929_671_168, "float32": 8_731_725, "int32": 483_272}
+    # Each tensor in its own shard gives the exact maximum reservation.
+    shards = tuple(Shard(tmp_path / name, "", "", (Extent(name, tensor),), {})
+                   for name, tensor in schema.items())
+    manifest = PublicationManifest(shards, {})
+    assert len(shards) == 1436
+    assert manifest.payload_bytes == 218_929_671_168 * 2 + (8_731_725 + 483_272) * 4
+    assert sum(-(-shard.byte_size // 4096) * 4096 for shard in shards) == 437_898_223_616
+    assert manifest.reservation_bytes == 437_900_017_664 == MODEL_BYTE_SIZES["tencent/Hy4-flash"]
+    for name in ("tencent/Hy4-flash", "tencent/Hy4-Flash", "hy4-flash", str(tmp_path / "Hy4-flash-Base")):
+        assert get_model_byte_size(name) == manifest.reservation_bytes
+    assert get_model_byte_size("tencent/Hy4-Flash-FP8") == MODEL_BYTE_SIZES["tencent/Hy4-flash-FP8"]
+    assert get_model_byte_size("Hy4-flash-FP8") != manifest.reservation_bytes
+    with pytest.raises(UnknownModelByteSizeError):
+        get_model_byte_size("tencent/Hy4-flash-unknown")
 
 
 @pytest.mark.parametrize("tp", [1, 2, 4, 8])
 @pytest.mark.parametrize("mode", ["streamed", "resident_ep"])
 def test_single_node_layout(tp, mode):
-    layout = plan_layout(SimpleNamespace(world_size=8, prefill_attention_tp=tp, decode_attention_tp=tp,
-                                         prefill_moe_mode=mode))
+    layout = plan_layout(SimpleNamespace(
+        gpu_arch="hopper", world_size=8, prefill_attention_tp=tp,
+        decode_attention_tp=tp, prefill_moe_mode=mode,
+    ))
     assert layout.prefill.attention.group_size == layout.decode.attention.group_size == tp
     assert layout.decode.moe.group_size == 8
     assert layout.prefill.moe.group_size == (1 if mode == "streamed" else 8)
@@ -55,14 +91,15 @@ def test_single_node_layout(tp, mode):
 
 @pytest.mark.parametrize("key,value", [("world_size", 3), ("nnodes", 2), ("prefill_attention_tp", 3),
                                         ("decode_attention_tp", 16), ("decode_moe_ep", 4),
-                                        ("prefill_moe_mode", "auto"), ("gpu_arch", "blackwell")])
+                                        ("prefill_moe_mode", "auto"), ("gpu_arch", "ampere")])
 def test_layout_refusal(key, value):
     with pytest.raises(Exception, match=key):
-        plan_layout(SimpleNamespace(**{"world_size": 8, key: value}))
+        plan_layout(SimpleNamespace(**{"gpu_arch": "hopper", "world_size": 8, key: value}))
 
 
 @pytest.mark.parametrize("quant,full,text", [("bf16", 1964, 1436), ("fp8", 2199, 1641)])
-def test_converter_and_owner(release, tiny, quant, full, text, tmp_path, monkeypatch):
+@pytest.mark.parametrize("load_dfly", [False, True])
+def test_converter_and_owner(release, tiny, quant, full, text, tmp_path, monkeypatch, load_dfly):
     # Preserve every released name and dtype. Shrink matrix dimensions so both
     # conversion and readback exercise real files without allocating release weights.
     primes = {str(n): [[3] * 8, [5] * 8] for n in release.engram["layer_ids"]}
@@ -70,13 +107,22 @@ def test_converter_and_owner(release, tiny, quant, full, text, tmp_path, monkeyp
                   indexer_types=release.indexer_types, vocab_size=120832,
                   engram=dict(tiny.engram, layer_ids=release.engram["layer_ids"], lookup_table_size=120818,
                               pad_id=120002, layer_head_vocab_sizes=primes))
-    schema = text_schema(cfg)
+    cfg = replace(cfg, vision_config=SimpleNamespace(**(vars(release.vision_config) | dict(
+        hidden_size=16, intermediate_size=24, num_attention_heads=2, max_image_size=32, out_hidden_size=16))))
+    if load_dfly:
+        cfg = replace(cfg, compressed_indexer=release.compressed_indexer,
+                      index_n_heads=release.index_n_heads, index_topk=release.index_topk)
+    schema = text_schema(cfg, load_dfly=load_dfly) | vision_schema(cfg)
+    if load_dfly:
+        text += 87 if quant == "bf16" else 117
     inventory = expected_tensor_names(cfg, quantization=quant)
-    assert len(schema) == text and len(inventory) == full
+    assert len(schema) == text + 441 and len(inventory) == full
     tensors = {k: torch.zeros(v.shape, dtype=getattr(torch, v.dtype)) for k, v in schema.items()}
     for k in tensors:
         if k.endswith(".lookup_table"):
             tensors[k][120002] = 91804
+        if k.endswith("_scale_inv"):
+            tensors[k].fill_(1)
     tensors["lm_head.weight"][0, 0] = 3
     for k in inventory - schema.keys():
         tensors[k] = torch.ones(1)
@@ -86,9 +132,10 @@ def test_converter_and_owner(release, tiny, quant, full, text, tmp_path, monkeyp
     for module in ("convert_checkpoint", "hy_v4_flash_parameter_server"):
         monkeypatch.setattr(f"batchgen.models.hy.hy_v4_flash.{module}.load_serving_config", lambda _: cfg)
     dest = tmp_path / "converted"
-    manifest = convert_checkpoint(tmp_path, dest)
+    manifest = convert_checkpoint(tmp_path, dest, load_dfly=load_dfly)
+    assert manifest.load_dfly == load_dfly
     assert manifest.logical_record_count == len(schema)
-    assert sum(manifest.deferred_counts.values()) == full-text
+    assert sum(manifest.deferred_counts.values()) == full - len(schema)
     with (dest / "release.bin").open("rb") as payload:
         for name, record in manifest.shards[0].records.items():
             payload.seek(record.tensor.offset)
@@ -101,7 +148,9 @@ def test_converter_and_owner(release, tiny, quant, full, text, tmp_path, monkeyp
         def Init(self, *args):
             calls.append(args)
     monkeypatch.setattr("batchgen.models.hy.hy_v4_flash.hy_v4_flash_parameter_server.NativeParameterServer", Owner)
-    server = HyV4FlashParameterServer("hy4-a12b", tmp_path, dest, False, False)
+    name = "tencent/Hy4-flash" if quant == "bf16" else "tencent/Hy4-flash-FP8"
+    server = HyV4FlashParameterServer(name if load_dfly else "hy4-a12b", tmp_path, dest, False, False)
+    assert server.load_dfly == load_dfly
     assert server.Init() == server.Init()
     assert len(calls) == 1 and calls[0][2] == manifest.reservation_bytes
 
@@ -185,6 +234,15 @@ def test_multisequence_packed_state():
         [120002, 120002], [1, 120002], [22, 21], [3, 22], [4, 3]]
 
 
+def _phase_weights(cfg):
+    schema = text_schema(cfg)
+    tensors = {}
+    for name, record in schema.items():
+        path, _, leaf = name.rpartition(".")
+        tensors.setdefault(path, {})[leaf] = torch.zeros(record.shape, dtype=getattr(torch, record.dtype))
+    return SimpleNamespace(get_weights=tensors.__getitem__)
+
+
 @pytest.mark.parametrize("quant", ["fp8", "bf16"])
 def test_phase_binds_attention_and_expert_shards(tiny, monkeypatch, quant):
     from batchgen.models.hy.hy_v4_flash.Parallel_Strategy_Manager import FlashPhase
@@ -192,13 +250,8 @@ def test_phase_binds_attention_and_expert_shards(tiny, monkeypatch, quant):
                   swa_v_head_dim=128, qk_nope_head_dim=192, swa_qk_nope_head_dim=192,
                   engram=dict(tiny.engram, layer_ids=[]))
     # Use block-aligned K and local head widths so TP weight and scale slices match.
-    schema = text_schema(cfg)
-    tensors = {}
-    for name, record in schema.items():
-        path, _, leaf = name.rpartition(".")
-        tensors.setdefault(path, {})[leaf] = torch.zeros(record.shape, dtype=getattr(torch, record.dtype))
-    weights = SimpleNamespace(get_weights=tensors.__getitem__)
-    layout = plan_layout(SimpleNamespace(world_size=2, decode_attention_tp=2))
+    weights = _phase_weights(cfg)
+    layout = plan_layout(SimpleNamespace(gpu_arch="hopper", world_size=2, decode_attention_tp=2))
     phase = FlashPhase(cfg, layout.decode, 1, weights, "cpu", object(), object())
     assert [l.self_attn.num_heads for l in phase.model.model.layers] == [1, 2, 1, 2]
     assert phase.expert_start == 2
@@ -212,7 +265,9 @@ def test_phase_binds_attention_and_expert_shards(tiny, monkeypatch, quant):
         assert phase.experts[1]["gate_up_proj_scale_inv"].dtype == torch.float32
 
 
-def test_packed_layer_order(tiny, monkeypatch):
+@pytest.mark.parametrize("fresh", [False, True])
+def test_packed_layer_order(tiny, monkeypatch, fresh):
+    from batchgen.ops.attention.gqa import flashinfer_gqa as fi
     from contextlib import nullcontext
     from batchgen.models.hy.hy_v4_flash import wrappers
     from batchgen.models.hy.hy_v4_flash.model import HyV4FlashForCausalLM
@@ -226,7 +281,23 @@ def test_packed_layer_order(tiny, monkeypatch):
         calls.append(("engram", module.layer_number-1))
         assert buckets.shape == (3, 16)
         return carrier
+    plans, maps = [], []
+    def prepare(*args, **kwargs):
+        plans.append(object())
+        return plans[-1]
+    def cached(*args):
+        maps.append(swa_rows(*args))
+        return maps[-1]
+    from batchgen.models.hy.hy_v4_flash import serving_attn
+    monkeypatch.setattr(serving_attn, "_is_sm120", lambda device: True)
+    monkeypatch.setattr(fi, "prepare_ragged", prepare)
+    monkeypatch.setattr(wrappers, "swa_rows", cached)
     def attend(module, hidden, *unused, **kwargs):
+        if fresh:
+            assert len(plans) == 2 and not maps
+            assert kwargs["dense_tiles"][0][-1] is plans[module.layer_idx % 2]
+        elif module.compressed_indexer is None:
+            assert len(maps) == 1 and kwargs["swa_cached"] is maps[0]
         calls.append(("attention", module.layer_idx))
         assert hidden.shape == (3, 16) and hidden.dtype == torch.bfloat16
         return torch.zeros_like(hidden)
@@ -237,9 +308,12 @@ def test_packed_layer_order(tiny, monkeypatch):
     monkeypatch.setattr(wrappers, "attention", attend)
     monkeypatch.setattr(wrappers, "latent_moe", moe)
     ids = torch.arange(3)
-    logits = wrappers.forward_packed(model, ids, ids, ids, None, ids, predecessors=torch.zeros(3, 2).long(),
-                                     external=torch.ones(3, 2).bool(), kv_stores=[None]*4, index_rows={},
+    table = torch.arange(3, dtype=torch.int32)[:, None]
+    logits = wrappers.forward_packed(model, ids, ids.int(), ids.int(), table, ids, predecessors=torch.zeros(3, 2).long(),
+                                     external=torch.ones(3, 2).bool(), kv_stores=[torch.empty(3, 4, 576)]*4, index_rows={},
                                      embeddings={1: (), 3: ()}, moe_weights=lambda i: nullcontext({"layer": i}),
+                                     dense_cu_seqlens=torch.tensor([0, 3], dtype=torch.int32) if fresh else None,
+                                     max_fresh_length=3 if fresh else None,
                                      decode=False, logit_rows=torch.tensor([2]))
     assert logits.shape == (1, 30) and logits.dtype == torch.float32
     assert calls == [("attention", 0), ("engram", 1), ("attention", 1), ("moe", 1),
@@ -275,15 +349,17 @@ def test_capture_replay_input_contract(monkeypatch):
     from batchgen.cuda_graph.graph_manager import TensorSpec
     from unittest.mock import Mock
     g = graphs.FlashDecodeGraphs()
-    g.manager = Mock()
+    manager_mock = Mock()
+    g.prepare({1: {"input_ids": torch.ones(1, dtype=torch.int64)}}, Mock())
+    g.publish(manager_mock, 0)
     g.device = torch.device("cpu")
     g._specs = {1: {"input_ids": TensorSpec((1,), torch.int64)}}
     with pytest.raises(RuntimeError, match="after readiness"):
-        g.capture({}, None)
+        g.prepare({}, None)
     with pytest.raises(ValueError, match="metadata"):
         g.replay(regime="dense", input_ids=torch.ones(1, dtype=torch.int32))
     g.manager.replay.assert_not_called()
-    layout = plan_layout(SimpleNamespace(world_size=8))
+    layout = plan_layout(SimpleNamespace(gpu_arch="hopper", world_size=8))
     manager = HyV4FlashParallelStrategyManager(None, SimpleNamespace(Basic_Config=SimpleNamespace(server_layout=layout)),
                                                world_size=8)
     with pytest.raises(ValueError, match="decode layout"):
@@ -322,6 +398,78 @@ def test_prefix_transfer_between_workers(tiny, length):
         dst.restore(1, [1, 2], damaged)
 
 
+@pytest.mark.parametrize("decode_tp,decode_first", [(1, False), (1, True), (2, False), (4, False), (8, False)])
+def test_phase_skeleton_and_stream_buffers(tiny, monkeypatch, decode_tp, decode_first):
+    from batchgen.config.config import EngineConfig
+    from batchgen.models.hy.hy_v4_flash.Parallel_Strategy_Manager import (
+        HyV4FlashParallelStrategyManager,
+    )
+    from batchgen.contracts.phase_lifecycle import ExitMode, PhaseEnterContext, PhaseKey
+
+    cfg = replace(tiny, quantization="bf16", num_attention_heads=8, swa_num_attention_heads=8,
+                  n_routed_experts=8, num_local_experts=8, engram=dict(tiny.engram, layer_ids=[]))
+    cfg.parameter_server = _phase_weights(cfg)
+    engine = EngineConfig()
+    engine.Basic_Config.kv_dtype = "bfloat16"
+    engine.Basic_Config.server_layout = plan_layout(SimpleNamespace(
+        gpu_arch="sm120", world_size=8, decode_attention_tp=decode_tp,
+    ))
+    pm = HyV4FlashParallelStrategyManager(cfg, engine, local_rank=1, global_rank=1, world_size=8)
+    pm.device = torch.device("cpu")
+    ep = object()
+    monkeypatch.setattr(pm, "_groups", lambda layout: (object(), ep))
+    build = pm.build_phase
+
+    def check_lazy_build(*args):
+        phase = build(*args)
+        if phase.streamed:
+            assert phase._buffers is phase._copy_stream is phase._ready is phase._consumed is None
+        return phase
+
+    monkeypatch.setattr(pm, "build_phase", check_lazy_build)
+    p, d = (PhaseKey(name, "streamed") for name in ("prefill", "decode"))
+    ctx = PhaseEnterContext(max_num_seq=4, comm=object())
+    if decode_first:
+        decode = pm.phase_enter(d, ctx)[0].phase
+        pm.phase_exit(d, ExitMode.SUSPEND)
+    worker = pm.phase_enter(p, ctx)[0]
+    prefill = worker.phase
+    buffers = prefill._buffers
+    assert len(buffers) == 2 and buffers[0]["gate_up_proj"] is not buffers[1]["gate_up_proj"]
+    prefill.ensure_stream_buffers()
+    assert prefill._buffers is buffers
+    worker.finish_phase()
+    assert prefill._buffers is None
+    monkeypatch.setattr("batchgen.models.hy.hy_v4_flash.Parallel_Strategy_Manager.forward_packed",
+                        lambda *args, **kwargs: prefill._buffers)
+    assert prefill.forward(None, rows_per_rank=1) is prefill._buffers
+    assert prefill._buffers is not buffers and prefill._buffers is not None
+    pm.phase_exit(p, ExitMode.SUSPEND)
+    assert prefill._buffers is None
+    if not decode_first:
+        decode = pm.phase_enter(d, ctx)[0].phase
+        pm.phase_exit(d, ExitMode.SUSPEND)
+
+    assert (prefill.model is decode.model) == (decode_tp == 1)
+    assert (prefill.embeddings is decode.embeddings) == (decode_tp == 1)
+    assert prefill.streamed and not decode.streamed and prefill.experts is not decode.experts
+    assert prefill.ep_group is None and decode.ep_group is ep
+    assert prefill.expert_start == 0 and decode.expert_start == 1
+    assert prefill.experts[1]["gate_up_proj"].shape[0] == 8
+    assert decode.experts[1]["gate_up_proj"].shape[0] == 1
+
+    assert pm.phase_enter(p, ctx)[0] is worker and prefill._buffers is not None
+    if decode_first:
+        pm.phase_exit(d, ExitMode.RETIRE)
+        assert prefill.model is decode.model and prefill.embeddings is decode.embeddings
+    pm.phase_exit(p, ExitMode.RETIRE)
+    assert prefill._buffers is None
+    if not decode_first:
+        assert pm.phase_enter(d, ctx)[0].phase is decode
+        assert decode.model.model.layers[0].self_attn.num_heads == 8 // decode_tp
+        pm.phase_exit(d, ExitMode.RETIRE)
+
+
 @pytest.fixture
 def worker_manager(tiny, monkeypatch):
     from batchgen.config.config import EngineConfig
@@ -330,13 +478,19 @@ def worker_manager(tiny, monkeypatch):
 
     engine = EngineConfig()
     engine.Basic_Config.enable_cuda_graphs = True
-    engine.Basic_Config.server_layout = plan_layout(SimpleNamespace(world_size=1))
+    engine.Basic_Config.kv_dtype = "bfloat16"
+    engine.Basic_Config.server_layout = plan_layout(SimpleNamespace(gpu_arch="hopper", world_size=1))
     tiny.parameter_server = object()
     pm = HyV4FlashParallelStrategyManager(tiny, engine)
+    from batchgen.models.hy.hy_v4_flash.expert_storage import ResidentExperts
+
     def build(phase, weights, tp, ep):
         assert weights is tiny.parameter_server and tp is ep is None
         return SimpleNamespace(config=tiny, device=torch.device("cpu"), tp_group=tp, rank=0,
-                               layout=getattr(pm.layout, phase), model=HyV4FlashForCausalLM(tiny))
+                               layout=getattr(pm.layout, phase), model=HyV4FlashForCausalLM(tiny),
+                               resident=(ResidentExperts({1: {"w": torch.ones(2)}}, torch.device("cpu"))
+                                         if phase == "decode" else None),
+                               ensure_stream_buffers=lambda: None, release_stream_buffers=lambda: None)
     monkeypatch.setattr(pm, "build_phase", build)
     return pm
 
@@ -374,11 +528,14 @@ def test_native_engine_binding(release, monkeypatch):
     from unittest.mock import Mock
     monkeypatch.setattr(module, "load_serving_config", lambda _: release)
     monkeypatch.setattr(torch.cuda, "set_device", Mock())
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (9, 0))
     native = Mock()
     monkeypatch.setattr(module, "initialize_engine", native)
     owner_tensor = torch.randn(12, 96).bfloat16()
     storage = SimpleNamespace(get_tensor=lambda key: {"weight": owner_tensor})
-    args = SimpleNamespace(world_size=8, rank=3, device=3, cache_dir="", skeleton_state_dict={})
+    args = SimpleNamespace(
+        gpu_arch="sm90a", world_size=8, rank=3, device=3, cache_dir="", skeleton_state_dict={},
+    )
     init = module.HyV4FlashInitializer(args)
     with pytest.raises(ValueError, match="weights_storage"):
         init.Init(None)
@@ -387,9 +544,15 @@ def test_native_engine_binding(release, monkeypatch):
     assert core is native.return_value
     assert rich.parameter_server.get_weights("engram")["weight"].data_ptr() == owner_tensor.data_ptr()
     assert engine.Basic_Config.device_torch == torch.device("cuda:3")
-    no_skeleton = module.HyV4FlashInitializer(
-        SimpleNamespace(world_size=8, rank=3, device=3, cache_dir="", skeleton_state_dict=None)
-    )
+    assert engine.Basic_Config.gpu_arch == "hopper"
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (12, 0))
+    with pytest.raises(module.UnsupportedLayoutError, match="planned gpu_arch=hopper, device reports sm120"):
+        init.Init(storage)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (10, 3))
+    with pytest.raises(module.UnsupportedLayoutError, match="sm103"):
+        init.Init(storage)
+    native.assert_called_once()
+    no_skeleton = module.HyV4FlashInitializer(SimpleNamespace(**{**vars(args), "skeleton_state_dict": None}))
     with pytest.raises(ValueError, match="skeleton_state_dict"):
         no_skeleton.Init(storage)
 
@@ -436,10 +599,13 @@ def test_startup_prewarm_and_rebind(worker_manager, monkeypatch, world_size):
     def capture(inputs, forward):
         assert sorted(inputs) == [1, 2]
         assert all((x["kv_slots"] == -1).all() and (x["host_pages"] == -1).all() for x in inputs.values())
-        pm.graphs.manager = object()
-    capturer = Mock(side_effect=capture)
-    monkeypatch.setattr(pm.graphs, "capture", capturer)
+        pm.graphs.publish(graph_manager, 0)
+    graph_manager = Mock()
+    capturer = Mock(side_effect=pm.graphs.prepare)
+    monkeypatch.setattr(pm.graphs, "prepare", capturer)
     pm.prewarm_decode_graphs(pg, decode_buckets=[1, 2])
+    capture(pm.graphs.examples, None)
+    pm._prefill_prewarmed = True
     pm.arm_late_compile_guard()
     pm.prewarm_decode_graphs(pg, decode_buckets=[1, 2])
     assert capturer.call_count == 1
@@ -486,8 +652,11 @@ def test_workspace_matches_planner(release, tmp_path, monkeypatch, quant, tp, ex
     from batchgen.models.hy.hy_v4_flash import hy_v4_flash_initializer as module
     cfg = replace(release, quantization=quant)
     monkeypatch.setattr(module, "load_serving_config", lambda _: cfg)
-    init = module.HyV4FlashInitializer(SimpleNamespace(world_size=8, cache_dir=tmp_path,
-                                                        prefill_attention_tp=tp, prefill_moe_mode="resident_ep"))
+    monkeypatch.setattr(module, "_device_total_memory_bytes", lambda _: 128 << 30)
+    init = module.HyV4FlashInitializer(SimpleNamespace(
+        gpu_arch="hopper", world_size=8, cache_dir=tmp_path, gpu_memory_frac=0.90,
+        prefill_attention_tp=tp, prefill_moe_mode="resident_ep",
+    ))
     assert module.hy4_flash_prefill_prefix_pool_workspace_bytes(cfg, tp, 8, quant, 131072) == expected_gib << 30
     assert init.engine_config.Module_Batching_Config.prefill_prefix_pool_workspace_bytes == expected_gib << 30
     assert module.hy4_flash_prefill_prefix_pool_workspace_bytes(cfg, tp, 8, quant, 1) == 3 << 30
@@ -499,6 +668,58 @@ def test_workspace_refuses_invalid_geometry(release, tp, ep, q, n):
     from batchgen.models.hy.hy_v4_flash.hy_v4_flash_initializer import hy4_flash_prefill_prefix_pool_workspace_bytes
     with pytest.raises(ValueError, match="workspace layout"):
         hy4_flash_prefill_prefix_pool_workspace_bytes(release, tp, ep, q, n)
+
+
+@pytest.mark.parametrize("world_size,device_gib,expected_cap,expected_ws_gib", [
+    (4, 71.12, 65_536, 15),
+    (8, 71.12, 0, 21),
+    (4, 141.0, 0, 21),
+])
+def test_resident_ep_prefill_token_cap_scales_with_device_memory(
+    release, tmp_path, monkeypatch, world_size, device_gib, expected_cap, expected_ws_gib
+):
+    from batchgen.models.hy.hy_v4_flash import hy_v4_flash_initializer as module
+    cfg = replace(release, quantization="fp8")
+    monkeypatch.setattr(module, "load_serving_config", lambda _: cfg)
+    monkeypatch.setattr(module, "_device_total_memory_bytes", lambda _: int(device_gib * (1 << 30)))
+    init = module.HyV4FlashInitializer(SimpleNamespace(
+        gpu_arch="sm120", world_size=world_size, cache_dir=tmp_path,
+        prefill_attention_tp=1, decode_attention_tp=1,
+        prefill_moe_mode="resident_ep", gpu_memory_frac=0.90,
+    ))
+    batching = init.engine_config.Module_Batching_Config
+    assert batching.resident_ep_prefill_token_cap == expected_cap
+    assert batching.prefill_prefix_pool_workspace_bytes == expected_ws_gib << 30
+
+
+def test_resident_ep_cap_refuses_unusable_budget(release, monkeypatch):
+    from batchgen.models.hy.hy_v4_flash import hy_v4_flash_initializer as module
+    cfg = replace(release, quantization="fp8")
+    layout = plan_layout(SimpleNamespace(gpu_arch="sm120", world_size=4, prefill_moe_mode="resident_ep"))
+    schema = text_schema(cfg)
+    # BF16 scales are published at two bytes per element and resident at four.
+    expected = sum(
+        (entry.byte_size * (2 if name.endswith("_scale_inv") else 1)) // (4 if ".mlp.experts." in name else 1)
+        for name, entry in schema.items() if not name.endswith(".multi_head_embedding.embedding.weight")
+    )
+    assert module.resident_gpu_weight_bytes(schema, 1, 4) == expected
+    minimum = module.hy4_flash_prefill_prefix_pool_workspace_bytes(cfg, 1, 4, "fp8", 8192)
+
+    def cap(available, fraction):
+        return module.resident_ep_prefill_token_cap_for_device(
+            cfg, schema, layout.prefill, default_cap=131072,
+            device_total_bytes=expected + available, gpu_memory_frac=fraction,
+        )
+
+    assert cap(minimum, 1.0) == 8192
+    with pytest.raises(ValueError, match="cannot fit"):
+        cap(minimum - 1, 1.0)
+    for fraction in (0, -1, 1.1):
+        with pytest.raises(ValueError, match="gpu_memory_frac"):
+            cap(minimum, fraction)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    with pytest.raises(ValueError, match="CUDA device 1 unavailable"):
+        module._device_total_memory_bytes(1)
 
 
 def test_admission_restores_host_prefix_before_decode(worker_manager, monkeypatch):
@@ -561,15 +782,16 @@ def test_select_rows_int32_positions_with_padding():
 def test_resident_ep_prefill_requires_matching_attention_tp():
     from batchgen.contracts.parallel_declaration import UnsupportedLayoutError
     from batchgen.models.hy.hy_v4_flash.Parallel_Strategy_Manager import FlashPhase
-    layout = plan_layout(SimpleNamespace(world_size=8, prefill_moe_mode="resident_ep"))
+    layout = plan_layout(SimpleNamespace(gpu_arch="hopper", world_size=8, prefill_moe_mode="resident_ep"))
     assert layout.prefill.attention.group_size == 1 and layout.decode.attention.group_size == 1
     with pytest.raises(UnsupportedLayoutError, match="matching prefill_attention_tp and decode_attention_tp"):
-        plan_layout(SimpleNamespace(world_size=8, prefill_moe_mode="resident_ep",
+        plan_layout(SimpleNamespace(gpu_arch="hopper", world_size=8, prefill_moe_mode="resident_ep",
                                     prefill_attention_tp=1, decode_attention_tp=8))
     stub = SimpleNamespace(
         config=object(), layout=layout.decode, rank=0, tp_group=None, ep_group=object(),
         device=torch.device("cpu"), streamed=False, expert_start=0,
         embeddings={0: object()}, experts={1: {}}, model=object(),
+        resident=SimpleNamespace(arena=SimpleNamespace(is_mapped=True)),
     )
     peer = FlashPhase.alias(stub, layout.prefill)
     assert peer.layout is layout.prefill and peer.model is stub.model and peer.experts is stub.experts
@@ -807,8 +1029,8 @@ def test_compressed_decode_transition_updates_before_selection(monkeypatch):
 @pytest.mark.parametrize("k, row_bytes", [(6, 3120), (16, 3200)])
 def test_single_gather_ep_matches_separate_fields(monkeypatch, n, rows_per_rank, tp_size, tp_rank, k, row_bytes):
     from batchgen.models.hy.hy_v4_flash import serving_moe as moe
-    from batchgen.models.hy.hy_v4.moe_tp_reshard import scatter_rows
-    from batchgen.models.hy.hy_v4.fused_ops import pack_router_tokens
+    from batchgen.models.hy.hy_v4_flash.moe_tp_reshard import scatter_rows
+    from batchgen.models.hy.hy_v4_flash.fused_ops import pack_router_tokens
 
     # Distinct peer payload and mixed local/nonlocal routes exercise byte
     # offsets, rank order, padding, and both signs of the local-ID filter.
@@ -951,7 +1173,7 @@ def test_hopper_dense_to_sparse_index_state(tiny):
 
 
 def test_fused_ihc_wrappers_match_eager_with_real_rmsnorm(tiny):
-    from batchgen.models.hy.hy_v4.model import HyV4HCPre, HyV4RMSNorm
+    from batchgen.models.hy.hy_v4_flash.layers import HyV4HCPre, HyV4RMSNorm
     from batchgen.models.hy.hy_v4_flash.wrappers import _ihc_post_and_pre, _ihc_pre
 
     torch.manual_seed(42)
@@ -1172,7 +1394,7 @@ def test_same_chunk_prefix_segments_plan_and_history_parity(tiny):
     owner = SimpleNamespace(
         rank=0, world_size=1, host_pages=host,
         core_engine=SimpleNamespace(host_paged_kv_worker_view=FakeView()),
-        engine_config=SimpleNamespace(Basic_Config=SimpleNamespace(enable_cuda_graphs=False)),
+        engine_config=SimpleNamespace(Basic_Config=SimpleNamespace(enable_cuda_graphs=False, kv_dtype="bfloat16")),
     )
     runtime = FlashWorkerModel(owner, FakePhase())
     runtime._host = lambda: (FakeView(), host)

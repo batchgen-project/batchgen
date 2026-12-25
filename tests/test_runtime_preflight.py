@@ -45,7 +45,12 @@ def test_blackwell_kimi_contracts_remain_selected(model_type, capability):
     assert contract.require_deepgemm == preflight._CONTRACTS[model_type].require_deepgemm
 
 
-@pytest.mark.parametrize("version", ["2.13.0", "2.13.0+cu130"])
+def test_deepseek_v41_hopper_does_not_require_flash_attn():
+    contract = preflight._contract_for_capability("deepseek_v41", (9, 0))
+    assert contract.modules == ("libucx",)
+
+
+@pytest.mark.parametrize("version", ["2.13.0", "2.13.0+cu130", "2.14.1", "2.14.1+cu130"])
 def test_cu130_pinned_torch_passes(monkeypatch, version):
     monkeypatch.setenv("TORCH_CUDA_CHANNEL", "cu130")
     monkeypatch.setattr(preflight.torch, "__version__", version)
@@ -54,8 +59,8 @@ def test_cu130_pinned_torch_passes(monkeypatch, version):
 
 
 @pytest.mark.parametrize("version,cuda,match", [
-    ("2.9.0+cu130", "13.0", "expected 2.13.0 for cu130"),
-    ("2.15.0+cu130", "13.0", "expected 2.13.0 for cu130"),
+    ("2.9.0+cu130", "13.0", r"expected 2\.13\.0 or 2\.14\.x for cu130"),
+    ("2.15.0+cu130", "13.0", r"expected 2\.13\.0 or 2\.14\.x for cu130"),
     ("2.13.0+cu128", "12.8", "does not match"),
     ("2.13.0", None, "does not match"),
 ])
@@ -458,3 +463,41 @@ def test_sm103_missing_deepgemm_entrypoint_fails_before_serving(monkeypatch,mode
         with pytest.raises(preflight.RuntimePreflightError,match=missing):
             preflight._check_deepgemm(required)
         setattr(module,missing,value)
+
+
+@pytest.mark.parametrize("model_type", ["glm_moe_dsa_5_3", "kimi_k31", "hy_v4_vl"])
+def test_sm120_dsa_contract(model_type):
+    contract = preflight._contract_for_capability(model_type, (12, 0))
+    assert contract is preflight._CONTRACTS[model_type].sm120
+    modules = ("flashinfer", "libucx")
+    if model_type != "kimi_k31":
+        modules += ("batchgen_kernels.triton.sm120_fp8_gemm", "batchgen_kernels.triton.sm120_fp8_moe")
+    assert contract.modules == modules + (
+        "batchgen_kernels.triton.sm120_sparse_mla",
+        "batchgen_kernels.triton.sm120_mqa_logits",
+    )
+    assert contract.require_deepgemm is False
+    assert not contract.deepgemm_symbols
+    assert not contract.hopper_extensions
+    with pytest.raises(preflight.RuntimePreflightError, match="unsupported capability"):
+        preflight._contract_for_capability(model_type, (12, 1))
+
+
+@pytest.mark.parametrize("model_type", ["glm_moe_dsa_5_3", "kimi_k31", "hy_v4_vl"])
+def test_missing_sm120_indexer_fails_before_core_engine(monkeypatch, model_type):
+    monkeypatch.setattr(preflight, "_check_torch", lambda: None)
+    monkeypatch.setattr(preflight, "_resolve_model_type", lambda _: model_type)
+    monkeypatch.setattr(preflight, "_detect_runtime_capability", lambda: ((12, 0), 128))
+    monkeypatch.setattr(preflight, "_check_tokenizer", lambda _: None)
+    monkeypatch.setattr(preflight, "_check_ucx", lambda _: None)
+    monkeypatch.setattr(preflight, "check_flashinfer_version", lambda _: None)
+    monkeypatch.setattr(preflight, "_check_core_engine", lambda: pytest.fail("core engine reached"))
+
+    def missing_indexer(name):
+        if name == "batchgen_kernels.triton.sm120_mqa_logits":
+            raise ModuleNotFoundError(name)
+        return SimpleNamespace()
+
+    monkeypatch.setattr(preflight.importlib, "import_module", missing_indexer)
+    with pytest.raises(preflight.RuntimePreflightError, match="sm120_mqa_logits"):
+        preflight.run_runtime_preflight(SimpleNamespace(model="m"))

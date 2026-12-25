@@ -116,7 +116,10 @@ Basic_Config parse_basic_config(const py::object& engine_config) {
     basic_config.weight_dtype = basic_config_obj.attr("weight_dtype").cast<std::string>();
     basic_config.weight_dtype_torch = str_to_torch_dtype(basic_config.weight_dtype);
     basic_config.kv_dtype = basic_config_obj.attr("kv_dtype").cast<std::string>();
-    basic_config.kv_dtype_torch = str_to_torch_dtype(basic_config.kv_dtype);
+    // fp8_ds_mla describes a packed record, not a scalar FP8 dtype.
+    basic_config.kv_dtype_torch = basic_config.kv_dtype == "fp8_ds_mla"
+        ? torch::kUInt8
+        : str_to_torch_dtype(basic_config.kv_dtype);
     basic_config.activation_dtype = basic_config_obj.attr("activation_dtype").cast<std::string>();
     basic_config.activation_dtype_torch = str_to_torch_dtype(basic_config.activation_dtype);
     basic_config.attn_mode = basic_config_obj.attr("attn_mode").cast<int64_t>();
