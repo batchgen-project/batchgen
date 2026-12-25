@@ -28,7 +28,7 @@ python -m batchgen.launch_http_server \
 | `--instance-id` | `default` | Logical instance name used in this run's mutable resource namespace. This does not enable shared-host operation. |
 | `--runtime-mode` | `exclusive` | Host admission mode. `shared` is accepted only for the qualified GPT-OSS topology with a valid inherited lane lease. |
 | `--lane-lease-manifest-fd` | None | Inherited lease-manifest descriptor supplied by the lane launcher; required for `shared`. |
-| `--listen-ip` | `0.0.0.0` | IP address the server listens on |
+| `--listen-ip` | All IPv4 interfaces | IP address the server listens on |
 | `--listen-port` | `10900` | Port the server listens on |
 
 ---
@@ -48,7 +48,7 @@ python -m batchgen.launch_http_server \
 
 ## Distributed Configuration
 
-For multi-node deployments. See [Deployment Guide](deploy-deepseek-r1-h20.md) for examples.
+For multi-node deployments. See [Deployment guides](./) for examples.
 
 | Flag | Default | Description |
 |------|---------|-------------|
@@ -231,7 +231,7 @@ python -m batchgen.launch_http_server \
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--host-kv-cache-size` | Required | Host KV cache size in GB. Critical for throughput. |
-| `--kv-dtype` | `bfloat16` | Data type for KV cache (`bfloat16`, `float16`, `float8_e4m3fn`). Values are not validated at parse time — typos are accepted silently. |
+| `--kv-dtype` | `bfloat16` | KV cache type. The parser accepts a string. HY4-Flash accepts `bfloat16`/`bf16` (default) and explicit opt-in `fp8_ds_mla` for its MLA cache; native DFly speculative decoding requires `bfloat16`. |
 
 **Sizing guideline:**
 ```
@@ -252,7 +252,7 @@ so the size of the `/dev/shm` mount does not limit it and no remount is needed.
 | Flag | Default | Description |
 |------|---------|-------------|
 | `--gpu-memory-frac` | `0.9` | Fraction of GPU memory for KV cache (0.0-1.0) |
-| `--gpu-arch` | Auto | GPU architecture hint (`hopper`, `ampere`). Auto-detected if not specified. |
+| `--gpu-arch` | Auto | String hint, auto-detected when omitted. HY4-Flash supports `hopper` (`sm90`/`sm90a`) and `sm120`; `blackwell` (`sm100`/`sm103`) fails fast as postponed. |
 
 **GPU KV cache size formula:**
 ```
@@ -332,6 +332,8 @@ corresponding fragmentation and occupancy telemetry.
 
 | Flag | Default | Description |
 |------|---------|-------------|
+| `--max-model-len` | model context | Integer limit on prompt plus completion tokens, from 2 through the model context length. Use `-1` to let startup lower the limit to fit available capacity. |
+| `--decode-page-crossing-reserve` | `0` | Integer number of extra pages reserved for page crossings at decode admission (`0` or `1`). |
 | `--initial-gpu-page-buffer` | `32` | Pages to reserve when first loading sequence to GPU. Each page = 64 tokens. |
 | `--extension-gpu-page-buffer` | `4` | Pages to add at page boundaries during decode |
 | `--decision-frequency-pages` | `2` | How often to make scheduling decisions (in pages). Must be <= `--extension-gpu-page-buffer`, otherwise the server fails at startup with a `ValueError`. |
@@ -395,7 +397,18 @@ This allows serving more concurrent sequences than the host KV cache can hold at
 | `--decode-attention-tp` | model default | Ranks one decode attention shard group spans; same refusal rule. For Kimi-K3 this is the attention group size (for example `8` for the TP8 layout); it replaces the retired `BATCHGEN_KIMI_ATTENTION_GROUP_SIZE` environment variable, which is now refused by name. |
 | `--prefill-moe-ep` | model default | Ranks one prefill expert partition (expert parallel) spans; `1` means every rank runs all experts. Same refusal rule. |
 | `--decode-moe-ep` | model default | Ranks one decode expert partition spans (the world size for the resident expert-parallel decode). Same refusal rule. |
-| `--prefill-moe-mode` | model default | Prefill MoE mode of every prefill wave of this server: `streamed` (default) or `resident_ep`, on models that declare prefill MoE modes (Kimi-K3, HY4-A49B). With `streamed`, `--prefill-moe-ep` gives the ranks one expert partition spans: `1` (every rank streams all experts; only with unsharded latent projections and node-local weights) or `8` (each of a node's eight TP ranks streams its share); unset, the model picks what the weight topology needs. The retired value `streamed_sp8` is refused with its replacement, `--prefill-moe-mode streamed --prefill-moe-ep 8`. The mode is fixed for the server's lifetime: no batch and no debug switch can change it. The model refuses a mode its topology cannot run at startup; a model without prefill MoE modes refuses the flag. `resident_ep` can be combined with `--enable-prefix-cache` only on models that declare group-safe pool prefill (such as HY4-A49B). |
+| `--prefill-moe-mode` | model default | Prefill MoE mode of every prefill wave of this server: `streamed` (default) or `resident_ep`, on models that declare prefill MoE modes (Kimi-K3, HY4-A49B, HY4-Flash). For Kimi-K3 with `streamed`, `--prefill-moe-ep` gives the ranks one expert partition spans: `1` (every rank streams all experts; only with unsharded latent projections and node-local weights) or `8` (each of a node's eight TP ranks streams its share); unset, the model picks what the weight topology needs. The retired value `streamed_sp8` is refused with its replacement, `--prefill-moe-mode streamed --prefill-moe-ep 8`. The mode is fixed for the server's lifetime: no batch and no debug switch can change it. The model refuses a mode its topology cannot run at startup; a model without prefill MoE modes refuses the flag. `resident_ep` can be combined with `--enable-prefix-cache` only on models that declare group-safe pool prefill (such as HY4-A49B and HY4-Flash). |
+
+**HY4-Flash** runs on one node with `--world-size` set to 1, 2, 4 or 8.
+Both attention TP sizes must divide the world size. Decode uses resident
+experts with `--decode-moe-ep` equal to the world size. Expert offloading
+is unsupported.
+
+- With `--prefill-moe-mode streamed` (default), `--prefill-moe-ep` must be 1.
+  Prefill attention TP defaults to 1 and decode attention TP to the world size.
+- With `--prefill-moe-mode resident_ep`, prefill EP spans the world.
+  Both attention TP sizes must agree. Setting either one sets the default
+  for the other. If omitted, both default to 1.
 
 Prepack optimization packs multiple sequences into a single batch for efficient prefill. This is always enabled.
 
@@ -408,12 +421,12 @@ For single-node deployments where GPU memory is limited, enable partial expert o
 | `--enable-ep-with-offloading` | `false` | Enable Expert Parallelism with partial expert offloading mode |
 | `--ep-offloading-ratio` | `0.0` | Ratio of experts to offload (0.0-1.0). Higher values save GPU memory but reduce throughput |
 
-**Example: Single Node with 8 H20 GPUs**
+**Example: Single Node with 8 Hopper GPUs**
 
 ```bash
 python -m batchgen.launch_http_server \
     --model deepseek-ai/DeepSeek-R1 \
-    --cache-dir /shared/models/DeepSeek-R1 \
+    --cache-dir /path/to/model \
     --kv-dtype "bf16" \
     --world-size 8 \
     --host-kv-cache-size 128 \
@@ -432,26 +445,46 @@ python -m batchgen.launch_http_server \
 **Constraints:**
 - Requires `--enable-ep-with-offloading` to use `--ep-offloading-ratio > 0`
 - Offloading ratio must be between 0.0 and 1.0
-- Not needed if GPU memory is sufficient (e.g., two-node H20 deployment)
+- Not needed if GPU memory is sufficient
 
-### CUDA Graph Acceleration
+### Speculative Decoding
 
-CUDA graphs capture the GPU kernel launch sequence and replay it with minimal CPU overhead. For GPT-OSS-120B, Kimi K2.5/K2.6 and the GLM-5 FP8 family, the decode graph is captured only when `--enable-cuda-graph` is passed. Kimi-Linear and Kimi-K3 choose their decode graphs through the planner and do not accept the flag.
+Speculative providers are validated per exact model type at startup. For
+HY4-Flash, native 5-layer `dfly` (`--speculative-algorithm dfly
+--speculative-num-tokens 5`) is supported with `--kv-dtype bfloat16` and
+checkpoints converted with `--load-dfly` (combining `dfly` with `fp8_ds_mla`
+fails fast).
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--enable-cuda-graph` | `false` | Explicitly enable the decode CUDA graph (alias: `--enable-cuda-graphs`). Supported: GPT-OSS-120B, Kimi K2.5/K2.6, GLM-5 FP8 family. For any other model the server refuses to start (`UnsupportedCudaGraphFlagError`); Kimi-Linear/K3 graphs are chosen by the planner and the debug-state key `kimi_decode_graph_mode` (see [Debug state](#debug-state)). Mutually exclusive with `--disable-cuda-graphs`. |
+| `--speculative-algorithm` | None | Provider name (`dflash`, `dfly`, `dspark`, `eagle3`, `mtp`). The server checks model compatibility. Omit for ordinary decoding. |
+| `--speculative-draft-model` | None | Local checkpoint directory or weights file with adjacent `config.json`. Required for `dflash` and `eagle3`. Native providers use the target checkpoint and reject this flag. |
+| `--speculative-num-tokens` | None | Positive integer draft depth, excluding the bonus token. Required with a provider. |
+| `--speculative-kda-checkpoint-budget-bytes` | `0` | Nonnegative integer byte budget per rank for KDA verification checkpoints. Zero selects read-only recomputation. A positive budget requires a supported KDA target. |
+
+### CUDA Graph Acceleration
+
+CUDA graphs capture the GPU kernel launch sequence and replay it with minimal CPU overhead. For GPT-OSS-120B, Kimi K2.5/K2.6, HY4-Flash, and the GLM-5 FP8 family, the decode graph is captured when `--enable-cuda-graph` is passed. Kimi-Linear and Kimi-K3 choose their decode graphs through the planner and do not accept the flag.
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--enable-cuda-graph` | `false` | Explicitly enable the decode CUDA graph (alias: `--enable-cuda-graphs`). Supported: GPT-OSS-120B, Kimi K2.5/K2.6, HY4-Flash, GLM-5 FP8 family. For any other model the server refuses to start (`UnsupportedCudaGraphFlagError`); Kimi-Linear/K3 graphs are chosen by the planner and the debug-state key `kimi_decode_graph_mode` (see [Debug state](#debug-state)). Mutually exclusive with `--disable-cuda-graphs`. |
 | `--disable-cuda-graphs` | `false` | Disable CUDA graph capture for decode. Use if encountering compatibility issues. Mutually exclusive with `--enable-cuda-graph`. |
-| `--cuda-graph-max-bucket-size` | `128` | Maximum batch size per rank for CUDA graph capture. Batches exceeding this fall back to eager execution. |
-| `--cuda-graph-num-buckets` | `16` | Number of CUDA graph bucket sizes. More buckets = longer startup capture time but less padding waste. |
+| `--cuda-graph-max-bucket-size` | `128` | Positive integer. The shared decode graph planner uses the larger of this value and the planned per-rank decode width as its top bucket. |
+| `--cuda-graph-num-buckets` | `16` | Integer target count for the shared planner. It adds the planned decode width as a separate bucket if missing. |
 | `--persistent-phase-instances` | `false` | Keep supported prefill and decode model instances alive across phase switches. For GLM-5/5.1/5.2 this also retains decode graphs and swaps only the routed experts needed by the active phase. |
 | `--glm5-disable-decode-host-kv-staging` | `false` | Diagnostic only. Captures the GLM-5 whole-model decode graphs without the per-layer host-KV staging copies, so decoded tokens are never appended to the host KV cache and migration or recovery of decode tails is broken. Do not use it for serving. |
 
-**How it works:**
-- At startup, CUDA graphs are captured at multiple discrete batch sizes (buckets) from 1 to `--cuda-graph-max-bucket-size`
-- During decode, the actual batch size is rounded up to the nearest bucket and the pre-captured graph is replayed
-- If the batch size exceeds the max bucket on any rank, all ranks fall back to eager execution for that step
-- The whole-model decode graph is the only graph mode. The retired environment variables `BATCHGEN_SEGMENTED_GRAPH` and `BATCHGEN_GLM5_*_CUDA_GRAPH` are no longer read and have no effect.
+**HY4-Flash** uses the shared opt-in `--enable-cuda-graph`,
+`--cuda-graph-max-bucket-size`, and `--cuda-graph-num-buckets` planner flags
+and captures all dense, sparse, and (when DFly is enabled) `W=6` verify buckets
+prior to readiness with zero post-readiness graph builds. Use
+`--disable-cuda-graphs` to force eager decode.
+
+For models using the shared planner, startup captures a graph for each
+bucket. The worker checks that the largest bucket covers the planned
+per-rank decode width. The retired environment variables
+`BATCHGEN_SEGMENTED_GRAPH` and `BATCHGEN_GLM5_*_CUDA_GRAPH` have no effect.
 
 For GLM-5/5.1/5.2, graph context capacity is derived from the model and its
 primary and auxiliary KV page tables. `--cuda-graph-max-bucket-size` limits
@@ -555,7 +588,7 @@ Completed sequences are written incrementally to a JSONL file on disk as they fi
 python -m batchgen.launch_http_server \
     --model deepseek-ai/DeepSeek-R1 \
     --host-kv-cache-size 650 \
-    --incremental-output-dir /data/incremental_results
+    --incremental-output-dir /path/to/incremental_results
 ```
 
 Each line in the JSONL file is a complete `BatchResultItem` with `custom_id`, `response` (containing `status_code`, `body` with `choices` and `usage`). Lines are written in completion order (not input order).
@@ -603,26 +636,26 @@ The watchdog monitors worker processes and reports health via the `/health` endp
 # Node 0 (Master)
 python -m batchgen.launch_http_server \
     --model deepseek-ai/DeepSeek-R1 \
-    --cache-dir /shared/models/DeepSeek-R1 \
+    --cache-dir /path/to/model \
     --world-size 16 --nnodes 2 --node-rank 0 \
-    --dist-init-addr 192.168.1.100:12355 \
+    --dist-init-addr master-ip:12355 \
     --host-kv-cache-size 650 \
-    --storage-path /shared/storage
+    --storage-path /path/to/storage
 
 # Node 1
 python -m batchgen.launch_http_server \
     --model deepseek-ai/DeepSeek-R1 \
-    --cache-dir /shared/models/DeepSeek-R1 \
+    --cache-dir /path/to/model \
     --world-size 16 --nnodes 2 --node-rank 1 \
-    --dist-init-addr 192.168.1.100:12355 \
+    --dist-init-addr master-ip:12355 \
     --host-kv-cache-size 650 \
-    --storage-path /shared/storage
+    --storage-path /path/to/storage
 ```
 
 ---
 
 ## See Also
 
-- [Deployment Guide](deploy-deepseek-r1-h20.md) - Step-by-step multi-node deployment
+- [Deployment guides](./) - Step-by-step multi-node deployment
 - [Client API Reference](client-api.md) - Python client usage and parameters
 - [README](../README.md) - Installation and quick start

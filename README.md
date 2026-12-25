@@ -156,6 +156,7 @@ Choose the guide that matches your model and topology:
 - [DeepSeek-V4.1-Flash-1214 (`deepseek-ai/DeepSeek-V4.1-Flash-1214`) on Blackwell SM120](docs/deploy-deepseek-v4.1-flash-sm120.md)
 - [HY4-A49B (`tencent/Hy4` & `tencent/Hy4-FP8`) on H20](docs/deploy-hy4-h20.md)
 - [HY4-Flash (`tencent/Hy4-flash` & `tencent/Hy4-flash-FP8`) on H20](docs/deploy-hy4-flash-h20.md)
+- [HY4-Flash (`tencent/Hy4-flash` & `tencent/Hy4-flash-FP8`) on RTX PRO 5000 (SM120)](docs/deploy-hy4-flash-sm120.md)
 - [GLM-5.2-FP8 on H200](docs/deploy-glm-5.2-h200.md)
 - [GLM-5.3-FP8 on H200](docs/deploy-glm-5.3-h200.md)
 - [DeepSeek-R1 on H20](docs/deploy-deepseek-r1-h20.md)
@@ -189,6 +190,7 @@ See the [batch API guide](docs/batch-api-guide.md) for JSONL input, polling, ret
 - [DeepSeek-V4.1-Flash-1214 (`deepseek-ai/DeepSeek-V4.1-Flash-1214`) on Blackwell SM120](docs/deploy-deepseek-v4.1-flash-sm120.md) — native SM120 MXFP8/MXFP4 CuTe-DSL MoE, PCIe IPC TP=8 decode, ViT multimodal, and native DSpark
 - [HY4-A49B (`tencent/Hy4` & `tencent/Hy4-FP8`) on H20](docs/deploy-hy4-h20.md)
 - [HY4-Flash (`tencent/Hy4-flash` & `tencent/Hy4-flash-FP8`) on H20](docs/deploy-hy4-flash-h20.md)
+- [HY4-Flash (`tencent/Hy4-flash` & `tencent/Hy4-flash-FP8`) on RTX PRO 5000 (SM120)](docs/deploy-hy4-flash-sm120.md)
 - [GLM-5.2-FP8 on H200](docs/deploy-glm-5.2-h200.md) — download, conversion, one-node launch, 1M-context qualification, and memory limits
 - [GLM-5.3-FP8 on H200](docs/deploy-glm-5.3-h200.md) — local-SSD staging, one-node launch, reasoning controls, and qualification status
 - [Installation](docs/INSTALL.md) — dependency and source-install details
