@@ -57,8 +57,13 @@ _REQUIRED_HF_KEYS = (
 _VL_WRAPPER_IGNORE = {
     "text_config", "processor_class", "spatial_merge_size",
     "image_token_id", "image_start_token_id", "image_end_token_id",
-    "image_newline_token_id", "video_token_id", "video_start_token_id",
-    "video_end_token_id", "vision_start_token_id",
+    "image_newline_token_id", "vision_start_token_id",
+}
+
+_VIDEO_TOKEN_IDS = {
+    "video_start_token_id": 120122,
+    "video_end_token_id": 120123,
+    "video_token_id": 120124,
 }
 
 _DFLY_KEYS = (
@@ -244,7 +249,12 @@ class HyV4FlashConfig(BaseModelConfig):
         kwargs: Dict[str, Any] = {}
 
         consumed.add("vision_config")
-        if "vision_config" in hf_dict:
+        consumed.update(_VIDEO_TOKEN_IDS)
+        if hf_dict.get("vision_config") is not None:
+            for key, expected in _VIDEO_TOKEN_IDS.items():
+                value = hf_dict.get(key)
+                if type(value) is not int or value != expected:
+                    raise ValueError(f"Expected {key}={expected}, got {value!r}")
             vision = HyV4FlashVisionConfig.from_hf(hf_dict["vision_config"])
             if vision.out_hidden_size != hf["hidden_size"]:
                 raise ValueError("vision_config.out_hidden_size must match text hidden_size")

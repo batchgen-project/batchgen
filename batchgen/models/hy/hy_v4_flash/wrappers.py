@@ -46,7 +46,7 @@ def _prefill_positions(positions, bounds, payloads):
     if payloads is None:
         return positions
     if bounds is None or len(bounds) != len(payloads) + 1:
-        raise ValueError("Expected one image payload or None per packed sequence")
+        raise ValueError("Expected one media payload or None per packed sequence")
     result = positions.expand(3, -1).clone()
     for lo, hi, payload in zip(bounds, bounds[1:], payloads):
         if payload is None:
@@ -54,7 +54,7 @@ def _prefill_positions(positions, bounds, payloads):
         start = payload.get("token_start", 0)
         end = payload.get("token_end", payload["position_ids"].size(1))
         if start < 0 or end - start != hi - lo:
-            raise ValueError("Image payload span disagrees with packed rows")
+            raise ValueError("Media payload span disagrees with packed rows")
         prompt = payload["position_ids"][:, start:end]
         split = lo + prompt.size(1)
         result[:, lo:split].copy_(prompt)
@@ -63,12 +63,13 @@ def _prefill_positions(positions, bounds, payloads):
 
 
 def _scatter_visual(vision, embeds, ids, token_types, bounds, payloads):
-    from .processor import IMAGE_TOKEN
+    from .processor import IMAGE_TOKEN, VIDEO_TOKEN
 
     if vision is None or embeds.dtype != torch.bfloat16:
         raise ValueError("Multimodal prefill requires the BF16 vision tower and embeddings")
     if token_types is None or token_types.shape != ids.shape:
-        raise ValueError("Expected aligned image token types")
+        raise ValueError("Expected aligned visual token types")
+    token_types = token_types.to(ids.device)
     expected = torch.full_like(token_types, -1)
     for lo, hi, payload in zip(bounds, bounds[1:], payloads):
         if payload is None:
@@ -78,25 +79,35 @@ def _scatter_visual(vision, embeds, ids, token_types, bounds, payloads):
         grid = payload["grid_thw"]
         pixels = payload["pixel_values"]
         if pixels.dtype != torch.bfloat16:
-            raise ValueError("Expected BF16 image patches")
+            raise ValueError("Expected BF16 visual patches")
+        if grid.device.type != "cpu" or indices.device.type != "cpu":
+            raise ValueError("Expected CPU media grids and visual token indices")
         offset = patch = 0
-        for image, (_, h, w) in enumerate(grid.tolist()):
-            size = h // 2 * (w // 2 + 1)
+        for media_idx, (t, h, w) in enumerate(grid.tolist()):
+            per_frame = h // 2 * (w // 2 + 1)
+            size = t * per_frame
             local = indices[offset:offset + size] - start
             keep = (local >= 0) & (local < hi - lo)
             if keep.any():
-                values = vision(pixels[patch:patch + h*w].to(ids.device), grid[image:image + 1])
-                if values.dtype != embeds.dtype or values.shape != (size, embeds.size(1)):
-                    raise ValueError("Invalid projected image shape or precision")
+                # Prompt indices are ordered, so a chunk intersects a contiguous frame range.
+                rows = keep.nonzero().flatten()
+                first = int(rows[0]) // per_frame
+                stop = int(rows[-1]) // per_frame + 1
+                frames = pixels[patch + first * h * w:patch + stop * h * w]
+                values = vision(frames.to(ids.device), grid.new_tensor([[stop - first, h, w]]))
+                if values.dtype != embeds.dtype or values.shape != ((stop - first) * per_frame, embeds.size(1)):
+                    raise ValueError("Invalid projected visual shape or precision")
                 dest = local[keep].to(ids.device) + lo
-                expected[dest] = image
-                embeds.index_copy_(0, dest, values.index_select(0, keep.nonzero().flatten().to(ids.device)))
+                expected[dest] = media_idx
+                selected = (rows - first * per_frame).to(ids.device)
+                embeds.index_copy_(0, dest, values.index_select(0, selected))
             offset += size
-            patch += h*w
+            patch += t * h * w
         if offset != len(indices) or patch != len(pixels):
-            raise ValueError("Image grid disagrees with patches or image tokens")
-    torch._assert_async(((expected == token_types) & ((expected >= 0) == (ids == IMAGE_TOKEN))).all(),
-                        "Image token IDs and indices disagree")
+            raise ValueError("Media grid disagrees with patches or visual tokens")
+    visual = (ids == IMAGE_TOKEN) | (ids == VIDEO_TOKEN)
+    torch._assert_async(((expected == token_types) & ((expected >= 0) == visual)).all(),
+                        "Image token or video token IDs and indices disagree")
 
 
 def forward_packed(model, input_ids, positions, slots, block_table, kv_slots, *,
@@ -121,7 +132,7 @@ def forward_packed(model, input_ids, positions, slots, block_table, kv_slots, *,
     if multimodal_inputs is not None:
         _scatter_visual(vision, embeds, input_ids, token_types, dense_bounds, multimodal_inputs)
     elif token_types is not None:
-        raise ValueError("Image token types require multimodal inputs")
+        raise ValueError("Visual token types require multimodal inputs")
     carrier = embeds[:, None].expand(-1, 4, -1).contiguous()
     del embeds
     live_mask = positions >= 0 if decode else None
