@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import torch
 
 from batchgen.config.config import EngineConfig, ModelConfig, prefill_token_cap_for_mode
-from ..hy_v4.hy_v4_native import PublishedWeights, initialize_engine
+from .native import PublishedWeights, initialize_engine
 
 from batchgen.contracts.parallel_declaration import (
     ModuleParallelism, PhaseLayout, ServerLayout, UnsupportedLayoutError,
@@ -239,8 +239,6 @@ class HyV4FlashInitializer:
         if getattr(input_arguments, "debug_num_layers", None) is not None:
             raise ValueError("hy_v4_flash does not support layer truncation")
         self.loaded_model_config = load_serving_config(input_arguments.cache_dir)
-        rich = self.loaded_model_config
-        row_width, storage_dtype = kv_storage_layout(rich, kv_dtype)
         self.args = input_arguments
         rich = self.loaded_model_config
         row_width, storage_dtype = kv_storage_layout(rich, kv_dtype)
@@ -254,9 +252,10 @@ class HyV4FlashInitializer:
         basic = self.engine_config.Basic_Config
         basic.server_layout = self.server_layout
         basic.gpu_arch = arch
-        # Model-owned graphs are the default. The worker applies its explicit
-        # --disable-cuda-graphs override before constructing the manager.
-        basic.enable_cuda_graphs = True
+        # The worker applies graph policy after adopting the adapter.
+        basic.enable_cuda_graphs = False
+        basic.cuda_graph_max_bucket_size = getattr(input_arguments, "cuda_graph_max_bucket_size", 128)
+        basic.cuda_graph_num_buckets = getattr(input_arguments, "cuda_graph_num_buckets", 16)
         basic.rank = getattr(input_arguments, "rank", 0)
         basic.world_size = input_arguments.world_size
         basic.device = getattr(input_arguments, "device", 0)
@@ -321,4 +320,5 @@ class HyV4FlashInitializer:
         return core, self.engine_config, self.model_config, self.loaded_model_config
 
     def get_cuda_graph_adapter(self):
-        return None
+        from .decode_cuda_graph import HyV4FlashCudaGraphAdapter
+        return HyV4FlashCudaGraphAdapter()

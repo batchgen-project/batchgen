@@ -33,13 +33,9 @@ class FlashWorkerModel(nn.Module):
         self.network = phase.model
         self.config = phase.config
         self.device = phase.device
-        self.kv_width, self.kv_dtype = kv_storage_layout(
-            self.config,
-            getattr(getattr(manager, "engine_config", None), "Basic_Config", None).kv_dtype
-            if getattr(getattr(manager, "engine_config", None), "Basic_Config", None) is not None
-            and getattr(getattr(manager, "engine_config", None).Basic_Config, "kv_dtype", None) is not None
-            else "bfloat16",
-        )
+        basic_cfg = getattr(getattr(manager, "engine_config", None), "Basic_Config", None)
+        kv_dtype_name = getattr(basic_cfg, "kv_dtype", None) or "bfloat16"
+        self.kv_width, self.kv_dtype = kv_storage_layout(self.config, kv_dtype_name)
         self.bound = {}
         self.shared_group_pages = {}
         self.widths = ()
@@ -57,6 +53,10 @@ class FlashWorkerModel(nn.Module):
         self._hpage_ring = 0
         self._slots_pin = None
         self._invalidate_step_caches()
+
+    def get_cuda_graph_adapter(self):
+        from .decode_cuda_graph import HyV4FlashCudaGraphAdapter
+        return HyV4FlashCudaGraphAdapter()
 
     def _ensure_meta_buffers(self, cap):
         if self._slots_pin is not None and self._slots_pin.size(1) >= cap:
@@ -285,7 +285,8 @@ class FlashWorkerModel(nn.Module):
             fresh_slots = []
             for slot, (row, sid), pages in zip(free_slots, fresh, host_tables):
                 length = int(positions[row])
-                seq = SimpleNamespace(slot=slot, start=length, length=length, pages=[], shared_keys=[])
+                seq = SimpleNamespace(slot=slot, start=length, reservation=length,
+                                      length=self.seq_lengths[slot], pages=[], shared_keys=[])
                 restore_gpages = self._allocate_restored_groups(seq, pages, length, host.page_tokens)
                 self.seq_lengths[slot] = length
                 self.bound[sid] = seq
@@ -300,7 +301,8 @@ class FlashWorkerModel(nn.Module):
         else:
             for slot, (row, sid), pages in zip(free_slots, fresh, host_tables):
                 length = int(positions[row])
-                seq = SimpleNamespace(slot=slot, start=length, length=length, pages=[], shared_keys=[])
+                seq = SimpleNamespace(slot=slot, start=length, reservation=length,
+                                      length=self.seq_lengths[slot], pages=[], shared_keys=[])
                 saved = host.load(pages, length) if length else None
                 self._allocate_restored_groups(seq, pages, length, host.page_tokens)
                 if saved is not None:
@@ -362,11 +364,21 @@ class FlashWorkerModel(nn.Module):
     def _decode(self, ids, positions, sids, max_seqlen):
         if not self.widths:
             raise RuntimeError("Flash decode was not prewarmed")
+        n = len(ids)
+        width, regime = self._decode_shape(n, max_seqlen)
+        inputs, pending = self.prepare_decode_step(ids, positions, sids, width)
+        if self.owner.engine_config.Basic_Config.enable_cuda_graphs:
+            out = self.owner.graphs.replay(regime=regime, **inputs)
+        else:
+            out = self.state.decode(self.phase, regime=regime, **inputs)
+        self.finish_decode_step(*pending)
+        return out[:n].unsqueeze(1)
+
+    def prepare_decode_step(self, ids, positions, sids, width):
         if len(ids) != len(sids) or any(sid not in self.bound for sid in sids):
             raise RuntimeError("Flash decode received a sequence without restored admission state")
         n = len(ids)
         self._ensure_meta_buffers(self.widths[-1])
-        width, regime = self._decode_shape(n, max_seqlen)
         pad = width - n
         rows = [self.bound[s] for s in sids]
         view, host = self._host()
@@ -376,8 +388,8 @@ class FlashWorkerModel(nn.Module):
         elif (self._cached_host_table_sids == sids_key
               and self._cached_host_table is not None
               and not any(
-                  (seq.length % host.page_tokens == 0 or seq.length // host.page_tokens >= len(pages))
-                  and getattr(seq, "checked_host_cap", None) != seq.length
+                  (seq.reservation % host.page_tokens == 0 or seq.reservation // host.page_tokens >= len(pages))
+                  and getattr(seq, "checked_host_cap", None) != seq.reservation
                   for seq, pages in zip(rows, self._cached_host_table, strict=True)
               )):
             host_table = self._cached_host_table
@@ -387,13 +399,13 @@ class FlashWorkerModel(nn.Module):
             self._cached_host_table = host_table
             for seq, pages in zip(rows, host_table, strict=True):
                 cap_tokens = len(pages) * host.page_tokens
-                seq.checked_host_cap = seq.length if seq.length >= cap_tokens else None
+                seq.checked_host_cap = seq.reservation if seq.reservation >= cap_tokens else None
         host_pages = []
         for seq, pages in zip(rows, host_table, strict=True):
             max_tokens = len(pages) * host.page_tokens
             if max_tokens > 0:
-                self._allocate_groups(seq, min(seq.length + 1, max_tokens))
-            page_idx = seq.length // host.page_tokens
+                self._allocate_groups(seq, min(seq.reservation + 1, max_tokens))
+            page_idx = seq.reservation // host.page_tokens
             host_pages.append(pages[page_idx] if page_idx < len(pages) else -1)
         slots_tuple = tuple(s.slot for s in rows)
         if slots_tuple != self._cached_slots_key:
@@ -450,15 +462,16 @@ class FlashWorkerModel(nn.Module):
             group_table=F.pad(self.group_table[slots], (0, 0, 0, pad)),
             kv_slots=F.pad(eff_kv_slots, (0, pad), value=-1),
             stage_kv_slots=F.pad(physical.int(), (0, pad), value=-1))
-        if self.owner.engine_config.Basic_Config.enable_cuda_graphs:
-            out = self.owner.graphs.replay(regime=regime, **inputs)
-        else:
-            out = self.state.decode(self.phase, regime=regime, **inputs)
+        return inputs, (n, slots, live, position, expected, rows, host_table, host, physical)
+
+    def finish_decode_step(self, n, slots, live, position, expected, rows, host_table, host, physical):
         if n:
+            # seq.length is a view of this device counter. The CPU cursor
+            # only reserves capacity until the next retirement boundary.
             self.seq_lengths[slots] = torch.where(live, position + 1, expected)
             for seq, pages in zip(rows, host_table, strict=True):
-                if seq.length < len(pages) * host.page_tokens:
-                    seq.length += 1
+                if seq.reservation < len(pages) * host.page_tokens:
+                    seq.reservation += 1
             callback = AttnWrapperBase.current_phase_state().kv_append_callback
             if callback is not None:
                 staging = getattr(self.state, "decode_kv_staging", None)
@@ -472,7 +485,6 @@ class FlashWorkerModel(nn.Module):
                                  .reshape(n, 1, 1, -1), None)
         elif self.bound:
             self.retire_decode_rows(())
-        return out[:n].unsqueeze(1)
 
     def empty_prefill(self, rows_per_rank):
         # Other DP groups still execute every resident MoE collective.

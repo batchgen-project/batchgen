@@ -258,7 +258,7 @@ def initializer(tmp_path):
 def test_native_parser_inputs(initializer):
     engine = initializer.engine_config
     assert engine.Basic_Config.flash_host_pages_memfd_identity is None
-    assert engine.Basic_Config.enable_cuda_graphs
+    assert not engine.Basic_Config.enable_cuda_graphs
     assert (
         engine.EP_Config.num_local_expert_per_layer * 4
         == initializer.loaded_model_config.n_routed_experts
