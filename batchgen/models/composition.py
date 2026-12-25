@@ -50,7 +50,7 @@ from batchgen.contracts.server_launch import (
 from batchgen.contracts.worker_model import WrapperPhaseBridge
 from batchgen.models.host_weight_budgets import (
     MODEL_BYTE_SIZES,
-    flash_host_pages_record_bytes,
+    flash_host_pages_bytes,
 )
 from batchgen.models.host_weight_budgets import (
     UnknownModelByteSizeError as UnknownModelByteSizeError,
@@ -256,7 +256,7 @@ def get_model_aux_host_state(
         )
     return HostAuxStateModel(
         name="flash_host_pages",
-        record_bytes=flash_host_pages_record_bytes(n_dsa_layers, page_tokens),
+        record_bytes=flash_host_pages_bytes(n_dsa_layers, 1, page_tokens),
         host_kv_page_bytes=host_kv_page_bytes,
         exact=exact,
         source=source,

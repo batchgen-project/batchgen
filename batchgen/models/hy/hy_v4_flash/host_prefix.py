@@ -60,7 +60,13 @@ class FlashHostPages:
         # start a new group and never read the preceding group's raw members.
         n = len(self.layers)
         self.record_bytes = flash_host_pages_record_bytes(n, page_tokens)
-        self.data = data.view(-1, self.record_bytes)
+        # The first retained KV page identifies the sequence across rank changes.
+        # Wave 4A namespaces shared prefixes by image identity including delta.
+        # Keep this host-only column outside the kernel-visible record stride.
+        pages = data.numel() // (self.record_bytes + 4)
+        split = pages * self.record_bytes
+        self.mrope_position_delta = data[split:].view(torch.int32)
+        self.data = data[:split].view(pages, self.record_bytes)
         self.lengths = self.data[:, :8].view(torch.int64).reshape(-1)
         self.raw_ids = self.data[:, 8:24].view(torch.int64)
         cut = 24 + n * page_tokens // 4 * 132

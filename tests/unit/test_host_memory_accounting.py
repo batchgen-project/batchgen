@@ -72,7 +72,7 @@ def test_flash_record_matches_the_arena_layout(n_dsa_layers, page_tokens):
     # and one 4 x 131 float32 tail ring.
     expected = 24 + n_dsa_layers * ((page_tokens // 4) * 132 + 4 * 131 * 4)
     assert flash_host_pages_record_bytes(n_dsa_layers, page_tokens) == expected
-    assert flash_host_pages_bytes(n_dsa_layers, 1000, page_tokens) == 1000 * expected
+    assert flash_host_pages_bytes(n_dsa_layers, 1000, page_tokens) == 1000 * (expected + 4)
 
 
 def test_flash_record_must_stay_8_byte_aligned():
@@ -95,7 +95,9 @@ def test_flash_record_matches_flash_host_pages_view_geometry():
     layers, page_tokens, pages = (1, 3, 5), 64, 7
     arena = FlashHostPages.create(pages, page_tokens, layers, 1, 0)
     assert arena.record_bytes == flash_host_pages_record_bytes(len(layers), page_tokens)
-    assert arena.data.numel() == flash_host_pages_bytes(len(layers), pages, page_tokens)
+    assert arena.data.numel() + arena.mrope_position_delta.nbytes == flash_host_pages_bytes(
+        len(layers), pages, page_tokens
+    )
     assert arena.data.dtype == torch.uint8
 
 
@@ -137,7 +139,7 @@ def test_flash_aux_state_is_exact_with_the_checkpoint_schedule(tmp_path, monkeyp
     profile = ensure_kv_catalog_initialized().resolve_primary("tencent/hy4-flash")
     assert aux is not None and aux.exact
     assert aux.name == "flash_host_pages"
-    assert aux.record_bytes == flash_host_pages_record_bytes(21, profile.page_size)
+    assert aux.record_bytes == flash_host_pages_bytes(21, 1, profile.page_size)
     # The page count is the one the host KV config derives from its budget:
     # budget // (num_layers * bytes_per_page) -- HostPagedKVConfig.num_pages,
     # which is what the worker's view reports as num_total_pages.
@@ -157,8 +159,8 @@ def test_flash_aux_state_without_checkpoint_is_an_upper_bound_reserve():
     aux = get_model_aux_host_state("tencent/hy4-flash-fp8", cache_dir=None)
     profile = ensure_kv_catalog_initialized().resolve_primary("tencent/hy4-flash-fp8")
     assert aux is not None and not aux.exact
-    assert aux.record_bytes == flash_host_pages_record_bytes(
-        profile.num_layers, profile.page_size
+    assert aux.record_bytes == flash_host_pages_bytes(
+        profile.num_layers, 1, profile.page_size
     )
     assert "upper bound" in aux.source
 
@@ -285,10 +287,10 @@ def test_preflight_resolves_the_arena_through_the_model_layer(
     aux = plan.aux_host_state
     assert aux is not None and aux.exact
     assert aux.host_kv_page_bytes == page_bytes
-    assert aux.record_bytes == 50_520
-    assert aux.bytes_for(2 * page_bytes - 1) == 50_520
-    assert aux.bytes_for(2 * page_bytes) == 101_040
-    assert plan.aux_host_state_bytes == (600 * GIB // page_bytes) * 50_520
+    assert aux.record_bytes == 50_524
+    assert aux.bytes_for(2 * page_bytes - 1) == 50_524
+    assert aux.bytes_for(2 * page_bytes) == 101_048
+    assert plan.aux_host_state_bytes == (600 * GIB // page_bytes) * 50_524
 
 
 def test_flash_preflight_rejects_unknown_kv_dtype_without_checkpoint():

@@ -118,6 +118,7 @@ _FLASH_RECORD_HEADER_BYTES = 24
 _FLASH_INDEX_GROUP_TOKENS = 4
 _FLASH_INDEX_GROUP_BYTES = 132
 _FLASH_TAIL_BYTES = 4 * 131 * 4
+_FLASH_MROPE_DELTA_BYTES = 4
 
 
 def flash_host_pages_record_bytes(n_dsa_layers: int, page_tokens: int) -> int:
@@ -152,7 +153,9 @@ def flash_host_pages_record_bytes(n_dsa_layers: int, page_tokens: int) -> int:
 def flash_host_pages_bytes(n_dsa_layers: int, host_kv_pages: int, page_tokens: int) -> int:
     """Total bytes of the hy_v4_flash host-page side-state arena.
 
-    Equals ``host_kv_pages * flash_host_pages_record_bytes(...)``.
+    Equals ``host_kv_pages * (flash_host_pages_record_bytes(...) + 4)`` where
+    the trailing int32 column holds the per-page MRoPE position delta outside
+    the kernel-visible record stride.
 
     Raises:
         ValueError: ``host_kv_pages`` is not positive, or the record geometry
@@ -162,4 +165,4 @@ def flash_host_pages_bytes(n_dsa_layers: int, host_kv_pages: int, page_tokens: i
     host_kv_pages = int(host_kv_pages)
     if host_kv_pages <= 0:
         raise ValueError("Flash requires positive host KV capacity")
-    return host_kv_pages * record_bytes
+    return host_kv_pages * (record_bytes + _FLASH_MROPE_DELTA_BYTES)

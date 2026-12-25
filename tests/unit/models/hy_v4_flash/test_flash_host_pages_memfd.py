@@ -28,7 +28,7 @@ def test_record_bytes_values(layers, page_tokens, expected):
 
 
 def test_arena_bytes_is_pages_times_record():
-    assert flash_host_pages_bytes(2, 6, 8) == 6 * flash_host_pages_record_bytes(2, 8) == 28464
+    assert flash_host_pages_bytes(2, 6, 8) == 6 * (flash_host_pages_record_bytes(2, 8) + 4) == 28488
 
 
 @pytest.mark.parametrize("page_tokens", [0, 2, 3, 6, 10])
@@ -67,7 +67,7 @@ def test_class_uses_the_shared_geometry():
 @pytest.mark.parametrize("identity", [None, (-1, -1), (os.getpid(), -1)])
 def test_single_rank_without_identity_is_private_and_zeroed(identity):
     arena = FlashHostPages.create(6, 8, (0, 2), 1, 0, memfd_identity=identity)
-    assert arena.data.numel() == flash_host_pages_bytes(2, 6, 8)
+    assert arena.data.numel() + arena.mrope_position_delta.nbytes == flash_host_pages_bytes(2, 6, 8)
     assert arena.data.count_nonzero() == 0
     assert arena.lengths.tolist() == [0] * 6
 

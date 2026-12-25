@@ -11,7 +11,7 @@ from batchgen.contracts.parallel_declaration import (
     SCHEME_DP, SCHEME_EP, SCHEME_TP,
 )
 from .config import load_serving_config
-from .hy_v4_flash_publication import text_schema
+from .hy_v4_flash_publication import text_schema, vision_schema
 from .weight_map import DSA
 from .serving_arch import device_arch, layout_arch
 from .serving_attn import _PREFILL_ATTN_TILE_ROWS, kv_storage_layout
@@ -69,6 +69,7 @@ class CacheBytes:
     pooled_index: int
     index_ring: int
     raw_history: int
+    mrope_delta: int
 
 
 def cache_bytes(config, *, kv_pages, page_tokens, index_pages, slots, kv_dtype="bfloat16"):
@@ -81,7 +82,7 @@ def cache_bytes(config, *, kv_pages, page_tokens, index_pages, slots, kv_dtype="
     row_bytes = width * dtype.itemsize
     return CacheBytes(layers * kv_pages * page_tokens * row_bytes,
                       dsa * index_pages * 64 * (config.index_head_dim + 4),
-                      dsa * slots * 4 * (config.index_head_dim + 3) * 4, slots * 2 * 8)
+                      dsa * slots * 4 * (config.index_head_dim + 3) * 4, slots * 2 * 8, slots * 4)
 
 
 def hy4_flash_prefill_prefix_pool_workspace_bytes(
@@ -182,7 +183,9 @@ def resident_gpu_weight_bytes(schema, tp: int, ep: int) -> int:
             continue
         # Both BlockFP8Linear and FlashPhase._expert expand BF16 scales to FP32.
         size = entry.byte_size * (2 if name.endswith("_scale_inv") else 1)
-        if ".mlp.experts." in name:
+        if name.startswith("vit."):
+            other += size
+        elif ".mlp.experts." in name:
             experts += size
         elif (".self_attn." in name
               and name.split(".self_attn.", 1)[1].startswith(_ATTN_SHARDED_PREFIXES)):
@@ -275,7 +278,7 @@ class HyV4FlashInitializer:
         batching = self.engine_config.Module_Batching_Config
         if basic.prefill_moe_mode == "resident_ep":
             batching.resident_ep_prefill_token_cap = resident_ep_prefill_token_cap_for_device(
-                rich, schema, self.server_layout.prefill,
+                rich, schema | vision_schema(rich), self.server_layout.prefill,
                 default_cap=batching.prefill_micro_batch_token_cap,
                 device_total_bytes=_device_total_memory_bytes(basic.device),
                 gpu_memory_frac=float(input_arguments.gpu_memory_frac),

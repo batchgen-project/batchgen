@@ -54,18 +54,19 @@ def update_pool(indexer, hidden, positions, raw_ring, pool_keys, pool_scales, *,
     """
     raw = indexer.token_key_norm(indexer.token_key_projection(hidden)).bfloat16()
     ring = raw_ring.view(-1, 131)
+    xyz = positions.expand(3, -1).T
     if group_members.shape[0]:
         previous = ring[(-1-group_members).clamp_min(0)]
         current = group_members.clamp_min(0)
         members = torch.where((group_members >= 0)[:, :, None], raw[current], previous[:, :, :128])
-        first = torch.where(group_members[:, 0] >= 0, positions.long()[current[:, 0]], previous[:, 0, 128].long())
+        first = torch.where(group_members[:, :1] >= 0, xyz[current[:, 0]],
+                            previous[:, 0, 128:].long()).T
         pooled = indexer.pool(members)
         keys, scales = transform(pooled[:, None], first, indexer.rope)
         where = ((group_slots // 64, group_slots % 64) if pool_keys.ndim == 3 else (group_slots,))
         pool_keys.view(torch.uint8)[where] = keys[:, 0].view(torch.uint8)
         pool_scales[where] = scales.flatten()
-    xyz = positions[ring_sources, None].expand(-1, 3)
-    ring.index_copy_(0, ring_slots, torch.cat((raw[ring_sources].float(), xyz.float()), -1))
+    ring.index_copy_(0, ring_slots, torch.cat((raw[ring_sources].float(), xyz[ring_sources].float()), -1))
 
 
 @lru_cache(maxsize=SM120_SCORE_QUERY_ROWS)
@@ -96,7 +97,7 @@ def _pack_sm120_pool(keys, scales, width, device):
     return pool_cache, pool_block_table, num_pages
 
 
-def _score_sm120(indexer, hidden, latent, positions, keys, scales, ends, width, *, out=None):
+def _score_sm120(indexer, hidden, latent, positions, keys, scales, ends, width, *, rope_positions, out=None):
     """Project one sequence once, tiling only coarse logits and selection."""
     from batchgen_kernels.triton.sm120_compressed_indexer import (
         sm120_compressed_indexer_coarse_logits,
@@ -104,7 +105,7 @@ def _score_sm120(indexer, hidden, latent, positions, keys, scales, ends, width, 
 
     pool_cache, pool_block_table, num_pages = _pack_sm120_pool(keys, scales, width, hidden.device)
     queries = indexer.query_projection(latent).view(len(latent), 16, 128)
-    queries, qscale = transform(queries, positions, indexer.rope)
+    queries, qscale = transform(queries, rope_positions, indexer.rope)
     weights = (
         indexer.head_weight_projection(hidden).float()
         * qscale.squeeze(-1)
@@ -131,13 +132,16 @@ def _score_sm120(indexer, hidden, latent, positions, keys, scales, ends, width, 
     return out
 
 
-def score(indexer, hidden, latent, positions, keys, scales, starts, ends, width):
+def score(indexer, hidden, latent, positions, keys, scales, starts, ends, width, *, rope_positions=None):
     """Score contiguous packed group ranges. Starts/ends address gathered physical keys."""
+    if rope_positions is None:
+        rope_positions = positions
     if _is_sm120(hidden.device):
-        return _score_sm120(indexer, hidden, latent, positions, keys, scales, ends, width)
+        return _score_sm120(indexer, hidden, latent, positions, keys, scales, ends, width,
+                            rope_positions=rope_positions)
     import deep_gemm
     queries = indexer.query_projection(latent).view(len(latent), 16, 128)
-    queries, qscale = transform(queries, positions, indexer.rope)
+    queries, qscale = transform(queries, rope_positions, indexer.rope)
     weights = indexer.head_weight_projection(hidden).float() * qscale.squeeze(-1) / math.sqrt(16 * 128)
     q32 = F.pad(queries.view(torch.uint8), (0, 0, 0, 16)).view(torch.float8_e4m3fn)
     logits = deep_gemm.fp8_mqa_logits(q32, (keys, scales), F.pad(weights, (0, 16)),
@@ -253,10 +257,10 @@ class CompressedPool:
         for page in pages:
             self.data[page].copy_(self.host[page], non_blocking=True)
 
-    def bind(self, positions, write_addresses, read_slots, starts, ends, width, sequences):
+    def bind(self, positions, write_addresses, read_slots, starts, ends, width, sequences, *, rope_positions):
         """Bind the phase's packed physical addresses to this layer's distinct storage."""
         def rows(indexer, hidden, latent):
-            update_pool(indexer, hidden, positions, self.tail.device, self.keys, self.scales,
+            update_pool(indexer, hidden, rope_positions, self.tail.device, self.keys, self.scales,
                         **write_addresses)
             if width <= 511:
                 # All history fits the budget. Selection is independent of logits.
@@ -276,7 +280,8 @@ class CompressedPool:
                 if sm120 and logical_width > 511:
                     seq = slice(begin, stop)
                     _score_sm120(indexer, hidden[seq], latent[seq], positions[seq], keys, scales,
-                                 ends[seq] - first, logical_width, out=selected[seq])
+                                 ends[seq] - first, logical_width, rope_positions=rope_positions[..., seq],
+                                 out=selected[seq])
                     continue
                 for row in range(begin, stop, SCORE_QUERY_ROWS):
                     rs = slice(row, min(row + SCORE_QUERY_ROWS, stop))
@@ -286,24 +291,35 @@ class CompressedPool:
                     else:
                         selected[rs] = score(indexer, hidden[rs], latent[rs], positions[rs],
                                              keys, scales, starts[rs]-first, ends[rs]-first,
-                                             logical_width)
+                                             logical_width, rope_positions=rope_positions[..., rs])
             return selected
         return rows
 
-    def bind_decode(self, positions, slots, page_table, state_slots, dense_rows, scorer):
+    def bind_decode(self, positions, slots, page_table, state_slots, dense_rows, scorer, *, rope_positions=None):
         """Use the same fixed launches for all four group residues in a decode bucket."""
         from batchgen_kernels.triton.hy4_flash import index_decode_write_kernel
 
+        if rope_positions is None:
+            rope_positions = positions
+        # The page writer writes physical p into all three tail lanes. Correct
+        # those lanes on device before the next step or host checkpoint. Padded
+        # rows may alias a live slot, so they must contribute exactly zero.
+        live = (slots >= 0) & (positions >= 0)
+        ring_rows = state_slots.clamp_min(0).long() * 4 + positions.remainder(4)
+        shifts = torch.where(live, rope_positions - positions, 0).expand(3, -1).T.float()
+
         def rows(indexer, hidden, latent):
             raw = indexer.token_key_norm(indexer.token_key_projection(hidden)).bfloat16()
-            prior = self.tail.device[0, state_slots.clamp_min(0).long(), :3, :128]
-            members = torch.cat((prior, raw[:, None].float()), 1)
+            prior = self.tail.device[0, state_slots.clamp_min(0).long(), :3]
+            members = torch.cat((prior[:, :, :128], raw[:, None].float()), 1)
             pooled = indexer.pool(members)
-            keys, scales = transform(pooled[:, None], (positions-3).clamp_min(0), indexer.rope)
+            keys, scales = transform(pooled[:, None], prior[:, 0, 128:].T, indexer.rope)
             index_decode_write_kernel[(len(hidden),)](
                 self.data, self.tail.device, raw.contiguous(), keys.view(torch.uint8), scales,
                 positions, slots, state_slots, page_table, page_table.stride(0))
-            return self._select(indexer, hidden, latent, positions, dense_rows, scorer)
+            self.tail.device.view(-1, 131)[:, 128:].index_add_(0, ring_rows, shifts)
+            return self._select(indexer, hidden, latent, positions, dense_rows, scorer,
+                                rope_positions=rope_positions)
         return rows
 
     def bind_verify(self, positions, prev_lens, state_slots, dense_rows, scorer, save_view):
@@ -318,11 +334,11 @@ class CompressedPool:
             return self._select(indexer, hidden, latent, positions, dense_rows, scorer, view)
         return rows
 
-    def _select(self, indexer, hidden, latent, positions, dense_rows, scorer, view=None):
+    def _select(self, indexer, hidden, latent, positions, dense_rows, scorer, view=None, *, rope_positions=None):
         if dense_rows is not None:
             return dense_rows
         q = indexer.query_projection(latent).view(-1, 16, 128)
-        q8, qs = transform(q, positions, indexer.rope)
+        q8, qs = transform(q, positions if rope_positions is None else rope_positions, indexer.rope)
         w = (indexer.head_weight_projection(hidden).float() * qs.squeeze(-1) / math.sqrt(16*128)).contiguous()
 
         def finish(logits):
@@ -449,5 +465,6 @@ class PackedIndexPlan:
     def predecessors(self, ids, history):
         return torch.where(self.external, history.device.flatten()[self.old], ids[self.prev])
 
-    def bind(self, pool):
-        return pool.bind(self.positions, self.write, self.read_slots, self.starts, self.ends, self.width, self.sequences)
+    def bind(self, pool, *, rope_positions=None):
+        return pool.bind(self.positions, self.write, self.read_slots, self.starts, self.ends, self.width, self.sequences,
+                         rope_positions=self.positions if rope_positions is None else rope_positions)

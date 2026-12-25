@@ -1,4 +1,4 @@
-"""Own the node's shared host text weights and publish them to worker processes."""
+"""Own the node's shared host text and vision weights and publish them to worker processes."""
 from pathlib import Path
 from threading import Lock
 from uuid import uuid4

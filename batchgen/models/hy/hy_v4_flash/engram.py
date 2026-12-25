@@ -8,6 +8,7 @@ from torch import nn
 from .layers import HyV4RMSNorm
 
 EPS = 2.0 ** -23
+SKIP_IDS = (120002, 120120, 120124)
 
 
 def hash_parameters(lookup_table, pad_id, vocab_size, seed, layer_number):
@@ -63,7 +64,7 @@ class Engram(nn.Module):
         self.vocab_size = config.vocab_size
         self.seed = spec["seed"]
         self.pad_id = spec["pad_id"]
-        self.skip_ids = tuple(spec.get("skip_ids", ()))
+        self.skip_ids = tuple(spec.get("skip_ids", SKIP_IDS))
         primes = spec["layer_head_vocab_sizes"][str(layer_number)]
         heads = spec["n_head_per_ngram"]
         if len(primes) != 2 or any(len(row) != heads for row in primes):
