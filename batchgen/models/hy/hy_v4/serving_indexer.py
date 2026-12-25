@@ -1,4 +1,4 @@
-"""HY4-A49B serving DSA indexer (page-split FP8 + DeepGEMM + fast_topk_2048).
+"""HY4-A49B serving DSA indexer (page-split FP8 + MQA logits + fast_topk_2048).
 
 Assumes full-layer indexer parameters (``wk``, ``k_norm.{weight,bias}``,
 ``wq_b``) have been permuted once at materialization via
@@ -16,7 +16,11 @@ from typing import Optional, Sequence, Tuple
 import torch
 import torch.nn.functional as F
 
-from batchgen.models.hy.hy_v4.model import apply_rope_interleaved
+from .rotary import apply_rope_interleaved
+
+
+def _is_sm120() -> bool:
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 12
 
 
 def ensure_rotary_tables(rotary, max_pos: int, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -49,8 +53,8 @@ def batch_aux_slot_indices(
     return torch.tensor(
         [int(slot_map[int(s)]) for s in current_batch],
         dtype=torch.int32,
-        device=device,
-    )
+        device="cpu", pin_memory=device.type == "cuda",
+    ).to(device, non_blocking=True)
 
 
 def write_decode_index_keys_fp8(
@@ -64,12 +68,15 @@ def write_decode_index_keys_fp8(
     aux_page_table: torch.Tensor,
     slot_indices: torch.Tensor,
     page_size: int,
+    rope_positions: Optional[torch.Tensor] = None,
     k_fp8_out: Optional[torch.Tensor] = None,
     scales_out: Optional[torch.Tensor] = None,
     num_valid_tokens: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Quantize every row; negative slots suppress only the paged store.
 
+    ``positions`` addresses the paged cache. Only rotary table lookup uses
+    the image-adjusted ``rope_positions``.
     ``num_valid_tokens`` suppresses the padded suffix. Non-contiguous finished
     or capped rows MUST also carry slot -1. The kernel checks that sentinel
     before reading token indices or the page table, while still filling the
@@ -80,6 +87,9 @@ def write_decode_index_keys_fp8(
     )
     k_raw = F.linear(hidden_2d, indexer.wk.weight).to(torch.bfloat16).contiguous()
     pos_i32 = positions.to(device=k_raw.device, dtype=torch.int32).contiguous()
+    rope_i32 = pos_i32 if rope_positions is None else rope_positions.to(
+        device=k_raw.device, dtype=torch.int32,
+    ).contiguous()
     return fused_indexer_k_norm_rope_write_fp8(
         aux_cache=aux_blocked_k,
         k_raw=k_raw,
@@ -88,7 +98,7 @@ def write_decode_index_keys_fp8(
         ln_eps=float(indexer.k_norm.eps),
         cos_cache=cos_cache,
         sin_cache=sin_cache,
-        positions=pos_i32,
+        positions=rope_i32,
         page_table=aux_page_table,
         slot_indices=slot_indices.to(device=aux_page_table.device, dtype=torch.int32),
         token_indices=pos_i32,
@@ -151,6 +161,19 @@ def quantize_index_q_and_fold_gates(
     return q_fp8, score_weights
 
 
+def require_sm120_paged_scorer(device):
+    """Reject older DeepGEMM-only scorers before scheduling or warming logits."""
+    try:
+        from batchgen_kernels.attention.dsa import paged_mqa_scorer
+        from batchgen_kernels.triton.sm120_mqa_logits import sm120_paged_mqa_logits
+    except ImportError as exc:
+        raise RuntimeError("HY4 SM120 requires the Triton paged MQA scorer") from exc
+    uses_triton = getattr(paged_mqa_scorer, "_uses_triton", None)
+    if not callable(sm120_paged_mqa_logits) or uses_triton is None or not uses_triton(device):
+        raise RuntimeError("HY4 SM120 requires paged_mqa_scorer with Triton support")
+    return paged_mqa_scorer
+
+
 def score_decode_long_rows(
     indexer,
     hidden_2d: torch.Tensor,
@@ -166,8 +189,11 @@ def score_decode_long_rows(
     page_size: int,
     index_topk: int,
 ) -> torch.Tensor:
-    """Score paged FP8 aux cache with DeepGEMM and return ``[B, topk]`` int64 logical positions."""
-    from batchgen_kernels.attention.dsa.paged_mqa_scorer import paged_mqa_score_and_topk_out
+    """Score paged FP8 aux cache and return ``[B, topk]`` int64 logical positions."""
+    if _is_sm120():
+        scorer = require_sm120_paged_scorer(hidden_2d.device)
+    else:
+        from batchgen_kernels.attention.dsa import paged_mqa_scorer as scorer
 
     bsz = hidden_2d.shape[0]
     device = hidden_2d.device
@@ -181,7 +207,7 @@ def score_decode_long_rows(
     )
     context_lens = torch.empty((bsz, 1), dtype=torch.int32, device=device)
     selected = torch.empty((bsz, width), dtype=torch.int32, device=device)
-    paged_mqa_score_and_topk_out(
+    scorer.paged_mqa_score_and_topk_out(
         q=q_idx,
         aux_blocked_k=aux_blocked_k,
         aux_page_table=aux_page_table,
@@ -352,7 +378,13 @@ def _score_mqa_topk_chunked(
     max_seqlen: int,
     index_topk: int,
 ) -> torch.Tensor:
-    import deep_gemm
+    if _is_sm120():
+        try:
+            from batchgen_kernels.triton.sm120_mqa_logits import sm120_causal_mqa_logits as score
+        except ImportError as exc:
+            raise RuntimeError("HY4 SM120 requires sm120_causal_mqa_logits") from exc
+    else:
+        from deep_gemm import fp8_mqa_logits as score
     from batchgen_kernels.attention.dsa.fast_topk_cuda import fast_topk_2048_out
 
     total_tokens = hidden_2d.shape[0]
@@ -372,7 +404,7 @@ def _score_mqa_topk_chunked(
             sin[start:end],
         )
         q_fp8, score_weights = quantize_index_q_and_fold_gates(q_idx, gates)
-        logits = deep_gemm.fp8_mqa_logits(
+        logits = score(
             q_fp8,
             k_pair,
             score_weights,
@@ -414,6 +446,12 @@ def prefill_index_keys_and_topk(
 
     if not compute_topk:
         return k_fp8, k_scales, None
+
+    # Short packed sequences use all causal keys on the sparse MLA backend.
+    # Each row indexes the flat packed KV tensor, not its sequence-local prefix.
+    if max_seqlen <= index_topk:
+        slots = dense_causal_topk(causal_lengths, max_seqlen)
+        return k_fp8, k_scales, torch.where(slots >= 0, slots + causal_starts[:, None], -1)
 
     topk_out = _score_mqa_topk_chunked(
         indexer,

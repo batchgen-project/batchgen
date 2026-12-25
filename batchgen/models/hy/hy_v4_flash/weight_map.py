@@ -13,6 +13,7 @@ GROUP_DENSE_MLP = "dense_mlp"
 GROUP_MOE = "moe"
 GROUP_HEAD = "lm_head"
 GROUP_DFLY = "dfly_drafter"      # loaded only with explicit load_dfly=True
+GROUP_DRAFT = GROUP_DFLY
 GROUP_VIT = "vision_tower"
 
 _MLA_SUFFIXES = (
@@ -182,10 +183,12 @@ def expected_tensor_names(config, *, quantization="bf16"):
     return names
 
 
-def classify(name):
+def classify(name, load_dfly=False):
     if name in GLOBAL:
         return _group(name)
-    if name in _VIT_FIXED or name in _DFLY_FIXED:
+    if name in _DFLY_FIXED:
+        return GROUP_DFLY, not load_dfly
+    if name in _VIT_FIXED:
         return _group(name)
     match = re.fullmatch(r"(vit\.layers|model\.dfly_layers|model\.layers)\.(0|[1-9][0-9]*)\.(.+)", name)
     if match:
@@ -196,7 +199,7 @@ def classify(name):
         if family == "model.dfly_layers" and int(layer) < 5:
             if suffix in _DFLY_PER_LAYER + ("self_attn.post_proj_norm.weight",) or (
                     suffix != leaf and leaf in DRAFT_QUANTIZED):
-                return GROUP_DFLY, True
+                return GROUP_DFLY, not load_dfly
         if family == "model.layers":
             if suffix in INDEXER:
                 return GROUP_INDEXER, False
@@ -212,15 +215,17 @@ def classify(name):
     raise ValueError(f"Unknown HY4 Flash checkpoint tensor {name!r}")
 
 
-def refuse_deferred_module(key):
+def refuse_deferred_module(key, load_dfly=False):
+    if load_dfly and (key in {GROUP_DFLY, "dfly", "model.dfly_layers"} or key.startswith("model.dfly_layers.")):
+        return
     if (key in {GROUP_DFLY, "dfly", "model.dfly_layers"}
             or key.startswith(("dfly.", "model.dfly_layers."))):
         raise NotImplementedError(f"HY4 deferred weight group requested by key {key!r}")
 
 
-def refuse_deferred_key(key):
-    refuse_deferred_module(key)
-    group, deferred = classify(key)
+def refuse_deferred_key(key, load_dfly=False):
+    refuse_deferred_module(key, load_dfly)
+    group, deferred = classify(key, load_dfly)
     if deferred:
         raise NotImplementedError(f"Deferred HY4 Flash group {group!r} requested by key {key!r}")
 

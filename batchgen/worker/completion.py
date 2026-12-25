@@ -33,9 +33,9 @@ MODULE_CONTRACT = {
         "seq._lifespan_log",
         "seq._rep_detected",
         "seq.admitted_at",
-        "seq.assigned_rank",
         "seq.completion_delivered",
         "seq.current_context_length",
+        "seq.decode_dp_group",
         "seq.decoded_length",
         "seq.eos_reached",
         "seq.global_idx",
@@ -350,16 +350,33 @@ class CompletionOutlet:
                 seq.prefix_cached_tokens = cached
         return merged
 
+    def _owns_completion_delivery(self, seq: "SequenceEntry") -> bool:
+        """True on the single rank that owns completion emission for ``seq``.
+
+        Pure DP (G == 1): ``seq.assigned_rank == rank``.
+        Resident TP-G (G > 1): the group leader ``decode_dp_group * G`` via
+        ``rank_ctx.owns_host_kv(seq)``, failing fast if ``decode_dp_group``
+        was never stamped so no group's completion can be silently dropped.
+        """
+        rank_ctx = self.decode_ctx.facts.rank_ctx
+        if rank_ctx.decode_group_size > 1 and seq.decode_dp_group is None:
+            raise ValueError(
+                f"CompletionOutlet requires decode_dp_group for sequence {seq.uuid} "
+                f"under decode_group_size={rank_ctx.decode_group_size}"
+            )
+        return rank_ctx.owns_host_kv(seq)
+
     def deliver_completion(self, seq: "SequenceEntry") -> None:
         """Point 2: snapshot and enqueue output without releasing any row state.
 
-        Only the decode owner writes to the shared response queue. Replicas
-        remember delivery together; the coordinated release propagates this
-        marker to all ranks before the final completion outlet runs.
+        Only the single completion owner (``assigned_rank`` when G == 1, or the
+        ``decode_dp_group`` leader when G > 1) writes to the delivery channel.
+        Replicas remember delivery together; the coordinated release propagates
+        this marker to all ranks before the final completion outlet runs.
         """
         if seq.completion_delivered or self.response_queue is None:
             return
-        if seq.assigned_rank == self.completion_ctx.rank:
+        if self._owns_completion_delivery(seq):
             text = self._decode_tokens(self._trajectory_decoded_tokens(seq))
             state = self.decode_ctx.sched.prefix.prefix_sequence_states.get(seq.global_idx)
             cached = int(seq.prefix_cached_tokens if state is None else state.compute_cached_tokens)
@@ -428,7 +445,7 @@ class CompletionOutlet:
 
         cached_tokens = int(seq.prefix_cached_tokens)
         computed_tokens = max(int(seq.prompt_length) - cached_tokens, 0)
-        if seq.session_id is not None and seq.assigned_rank == rank:
+        if seq.session_id is not None and self._owns_completion_delivery(seq):
             logging.info(
                 "[SESSION] complete request=%s traj=%s session=%s parent=%s "
                 "prompt_tokens=%d cached_tokens=%d computed_tokens=%d "

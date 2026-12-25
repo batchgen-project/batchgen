@@ -7,7 +7,6 @@ import torch
 
 from batchgen.models.hy.hy_v4_flash import decode_cuda_graph as graphs
 from batchgen.models.hy.hy_v4_flash.worker_runtime import FlashWorkerModel
-from batchgen.models.wrappers.attention import AttnWrapperBase
 
 
 def test_all_decode_segments_share_one_capture_manager(monkeypatch):

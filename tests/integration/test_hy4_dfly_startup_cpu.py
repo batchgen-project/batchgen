@@ -180,9 +180,9 @@ def test_published_dfly_startup_draft_and_verify(monkeypatch, released, tp_size,
                       qk_head_dim=8, compressed_kv_dim=12, v_head_dim=4,
                       n_routed_experts=2, num_local_experts=2, num_experts_per_tok=1,
                       index_n_heads=2, index_head_dim=8, index_topk=8, vocab_size=23)
-        cfg.dfly_config = {**cfg.dfly_config, "dfly_mask_token_id": 9}
+        cfg.dfly_config = {**cfg.dfly_config, "dfly_mask_token_id": 9, "dfly_target_index_topk": 8}
     settings = resolve_serving_spec_settings(model_name="tencent/Hy4", algorithm="dfly",
-                                            draft_path=None, num_tokens=6)
+                                            draft_path=None, num_tokens=6, target_config=cfg)
     install_server_initializer(monkeypatch)
     assert torch.nn.Linear(3, 4).weight.shape == (1,)
     # Real dimensions are never allocated. Numerical tensors use reduced widths.

@@ -7,6 +7,7 @@ the flag controls:
 * GLM-5 FP8 family: whole-model decode graph (routed by
   ``batchgen.models.glm.glm5.cuda_graph_policy``).
 * Kimi K2.5 / K2.6: whole-model decode graph through the cuda-graph adapter.
+* HY4-Flash (BF16 and FP8): opt-in whole-model decode via the adapter.
 * GPT-OSS-120B: whole-model decode graph
   (``batchgen.models.openai.gpt_oss_120b.cuda_graph_segments``).
 
@@ -31,6 +32,12 @@ from batchgen.models.glm.glm5.cuda_graph_policy import (
 
 GPT_OSS_GRAPH_FAMILY = "gpt-oss-120b"
 KIMI_K25_GRAPH_FAMILY = "kimi-k2.5"
+HY4_FLASH_GRAPH_FAMILY = "hy_v4_flash"
+# Exact initializer aliases. Keep config independent of the HY model package.
+_HY4_FLASH_NAMES = frozenset({
+    "tencent/hy4-flash", "tencent/hy4-flash-fp8", "tencent-hy4-flash",
+    "hy4-flash", "hy4-a12b", HY4_FLASH_GRAPH_FAMILY,
+})
 GLM5_FP8_GRAPH_FAMILY = "glm-5-fp8"
 
 
@@ -46,6 +53,8 @@ def cuda_graph_flag_family(model_name: str | None) -> str | None:
     is one the worker captures graphs for.
     """
     lowered = (model_name or "").lower()
+    if lowered in _HY4_FLASH_NAMES:
+        return HY4_FLASH_GRAPH_FAMILY
     if "gpt-oss-120b" in lowered:
         return GPT_OSS_GRAPH_FAMILY
     if is_kimi_k25_backend_model(model_name):
@@ -73,7 +82,7 @@ def require_cuda_graph_flag_supported(
     raise UnsupportedCudaGraphFlagError(
         f"--enable-cuda-graph is not supported for {model_name!r}: the model has "
         "no decode CUDA graph this flag can enable, so decode would run eager. "
-        "Supported: GPT-OSS-120B, Kimi K2.5/K2.6, GLM-5 FP8 family. Drop the flag."
+        "Supported: GPT-OSS-120B, Kimi K2.5/K2.6, HY4-Flash, GLM-5 FP8 family. Drop the flag."
     )
 
 
@@ -82,7 +91,7 @@ def cli_enables_whole_model_graph(
     *,
     enable_cuda_graph: bool,
 ) -> bool:
-    """True when ``--enable-cuda-graph`` turns on a K2.5 or GPT-OSS decode graph.
+    """True when ``--enable-cuda-graph`` turns on a K2.5, HY4-Flash or GPT-OSS decode graph.
 
     GLM-5 is routed separately (``glm5_any_cuda_graph_requested_for_model``),
     so this returns False for it.
@@ -90,6 +99,7 @@ def cli_enables_whole_model_graph(
     return bool(enable_cuda_graph) and cuda_graph_flag_family(model_name) in (
         GPT_OSS_GRAPH_FAMILY,
         KIMI_K25_GRAPH_FAMILY,
+        HY4_FLASH_GRAPH_FAMILY,
     )
 
 

@@ -103,6 +103,10 @@ class GptOssInitializer:
         logging.info(f"device: {input_arguments.device}")
         self.engine_config = self._set_basic_config(self.engine_config, input_arguments)
         self._default_engine_config()
+        # Both the planner and the layout consume the rank-local expert split.
+        ep = self.engine_config.EP_Config
+        ep.enable_offloading = getattr(input_arguments, "enable_ep_with_offloading", False)
+        ep.offloading_ratio = getattr(input_arguments, "ep_offloading_ratio", 0.0)
         self.planner = GptOssPlanner()
         self.engine_config = self.planner.generate_config(
             self.engine_config, self.model_config.model_type

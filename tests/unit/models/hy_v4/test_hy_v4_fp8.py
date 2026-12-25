@@ -94,6 +94,7 @@ def test_split_weights_and_scales(name, dim):
 
 def test_fp8_host_publication_and_store(tmp_path):
     hf = release_config()
+    hf.pop("vision_config")
     hf["text_config"].update(
         num_hidden_layers=2, indexer_types=["full", "shared"],
         layer_types=["deepseek_sparse_attention"] * 2, mlp_layer_types=["dense", "sparse"],

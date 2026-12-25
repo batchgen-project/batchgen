@@ -41,7 +41,8 @@ from batchgen_kernels.attention.dsa.bf16_absorb import (
     absorb_out_out,
     absorb_q_out,
 )
-from batchgen.ops.attention.mla.fa3_backend import act_quant
+from batchgen.ops.quantization.act_quant import act_quant
+from batchgen.models.glm.glm5.fp8_backend import sm120_linear
 from batchgen.models.glm.glm5.cuda_graph_segments import (
     Glm5FullDsaAttnSegment,
     _Glm5FullDsaSegmentBuffers,
@@ -183,7 +184,9 @@ class Glm5ReuseTopkAttnSegment(Glm5FullDsaAttnSegment):
         # transform and let FA3 read the resident page-size-N cache.
         self.all_short = bool(all_short)
         self.topk_source = topk_source
-        if torch.cuda.get_device_capability()[0] != 10 and _fa3_with_kvcache is None:
+        capability = torch.cuda.get_device_capability()
+        self._sm120 = capability == (12, 0)
+        if not self._sm120 and capability[0] != 10 and _fa3_with_kvcache is None:
             raise RuntimeError(
                 "GLM-5 DSA graph requires flash_attn_interface "
                 "(FlashAttention-3): flash_attn_with_kvcache is unavailable"
@@ -204,12 +207,12 @@ class Glm5ReuseTopkAttnSegment(Glm5FullDsaAttnSegment):
         # Which of this spine's blocked-FP8 casts the producing norm emits.
         # Decided once here, like the parent's: the capture records whichever
         # kernels this forward issues. See norm_quant_fuse_policy.py.
-        self._fuse_q_a_norm_quant = glm5_norm_quant_fuse_site_enabled("q_a")
+        self._fuse_q_a_norm_quant = not self._sm120 and glm5_norm_quant_fuse_site_enabled("q_a")
         # A skip layer runs NO indexer fork, so unlike the full segment this
         # quantize has no side stream reading it and no ordering constraint
         # from the wk backend: the layer's fused input_layernorm can own it
         # whenever the switch is on.
-        self._fuse_qkv_a_norm_quant = glm5_norm_quant_fuse_site_enabled("qkv_a")
+        self._fuse_qkv_a_norm_quant = not self._sm120 and glm5_norm_quant_fuse_site_enabled("qkv_a")
 
     # -- capture-plumbing overrides ------------------------------------------
     # No super() here: the parent's specs/output methods deref aux_blocked_k /
@@ -580,21 +583,28 @@ class Glm5ReuseTopkAttnSegment(Glm5FullDsaAttnSegment):
                     "passed in, but this segment quantizes the qkv_a "
                     "activation itself; one of the two would be a dead launch"
                 )
-            hidden_fp8, hidden_scale = act_quant(
-                hidden_flat,
-                num_valid_tokens=num_valid_tokens,
-                scale_tma_aligned=num_valid_tokens is not None,
-            )
+            if not self._sm120:
+                hidden_fp8, hidden_scale = act_quant(
+                    hidden_flat,
+                    num_valid_tokens=num_valid_tokens,
+                    scale_tma_aligned=num_valid_tokens is not None,
+                )
         fused_qkv_a_weight = getattr(self.wrapper, "_fp8_qkv_a_proj", None)
         fused_qkv_a_scale = getattr(self.wrapper, "_fp8_qkv_a_scale", None)
         if fused_qkv_a_weight is None or fused_qkv_a_scale is None:
             raise RuntimeError(
                 f"Layer {self.layer_idx}: GLM-5 graph requires fused Q-A/KV-A weights"
             )
-        w8a8_deepgemm(
-            hidden_fp8, hidden_scale, fused_qkv_a_weight, fused_qkv_a_scale,
-            out=buffers.qkv_a, num_valid_tokens=num_valid_tokens, expected_m=batch_size,
-        )
+        if self._sm120:
+            sm120_linear(
+                hidden_flat, fused_qkv_a_weight, fused_qkv_a_scale,
+                out=buffers.qkv_a,
+            )
+        else:
+            w8a8_deepgemm(
+                hidden_fp8, hidden_scale, fused_qkv_a_weight, fused_qkv_a_scale,
+                out=buffers.qkv_a, num_valid_tokens=num_valid_tokens, expected_m=batch_size,
+            )
         # Masked DeepGEMM leaves rows >= num_valid_tokens unwritten, so this
         # buffer carries stale rows. They are not masked here: every consumer
         # of a masked-GEMM output is row-local (fused_rmsnorm, act_quant, RoPE,
@@ -622,18 +632,25 @@ class Glm5ReuseTopkAttnSegment(Glm5FullDsaAttnSegment):
                 attn.q_a_layernorm.eps,
                 out=buffers.q_a_normed,
             )
-            q_a_fp8, q_a_scale = act_quant(
-                q_a_normed,
-                num_valid_tokens=num_valid_tokens,
-                scale_tma_aligned=num_valid_tokens is not None,
-            )
+            if not self._sm120:
+                q_a_fp8, q_a_scale = act_quant(
+                    q_a_normed,
+                    num_valid_tokens=num_valid_tokens,
+                    scale_tma_aligned=num_valid_tokens is not None,
+                )
         if self.criticality_probe is not None:
             self.criticality_probe.mark("after_q_a_norm_quant", self.layer_idx)
-        w8a8_deepgemm(
-            q_a_fp8, q_a_scale, attn.q_b_proj.weight,
-            self.wrapper.weight_dequant_scale["q_b_proj.weight_scale_inv"],
-            out=buffers.q_flat, num_valid_tokens=num_valid_tokens, expected_m=batch_size,
-        )
+        if self._sm120:
+            sm120_linear(
+                q_a_normed, attn.q_b_proj.weight, self.wrapper.weight_dequant_scale['q_b_proj.weight_scale_inv'],
+                out=buffers.q_flat,
+            )
+        else:
+            w8a8_deepgemm(
+                q_a_fp8, q_a_scale, attn.q_b_proj.weight,
+                self.wrapper.weight_dequant_scale["q_b_proj.weight_scale_inv"],
+                out=buffers.q_flat, num_valid_tokens=num_valid_tokens, expected_m=batch_size,
+            )
         # NoPE/RoPE split folded into the consumers -- see the matching comment
         # in cuda_graph_segments.py. Both halves are read out of the single
         # q_b_proj output with strides, so neither gather nor its device copy
@@ -721,17 +738,24 @@ class Glm5ReuseTopkAttnSegment(Glm5FullDsaAttnSegment):
             num_valid_tokens=num_valid_tokens,
         )
         attn_heads_flat = buffers.attn_heads.reshape(batch_size, attn.num_heads * attn.v_head_dim)
-        attn_output_fp8, attn_output_scale = act_quant(
-            attn_heads_flat,
-            num_valid_tokens=num_valid_tokens,
-            scale_tma_aligned=num_valid_tokens is not None,
-        )
-        w8a8_deepgemm(
-            attn_output_fp8, attn_output_scale, attn.o_proj.weight,
-            self.wrapper.weight_dequant_scale["o_proj.weight_scale_inv"],
-            out=outputs.attn_output,
-            num_valid_tokens=num_valid_tokens, expected_m=batch_size,
-        )
+        if not self._sm120:
+            attn_output_fp8, attn_output_scale = act_quant(
+                attn_heads_flat,
+                num_valid_tokens=num_valid_tokens,
+                scale_tma_aligned=num_valid_tokens is not None,
+            )
+        if self._sm120:
+            sm120_linear(
+                attn_heads_flat, attn.o_proj.weight, self.wrapper.weight_dequant_scale['o_proj.weight_scale_inv'],
+                out=outputs.attn_output,
+            )
+        else:
+            w8a8_deepgemm(
+                attn_output_fp8, attn_output_scale, attn.o_proj.weight,
+                self.wrapper.weight_dequant_scale["o_proj.weight_scale_inv"],
+                out=outputs.attn_output,
+                num_valid_tokens=num_valid_tokens, expected_m=batch_size,
+            )
         # The one load-bearing row mask in this segment. Everything above is
         # row-local or already row-gated, but `attn_output` leaves the segment
         # into the decoder layer's residual add and from there into the MoE

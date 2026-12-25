@@ -63,10 +63,11 @@ _VL_WRAPPER_IGNORE = {
 
 _DFLY_KEYS = (
     "dfly_attn_causal", "dfly_block_size", "dfly_context_local_window",
-    "dfly_enable_hidden_correction", "dfly_enable_ihc", "dfly_mask_token_id",
-    "dfly_mlp_type", "dfly_mtp_fusion", "dfly_num_hidden_layers",
-    "dfly_target_index_layer", "dfly_target_index_topk",
-    "dfly_target_kv_layers",
+    "dfly_enable_hidden_correction", "dfly_enable_ihc", "dfly_intermediate_size",
+    "dfly_mask_token_id", "dfly_mlp_type", "dfly_mtp_fusion",
+    "dfly_num_hidden_layers", "dfly_target_index_layer",
+    "dfly_target_index_topk", "dfly_target_kv_layers",
+    "hidden_correction_intermediate_size",
 )
 
 # Flat checkpoint keys gathered verbatim into nested blocks on the rich

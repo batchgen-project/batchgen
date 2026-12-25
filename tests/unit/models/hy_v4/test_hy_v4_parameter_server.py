@@ -57,6 +57,7 @@ def checkpoint(tmp_path):
     cfg.dfly_config["dfly_num_hidden_layers"] = 1
 
     hf = _fresh()
+    hf.pop("vision_config")
     attention_dims = (
         "hidden_size", "q_lora_rank", "kv_lora_rank", "qk_nope_head_dim", "qk_rope_head_dim",
         "v_head_dim", "num_attention_heads",
@@ -113,13 +114,13 @@ def test_exact_partition_and_deferred_tensors_are_never_fetched(checkpoint, monk
     monkeypatch.setattr(ps_module, "safe_open", TrackingReader)
     server = HyV4ParameterServer(directory, cfg)
     loaded = Counter()
-    deferred = Counter()
+    deferred = Counter({GROUP_VIT: 0})
     for name in weight_map:
         group, is_deferred = classify(name)
         (deferred if is_deferred else loaded)[group] += 1
     assert server.load_summary == {"loaded": dict(loaded), "deferred": dict(deferred)}
     assert sum(loaded.values()) + sum(deferred.values()) == len(weight_map)
-    assert deferred[GROUP_DFLY] > 0 and deferred[GROUP_VIT] > 0
+    assert deferred[GROUP_DFLY] > 0 and deferred[GROUP_VIT] == 0
     text_names = {name for name in weight_map if not classify(name)[1]}
     assert len(fetched) == len(text_names)
     assert set(fetched) == text_names

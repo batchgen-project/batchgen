@@ -217,7 +217,7 @@ def prepare_decode_index(regime, positions, slots, page_table, sample_cache=None
     from batchgen_kernels.attention.dsa.paged_mqa_logits import plan_paged_mqa_logits
     from batchgen_kernels.attention.dsa.paged_mqa_scorer import paged_mqa_step_prologue_out
     lengths = (positions.clamp_min(0) // 4).int()
-    table = torch.empty_like(page_table)
+    table = page_table.new_empty((len(positions), page_table.size(1)))
     contexts = torch.empty_like(lengths[:, None])
     guarded = torch.empty_like(contexts)
     meta = paged_mqa_step_prologue_out(
@@ -318,49 +318,81 @@ class CompressedPool:
                 self.data, self.tail.device, raw.contiguous(), keys.view(torch.uint8), scales,
                 positions, slots, state_slots, page_table, page_table.stride(0))
             self.tail.device.view(-1, 131)[:, 128:].index_add_(0, ring_rows, shifts)
-            if dense_rows is not None:
-                return dense_rows
-            if isinstance(scorer, tuple) and len(scorer) == 5 and scorer[0] == "sm120":
-                from batchgen_kernels.triton.sm120_compressed_indexer import (
-                    sm120_compressed_indexer_coarse_logits,
-                )
-
-                _, cu_q, row_num_groups, table, max_pools = scorer
-                q = indexer.query_projection(latent).view(-1, 16, 128)
-                q8, qs = transform(q, rope_positions, indexer.rope)
-                w = (
-                    indexer.head_weight_projection(hidden).float()
-                    * qs.squeeze(-1)
-                    / math.sqrt(16 * 128)
-                ).contiguous()
-                logits = sm120_compressed_indexer_coarse_logits(
-                    q8.contiguous(),
-                    w,
-                    cu_q,
-                    row_num_groups,
-                    table,
-                    self.data.view(-1, 64, 132),
-                    max_pools=max_pools,
-                )
-                return select_rows(logits, positions)
-            from batchgen_kernels.attention.dsa.paged_mqa_logits import plan_paged_mqa_logits
-            from batchgen_kernels.attention.dsa.paged_mqa_scorer import deep_gemm_paged_mqa_logits
-
-            lengths, table, guarded, meta, plan = scorer
-            width = table.size(1) * 64
-            q = indexer.query_projection(latent).view(-1, 16, 128)
-            q8, qs = transform(q, rope_positions, indexer.rope)
-            padded = F.pad(q8.view(torch.uint8), (0, 0, 0, 16)).view(torch.float8_e4m3fn)
-            w = indexer.head_weight_projection(hidden).float() * qs.squeeze(-1) / math.sqrt(16*128)
-            w = F.pad(w, (0, 16)).contiguous()
-            cache = self.data.view(-1, 64, 1, 132)
-            if plan is None:
-                plan = plan_paged_mqa_logits(q=padded, aux_blocked_k=cache, head_gates=w,
-                                             cache_seqlens=lengths, max_pages_per_seq=table.size(1),
-                                             topk=min(511, width), max_seqlen=width, index_head_dim=128, page_size=64)
-            logits = deep_gemm_paged_mqa_logits(padded[:, None], cache, w, guarded, table, plan, meta)
-            return select_rows(logits, positions)
+            return self._select(indexer, hidden, latent, positions, dense_rows, scorer,
+                                rope_positions=rope_positions)
         return rows
+
+    def bind_verify(self, positions, prev_lens, state_slots, dense_rows, scorer, save_view):
+        from .serving_dfly import CompressedIndexerVerifyTransaction
+
+        def rows(indexer, hidden, latent):
+            raw = indexer.token_key_norm(indexer.token_key_projection(hidden)).bfloat16()
+            view = CompressedIndexerVerifyTransaction.prepare_verify_view(
+                self.tail, raw.view(-1, 6, 128), prev_lens, slot_indices=state_slots,
+                pool_fn=indexer.pool, transform_fn=lambda x, pos: transform(x, pos, indexer.rope))
+            save_view(view)
+            return self._select(indexer, hidden, latent, positions, dense_rows, scorer, view)
+        return rows
+
+    def _select(self, indexer, hidden, latent, positions, dense_rows, scorer, view=None, *, rope_positions=None):
+        if dense_rows is not None:
+            return dense_rows
+        q = indexer.query_projection(latent).view(-1, 16, 128)
+        q8, qs = transform(q, positions if rope_positions is None else rope_positions, indexer.rope)
+        w = (indexer.head_weight_projection(hidden).float() * qs.squeeze(-1) / math.sqrt(16*128)).contiguous()
+
+        def finish(logits):
+            if view is not None:
+                overlay_candidates(logits, q8, w, view)
+            return select_rows(logits, positions)
+
+        if isinstance(scorer, tuple) and len(scorer) == 5 and scorer[0] == "sm120":
+            from batchgen_kernels.triton.sm120_compressed_indexer import (
+                sm120_compressed_indexer_coarse_logits,
+            )
+            _, cu_q, row_num_groups, table, max_pools = scorer
+            logits = sm120_compressed_indexer_coarse_logits(
+                q8.contiguous(),
+                w,
+                cu_q,
+                row_num_groups,
+                table,
+                self.data.view(-1, 64, 132),
+                max_pools=max_pools,
+            )
+            return finish(logits)
+        from batchgen_kernels.attention.dsa.paged_mqa_logits import plan_paged_mqa_logits
+        from batchgen_kernels.attention.dsa.paged_mqa_scorer import deep_gemm_paged_mqa_logits
+        lengths, table, guarded, meta, plan = scorer
+        width = table.size(1) * 64
+        padded = F.pad(q8.view(torch.uint8), (0, 0, 0, 16)).view(torch.float8_e4m3fn)
+        padded_w = F.pad(w, (0, 16)).contiguous()
+        cache = self.data.view(-1, 64, 1, 132)
+        if plan is None:
+            plan = plan_paged_mqa_logits(q=padded, aux_blocked_k=cache, head_gates=padded_w,
+                                         cache_seqlens=lengths, max_pages_per_seq=table.size(1),
+                                         topk=min(511, width), max_seqlen=width, index_head_dim=128, page_size=64)
+        logits = deep_gemm_paged_mqa_logits(padded[:, None], cache, padded_w, guarded, table, plan, meta)
+        return finish(logits)
+
+
+def overlay_candidates(logits, queries, weights, view):
+    """Overlay the two private group scores before the usual causal top-k.
+
+    The paged scorer only sees committed groups. A candidate beyond the
+    last allocated column is invisible, including for a padded query.
+    """
+    batch = len(view.slots)
+    dots = torch.bmm(queries.float().reshape(batch, 6 * 16, 128),
+                     view.keys[0].float().transpose(1, 2))
+    scores = (dots.relu().view(-1, 16, 2) * weights[..., None]).sum(1)
+    scores = scores.view(batch, 6, 2) * view.scales[0, :, None]
+    for i in range(2):
+        group = view.first_groups[:, None] + i
+        col = group.clamp_max(logits.size(1) - 1).expand(-1, 6).reshape(-1, 1)
+        visible = ((group < view.historical_counts) & (group < logits.size(1))).reshape(-1, 1)
+        values = torch.where(visible, scores[:, :, i].reshape(-1, 1), logits.gather(1, col))
+        logits.scatter_(1, col, values)
 
 
 class PackedIndexPlan:

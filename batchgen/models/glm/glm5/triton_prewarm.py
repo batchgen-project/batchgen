@@ -59,6 +59,8 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
+from batchgen.models.glm.glm5.fp8_backend import is_sm120
+
 from batchgen_kernels import triton_prewarm as _core
 from batchgen_kernels.triton_prewarm import (  # noqa: F401 - re-exported
     DISARMED,
@@ -1547,6 +1549,8 @@ def prewarm_glm5_prefill(config, *, max_rows: int, part_index=0,
     """Phase 1, once per process. The prefill weights are streamed, so no
     entry reads them: every tensor is a fresh scratch. ``max_rows`` bounds
     the DeepGEMM GEMMs' row count (``deepgemm_prewarm``)."""
+    if is_sm120():
+        return False
     if PHASE_PREFILL in _DONE_PHASES:
         return False
     dg = _deepgemm_prewarm()
@@ -1598,6 +1602,8 @@ def prewarm_glm5_decode(model, config, *, decode_buckets, max_rows: int,
                         rank=0) -> bool:
     """Phase 2, once per process, after the decode model's fused kernels
     are initialised. ``max_rows`` bounds the DeepGEMM GEMMs' row count."""
+    if is_sm120():
+        return False
     if PHASE_DECODE in _DONE_PHASES:
         return False
     dg = _deepgemm_prewarm()
@@ -1646,6 +1652,8 @@ def prewarm_glm5_geometry(model, config, gpu_manager, *, decode_buckets,
     the geometry comes from the KV configuration, which all ranks share.
     ``world_size`` is the EP world of the DeepEP MoE's ``expected_m``.
     """
+    if is_sm120():
+        return False
     global _GEOMETRY_KEY
     dg = _deepgemm_prewarm()
     from .qb_wqb_merge_policy import glm5_qb_wqb_merge_enabled

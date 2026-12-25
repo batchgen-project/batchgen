@@ -6,14 +6,19 @@ Adapted from the SGLang HY V4 implementation:
 https://github.com/sgl-project/sglang/pull/36805
 """
 
+import logging
+
 import torch
+
+logger = logging.getLogger(__name__)
 
 try:
     import triton
     import triton.language as tl
 
     HAS_TRITON = True
-except ImportError:  # pragma: no cover - CPU-only test environments
+except ImportError as exc:  # pragma: no cover - CPU-only test environments
+    logger.warning("Triton unavailable (%s); HY4-Flash Triton iHC kernels disabled", exc)
     HAS_TRITON = False
     triton = None
     tl = None
