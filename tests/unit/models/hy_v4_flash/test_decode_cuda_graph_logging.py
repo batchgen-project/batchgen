@@ -13,7 +13,6 @@ def test_capture_logs_once_on_rank_zero(monkeypatch, caplog, rank):
     manager = Mock()
     manager.has_graph.return_value = True
     manager.replay.return_value = {"logits": object()}
-    monkeypatch.setattr(graphs, "CUDAGraphManager", Mock(return_value=manager))
     monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: rank is not None)
     monkeypatch.setattr(torch.distributed, "get_rank", lambda: rank)
@@ -25,7 +24,8 @@ def test_capture_logs_once_on_rank_zero(monkeypatch, caplog, rank):
 
     caplog.set_level(logging.INFO, logger=graphs.__name__)
     ladder = graphs.FlashDecodeGraphs()
-    ladder.capture(examples, Mock())
+    ladder.prepare(examples, Mock())
+    ladder.publish(manager, rank or 0)
     marker = "[HY4_FLASH_DECODE_GRAPH]"
     messages = [message for message in caplog.messages if marker in message]
     if rank in (None, 0):

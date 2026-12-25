@@ -231,7 +231,8 @@ def test_strided_moe_kernel_bodies_cpu(mode, cpu_triton_loader, monkeypatch):
         wave1._install_dual_moe_cpu(kernel, tl, monkeypatch)
         m, k, n, h, e = 384, 64, 128, 128, 8
     else:
-        for name in ("_align_compact_kernel", "_persistent_moe_stage1_swiglu_kernel",
+        for name in ("_align_compact_kernel", "_moe_align_block_size_small_kernel",
+                     "_persistent_moe_stage1_swiglu_kernel",
                      "_persistent_moe_stage2_kernel", "_fused_moe_gemm",
                      "_silu_and_mul_kernel", "_compact_weighted_sum_kernel"):
             body = getattr(kernel, name)
@@ -307,7 +308,7 @@ def test_strided_attention_kernel_bodies_cpu(cpu_triton_loader, monkeypatch):
     spec = importlib.util.spec_from_file_location("_wave4_fused_ops", Path(fused_ops.__file__))
     ops = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(ops)
-    for name in ("_interleaved_rope_q_and_kv_kernel", "_sink_sigmoid_gate_kernel"):
+    for name in ("_interleaved_rope_q_and_kv_kernel", "_sink_sigmoid_gate_kernel", "_sigmoid_gate_kernel"):
         body = getattr(ops, name)
         monkeypatch.setattr(ops, name, _KernelLaunch(
             lambda grid, args, kw, body=body: _cpu_launch(body, tl, grid, args, kw)))
@@ -331,6 +332,8 @@ def test_strided_attention_kernel_bodies_cpu(cpu_triton_loader, monkeypatch):
     ref = (ov.float() * torch.sigmoid(lse.unsqueeze(-1) - sink[None, :, None])
            * torch.sigmoid(gate.float().reshape(7, 3, 16))).to(ov.dtype).reshape(7, 48)
     assert torch.equal(actual, ref)
+    gated = ops.fused_sigmoid_gate(ov, gate)
+    assert torch.equal(gated, (ov.float().flatten(1) * torch.sigmoid(gate.float())).to(ov.dtype))
 
 
 def test_router_fixed_tile_reduction_cpu(cpu_triton_loader, monkeypatch):
@@ -543,7 +546,8 @@ def test_full_decode_moe_collective_mapping_cpu(bucket, symm, hidden, monkeypatc
             assert ("ROUTE", dp * bucket) in trace
 
 
-def test_symmetric_readiness_consensus_across_nodes_cpu(monkeypatch):
+@pytest.mark.parametrize("capability,dp", [((9, 0), 4), ((12, 0), 2)])
+def test_symmetric_readiness_consensus_across_nodes_cpu(monkeypatch, capability, dp):
     """A single failing node disables payload/order changes on every rank."""
     import batchgen.distributed.device_communicators.pynccl as pynccl
 
@@ -556,12 +560,15 @@ def test_symmetric_readiness_consensus_across_nodes_cpu(monkeypatch):
                 for out in self.outputs:
                     out.copy_(minimum)
             self.barrier.wait()
-    tp_groups = [MinGroup(8) for _ in range(4)]
-    dp_groups = [MinGroup(4) for _ in range(8)]
+    tp_groups = [MinGroup(8) for _ in range(dp)]
+    dp_groups = [MinGroup(dp) for _ in range(8)]
     context = threading.local()
     original_empty, original_ones, original_tensor = torch.empty, torch.ones, torch.tensor
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
+    allocations = []
     symm = types.ModuleType("torch.distributed._symmetric_memory")
     def allocate(shape, **kwargs):
+        allocations.append(shape)
         if context.rank // 8 == 1 and shape == (16, 64):
             raise RuntimeError("injected symmetric allocation failure")
         return original_empty(shape, **{**kwargs, "device": "cpu"})
@@ -592,20 +599,24 @@ def test_symmetric_readiness_consensus_across_nodes_cpu(monkeypatch):
         d, t = divmod(rank, 8)
         return HyV4DecodeStepGraph(
             torch.nn.Module(), _small_config(hidden_size=64, num_experts_per_tok=8),
-            device=torch.device("cuda"), rank=rank, world_size=32, tp_size=8, tp_rank=t,
+            device=torch.device("cuda"), rank=rank, world_size=8 * dp, tp_size=8, tp_rank=t,
             tp_group=SimpleNamespace(
                 collective=tp_groups[d], rank=t, group_name=f"tp{d}",
                 ranks=[d * 8 + i for i in range(8)],
             ),
             dp_group=SimpleNamespace(
                 collective=dp_groups[t], rank=d, group_name=f"dp{t}",
-                ranks=[i * 8 + t for i in range(4)],
+                ranks=[i * 8 + t for i in range(dp)],
             ),
             max_context_length=32, shared_expert_weights={}, buckets=[8, 16],
         )
-    with ThreadPoolExecutor(max_workers=32) as pool:
-        owners = list(pool.map(initialize, range(32)))
+    with ThreadPoolExecutor(max_workers=8 * dp) as pool:
+        owners = list(pool.map(initialize, range(8 * dp)))
     assert all(not owner._symm_h2d_ready for owner in owners)
+    if capability == (12, 0):
+        assert not allocations
+        assert all(owner._symm_ar_buf is None for owner in owners)
+        return
     assert all(owner._symm_ag_buf is not None for i, owner in enumerate(owners) if i // 8 != 1)
     assert all(owner._symm_ar_buf is None for owner in owners[8:16])
 

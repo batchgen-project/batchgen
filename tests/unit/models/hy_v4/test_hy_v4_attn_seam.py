@@ -81,3 +81,41 @@ def test_decoder_layer_refuses_invalid_attention_result(
     hidden = torch.randn(3, decoder_layer.config.hidden_size, dtype=torch.bfloat16)
     with pytest.raises(error, match=f"HyV4 self_attn.*{message}"):
         decoder_layer(hidden)
+
+
+@torch.no_grad()
+def test_dense_prefill_sliding_window_contract(decoder_layer, monkeypatch):
+    from batchgen.ops.attention.gqa import flashinfer_gqa as fi
+    from batchgen.models.hy.hy_v4 import serving_attn
+
+    attn = decoder_layer.self_attn
+    hidden = torch.randn(3, decoder_layer.config.hidden_size, dtype=torch.bfloat16)
+    args = (
+        attn, hidden,
+        hidden.new_zeros(3, attn.num_heads, attn.qk_nope_head_dim),
+        hidden.new_zeros(3, attn.num_heads, attn.qk_rope_head_dim),
+        hidden.new_zeros(3, attn.config.kv_lora_rank + attn.qk_rope_head_dim),
+        torch.tensor([0, 3], dtype=torch.int32), 3,
+    )
+    monkeypatch.setattr(fi, "is_blackwell", lambda: False)
+    with pytest.raises(ValueError, match="sliding_window"):
+        serving_attn.prefill_dense_varlen_mla(*args, sliding_window=2)
+
+    plan = object()
+    windows = []
+
+    def prepare(*args, sliding_window, **kwargs):
+        windows.append(sliding_window)
+        return plan
+
+    def run(q, k, v, *, flashinfer_plan, sliding_window, return_lse, **kwargs):
+        assert flashinfer_plan is plan and return_lse
+        windows.append(sliding_window)
+        return v, torch.zeros(attn.num_heads, 3)
+
+    monkeypatch.setattr(fi, "is_blackwell", lambda: True)
+    monkeypatch.setattr(fi, "prepare_ragged", prepare)
+    monkeypatch.setattr(fi, "ragged_attention", run)
+    for supplied in (None, plan):
+        serving_attn.prefill_dense_varlen_mla(*args, sliding_window=2, flashinfer_plan=supplied)
+    assert windows == [2, 2, 2]

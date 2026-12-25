@@ -658,7 +658,7 @@ def test_psm_layout_override_and_page_dims_and_bytes(monkeypatch):
     assert rt_no_override.engine._prefill_pool_page_dims(geom) == (4, 1, 8, 8)
 
     cfg_mod = ModuleType("batchgen.kv_cache.host_kv_mananger_config")
-    cfg_mod.build_gpu_kv_config = lambda name, lens: geom
+    cfg_mod.build_gpu_kv_config = lambda name, lens, *, kv_dtype: geom
     monkeypatch.setitem(sys.modules, cfg_mod.__name__, cfg_mod)
     rt.prefix_reuse.prefix_cache_runtime_config = SimpleNamespace(
         group_specs=(SimpleNamespace(raw_page_tokens=4),)
@@ -949,7 +949,7 @@ def test_measure_budget_and_pool_layout_mutate_prefill_state_in_place(monkeypatc
         num_layers=2, num_k_heads=1, k_head_dim=8, kv_dtype=torch.bfloat16
     )
     cfg_mod = ModuleType("batchgen.kv_cache.host_kv_mananger_config")
-    cfg_mod.build_gpu_kv_config = lambda name, lens: geom
+    cfg_mod.build_gpu_kv_config = lambda name, lens, *, kv_dtype: geom
     monkeypatch.setitem(sys.modules, cfg_mod.__name__, cfg_mod)
 
     pm = SimpleNamespace(

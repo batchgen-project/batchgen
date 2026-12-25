@@ -252,9 +252,11 @@ Greedy sampling selects tokens without constructing discarded probabilities.
 EAGLE-3 reduces its draft vocabulary directly to target IDs, preserving global
 argmax tie order even for an unsorted vocabulary map. Stochastic proposals retain
 the full scattered logits and proposal-distribution contract.
-GQA attention projects and attends the batch with one SDPA call, using native
-CUDA query precision and grouped query attention. CPU reference computation
-uses FP32 for BF16 inputs. Causal, sliding-window and per-row prefix masks are
+CUDA GQA processes the batch with one SDPA call at native query
+precision. CPU reference computation uses FP32 for BF16 inputs and tiles
+queries and KV groups when the score or KV element budget requires it.
+A batch that cannot fit one query for one group is rejected before conversion.
+Causal, sliding-window and per-row prefix masks are
 combined before SDPA; a fully masked query returns finite zeros. Non-causal
 block attention allows future keys within the block while applying the same
 window lower bound. Commit gathers each captured layer's accepted hidden states

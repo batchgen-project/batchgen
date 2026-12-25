@@ -35,6 +35,80 @@ def glm5_server_layout(engine_config, world_size: int):
     )
 
 
+class _Sm120Memory:
+    """Per-rank byte counts for streamed prefill and world-EP decode."""
+
+    def __init__(self, model):
+        from .config import GLM53Config
+        from .dsa_schedule import dsa_layer_skips_topk
+
+        c = model if model is not None else GLM53Config()
+        quant = c.quantization_config
+        if (c.model_type != GLM53Config.model_type or c.enable_deepep or c.use_dense_mla
+                or c.hidden_act != "silu" or c.n_shared_experts != 1
+                or c.n_routed_experts != GLM5_NUM_ROUTED_EXPERTS):
+            raise ValueError("SM120 requires GLM-5.3 DSA with world EP and one shared SiLU expert")
+        if (not quant or quant.get("quant_method") != "fp8" or quant.get("fmt") != "e4m3"
+                or quant.get("weight_block_size") != [128, 128]):
+            raise ValueError("SM120 requires E4M3 weights with 128x128 FP32 block scales")
+
+        def fp8(n, k):
+            return n * k + 4 * ((n + 127) // 128) * ((k + 127) // 128)
+
+        h, q, kv = c.hidden_size, c.q_lora_rank, c.kv_lora_rank
+        heads = c.num_attention_heads
+        layers = c.num_hidden_layers
+        dense = min(layers, c.first_k_dense_replace)
+        self.moe_layers = layers - dense
+        self.experts = c.n_routed_experts
+        full = sum(not dsa_layer_skips_topk(c, i) for i in range(layers))
+        kv_b = heads * (c.qk_nope_head_dim + c.v_head_dim)
+        projections = (
+            (q, h), (heads * c.qk_head_dim, q), (c.compressed_kv_dim, h),
+            (kv_b, kv), (h, heads * c.v_head_dim),
+        )
+        self.expert = 3 * fp8(c.moe_intermediate_size, h)
+        self.expert_payload = 3 * c.moe_intermediate_size * h
+        self.attn_payload = sum(n * k for n, k in projections)
+        # BF16 embeddings, norms, router and indexer gates. Only full DSA
+        # layers have indexer projections or auxiliary KV.
+        base = (
+            2 * (2 * c.vocab_size * h + h + layers * (2 * h + q + kv))
+            + 2 * self.moe_layers * self.experts * (h + 1)
+            + dense * 3 * fp8(c.intermediate_size, h)
+            + layers * sum(fp8(n, k) for n, k in projections)
+            + full * (fp8(c.index_head_dim, h) + fp8(c.index_n_heads * c.index_head_dim, q)
+                      + 2 * (c.index_n_heads * h + 2 * c.index_head_dim))
+            + self.moe_layers * self.expert
+        )
+        # Decode replaces FP8 kv_b with its BF16 absorb pair. Prefill keeps
+        # the pair and the scales, streaming attention and shared weights.
+        self.decode_base = base + layers * kv_b * kv
+        self.prefill_base = (
+            base - layers * self.attn_payload - self.moe_layers * self.expert_payload
+            + 2 * layers * kv_b * kv + self.routed_scales(self.experts)
+        )
+        self.decode_kv = 2 * layers * c.compressed_kv_dim + full * (c.index_head_dim + 4)
+        self.prefill_kv = 2 * (layers * c.compressed_kv_dim + full * c.index_head_dim)
+        self.hidden_size = h
+
+    def routed_scales(self, experts):
+        return self.moe_layers * experts * (self.expert - self.expert_payload)
+
+    def prefill_workspace(self, usable, rows, buffers):
+        # The worker subtracts this reservation from *free* memory when
+        # sizing the KV pool. Budget the two phases independently.
+        workspace = usable - self.prefill_base - rows * self.prefill_kv
+        ring = (buffers["attn"] * self.attn_payload
+                + (buffers["routed_expert"] + buffers["shared_expert"]) * self.expert_payload)
+        # One layer is packed for grouped FP8 while the stream fills the
+        # other. Leave room for BF16 input, residual, shared and routed output.
+        minimum = ring + self.experts * self.expert + 4 * rows * self.hidden_size * 2
+        if workspace < minimum:
+            raise RuntimeError("SM120 streamed prefill exceeds the device memory budget")
+        return workspace
+
+
 class GLM5Planner(BasePlanner):
     """Planner specialized for GLM-5 models.
 
@@ -58,8 +132,10 @@ class GLM5Planner(BasePlanner):
     NUM_LAYERS = 78
     COMPRESSED_KV_DIM = 576  # kv_lora_rank(512) + qk_rope_head_dim(64)
 
-    def __init__(self, model_name: str = ""):
+    def __init__(self, model_name: str = "", *, model_config=None):
         super().__init__()
+        self.model_config = model_config
+        self._sm120 = None
         self.is_fp8 = "fp8" in model_name.lower()
         if self.is_fp8:
             self.EXPERT_SIZE_GB = 2.7   # 75 MoE layers * 36MB FP8
@@ -93,7 +169,7 @@ class GLM5Planner(BasePlanner):
 
     def _adjust_config_for_model(self):
         """GLM-5 specific config adjustments."""
-        if self.is_fp8:
+        if self.is_fp8 or self._sm120 is not None:
             # Pure-DP grouped prefill acquires every one of the 256 routed
             # experts for a layer at once. Two layers let the core-engine H2D
             # worker fill L+1 while L computes; the staggered per-member walk
@@ -108,6 +184,14 @@ class GLM5Planner(BasePlanner):
             ] = 2
             # Replica transport keeps two attention frames in flight.
             self.config.GPU_Buffer_Config.num_prefill_module_buffer["attn"] = 2
+            if self._sm120 is not None:
+                batching = self.config.Module_Batching_Config
+                batching.prefill_prefix_pool_workspace_bytes = self._sm120.prefill_workspace(
+                    self._usable_bytes,
+                    max(self.max_prompt_length, batching.prefill_micro_batch_token_cap),
+                    self.config.GPU_Buffer_Config.num_prefill_module_buffer,
+                )
+                return
             # Device memory the prefill prefix pool leaves for the forward.
             # Measured on a pooled 64k-token-prefix wave (8xH200, 2026-11-03):
             # between the budget measurement and the chunk forward the prefill
@@ -123,6 +207,45 @@ class GLM5Planner(BasePlanner):
                 56 * 2**30
             )
 
+    def _compute_sm120_batches(self):
+        ep = self.config.EP_Config
+        if self.world_size <= 0 or self.NUM_EXPERTS % self.world_size:
+            raise ValueError("GLM-5.3 EP world size must divide the routed expert count")
+        if ep.enable_offloading and not 0 <= ep.offloading_ratio <= 1:
+            raise ValueError("EP offloading ratio must be in [0, 1]")
+        if self.config.Basic_Config.kv_dtype != "bfloat16":
+            raise ValueError("SM120 requires BF16 MLA KV")
+        memory = self._sm120
+        self._usable_bytes = int(self._available_gpu_memory_gb() * 2**30)
+        _, resident = glm5_local_expert_split(ep, self.world_size)
+        local = self.NUM_EXPERTS // self.world_size
+        streamed = local - resident
+        slots = streamed + 2 if streamed else 0
+        # All routed scales stay on device. Only mixed residency needs a
+        # separate packed layer, as fully resident stacks are bound in place.
+        weights = (
+            memory.decode_base + memory.moe_layers * resident * memory.expert
+            + memory.routed_scales(self.NUM_EXPERTS - resident)
+            + slots * memory.expert_payload + (local * memory.expert if streamed else 0)
+        )
+        page_size = 64
+        kv_per_seq = (self.max_context_length // page_size + 1) * page_size * memory.decode_kv
+        sequences = (self._usable_bytes - weights) // kv_per_seq
+        if sequences < 1:
+            raise RuntimeError(
+                f"SM120 decode with {resident} resident experts/rank exceeds the memory "
+                "budget. Increase EP world size or use explicit EP offloading."
+            )
+        batching = self.config.Module_Batching_Config
+        buffers = self.config.GPU_Buffer_Config
+        attention_rows = min(sequences, max(1, self.MAGIC_NUM // self.max_prompt_length))
+        batching.attn_decoding_micro_batch_size = 1 << (attention_rows.bit_length() - 1)
+        batching.MoE_decoding_micro_batch_size = sequences
+        buffers.kv_buffer_num_tokens = batching.attn_decoding_micro_batch_size * self.max_context_length
+        buffers.num_k_buffer = 6
+        buffers.num_decoding_module_buffer["routed_expert"] = slots
+        ep.num_local_expert_per_layer = resident
+
     def _compute_batch_configs(self):
         """Compute batch sizes with GLM-5 specific constants.
 
@@ -130,6 +253,10 @@ class GLM5Planner(BasePlanner):
         - 61 layers -> 78 layers for per-sequence KV size
         - 2.4 GB/expert -> 2.7 GB/expert for memory budgeting
         """
+        if getattr(self.config.Basic_Config, "gpu_arch", None) == "sm120":
+            self._sm120 = _Sm120Memory(self.model_config)
+            return self._compute_sm120_batches()
+        self._sm120 = None
         kv_element_size = 2 if self.config.Basic_Config.kv_dtype == "bfloat16" else 1
 
         expert_per_rank = self.NUM_EXPERTS // self.world_size

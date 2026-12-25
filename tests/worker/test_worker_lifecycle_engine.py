@@ -96,6 +96,7 @@ def resident_weight_handoff():
 
     class Family:
         def __init__(self, args):
+            assert args.gpu_memory_frac == 0.75
             observe("initializer", args.skeleton_state_dict)
 
         def Init(self, attached_storage):
@@ -158,7 +159,7 @@ def resident_weight_handoff():
             converted_ckpt_dir=None, max_input_length=8, max_decoding_length=8,
             skeleton_state_dict=skeleton, weights_storage=storage, shm_name="weights", _spec_settings=None,
             tensor_meta_shm_name="metadata", kv_dtype="bfloat16", dist_init_addr=None,
-            gpu_arch=None, enable_prepack=False,
+            gpu_arch=None, gpu_memory_frac=0.75, enable_prepack=False,
             _kv_state=KVCapacityState(),
             _graph=SimpleNamespace(adopt_adapter=no_op),
             _traj=SimpleNamespace(bind_parallel_manager=no_op),

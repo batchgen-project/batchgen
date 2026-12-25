@@ -15,7 +15,7 @@ from batchgen.models.hy.hy_v4_flash.config import HyV4FlashConfig
 from batchgen.models.hy.hy_v4_flash.engram import EPS, hash_parameters, hash_tokens
 from batchgen.models.hy.hy_v4_flash.model import HyV4FlashForCausalLM
 from batchgen.models.hy.hy_v4_flash.weight_map import (
-    DSA, GROUP_DFLY, GROUP_VIT, audit, classify, expected_tensor_names, refuse_deferred_key,
+    DSA, GROUP_DFLY, audit, classify, expected_tensor_names, refuse_deferred_key,
 )
 from batchgen.models.hy.hy_v4_flash.weights import (
     dequantize_block_fp8, load_eager_checkpoint, load_eager_state,
@@ -32,7 +32,7 @@ def release():
 def tiny(release):
     engram = dict(release.engram, layer_ids=[2, 4], n_embed_per_ngram=16, pad_id=0,
                   lookup_table_size=27, layer_head_vocab_sizes={str(i): [[3]*8, [5]*8] for i in (2, 4)})
-    return replace(release, hidden_size=16, num_hidden_layers=4, vocab_size=30, pad_token_id=0,
+    return replace(release, vision_config=None, hidden_size=16, num_hidden_layers=4, vocab_size=30, pad_token_id=0,
                    intermediate_size=24, moe_intermediate_size=12, routed_expert_hidden_size=8,
                    n_routed_experts=4, num_local_experts=4, num_experts_per_tok=2,
                    layer_types=[DSA, "sliding_attention"]*2, indexer_types=["full"]*4,
@@ -57,8 +57,7 @@ def test_release_inventory(release, quant, count, digest):
     assert audit(names, release, quantization=quant) == []
 
 
-@pytest.mark.parametrize("key,group", [("vit.perceive.proj.2.weight", GROUP_VIT),
-                                       ("model.dfly_layers.1.mlp.gate_proj.weight", GROUP_DFLY)])
+@pytest.mark.parametrize("key,group", [("model.dfly_layers.1.mlp.gate_proj.weight", GROUP_DFLY)])
 def test_deferred(key, group):
     assert classify(key) == (group, True)
     for requested in (key, group):
@@ -338,7 +337,7 @@ def test_real_decoder_metadata(release):
         names = expected_tensor_names(release, quantization=quant)
         inventory = {}
         for n in names:
-            if classify(n)[1]:
+            if classify(n)[1] or n.startswith("vit."):
                 continue
             base = n.removesuffix("_scale_inv")
             dest = base.replace(".hc_pre.", ".")

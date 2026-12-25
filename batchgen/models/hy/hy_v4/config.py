@@ -2,9 +2,8 @@
 
 Source of truth: the checkpoint's config.json. The HF file is a VL wrapper: the top level
 carries model_type "hy_v4_vl" + vision_config, and nests the full text
-config under "text_config" (text model_type "hy_v4"). BatchGen serves the
-TEXT path first (vision tower is a follow-up sub-project), so from_hf
-resolves against the nested text_config when present.
+config under "text_config" (text model_type "hy_v4"). Resolve the nested text_config and
+retain the wrapper’s vision_config for image prefill.
 
 Evidence base: e1 claim ledger (e1-claim-ledger-a49b.md, two passes).
 Defaults below describe the A49B release checkpoint; _REQUIRED_HF_KEYS
@@ -20,7 +19,9 @@ from typing import Any, Dict, List, Optional
 from batchgen.config.model_config import BaseModelConfig
 from batchgen.config.model_registry import register_config
 
+from .. import register_hy4_configs
 from .fp8_config import validate_fp8_config
+from .vision import HyV4VisionConfig
 from .weight_map import refuse_deferred_requests
 
 logger = logging.getLogger(__name__)
@@ -50,7 +51,7 @@ _REQUIRED_HF_KEYS = (
 )
 
 # Top-level VL-wrapper keys that are legitimately absent from text_config and
-# intentionally not modelled by the text path (vision follow-up owns them).
+# consumed outside the text field mapping.
 _VL_WRAPPER_IGNORE = {
     "text_config", "vision_config", "requested_weight_keys",
     "image_token_id", "image_start_token_id", "image_end_token_id",
@@ -68,7 +69,6 @@ _DFLY_KEYS = (
 )
 
 
-@register_config("hy_v4_vl")
 @dataclass
 class HyV4Config(BaseModelConfig):
     """HY4 A49B (HYV4VLForConditionalGeneration, text path) configuration."""
@@ -119,9 +119,7 @@ class HyV4Config(BaseModelConfig):
     # full at layers [0,1] then every 4th (21 full / 57 shared). The engine
     # consumes THIS array — never a hardcoded modulo (ledger risk B4).
     indexer_types: List[str] = field(default_factory=list)
-    # Per-layer attention kinds; A49B release is uniformly
-    # "deepseek_sparse_attention" (hy_v4_flash mixes in sliding_window —
-    # that model registers its own config, no family fallback).
+    # All A49B layers use deepseek_sparse_attention.
     layer_types: List[str] = field(default_factory=list)
 
     # ==================== Hyper-connections (iHC) ====================
@@ -155,6 +153,7 @@ class HyV4Config(BaseModelConfig):
     rope_type: str = "default"
     mrope_section: Optional[List[int]] = None       # [12, 10, 10] on A49B
     mrope_interleaved: bool = True
+    vision_config: Optional[HyV4VisionConfig] = None
 
     # ==================== Normalization & Activation ====================
     rms_norm_eps: float = 1e-5
@@ -221,6 +220,19 @@ class HyV4Config(BaseModelConfig):
         consumed = set(_HANDLED_IDENTITY_KEYS)
         consumed.update(_VL_WRAPPER_IGNORE)
         kwargs: Dict[str, Any] = {}
+        if hf_dict.get("vision_config") is not None:
+            for key, expected in (
+                ("image_start_token_id", 120118), ("image_end_token_id", 120119),
+                ("image_token_id", 120120), ("image_newline_token_id", 120121),
+                ("video_start_token_id", 120122), ("video_end_token_id", 120123),
+                ("video_token_id", 120124),
+            ):
+                if hf_dict.get(key, expected) != expected:
+                    raise ValueError(f"HY4 requires {key}={expected}")
+            vision = HyV4VisionConfig.from_hf(hf_dict["vision_config"])
+            if vision.out_hidden_size != hf["hidden_size"]:
+                raise ValueError("HY4 vision projector width must match text hidden_size")
+            kwargs["vision_config"] = vision
 
         def put(field_name: str, hf_key: str) -> None:
             consumed.add(hf_key)
@@ -281,6 +293,15 @@ class HyV4Config(BaseModelConfig):
                 kwargs["mrope_interleaved"] = rope_params["mrope_interleaved"]
         elif hf.get("rope_theta") is not None:
             kwargs["rope_theta"] = hf["rope_theta"]
+
+        if "vision_config" in kwargs and (
+            kwargs.get("mrope_section") != [12, 10, 10]
+            or kwargs.get("mrope_interleaved") is not True
+            or kwargs.get("rope_theta") != 10000000
+            or kwargs.get("rope_type") != "default"
+            or hf["qk_rope_head_dim"] != 64
+        ):
+            raise ValueError("HY4 image prefill requires the released interleaved MRoPE configuration")
 
         # Quantization: present only on the FP8 repo.
         consumed.add("quantization_config")
@@ -383,8 +404,7 @@ class HyV4Config(BaseModelConfig):
             if other:
                 raise ValueError(
                     f"{type(self).__name__}.validate: unsupported layer_types "
-                    f"{other} for hy_v4_vl (refused by name; the mixed-stack "
-                    f"model is hy_v4_flash and registers separately).")
+                    f"{other} for hy_v4_vl (refused by name).")
 
         if self.enable_ihc and self.hc_mult <= 1:
             raise ValueError(
@@ -406,6 +426,9 @@ class HyV4Config(BaseModelConfig):
             if getattr(self, name) <= 0:
                 raise ValueError(
                     f"{type(self).__name__}.validate: {name} must be > 0.")
+
+
+register_hy4_configs(register_config, HyV4Config)
 
 
 _FULL_LAYER_COUNT = 78

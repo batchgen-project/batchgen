@@ -30,9 +30,11 @@ def detect_gpu_arch() -> str:
         raise RuntimeError("No CUDA devices available for GPU architecture detection")
 
     major, minor = torch.cuda.get_device_capability(0)
-    if major in (10, 12):
+    if (major, minor) == (12, 0):
+        arch = "sm120"
+    elif major == 10:
         arch = "blackwell"
-    elif major == 9:
+    elif (major, minor) == (9, 0):
         arch = "hopper"
     elif major == 8:
         arch = "ampere"
@@ -93,6 +95,7 @@ class BasicConfig:
     server_layout: Optional[Any] = None
     enable_cuda_graphs: bool = False  # Default off (128K+ NCCL corruption when graph warmup runs MoE AllGather)
     cuda_graph_bucket_sizes: Optional[List[int]] = None
+    flash_host_pages_memfd_identity: Optional[tuple[int, int]] = None
 
     @staticmethod
     def _str_to_torch_dtype(dtype_str: str) -> Any:

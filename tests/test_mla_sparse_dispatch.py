@@ -33,7 +33,7 @@ def _capability(monkeypatch, capability):
 
 @pytest.mark.parametrize(
     "capability, expected",
-    [((9, 0), "fa3"), ((10, 0), "blackwell"), ((10, 3), "blackwell")],
+    [((9, 0), "fa3"), ((10, 0), "blackwell"), ((10, 3), "blackwell"), ((12, 0), "sm120")],
 )
 def test_backend_by_capability(monkeypatch, capability, expected):
     _capability(monkeypatch, capability)
@@ -42,7 +42,7 @@ def test_backend_by_capability(monkeypatch, capability, expected):
     assert sd.graph_capturable()
 
 
-@pytest.mark.parametrize("capability", [(8, 0), (12, 0)])
+@pytest.mark.parametrize("capability", [(8, 0), (11, 0), (12, 1)])
 def test_unknown_capability_fails_loud(monkeypatch, capability):
     _capability(monkeypatch, capability)
     with pytest.raises(RuntimeError, match="no sparse MLA attention backend"):
@@ -106,6 +106,31 @@ def _install_flashinfer(monkeypatch, calls):
     pkg.mla = mla
     monkeypatch.setitem(sys.modules, "flashinfer", pkg)
     monkeypatch.setitem(sys.modules, "flashinfer.mla", mla)
+
+
+@pytest.mark.parametrize("capability", [(9, 0), (12, 0), (10, 0), (10, 3)])
+@pytest.mark.parametrize("decode", [False, True])
+def test_packed_sparse_mla_keeps_the_physical_cache(monkeypatch, capability, decode):
+    _capability(monkeypatch, capability)
+    pe, latent, _, rows, lengths = _inputs()
+    cache = torch.empty((2, PAGE, 1, 656) if decode else (2 * PAGE, 656), dtype=torch.uint8)
+    lse = torch.zeros(len(pe), H)
+
+    def packed(q_pe, q_latent, kv, indices, valid, scale, *, kv_format):
+        assert kv is cache and kv_format == "fp8_ds_mla"
+        assert q_pe is pe and q_latent is latent and indices is rows and valid is lengths
+        assert scale == 0.125
+        return latent, lse
+
+    monkeypatch.setitem(sys.modules, "batchgen_kernels.triton.sm120_sparse_mla",
+                        types.SimpleNamespace(sm120_sparse_mla_forward=packed))
+    run = sd.sparse_mla_decode if decode else sd.sparse_mla_prefill
+    if capability[0] == 10:
+        with pytest.raises(sd.SparseMlaShapeError, match="fp8_ds_mla"):
+            run(pe, latent, cache, rows, lengths, 0.125)
+    else:
+        out, stats = run(pe, latent, cache, rows, lengths, 0.125, return_lse=True)
+        assert out is latent and stats is lse
 
 
 def test_blackwell_decode_adapts_to_trtllm_gen_sparse(monkeypatch):

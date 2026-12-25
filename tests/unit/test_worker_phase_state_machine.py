@@ -1,14 +1,17 @@
 """AST-isolated CPU checks for the worker phase transition table."""
 
+import __future__
 import ast
 import copy
 import functools
 import gc
 import logging
+import time
 import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from typing import List, Optional, Tuple
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -279,6 +282,29 @@ def _start(worker):
     worker._transition_phase(
         PhaseKey("prefill", worker._server_prefill_moe_mode(), ())
     )
+
+
+@pytest.mark.parametrize(
+    "streamed_sp8, persistent, expect_reset",
+    [(False, False, True), (True, False, False), (False, True, False)],
+)
+def test_decode_first_startup_sizes_ring_before_phase_enter(streamed_sp8, persistent, expect_reset):
+    events = []
+    worker = _worker(_Manager(events, {}), events)
+    worker.args.persistent_phase_instances = persistent
+    worker._prefill_state.set_streamed_sp8_fingerprint(streamed_sp8, None)
+    key = PhaseKey("decode", "streamed")
+
+    assert worker._transition_phase(key, comm="comm", max_num_seq=16) == (True, False)
+    enter = events.index(("enter", "decode", "comm", 16))
+    assert events.count("reset_decode") == int(expect_reset)
+    if expect_reset:
+        assert events.index("reset_decode") < enter
+    assert "weight_close" not in events
+
+    events.clear()
+    assert worker._transition_phase(key) == (False, False)
+    assert events == []
 
 
 def test_same_key_runs_no_transition_work():
@@ -1191,3 +1217,112 @@ def test_a_failed_kept_retire_keeps_the_worker_key_recorded():
         )
     assert worker._phase_runtime.kept_phase_keys.get("prefill") == kept_prefill
     assert manager.holds_instance("prefill")
+
+
+class _RetirementChecked(Exception):
+    """Stop the isolated wave at the allocation boundary."""
+
+
+def _phase_method(name, *, path=WORKER, owner="BatchGenWorker", **bindings):
+    node = next(n for n in _class_function_nodes(path, owner) if n.name == name)
+    module = ast.Module(body=[node], type_ignores=[])
+    namespace = dict(time=time, logging=logging, gc=gc, PHASES=PHASES, **bindings)
+    exec(compile(module, str(path), "exec", flags=__future__.annotations.compiler_flag), namespace)
+    return namespace[name]
+
+
+@pytest.mark.parametrize("speculative", [False, True])
+def test_generate_releases_decode_model_before_interval_cleanup(monkeypatch, speculative):
+    import torch
+    from batchgen.worker import decode_engine
+    from batchgen.worker.engine import composition_root
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    worker = MagicMock(rank=1, model=_FakeModel(1), torch_device="cpu",
+                       _admission_queue=None, _spec_runtime=None, _async_dma=None)
+    retired = weakref.ref(worker.model)
+    if speculative:
+        evictions = []
+
+        def create_runtime(*, model, **kwargs):
+            return SimpleNamespace(
+                model=model, sequences={1: None}, on_sequences_evicted=evictions.append,
+                draft_allocation_bytes=0, resident_draft_allocation_bytes=0,
+            )
+
+        monkeypatch.setattr(composition_root, "create_serving_spec_runtime", create_runtime)
+        _phase_method("_ensure_spec_runtime")(worker)
+        observer = worker.decode_lifecycle_observer
+        worker._decode_phase_context.return_value = SimpleNamespace(lifecycle_observer=observer)
+        observer.on_sequences_evicted((0,))
+    worker.global_batch.all_completed.return_value = False
+    worker.global_batch.has_queueing.return_value = False
+    worker.enable_host_kv_eviction = False
+    worker._persistent_phase_enabled.return_value = False
+    worker.parallel_manager.holds_instance.return_value = False
+    worker._rank_sync_engine.cohort_shutdown_observed = False
+    worker._rank_sync_engine._cohort_shutdown_requested.return_value = False
+    worker._decode_round_deps = lambda: SimpleNamespace(
+        model=worker.model, rank_ctx=worker, step_timeout=None,
+    )
+    # Mock call histories must not retain the model passed to the ledger.
+    worker._step_observability_engine._log_phase_memory_ledger = lambda *a, **kw: None
+    free = _phase_method("deep_free_model_memory", torch=torch, release_decode_graph_state=lambda **kw: None)
+    finish = _phase_method("_finish_decode_wave_model_interval", unregister_fp8_weights=lambda **kw: None)
+    worker._finish_decode_wave_model_interval = finish.__get__(worker)
+
+    def deep_free(**hooks):
+        free(worker, **hooks)
+        _assert_freed(retired)
+        if speculative:
+            # Finalization can still put sequences on hold after teardown.
+            observer.on_sequences_evicted((2,))
+            assert evictions == [(0,), (1,)]
+        raise _RetirementChecked
+
+    worker.deep_free_model_memory = deep_free
+    generate = _phase_method(
+        "generate", torch=torch, dist=SimpleNamespace(is_initialized=lambda: True),
+        _decode_engine=decode_engine, BATCHGEN_MULTI_BATCH_DIAG=False,
+        IndexLookupRequest=SimpleNamespace, SyncContext=SimpleNamespace,
+        prepare_decode_wave_model_and_kv=lambda **kw: None,
+        select_and_sync_decode_wave_batch=lambda **kw: ["seq"],
+        configure_decode_wave_local_rows_and_graphs=lambda **kw: SimpleNamespace(
+            local_decode_indices=[], config_elapsed_s=0.0,
+        ),
+        finalize_decode_wave_interval=decode_engine.finalize_decode_wave_interval,
+    )
+    with pytest.raises(_RetirementChecked):
+        generate(worker)
+
+
+def test_prefill_config_releases_decode_model_before_allocation():
+    engine = MagicMock(_model=_FakeModel(1))
+    engine._async_dma.pending_kv_append_tasks = []
+    engine._global_batch.get_sequences_by_status.return_value = []
+    retired = weakref.ref(engine._model)
+
+    def transition_phase(key):
+        engine._model = None
+        _assert_freed(retired)
+        engine._model = _FakeModel(2)
+        return True, False
+
+    def ledger(*args, decode_model, **kwargs):
+        assert decode_model is engine._model
+        raise _RetirementChecked
+
+    engine._obs._log_phase_memory_ledger = ledger
+    configure = _phase_method(
+        "_config_prefill_for_batch", path=PREFILL_ENGINE, owner="PrefillEngine",
+        SequenceStatus=MagicMock(),
+    )
+    with pytest.raises(_RetirementChecked):
+        configure(
+            engine, ["seq"], token_cap=1, assign_decode_dp_groups=MagicMock(),
+            decode_ctx=None, desired_phase_key=lambda *a, **kw: "prefill",
+            install_prefill_weight_copy_pipeline=MagicMock(),
+            persistent_phase_enabled=lambda: False, request_phase_instance_reuse=MagicMock(),
+            transition_phase=transition_phase,
+        )

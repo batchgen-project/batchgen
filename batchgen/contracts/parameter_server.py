@@ -31,6 +31,7 @@ class LocalParameterServerRequest:
     enable_thp: bool
     debug_num_layers: Optional[int] = None
     speculative_algorithm: Optional[str] = None
+    allowed_numa_nodes: tuple[int, ...] = ()
 
 
 class LocalParameterServerProtocol(Protocol):

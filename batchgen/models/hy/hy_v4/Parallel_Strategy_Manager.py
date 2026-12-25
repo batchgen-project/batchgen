@@ -8,7 +8,9 @@ import torch
 from torch import nn
 from torch.distributed import ProcessGroup, ReduceOp
 
+from batchgen.hardware.machine_family import FAMILY_SIGNATURES
 from batchgen.distributed.utils import StatelessProcessGroup
+from .multimodal import decode_positions, image_rows
 from batchgen.models.wrappers import AttnWrapperBase, phase_state
 from batchgen.contracts.parallel_declaration import (
     GRAPH_MODE_OFF,
@@ -432,18 +434,41 @@ class _PhaseMoE(nn.Module):
 class _PhaseModel(HyV4ForCausalLM):
     """Expose padded/packed prefill and one-token-per-sequence paged decode."""
 
-    def forward(self, input_ids, attention_mask=None, position_ids=None, *, use_cache=False):
+    def _image_inputs(self, input_ids, multimodal_inputs, token_types, position_ids=None):
+        if multimodal_inputs is None:
+            if token_types is not None:
+                raise ValueError("Image token types require multimodal inputs")
+            return {}
+        ps = self.model.layers[0].self_attn.phase_state
+        positions = ps.position_ids if position_ids is None else position_ids
+        if positions is None:
+            positions = torch.arange(input_ids.numel(), device=input_ids.device)
+        lengths = ps.prepack_seq_lengths if ps.prepack_mode else [input_ids.numel()]
+        embeds = self.model.embed_tokens(input_ids.reshape(-1))
+        rope = image_rows(getattr(self, "vit", None), embeds, input_ids, token_types,
+                          positions, lengths, multimodal_inputs)
+        return dict(inputs_embeds=embeds, rope_positions=rope)
+
+    def forward(self, input_ids, attention_mask=None, position_ids=None, *, use_cache=False,
+                multimodal_inputs=None, token_types=None):
         attn = self.model.layers[0].self_attn
         if use_cache:
             raise NotImplementedError("HyV4 forward does not support use_cache=True")
         if attn.uses_paged_decode:
             if input_ids.ndim != 2 or input_ids.size(1) != 1:
                 raise NotImplementedError("HyV4 paged decode requires input_ids shaped [batch, 1]")
-            logits = super().forward(input_ids, attention_mask=attention_mask, position_ids=position_ids)
+            ps = attn.phase_state
+            rope = None
+            if getattr(self, "mrope_deltas", None):
+                physical = ps.position_ids if position_ids is None else position_ids
+                rope = decode_positions(self, physical[:, 0], ps.cur_batch)
+            logits = super().forward(input_ids, attention_mask=attention_mask,
+                                     position_ids=position_ids, rope_positions=rope)
             return SimpleNamespace(logits=logits.unsqueeze(1))
+        images = self._image_inputs(input_ids, multimodal_inputs, token_types, position_ids)
         if attn.phase_state.prepack_mode and getattr(attn, "serving_fast_path", False):
             # Packed variable-length serving prefill: input_ids is [1, T] or [T].
-            logits = super().forward(input_ids, attention_mask=None, position_ids=position_ids)
+            logits = super().forward(input_ids, attention_mask=None, position_ids=position_ids, **images)
             return SimpleNamespace(logits=logits.unsqueeze(0))
         attn.require_eager_layout()
         if input_ids.ndim != 2 or input_ids.size(0) != 1 or input_ids.size(1) == 0:
@@ -455,20 +480,24 @@ class _PhaseModel(HyV4ForCausalLM):
             mask = self.model.embed_tokens.weight.new_full((tokens, tokens), float("-inf"))
             mask.triu_(1)
             attention_mask = mask.masked_fill(~attention_mask.bool(), float("-inf"))
-        logits = super().forward(input_ids, attention_mask=attention_mask, position_ids=position_ids)
+        logits = super().forward(input_ids, attention_mask=attention_mask, position_ids=position_ids, **images)
         ps = attn.phase_state
         if ps.phase == PHASE_PREFILL and ps.host_paged_kv_worker_view is not None:
             # The worker samples the last row. Drop logits for right padding.
             logits = logits[:attn.serving_prefill_length(input_ids.size(1))]
         return SimpleNamespace(logits=logits.unsqueeze(0))
 
-    def run_prefill_model_pass(self, input_ids, tail_rows, *, layer_probe=None):
+    def run_prefill_model_pass(self, input_ids, tail_rows, *, layer_probe=None,
+                               multimodal_inputs=None, token_types=None):
         """Model-owned packed prefill pass preserving iHC carrier, shared DSA selection, and fp32 lm_head."""
-        hidden_states = self.model.embed_tokens(input_ids.reshape(-1))
+        images = self._image_inputs(input_ids, multimodal_inputs, token_types)
+        hidden_states = images.get("inputs_embeds")
+        if hidden_states is None:
+            hidden_states = self.model.embed_tokens(input_ids.reshape(-1))
         from batchgen.models.attention_plans import prepare_mla_prefill
         prepare_mla_prefill(self.model, device=hidden_states.device, dtype=hidden_states.dtype)
 
-        indexer_selection = HyV4IndexerSelection()
+        indexer_selection = HyV4IndexerSelection(rope_positions=images.get("rope_positions"))
         for layer_idx, layer in enumerate(self.model.layers):
             hidden_states = layer(
                 hidden_states,
@@ -523,6 +552,7 @@ def _copy_weights(weights, device):
                    else _weight_dtype(name, tensor.dtype)),
         )
         for name, tensor in weights.items()
+        if not name.startswith("vit.")
     }
 
 
@@ -534,15 +564,14 @@ def _bind_parameter(model, name, tensor):
 def resolve_decode_expert_split(config, ep_config, world_size):
     """Resolve the shard size and resident count for the host plan.
 
-    One node runs 1..8 ranks; a multi-node world is whole nodes of 8 ranks
-    (the H20/H200 node form this layout is declared for).
+    The EP split is global. Node geometry is checked by the phase planner.
     """
     if type(world_size) is not int or world_size < 1 or (
         world_size > 8 and world_size % 8
     ):
         raise UnsupportedLayoutError(
             "HY4-A49B layout requires world_size in [1, 8] or a multiple of 8 "
-            f"(whole 8-GPU nodes), got {world_size!r}"
+            f"for world EP, got {world_size!r}"
         )
     shard_size, remainder = divmod(config.n_routed_experts, world_size)
     if shard_size < 1 or remainder:
@@ -647,6 +676,10 @@ class HyV4ParallelStrategyManager(HyV4WorkerDiagnostics):
             ),
         ),
     }
+    SUPPORTED_FAMILIES = tuple(
+        sig.family for sig in FAMILY_SIGNATURES
+        if sig.compute_capabilities <= {(9, 0), (12, 0)}
+    )
     decode_prewarm_compiles_kernels = False
     NUM_TOTAL_EXPERTS = HyV4Config.n_routed_experts
     NUM_LAYERS = HyV4Config.num_hidden_layers
@@ -674,9 +707,8 @@ class HyV4ParallelStrategyManager(HyV4WorkerDiagnostics):
                 "HyV4ParallelStrategyManager.__init__: planned world/rank "
                 f"{basic.world_size}/{basic.rank} differs from worker {world_size}/{global_rank}"
             )
-        # One node runs ranks 0..7 locally; on a multi-node world each node
-        # hosts 8 ranks, so the local rank is the global rank within its node.
-        if local_rank != global_rank % 8 or not 0 <= global_rank < world_size:
+        local_world_size = getattr(basic, "local_world_size", world_size)
+        if not 0 <= global_rank < world_size or local_rank != global_rank % local_world_size:
             raise ParallelDeclarationError(
                 "HyV4ParallelStrategyManager.__init__: invalid layout ranks "
                 f"local={local_rank}, global={global_rank}, world={world_size}"
@@ -1222,7 +1254,7 @@ class HyV4ParallelStrategyManager(HyV4WorkerDiagnostics):
 
     def _assemble_phase(self, key, config, weights):
         rich = replace(self.loaded_model_config, phase=config.layout.phase)
-        model = _build_skeleton(rich, _PhaseModel)
+        model = _build_skeleton(rich, _PhaseModel, include_vision=rich.phase == PHASE_PREFILL)
         task = {"attn": [], "routed_expert": [], "shared_expert": []}
         attn_resident = config.layout.attention.residency == RESIDENCY_RESIDENT
         shared_resident = (
@@ -1303,9 +1335,14 @@ class HyV4ParallelStrategyManager(HyV4WorkerDiagnostics):
             and (config.comm is not None or (fp8 and self.world_size == 1))
         )
         if fp8:
-            if device.type != "cuda" or torch.cuda.get_device_capability(device) != (9, 0):
-                raise RuntimeError("HY4 FP8 serving requires SM90")
-            require_kernels()
+            sm120 = self.engine_config.Basic_Config.gpu_arch == "sm120"
+            expected = (12, 0) if sm120 else (9, 0)
+            if device.type != "cuda" or torch.cuda.get_device_capability(device) != expected:
+                raise RuntimeError(f"HY4 FP8 layout requires CUDA capability {expected}")
+            if sm120:
+                require_kernels(major=12)
+            else:
+                require_kernels()
             if not use_resident_ep and (
                 config.layout.phase == PHASE_DECODE or config.layout.moe.residency == RESIDENCY_RESIDENT
             ):
@@ -1320,6 +1357,13 @@ class HyV4ParallelStrategyManager(HyV4WorkerDiagnostics):
             skeleton = _copy_weights(self.parameter_server.skeleton_state_dict, device)
         else:
             skeleton = dict(skeleton)
+        if hasattr(model, "vit"):
+            # The tower is replicated only for prefill. Its attention is never TP-wrapped.
+            host = self.parameter_server.skeleton_state_dict
+            model.vit.load_hf_weights({
+                name: tensor.to(device=device)
+                for name, tensor in host.items() if name.startswith("vit.")
+            }, assign=True)
         if use_serving_fast_path and self._shared_indexer_gpu is not None:
             skeleton.update(self._shared_indexer_gpu)
         else:
@@ -1646,7 +1690,14 @@ class HyV4ParallelStrategyManager(HyV4WorkerDiagnostics):
         return captured
 
     def configure_decode_dispatch_trace(self, debug, batch_sequences, rank) -> None:
-        return None
+        # The worker supplies the global sequence list at entry and on each
+        # step, before the local batch is rebound. IDs survive DP reassignment.
+        if self.model is not None:
+            self.model.mrope_deltas = {
+                seq.global_idx: payload["mrope_position_delta"]
+                for seq in batch_sequences
+                if (payload := getattr(seq, "multimodal_inputs", None)) is not None
+            }
 
     def flush_decode_dispatch_trace(self, reason, rank) -> None:
         return None

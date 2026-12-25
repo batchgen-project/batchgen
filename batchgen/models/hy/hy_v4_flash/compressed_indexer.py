@@ -6,7 +6,7 @@ import math
 import torch
 from torch import nn
 
-from ..hy_v4.model import HyV4RMSNorm, HyV4RotaryEmbedding, apply_rope_interleaved
+from .layers import HyV4RMSNorm, HyV4RotaryEmbedding, apply_rope_interleaved
 
 
 def fwht(x):

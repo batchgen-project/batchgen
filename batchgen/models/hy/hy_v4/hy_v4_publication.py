@@ -23,7 +23,6 @@ from .hy_v4_parameter_server import (
 )
 from .weight_map import (
     GROUP_DFLY,
-    GROUP_VIT,
     expected_header_dtype,
     refuse_deferred_key,
 )
@@ -206,7 +205,7 @@ def build_publication_manifest(checkpoint_dir, config, load_dfly: bool = False,
     dfly = _dfly_parameters(config) if load_dfly else {}
     state_dict = {}
     sources = defaultdict(list)
-    deferred = Counter({GROUP_DFLY: 0, GROUP_VIT: 0})
+    deferred = Counter({GROUP_DFLY: 0})
     for shard, name, reader in _checkpoint_entries(by_shard):
         group, is_deferred = classified[name]
         if is_deferred:
@@ -285,7 +284,7 @@ def _manifest_from_converted(checkpoint_dir, converted_dir, config, skeleton,
     params = dict(skeleton.named_parameters())
     dfly = _dfly_parameters(config) if load_dfly else {}
     state_dict, sources = {}, defaultdict(list)
-    deferred = Counter({GROUP_DFLY: 0, GROUP_VIT: 0})
+    deferred = Counter({GROUP_DFLY: 0})
     for path, names in sorted(by_shard.items()):
         for name in sorted(names):
             group, is_deferred = classified[name]

@@ -1,28 +1,72 @@
 """Single-node Flash side state indexed by the primary host KV allocator's page IDs."""
 import os
-from pathlib import Path
-import tempfile
 
 import torch
 
+from batchgen.models.host_weight_budgets import (
+    flash_host_pages_bytes,
+    flash_host_pages_record_bytes,
+)
+
 from .wrappers import FlashPrefixState
+
+
+def _attach_arena(path, required_bytes):
+    """Map the arena region at ``path`` shared, sizing an empty one.
+
+    ``path`` is the server's memfd reached through ``/proc/<pid>/fd/<fd>``.
+    Under an exclusive ``flock`` (every rank of the node and every pool
+    generation opens the same inode), an empty region is grown to exactly
+    ``required_bytes`` zero-filled bytes; a non-empty one -- sized by an
+    earlier rank or an earlier worker pool -- is mapped as is when its size
+    matches and refused otherwise.  The descriptor is closed after mapping;
+    the mapping alone keeps the pages reachable.
+    """
+    import fcntl
+    import mmap
+
+    required_bytes = int(required_bytes)
+    if required_bytes <= 0:
+        raise ValueError(f"Flash host page arena needs a positive size, got {required_bytes}")
+    fd = os.open(path, os.O_RDWR | os.O_CLOEXEC)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            size = os.fstat(fd).st_size
+            if size == 0:
+                os.ftruncate(fd, required_bytes)
+            elif size != required_bytes:
+                raise ValueError(
+                    f"Flash host page arena region holds {size} byte(s); this cohort's "
+                    f"geometry needs exactly {required_bytes}"
+                )
+            mapping = mmap.mmap(fd, required_bytes, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+    # The tensor holds the mmap object alive; the kernel drops the pages only
+    # when the server closes its memfd and the last mapping goes away.
+    return torch.frombuffer(mapping, dtype=torch.uint8)
 
 
 class FlashHostPages:
     """All ranks map one RAM-backed arena. Primary host page leases govern reuse."""
 
     def __init__(self, data, page_tokens, layers):
-        if page_tokens < 4 or page_tokens % 4:
-            raise ValueError(f"Flash host page size {page_tokens} must contain whole index groups")
         self.page_tokens, self.layers = page_tokens, tuple(layers)
         # A full page is a possible prefix endpoint. Keep its last two raw IDs.
         # A partial endpoint additionally owns its ring. Full-page restores
         # start a new group and never read the preceding group's raw members.
         n = len(self.layers)
-        self.record_bytes = 24 + n * ((page_tokens // 4) * 132 + 4 * 131 * 4)
-        if self.record_bytes % 8 != 0:
-            raise ValueError(f"Flash host arena record_bytes={self.record_bytes} must be 8-byte aligned")
-        self.data = data.view(-1, self.record_bytes)
+        self.record_bytes = flash_host_pages_record_bytes(n, page_tokens)
+        # The first retained KV page identifies the sequence across rank changes.
+        # Wave 4A namespaces shared prefixes by image identity including delta.
+        # Keep this host-only column outside the kernel-visible record stride.
+        pages = data.numel() // (self.record_bytes + 4)
+        split = pages * self.record_bytes
+        self.mrope_position_delta = data[split:].view(torch.int32)
+        self.data = data[:split].view(pages, self.record_bytes)
         self.lengths = self.data[:, :8].view(torch.int64).reshape(-1)
         self.raw_ids = self.data[:, 8:24].view(torch.int64)
         cut = 24 + n * page_tokens // 4 * 132
@@ -30,29 +74,29 @@ class FlashHostPages:
         self.tails = self.data[:, cut:].view(torch.float32).reshape(-1, n, 1, 4, 131)
 
     @classmethod
-    def create(cls, pages, page_tokens, layers, world, rank):
-        stride = 24 + len(layers) * (page_tokens // 4 * 132 + 4 * 131 * 4)
-        if pages <= 0:
-            raise ValueError("Flash requires positive host KV capacity")
+    def create(cls, pages, page_tokens, layers, world, rank, *, memfd_identity=None):
+        """Build the arena over ``pages`` host KV pages.
+
+        With a server-published ``memfd_identity`` ``(pid, fd)`` every rank
+        maps the server's anonymous memfd, so the side state outlives a
+        worker-pool restart like the host KV pages it indexes.  Without one,
+        a single rank keeps a private zeroed arena; several ranks cannot
+        share one and are refused.
+        """
+        nbytes = flash_host_pages_bytes(len(layers), pages, page_tokens)
+        pid, fd = memfd_identity if memfd_identity is not None else (-1, -1)
+        if int(pid) >= 0 and int(fd) >= 0:
+            data = _attach_arena(f"/proc/{int(pid)}/fd/{int(fd)}", nbytes)
+            if world > 1:
+                # Every rank holds its mapping before any rank proceeds.
+                torch.distributed.barrier()
+            return cls(data, page_tokens, layers)
         if world == 1:
-            return cls(torch.zeros(pages * stride, dtype=torch.uint8), page_tokens, layers)
-        dist = torch.distributed
-        # One pathname is exchanged during startup. Remove it once every
-        # process holds its mapping. The kernel releases RAM on last unmap.
-        file = tempfile.NamedTemporaryFile(dir="/dev/shm", prefix="batchgen-hy4-") if rank == 0 else None
-        try:
-            path = [file.name if file else None]
-            if file:
-                os.ftruncate(file.fileno(), pages * stride)
-            dist.broadcast_object_list(path, src=0)
-            if Path(path[0]).stat().st_size != pages * stride:
-                raise ValueError("Flash ranks disagree on the host page arena geometry")
-            data = torch.from_file(path[0], shared=True, size=pages * stride, dtype=torch.uint8)
-            dist.barrier()
-        finally:
-            if file:
-                file.close()
-        return cls(data, page_tokens, layers)
+            return cls(torch.zeros(nbytes, dtype=torch.uint8), page_tokens, layers)
+        raise RuntimeError(
+            f"Flash host page arena for world={world} (rank {rank}) needs the server's "
+            f"FlashHostPages memfd, but none was published (identity={memfd_identity!r})"
+        )
 
     def map_device(self, device):
         from cuda.bindings import runtime

@@ -461,9 +461,8 @@ LITERAL_ALLOWLIST = GUARDED_COPY_FILES | frozenset({
     # Tokenizer classes register under their chat-template identities.
     "batchgen/models/glm/glm5/tokenizer.py",
     # The GLM-5.3 chat contract (reasoning_effort / enable_thinking) keys on
-    # the served name; it is a chat semantic, not a code path. (io_struct.py,
-    # the other half of that contract, names GLM-5.3 only in help prose.)
-    "batchgen/server/batch_scheduler.py",
+    # the served name in ChatCompletionRequest._template_inputs.
+    "batchgen/server/io_struct.py",
 })
 
 

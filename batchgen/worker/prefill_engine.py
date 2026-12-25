@@ -60,6 +60,7 @@ MODULE_CONTRACT = {
         "batchgen.worker.state.query_book",
         "batchgen.worker.state.query_slots",
         "batchgen.sequence",
+        "batchgen.sequence.multimodal",
         "batchgen.worker.admission.context",
         "batchgen.worker.admission.decode_entry",
         "batchgen.worker.admission.prefill_selection",
@@ -139,6 +140,7 @@ MODULE_CONTRACT = {
         "seq.uuid",
         "seqs[].global_idx",
         "seqs[].prompt_length",
+        "sequences[].token_types",
         "value.strip",
         "wave.global_ids",
         "wave.materialized",
@@ -181,6 +183,7 @@ import math
 import os
 import time
 from dataclasses import dataclass, replace
+from contextlib import nullcontext
 from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
 
 import torch
@@ -200,6 +203,12 @@ from batchgen.prefill.prepack import (
 )
 from batchgen.sequence import SequenceStatus
 from batchgen.sequence.lifespan import SeqEvent
+from batchgen.sequence.multimodal import (
+    digest_bytes,
+    is_image_payload,
+    planning_tokens,
+    prefix_namespace,
+)
 from batchgen.worker.admission.context import (
     DecodePhaseContext,
     PrefillPhaseContext,
@@ -250,6 +259,31 @@ from batchgen.worker.state.trajectory_store import TrajectoryStore
 
 native_core_engine = None
 _RUNTIME_UNSET: Any = object()
+
+
+def _multimodal_kwargs(sequences, starts, lengths, device, *, padded_width=None):
+    """Align host image payloads and token types with the actual forward rows.
+
+    A packed row may start inside an image. Keep its full host payload and
+    identify the computed span in original prompt coordinates. Text rows,
+    padding and generated history on re-entry all have token type -1.
+    """
+    if not any(is_image_payload(getattr(seq, "multimodal_inputs", None)) for seq in sequences):
+        return _prefill_media(sequences, lengths, padded_width=padded_width)
+    payloads = []
+    types = []
+    for seq, start, length in zip(sequences, starts, lengths):
+        payload = getattr(seq, "multimodal_inputs", None)
+        row = torch.full((padded_width or length,), -1, dtype=torch.int64)
+        if payload is not None:
+            source = seq.token_types.reshape(-1)[start:start + length]
+            row[:source.numel()] = source
+            if start or length != seq.token_types.numel():
+                payload = dict(payload, token_start=start, token_end=start + length)
+        payloads.append(payload)
+        types.append(row)
+    token_types = torch.cat(types) if padded_width is None else torch.stack(types)
+    return {"multimodal_inputs": payloads, "token_types": token_types.to(device)}
 
 
 def _describe_prefill_admission_blockers(
@@ -339,6 +373,7 @@ class PrefillDeploymentConfig:
     prefix_integrity: bool = False
     prefix_rank_assignment_mode: str = "packing_v2"
     prefix_rank_cost_profile: str = "on"
+    kv_dtype: str = "bfloat16"
 
 
 class PrefillModelStateBinder(Protocol):
@@ -653,8 +688,8 @@ def _has_prompt_media(seq):
     )
 
 
-def _prefill_media(sequences, lengths, *, padded_width=None):
-    """Pack complete, prompt-relative media rows in the same order as input_ids."""
+def _prefill_media(sequences, lengths, *, starts=None, padded_width=None):
+    """Pack prompt-relative media spans in the same order as input_ids."""
     if not any(map(_has_prompt_media, sequences)):
         return {}
     samples = []
@@ -662,16 +697,25 @@ def _prefill_media(sequences, lengths, *, padded_width=None):
     types = torch.full(shape, -1, dtype=torch.long, device="cpu")
     offset = 0
     for i, (seq, length) in enumerate(zip(sequences, lengths, strict=True)):
-        samples.append(getattr(seq, "multimodal_inputs", None))
+        sample = getattr(seq, "multimodal_inputs", None)
         if _has_prompt_media(seq):
-            if length != seq.prompt_length:
+            start = 0 if starts is None else starts[i]
+            if starts is None and length != seq.prompt_length:
                 raise ValueError("Multimodal prefill requires complete prompt rows")
+            if start < 0 or start + length > seq.prompt_length:
+                raise ValueError("Multimodal span exceeds prompt bounds")
+            if isinstance(sample, dict) and (start or length != seq.prompt_length):
+                sample = dict(sample, token_start=start)
             source = seq.token_types
             if source is not None:
-                if source.shape != (length,) or source.device.type != "cpu":
+                # Eviction appends generated text to the original media prompt.
+                original = getattr(seq, "original_prompt_length", None) or seq.prompt_length
+                if source.shape != (original,) or source.device.type != "cpu":
                     raise ValueError("Expected one CPU token type per prompt token")
                 row = types[offset:offset + length] if padded_width is None else types[i, :length]
-                row.copy_(source)
+                span = source[start:start + length]
+                row[:len(span)].copy_(span)
+        samples.append(sample)
         offset += length
     return {"multimodal_inputs": samples, "token_types": types}
 
@@ -949,7 +993,9 @@ class PrefillEngine:
         )
 
         return temporary_gpu_kv_config(
-            build_gpu_kv_config(self._config.huggingface_ckpt_name, full_seq_lengths),
+            build_gpu_kv_config(
+                self._config.huggingface_ckpt_name, full_seq_lengths, kv_dtype=self._config.kv_dtype,
+            ),
             full_seq_lengths,
         )
 
@@ -1008,6 +1054,16 @@ class PrefillEngine:
         valid = traj.metadata(slot).token_length
         if length is None:
             length = valid - start
+        # QueryBook holds the shared compact trajectory. Preserve the native
+        # processor prompt and append only generated history on re-entry.
+        prompt = getattr(seq, "multimodal_input_ids", None)
+        if prompt is not None and dtype == torch.int64 and start < prompt.numel():
+            prefix = prompt[start:start + length]
+            if prefix.numel() == length:
+                return prefix.clone()
+            history = torch.empty(length - prefix.numel(), dtype=torch.int32)
+            traj.copy_span_to(slot, history, start=prompt.numel(), length=history.numel())
+            return torch.cat((prefix, history.long()))
         out = torch.empty(int(length), dtype=torch.int32)
         traj.copy_span_to(slot, out, start=int(start), length=int(length))
         return out if dtype == torch.int32 else out.to(dtype=torch.int64)
@@ -1418,7 +1474,7 @@ class PrefillEngine:
                     None
                     if index is None
                     else index.resolve(
-                        namespace_digest=digest,
+                        namespace_digest=prefix_namespace(seq, digest),
                         prompt_token_ids=tokens_fn(
                             seq, length=seq.prompt_length
                         ).tolist(),
@@ -1623,7 +1679,7 @@ class PrefillEngine:
             prefix_reuse.prefix_cache_runtime_config.group_specs[0].raw_page_tokens
         )
         geometry = build_gpu_kv_config(
-            self._config.huggingface_ckpt_name, [page_tokens]
+            self._config.huggingface_ckpt_name, [page_tokens], kv_dtype=self._config.kv_dtype,
         )
         with_v, indexer_layers, indexer_dim = self._prefill_pool_layout(
             geometry, host_view_is_dual=host_view_is_dual
@@ -1730,7 +1786,13 @@ class PrefillEngine:
             hits = []
         if state_slots >= 0:
             plan_kwargs["max_computed_segments"] = max(0, state_slots - len(prompts))
-        plan = plan_wave_prefix_sharing(prompts, materialized=hits, **plan_kwargs)
+        keys = prompts
+        namespaces = []
+        if any(digest_bytes(seq) is not None for seq in seqs):
+            keys = [planning_tokens(seq, prompt) for seq, prompt in zip(seqs, prompts)]
+            base = prefix_reuse.prefix_cache_runtime_config.namespace_digest
+            namespaces = [prefix_namespace(seq, base) for seq in seqs]
+        plan = plan_wave_prefix_sharing(keys, materialized=hits, **plan_kwargs)
         if plan.declined_materialized:
             logging.warning(
                 "[PREFIX_POOL] Rank %s plans %d of %d materialized prefix(es); "
@@ -1747,7 +1809,7 @@ class PrefillEngine:
                 drops.setdefault(int(index), f"the wave planner declined it ({reason})")
         if level_wise:
             plan = order_chunk_items_by_level(plan)
-        validate_wave_prefix_plan(plan, prompts)
+        validate_wave_prefix_plan(plan, keys)
         self._check_pool_plan_identical(plan, group, attn_group_size=group_size)
         state_slots_needed = (
             len(plan.segments) - len(plan.materialized_segments) + len(prompts)
@@ -1771,6 +1833,7 @@ class PrefillEngine:
         wave = PoolWave(
             plan=plan,
             prompts=prompts,
+            namespaces=namespaces,
             uuids=list(uuids),
             global_ids=[seq.global_idx for seq in seqs],
             page_tokens=page_tokens,
@@ -1866,7 +1929,7 @@ class PrefillEngine:
         prefix_runtime = self._require_prefix_reuse().prefix_cache_runtime_config
         page_tokens = int(prefix_runtime.group_specs[0].raw_page_tokens)
         geometry = build_gpu_kv_config(
-            self._config.huggingface_ckpt_name, [page_tokens]
+            self._config.huggingface_ckpt_name, [page_tokens], kv_dtype=self._config.kv_dtype,
         )
         element = torch.empty((), dtype=geometry.kv_dtype).element_size()
         with_v, indexer_layers, indexer_dim = self._prefill_pool_layout(
@@ -2000,7 +2063,7 @@ class PrefillEngine:
             host_view_is_dual=host_view_is_dual
         )
         geometry = build_gpu_kv_config(
-            self._config.huggingface_ckpt_name, [wave.page_tokens]
+            self._config.huggingface_ckpt_name, [wave.page_tokens], kv_dtype=self._config.kv_dtype,
         )
         with_v, indexer_layers, indexer_dim = self._prefill_pool_layout(
             geometry, host_view_is_dual=host_view_is_dual
@@ -2296,7 +2359,7 @@ class PrefillEngine:
                 f"this model has groups {sorted(views)}"
             )
         geometry = build_gpu_kv_config(
-            self._config.huggingface_ckpt_name, [int(wave.page_tokens)]
+            self._config.huggingface_ckpt_name, [int(wave.page_tokens)], kv_dtype=self._config.kv_dtype,
         )
         primary = MaterializedSegmentLoader(
             worker_view=views[0],
@@ -2887,32 +2950,24 @@ class PrefillEngine:
                         self._global_batch.get_sequence(local_to_uuid[local_idx])
                         for local_idx in cur_batch_local
                     ]
-                    media = _prefill_media(
-                        cur_batch_sequences,
-                        batch_seq_lengths[cur_batch_start - cur_batch_size:cur_batch_start],
-                        padded_width=batch_max_len,
-                    )
-
+                    ids = prefill_micro_batch_input_ids[micro_batch_idx]
+                    row_width = ids.shape[1]
+                    capture_scope = nullcontext()
                     if capture_spec_prefill is not None:
-                        row_width = prefill_micro_batch_input_ids[micro_batch_idx].shape[1]
                         capture_rows = [(local_to_uuid[index], row * row_width,
-                                         row * row_width + self._global_batch.get_sequence(local_to_uuid[index]).prompt_length, 0)
+                                         row * row_width + cur_batch_sequences[row].prompt_length, 0)
                                         for row, index in enumerate(cur_batch_local)]
-                        capture_scope = capture_spec_prefill(
-                            capture_rows, prefill_micro_batch_input_ids[micro_batch_idx])
-                        with capture_scope:
-                            outputs = self._model(
-                                prefill_micro_batch_input_ids[micro_batch_idx].to(self._config.torch_device, dtype=torch.int64),
-                                attention_mask=prefill_micro_batch_attention_masks[micro_batch_idx].to(self._config.torch_device),
-                                use_cache=False,
-                                **media,
-                            )
-                    else:
+                        capture_scope = capture_spec_prefill(capture_rows, ids)
+                    with capture_scope:
                         outputs = self._model(
-                            prefill_micro_batch_input_ids[micro_batch_idx].to(self._config.torch_device, dtype=torch.int64),
+                            ids.to(self._config.torch_device, dtype=torch.int64),
                             attention_mask=prefill_micro_batch_attention_masks[micro_batch_idx].to(self._config.torch_device),
                             use_cache=False,
-                            **media,
+                            **_multimodal_kwargs(
+                                cur_batch_sequences, [0] * cur_batch_size,
+                                [seq.prompt_length for seq in cur_batch_sequences],
+                                self._config.torch_device, padded_width=row_width,
+                            ),
                         )
                     new_tokens = self._select_prefill_tokens(
                         outputs.logits[:, -1, :], cur_batch_sequences, completion_ctx, attn_group_size
@@ -2952,7 +3007,6 @@ class PrefillEngine:
         capture_rows=None,
         **media,
     ):
-        from contextlib import nullcontext
         scope = capture_spec_prefill(capture_rows, input_ids) if capture_rows is not None else nullcontext()
         with scope:
             return self._run_prefill_model_pass(input_ids, tail_rows, lmhead_fp32=lmhead_fp32,
@@ -2971,10 +3025,13 @@ class PrefillEngine:
         """
         model_pass = getattr(self._model, "run_prefill_model_pass", None)
         if multimodal_inputs is not None or token_types is not None:
-            if model_pass is None:
-                raise ValueError("Model does not implement multimodal prefill")
             if token_types is not None and token_types.shape != input_ids.shape:
                 raise ValueError("Packed token types disagree with input_ids")
+            if model_pass is None:
+                forward = getattr(self._model, "forward_packed", None)
+                if forward is None:
+                    raise ValueError("Model does not implement multimodal prefill")
+                return forward(input_ids, tail_rows, multimodal_inputs=multimodal_inputs, token_types=token_types)
             return model_pass(
                 input_ids, tail_rows, layer_probe=layer_probe,
                 multimodal_inputs=multimodal_inputs, token_types=token_types,
@@ -3488,7 +3545,7 @@ class PrefillEngine:
                     lmhead_fp32=_lmhead_fp32,
                     trace=unpooled_trace,
                     layer_probe=_memprof_probe,
-                    **_prefill_media(batch_sequences, batch_seq_lengths),
+                    **_multimodal_kwargs(batch_sequences, batch_compute_cached, batch_seq_lengths, device),
                     **capture_kwargs,
                 )
                 if _prefill_profile_enabled:
@@ -3654,7 +3711,8 @@ class PrefillEngine:
             if _has_prompt_media(seq := self._global_batch.get_sequence(uuid))
         }
         if media_rows and any(
-            index in media_rows for segment in wave.plan.segments for index in segment.members
+            index in media_rows and not is_image_payload(media_rows[index].multimodal_inputs)
+            for segment in wave.plan.segments for index in segment.members
         ):
             raise ValueError("Multimodal prefill cannot share token-only prefix segments")
         order = [index_of[local_to_uuid[local_idx]] for local_idx in batch]
@@ -3734,9 +3792,17 @@ class PrefillEngine:
                                                  rows.row_bounds[row + 1], item.token_start))
                     capture_kwargs.update(capture_rows=capture_rows, capture_spec_prefill=capture_spec_prefill)
                 if media_rows:
-                    capture_kwargs.update(_prefill_media(
-                        [media_rows.get(item.ref) if item.kind == "tail" else None for item in rows.items],
+                    # A segment is executed once, using the same representative
+                    # as the executor that built its input_ids.
+                    indices = [
+                        item.ref if item.kind == "tail" else wave.plan.segments[item.ref].members[0]
+                        for item in rows.items
+                    ]
+                    capture_kwargs.update(_multimodal_kwargs(
+                        [self._global_batch.get_sequence(wave.uuids[i]) for i in indices],
+                        [item.token_start for item in rows.items],
                         [item.tokens for item in rows.items],
+                        rows.input_ids.device,
                     ))
                 logits = self._prefill_model_pass(
                     rows.input_ids,
@@ -4239,8 +4305,8 @@ class PrefillEngine:
                         estimated_values[index] = (
                             estimate_prefix_cached_pages_for_prefill(
                                 coordinator=prefix_cache_coordinator,
-                                namespace_digest=(
-                                    prefix_cache_runtime_config.namespace_digest
+                                namespace_digest=prefix_namespace(
+                                    seq, prefix_cache_runtime_config.namespace_digest
                                 ),
                                 prompt_token_ids=tokens_fn(
                                     seq, length=seq.prompt_length
@@ -4607,7 +4673,6 @@ class PrefillEngine:
             self._kv_engine._wait_pending_kv_append_tasks(decode_ctx, async_dma=self._async_dma)
             torch.cuda.synchronize(device)
 
-        decode_model = self._model
         switch_index = phase_rt.phase_mem_switch_index
         assign_decode_dp_groups(prefill_uuids)
         if phase_rt.live_phase_key != desired_key:
@@ -4618,7 +4683,7 @@ class PrefillEngine:
         if phase_changed and not resumed:
             self._obs._log_phase_memory_ledger(
                 decode_ctx, "after_configure_prefill",
-                decode_model=decode_model, phase_mem_switch_index=switch_index,
+                decode_model=self._model, phase_mem_switch_index=switch_index,
             )
         if phase_changed:
             if set_phase is None:

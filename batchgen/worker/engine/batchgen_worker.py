@@ -520,6 +520,7 @@ class InputArguments:
     prefix_rank_assignment_mode: str = "packing_v2"
     prefix_rank_cost_profile: str = "on"
     debug_num_layers: Optional[int] = None
+    gpu_memory_frac: float = 0.9
 
     def __post_init__(self):
         if self.max_prompt_length is None and self.padding_length is not None:
@@ -637,6 +638,18 @@ class BatchGenWorkerArgs:
     weights_memfd_pid: int = -1
     weights_memfd_fd: int = -1
     tensor_meta_memfd_fd: int = -1
+    # hy_v4_flash FlashHostPages side-state arena: an anonymous memfd the
+    # server owns, so the arena outlives a worker-pool restart exactly like
+    # the host KV pages it is indexed by.
+    flash_host_pages_memfd_pid: int = -1
+    flash_host_pages_memfd_fd: int = -1
+
+    # Worker island this cohort belongs to (0 = the single, whole-node
+    # island every launch uses today) and the NUMA nodes its host
+    # allocations may land on (empty = no restriction beyond the inherited
+    # cpuset/mempolicy).
+    island_id: int = 0
+    allowed_numa_nodes: Tuple[int, ...] = ()
 
     distributed_weight_config: Optional[str] = None
     distributed_weight_cohort: Optional[str] = None
@@ -701,7 +714,7 @@ class BatchGenWorker:
         )
 
         kv_catalog = ensure_kv_catalog_initialized()
-        self.page_size = kv_catalog.resolve_primary(args.model_name).page_size
+        self.page_size = kv_catalog.resolve_primary(args.model_name, kv_dtype=args.kv_dtype).page_size
 
         from batchgen.worker.engine.composition_root import (
             create_decode_admission_config,
@@ -895,7 +908,8 @@ class BatchGenWorker:
             )
         else:
             worker_kv_config = build_host_kv_config(
-                model_name=args.model_name, host_kv_cache_size=host_budget_bytes, shm_name=args.host_kv_shm_name
+                model_name=args.model_name, host_kv_cache_size=host_budget_bytes,
+                shm_name=args.host_kv_shm_name, kv_dtype=args.kv_dtype,
             )
             worker_kv_config.enable_thp = args.fast_init
             worker_kv_config.memfd_creator_pid = args.kv_memfd_pid
@@ -977,6 +991,7 @@ class BatchGenWorker:
 
     def _prefill_deployment_config(self) -> PrefillDeploymentConfig:
         return PrefillDeploymentConfig(
+            kv_dtype=self.kv_dtype,
             huggingface_ckpt_name=self.huggingface_ckpt_name, model_name=self.model_name,
             torch_device=self.torch_device, enable_prefix_cache=self.enable_prefix_cache,
             enable_prepack=self.enable_prepack, enable_host_kv_eviction=self.enable_host_kv_eviction,
@@ -1333,6 +1348,7 @@ class BatchGenWorker:
             "kv_dtype": self.kv_dtype, "dist_init_addr": self.dist_init_addr,
             "local_rank": self.local_rank, "rank": self.global_rank, "global_rank": self.global_rank,
             "world_size": self.world_size, "gpu_arch": self.gpu_arch,
+            "gpu_memory_frac": self.gpu_memory_frac,
             "enable_ep_with_offloading": self.args.enable_ep_with_offloading,
             "ep_offloading_ratio": self.args.ep_offloading_ratio,
             "pre_dequantize_weights": self.args.pre_dequantize_weights,
@@ -1376,6 +1392,12 @@ class BatchGenWorker:
             self._kv_state.update_host_kv_views(worker_view_aux=self._kv_state.host_paged_kv_worker_view.auxiliary)
         else:
             self.core_engine.host_paged_kv_worker_view = self._kv_state.host_paged_kv_worker_view
+        # The native engine only accepts bound properties. Keep the arena
+        # identity on the Python config shared with the model manager.
+        self.engine_config.Basic_Config.flash_host_pages_memfd_identity = (
+            int(getattr(self.args, "flash_host_pages_memfd_pid", -1)),
+            int(getattr(self.args, "flash_host_pages_memfd_fd", -1)),
+        )
         self.engine_config.Basic_Config.num_queries = num_queries
 
         require_cuda_graph_flag_supported(self.model_name, enable_cuda_graph=getattr(self.args, "enable_cuda_graph", False))
@@ -1547,6 +1569,7 @@ class BatchGenWorker:
         length = self._kv_capacity_engine._verify_deployment_max_model_len(
             pool_gb, rank=self.rank, local_rank=self.local_rank, world_size=self.world_size,
             local_world_size=self.local_world_size, huggingface_ckpt_name=self.huggingface_ckpt_name,
+            kv_dtype=self.kv_dtype,
             model_context_length=self.model_context_length, args=self.args, traj=self._traj,
             decode_attn_tp_size=self._phase_runtime.server_layout.decode.attention.group_size,
             ctx=decode_ctx,
@@ -1563,7 +1586,7 @@ class BatchGenWorker:
             rank=self.rank, local_rank=self.local_rank, torch_device=self.torch_device,
             gpu_memory_frac=self.gpu_memory_frac, phase=self._phase_runtime.phase,
             draft_bytes_per_token=0 if self._spec_runtime is None else self._spec_runtime.draft_pool_bytes_per_token,
-            huggingface_ckpt_name=self.huggingface_ckpt_name,
+            huggingface_ckpt_name=self.huggingface_ckpt_name, kv_dtype=self.kv_dtype,
             _with_cuda_graph_page_table_capacity=self._with_cuda_graph_page_table_capacity,
             _bind_gpu_paged_kv_manager=self._bind_gpu_paged_kv_manager,
             _verify_deployment_max_model_len=self._verify_deployment_max_model_len,
@@ -2800,7 +2823,9 @@ class BatchGenWorker:
                 and self.model.config.dfly_config.get("dfly_enable_ihc", False)),
             num_input_rows=input_ids.numel(),
         )
-        return self.spec_tap_store.prefill_capture(self.model, capture, rows, input_ids)
+        return self.spec_tap_store.prefill_capture(
+            self.model, capture, rows, input_ids, sequence_for=self.global_batch.get_sequence,
+        )
 
     def _commit_spec_prefill_tokens(self, batch):
         if self._spec_settings is None:

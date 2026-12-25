@@ -22,16 +22,16 @@ Modalities, [speculative decoding](../batchgen/speculative/serving.py), and KV p
 
 | Model type | Model family | SM90 / SM90a (Hopper) | SM100 | SM103 | SM120 | Modalities | Speculative | KV precision |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `hy_v4_vl` | HY4-A49B (`tencent/Hy4`, `tencent/Hy4-FP8`) | Supported | Contract-only | Contract-only | Unsupported (fail-fast) | Text | Eagle3, DFlash, DFly | BF16 MLA + FP8 DSA |
-| `hy_v4_flash` | HY4-Flash (`tencent/Hy4-flash`, `tencent/Hy4-flash-FP8`) | Supported | Default | Default | Unsupported (fail-fast) | Text | — | BF16 MLA + FP8 DSA |
+| `hy_v4_vl` | HY4-A49B (`tencent/Hy4`, `tencent/Hy4-FP8`) | Supported | Contract-only | Contract-only | Supported | Text, Image | Eagle3, DFlash, DFly | BF16 MLA + FP8 DSA |
+| `hy_v4_flash` | HY4-Flash (`tencent/Hy4-flash`, `tencent/Hy4-flash-FP8`) | Supported | Unsupported (fail-fast) | Unsupported (fail-fast) | Supported | Text, Image, Video | DFly | BF16 / FP8 MLA + FP8 DSA |
 | `deepseek_v41` | DeepSeek-V4.1-Flash-1214 | Supported | Contract-only | Unsupported (fail-fast) | Supported | Text, Image | DSpark | FP8 (CSA2) |
 | `deepseek_v4` | DeepSeek-V4 (Flash / Pro) | Experimental | Default | Default | Unsupported (fail-fast) | Text | — | BF16 MLA |
 | `deepseek_v3` | DeepSeek-R1 / V3 / V3.2 | Supported | Default | Default | Unsupported (fail-fast) | Text | — | BF16 MLA |
 | `deepseek_v2` | DeepSeek-V2 | Experimental | Default | Default | Unsupported (fail-fast) | Text | — | BF16 MLA |
 | `glm_moe_dsa` | GLM-5 / GLM-5.1 | Supported | Default | Default | Unsupported (fail-fast) | Text | — | BF16 MLA + BF16 DSA |
 | `glm_moe_dsa_5_2` | GLM-5.2 | Supported | Default | Default | Unsupported (fail-fast) | Text | — | BF16 MLA + FP8 DSA |
-| `glm_moe_dsa_5_3` | GLM-5.3 | Supported | Contract-only | Contract-only | Unsupported (fail-fast) | Text | Eagle3, DFlash, MTP | BF16 MLA + FP8 DSA |
-| `kimi_k31` | Kimi-K3.1-Pro | Supported | Contract-only | Contract-only | Unsupported (fail-fast) | Text | Eagle3, DFlash | BF16 MLA + FP8 DSA |
+| `glm_moe_dsa_5_3` | GLM-5.3 | Supported | Contract-only | Contract-only | Supported | Text | Eagle3, DFlash, MTP | BF16 MLA + FP8 DSA |
+| `kimi_k31` | Kimi-K3.1-Pro | Supported | Contract-only | Contract-only | Contract-only | Text, Image | Eagle3, DFlash | BF16 MLA + FP8 DSA |
 | `kimi_k3` | Kimi-K3 | Supported | Contract-only | Contract-only | Unsupported (fail-fast) | Text | — | BF16 MLA |
 | `kimi_k25` | Kimi-K2.5 / K2.6 | Supported | Default | Default | Unsupported (fail-fast) | Text | — | BF16 MLA |
 | `kimi_linear` | Kimi-Linear-48B-A3B | Experimental | Contract-only | Contract-only | Unsupported (fail-fast) | Text | — | BF16 MLA |
@@ -41,14 +41,12 @@ Modalities, [speculative decoding](../batchgen/speculative/serving.py), and KV p
 
 For DeepSeek-V4.1-Flash-1214, the capability allowlist includes SM100 and excludes SM103. The v1.1.4 Hopper benchmarks cover H200. SM120 qualification covers single-batch decode, ViT smoke testing, and DSpark on NVIDIA RTX PRO 5000 72GB Blackwell.
 
-### Open PRs and qualification scope
+### Recent qualification scope on `main`
 
-These results apply only to the linked branches and their prerequisites. They do not change the contracts or deployment claims on `main`.
-
-- [#1016](https://github.com/batchgen-project/batchgen/pull/1016) reports DeepSeek-V4.1-Flash on one node with 8× H20 (SM90a).
-- [#1018](https://github.com/batchgen-project/batchgen/pull/1018) and [#1023](https://github.com/batchgen-project/batchgen/pull/1023) report image prefill with HY4-A49B ViT and Kimi-K3.1-Pro MoonViT-V2, respectively. Both used 32 Hopper GPUs with the changes from #1003 and #1037.
-- [#1021](https://github.com/batchgen-project/batchgen/pull/1021) covers HY4-Flash multi-frame video. Evidence includes CPU and meta-device checks and inline MP4 integration with #1020. GPU inference remains unconfirmed here.
-- [#1024](https://github.com/batchgen-project/batchgen/pull/1024) reports GLM-5.3 FP8 on 8× SM120 with EP offload enabled and CUDA graphs disabled. [#1027](https://github.com/batchgen-project/batchgen/pull/1027) reports HY4-A49B on 16× SM120 with resident EP16. Both runs included prerequisite changes.
+- DeepSeek-V4.1-Flash (`#1016`) is additionally qualified on one node with 8× H20 (SM90a).
+- HY4-A49B ViT (`#1018`) and Kimi-K3.1-Pro MoonViT-V2 (`#1023`) image prefill are qualified on 32 Hopper GPUs.
+- HY4-Flash multi-frame video (`#1020`, `#1021`) is qualified on 8× H20 (SM90a) with prefix-cache digest isolation.
+- GLM-5.3 FP8 (`#1024`) on 8× SM120 (EP offload, eager decode) and HY4-A49B (`#1027`) on 16× SM120 (resident EP16) are qualified on RTX PRO 5000 Blackwell nodes. Kimi-K3.1-Pro SM120 (`#1019`, `#1022`) documents the 8×8 hardware floor and remains `Contract-only`.
 
 ## Matrix
 
