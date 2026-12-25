@@ -8,6 +8,46 @@ This page is the README-specific map of current model support. It is deliberatel
 - **Benchmark evidence** — the repository contains a recent, reproducible measurement for the listed workload and hardware. This does not imply that BatchGen wins on every workload.
 - **Experimental** — the path is available for development or evaluation, but coverage, accuracy, or performance evidence is incomplete.
 
+## GPU Architecture (SM) & Capability Matrix
+
+The SM columns describe contracts on `main`. [Runtime preflight](../batchgen/runtime/runtime_preflight.py) selects dependencies by exact `model_type` and compute capability. The [sync test](../tests/contracts/test_support_matrix_sync.py) checks every model and SM against that selection. Update the table in the same PR as any contract change.
+
+- **Supported** means a deployment guide, qualification run, or benchmark covers at least one configuration on that architecture.
+- **Experimental** marks a development path with limited validation.
+- **Contract-only** means preflight selects an architecture-specific contract. Deployment remains unqualified here.
+- **Default** means preflight uses the base contract because there is no dedicated Blackwell datacenter contract. This gives no assurance that kernels or layouts will work.
+- **Unsupported (fail-fast)** means preflight rejects the capability.
+
+Modalities, [speculative decoding](../batchgen/speculative/serving.py), and KV precision summarize model paths. They are reviewed separately and may vary by checkpoint and hardware. A dash means no listed provider. See the deployment evidence below for tested combinations.
+
+| Model type | Model family | SM90 / SM90a (Hopper) | SM100 | SM103 | SM120 | Modalities | Speculative | KV precision |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `hy_v4_vl` | HY4-A49B (`tencent/Hy4`, `tencent/Hy4-FP8`) | Supported | Contract-only | Contract-only | Supported | Text, Image | Eagle3, DFlash, DFly | BF16 MLA + FP8 DSA |
+| `hy_v4_flash` | HY4-Flash (`tencent/Hy4-flash`, `tencent/Hy4-flash-FP8`) | Supported | Unsupported (fail-fast) | Unsupported (fail-fast) | Supported | Text, Image, Video | DFly | BF16 / FP8 MLA + FP8 DSA |
+| `deepseek_v41` | DeepSeek-V4.1-Flash-1214 | Supported | Contract-only | Unsupported (fail-fast) | Supported | Text, Image | DSpark | FP8 (CSA2) |
+| `deepseek_v4` | DeepSeek-V4 (Flash / Pro) | Experimental | Default | Default | Unsupported (fail-fast) | Text | — | BF16 MLA |
+| `deepseek_v3` | DeepSeek-R1 / V3 / V3.2 | Supported | Default | Default | Unsupported (fail-fast) | Text | — | BF16 MLA |
+| `deepseek_v2` | DeepSeek-V2 | Experimental | Default | Default | Unsupported (fail-fast) | Text | — | BF16 MLA |
+| `glm_moe_dsa` | GLM-5 / GLM-5.1 | Supported | Default | Default | Unsupported (fail-fast) | Text | — | BF16 MLA + BF16 DSA |
+| `glm_moe_dsa_5_2` | GLM-5.2 | Supported | Default | Default | Unsupported (fail-fast) | Text | — | BF16 MLA + FP8 DSA |
+| `glm_moe_dsa_5_3` | GLM-5.3 | Supported | Contract-only | Contract-only | Supported | Text | Eagle3, DFlash, MTP | BF16 MLA + FP8 DSA |
+| `kimi_k31` | Kimi-K3.1-Pro | Supported | Contract-only | Contract-only | Contract-only | Text, Image | Eagle3, DFlash | BF16 MLA + FP8 DSA |
+| `kimi_k3` | Kimi-K3 | Supported | Contract-only | Contract-only | Unsupported (fail-fast) | Text | — | BF16 MLA |
+| `kimi_k25` | Kimi-K2.5 / K2.6 | Supported | Default | Default | Unsupported (fail-fast) | Text | — | BF16 MLA |
+| `kimi_linear` | Kimi-Linear-48B-A3B | Experimental | Contract-only | Contract-only | Unsupported (fail-fast) | Text | — | BF16 MLA |
+| `gpt_oss` | GPT-OSS-120B | Supported | Contract-only | Contract-only | Unsupported (fail-fast) | Text | Eagle3, DFlash | BF16 GQA |
+| `minimax_m25` | MiniMax-M2.5 | Experimental | Default | Default | Unsupported (fail-fast) | Text | — | BF16 GQA |
+| `mixtral` | Mixtral-8x7B / 8x22B | Experimental | Default | Default | Unsupported (fail-fast) | Text | — | BF16 GQA |
+
+For DeepSeek-V4.1-Flash-1214, the capability allowlist includes SM100 and excludes SM103. The v1.1.4 Hopper benchmarks cover H200. SM120 qualification covers single-batch decode, ViT smoke testing, and DSpark on NVIDIA RTX PRO 5000 72GB Blackwell.
+
+### Recent qualification scope on `main`
+
+- DeepSeek-V4.1-Flash (`#1016`) is additionally qualified on one node with 8× H20 (SM90a).
+- HY4-A49B ViT (`#1018`) and Kimi-K3.1-Pro MoonViT-V2 (`#1023`) image prefill are qualified on 32 Hopper GPUs.
+- HY4-Flash multi-frame video (`#1020`, `#1021`) is qualified on 8× H20 (SM90a) with prefix-cache digest isolation.
+- GLM-5.3 FP8 (`#1024`) on 8× SM120 (EP offload, eager decode) and HY4-A49B (`#1027`) on 16× SM120 (resident EP16) are qualified on RTX PRO 5000 Blackwell nodes. Kimi-K3.1-Pro SM120 (`#1019`, `#1022`) documents the 8×8 hardware floor and remains `Contract-only`.
+
 ## Matrix
 
 | Model family | Approx. scale | Precision / path | Hardware or topology | Support level | Evidence and notes |
