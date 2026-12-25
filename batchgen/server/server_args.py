@@ -1120,11 +1120,6 @@ def validate_server_args(args: ServerArgs) -> None:
                 "collectives. Use the default streamed prefill with the "
                 "prefix cache, or drop --enable-prefix-cache."
             )
-    if args.enable_cuda_graph and args.disable_cuda_graphs:
-        raise ValueError("--enable-cuda-graph conflicts with --disable-cuda-graphs")
-    require_cuda_graph_flag_supported(
-        args.model, enable_cuda_graph=args.enable_cuda_graph
-    )
     if args.cuda_graph_max_bucket_size <= 0 or args.cuda_graph_num_buckets <= 0:
         raise ValueError("--cuda-graph-max-bucket-size and --cuda-graph-num-buckets must be positive")
     validate_shared_runtime_capability(args)
@@ -1185,7 +1180,12 @@ def validate_server_args(args: ServerArgs) -> None:
 
 
 def validate_shared_runtime_capability(args: ServerArgs) -> None:
-    """Reject any unqualified shared-host configuration before allocation."""
+    """Validate graph policy in both modes and shared-host isolation when requested."""
+    if args.enable_cuda_graph and args.disable_cuda_graphs:
+        raise ValueError("--enable-cuda-graph conflicts with --disable-cuda-graphs")
+    require_cuda_graph_flag_supported(
+        args.model, enable_cuda_graph=args.enable_cuda_graph
+    )
     if args.runtime_mode == "exclusive":
         if args.lane_lease_manifest_fd is not None:
             raise ValueError(
@@ -1209,11 +1209,7 @@ def validate_shared_runtime_capability(args: ServerArgs) -> None:
         )
     if args.enable_ep_with_offloading and not launch_caps.supports_ep_offloading_in_shared:
         raise ValueError(
-            "shared mode rejects EP offloading for this model"
-        )
-    if args.enable_cuda_graph:
-        raise ValueError(
-            "shared mode rejects CUDA graph capture"
+            f"shared mode rejects EP offloading for this model {args.model!r} (--enable-ep-with-offloading)"
         )
     if args.watchdog_timeout is not None or args.decode_step_timeout is not None:
         raise ValueError(

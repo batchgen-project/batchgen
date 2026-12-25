@@ -10,9 +10,13 @@ MODULE_CONTRACT = {
         'WorkerManager.parameter_server_instance',
         'WorkerManager.host_kv_manager',
         'WorkerManager._generation',
+        'WorkerManager._islands',
+        'WorkerManager.request_queues',
         'WorkerManager.debug_state',
     ),
     "allowed_collaborators": (
+        'batchgen.contracts.parallel_declaration',
+        'batchgen.hardware.numa',
         'batchgen.worker.engine.batchgen_worker',
         'batchgen.worker.engine.composition_root',
         'batchgen.kv_cache.dual_host_kv_coordinator',
@@ -35,6 +39,9 @@ MODULE_CONTRACT = {
 }
 
 import contextlib
+from collections import deque
+from dataclasses import dataclass
+import queue
 import gc
 import json
 import logging
@@ -168,6 +175,162 @@ def _validate_shmem_enabled() -> None:
         )
 
 
+@dataclass
+class _Island:
+    index: int
+    devices: tuple
+    nodes: tuple
+    dist_addr: str
+    port_base: int
+    port_span: int
+    kv: Any = None
+    aux: Any = None
+    prefix: Any = None
+    weights: Any = None
+    flash_fd: int = -1
+    kda_fd: int = -1
+
+    def close(self):
+        self.prefix = self.kv = self.aux = self.weights = None
+        for name in ("flash_fd", "kda_fd"):
+            fd = getattr(self, name)
+            if fd >= 0:
+                os.close(fd)
+                setattr(self, name, -1)
+
+
+def _port_slices(args, count, lease):
+    host, port = args.dist_init_addr.rsplit(":", 1)
+    ports = range(int(port), int(port) + count)
+    base = args.pynccl_port_base
+    end = base + args.pynccl_port_span
+    span = args.pynccl_port_span // count
+    if (not span or min(base, ports.start) < 1 or max(end, ports.stop) > 65536
+            or args.listen_port in ports or args.listen_port in range(base, end)
+            or any(p in range(base, end) for p in ports)):
+        raise ValueError("invalid or overlapping island listen/dist/PyNccl ports")
+    if args.runtime_mode == "shared" and not set(ports).issubset(
+        getattr(lease, "dist_init_ports", ())
+    ):
+        raise ValueError("LaneLease.dist_init_ports must cover every island")
+    return [(f"{host}:{p}", base + i * span, span) for i, p in enumerate(ports)]
+
+
+@contextlib.contextmanager
+def _placement(nodes):
+    from batchgen.hardware.numa import node_cpulist, placement_mode, task_mempolicy
+
+    original = os.sched_getaffinity(0)
+    cpus = original.intersection(cpu for n in nodes for cpu in node_cpulist(n))
+    with task_mempolicy(placement_mode(nodes), nodes) as active:
+        if not active or not cpus:
+            raise RuntimeError(f"cannot bind island to NUMA nodes {nodes}")
+        os.sched_setaffinity(0, cpus)
+        try:
+            yield
+        finally:
+            os.sched_setaffinity(0, original)
+
+
+class _Broadcast:
+    def __init__(self, queues):
+        self.queues = queues
+
+    def put(self, item):
+        for channel in self.queues:
+            channel.put(item)
+
+
+def _startup_transient_contract(raw):
+    """Extract structural startup-transient contract for cross-island equality.
+
+    Live CUDA counters (allocator_gib, external_gib, retained_gib) vary by a
+    few MiB across physical GPUs/islands (matching ``reduce_across_ranks`` in
+    ``batchgen.worker.startup_transient``). Islands must still agree on flavor,
+    seam, padding_bsz, and availability, with finite non-negative measured
+    counters when available.
+    """
+    if not isinstance(raw, (list, tuple)):
+        return raw
+    contract = []
+    for entry in raw:
+        if not isinstance(entry, dict):
+            contract.append(entry)
+            continue
+        unavailable = entry.get("unavailable")
+        if unavailable is None and ("allocator_gib" in entry or "external_gib" in entry):
+            for key in ("allocator_gib", "external_gib", "retained_gib"):
+                val = entry.get(key)
+                if val is not None and (
+                    isinstance(val, bool)
+                    or not isinstance(val, (int, float))
+                    or val < 0
+                    or val != val  # NaN
+                    or val == float("inf")
+                ):
+                    raise ValueError(f"invalid startup_transient {key}={val!r}")
+        contract.append((
+            entry.get("flavor"),
+            entry.get("seam"),
+            entry.get("padding_bsz"),
+            unavailable,
+        ))
+    return tuple(contract)
+
+
+class _Responses:
+    """Replay startup publications in wire order to the scheduler pump."""
+
+    def __init__(self, wire):
+        self.wire = wire
+        self.pending = deque()
+
+    def get(self, timeout=None):
+        if self.pending:
+            return self.pending.popleft()
+        return self.wire.get(timeout=timeout)
+
+    def close(self):
+        self.wire.close()
+
+    def cancel_join_thread(self):
+        self.wire.cancel_join_thread()
+
+
+class _RankResponses:
+    def __init__(self, wire, args, rank):
+        self.wire = wire
+        self.identity = dict(generation=args.log_cohort, island_id=args.island_id,
+                             local_rank=rank)
+
+    def put(self, message, *args, **kwargs):
+        self.wire.put(dict(message, **self.identity), *args, **kwargs)
+
+
+def _island_worker(rank, devices, requests, responses, args, *signals):
+    # Only the child changes CUDA visibility. The parent can serve other
+    # threads throughout a restart without temporarily exposing a subset.
+    os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(devices)
+    from batchgen.hardware.numa import bind_process_or_thread_to_numa
+    bind_process_or_thread_to_numa(args.allowed_numa_nodes)
+    from batchgen.worker.engine.server_worker_main_loop import server_worker_main
+    server_worker_main(rank, requests, _RankResponses(responses, args, rank), args, *signals)
+
+
+class _ProcessGroup:
+    """One teardown and failure domain for all local spawn contexts."""
+
+    def __init__(self):
+        self.contexts = []
+        self.processes = []
+        self.error_files = []
+
+    def add(self, context):
+        self.contexts.append(context)
+        self.processes.extend(context.processes)
+        self.error_files.extend(getattr(context, "error_files", ()))
+
+
 class WorkerExitState:
     """Tracks worker failures that require the main process to exit."""
 
@@ -267,6 +430,16 @@ class WorkerManager:
 
         ensure_kv_catalog_initialized()
         self.args = server_args
+        self._islands = []
+        self.island_layout = None
+        if (getattr(server_args, "decode_moe_ep", None) is not None
+                or (getattr(server_args, "prefill_moe_mode", None) == "resident_ep"
+                    and getattr(server_args, "prefill_moe_ep", None) is not None)):
+            from batchgen.contracts.parallel_declaration import plan_island_layout
+            self.island_layout = plan_island_layout(server_args)
+            self.num_islands = self.island_layout.num_islands
+        if getattr(server_args, "numa_replicated_weights", False) and self.num_islands == 1:
+            raise ValueError("NUMA weight replication requires multi-island serving")
         try:
             mp.set_start_method("spawn", force=True)
         except RuntimeError:
@@ -372,6 +545,12 @@ class WorkerManager:
                 self.args.node_rank,
                 self.args.nnodes,
             )
+
+    num_islands = 1
+
+    @property
+    def response_generation(self):
+        return self._spawning_epoch
 
     def _build_restart_coordinator(self) -> RestartCoordinator:
         """One coordinator per server, inert on a single-node launch.
@@ -608,6 +787,12 @@ class WorkerManager:
         ``1 + local_rank``.
         """
         local_world_size = self._local_world_size or 0
+        if self.num_islands > 1:
+            return [f"node {self.args.node_rank} server"] + [
+                f"island {i} local_rank {rank}"
+                for i in range(self.num_islands)
+                for rank in range(self.island_layout.island_size)
+            ]
         first_global_rank = self.args.node_rank * local_world_size
         return [f"node {self.args.node_rank} server"] + [
             f"node {self.args.node_rank} rank {first_global_rank + local_rank}"
@@ -785,7 +970,9 @@ class WorkerManager:
         _diag(">>> config_torch_module_initializer")
         config_torch_module_initializer()
         _diag("<<< config_torch_module_initializer")
-        if self.args.host_kv_cache_size:
+        if self.num_islands > 1:
+            self._prepare_islands()
+        elif self.args.host_kv_cache_size:
             kv_start = _time.monotonic()
             try:
                 _diag(">>> allocate_host_kv_cache")
@@ -817,12 +1004,15 @@ class WorkerManager:
 
         model_start = _time.monotonic()
         _diag(">>> _load_model_resources")
-        self._load_model_resources()
+        if self.num_islands > 1 and self.args.numa_replicated_weights:
+            self._load_socket_weights()
+        else:
+            self._load_model_resources()
         _diag("<<< _load_model_resources")
         logger.info("[startup] Model resources loaded in %.2fs",
                     _time.monotonic() - model_start)
 
-        if self.args.enable_prefix_cache:
+        if self.args.enable_prefix_cache and self.num_islands == 1:
             self._initialize_prefix_cache_owner()
 
         spawn_start = _time.monotonic()
@@ -968,6 +1158,8 @@ class WorkerManager:
                     # Workers are gone, so nothing maps the Flash host-page
                     # arena any more; this was its last holder.
                     self._close_flash_host_pages_memfd()
+                    for island in getattr(self, "_islands", ()):
+                        island.close()
                     self._release_staged_weight_store()
                     runtime_dir = self.args.runtime_identity.runtime_dir
                     # Last holder of this run's liveness lock, and the lock file
@@ -1283,8 +1475,15 @@ class WorkerManager:
         Event's condition lock, which a rank killed inside ``set()`` can still
         hold.
         """
-        self.request_queue = self._mp_ctx.Queue()
+        self.request_queues = [self._mp_ctx.Queue() for _ in range(self.num_islands)]
+        self.request_queue = self.request_queues[0]
         self.response_queue = self._mp_ctx.Queue()
+        if self.num_islands > 1:
+            self.request_queue = _Broadcast(self.request_queues)
+            self.response_queue = _Responses(self.response_queue)
+            self._island_ready = [self._mp_ctx.Event() for _ in self.request_queues]
+            self._ready_event = self._mp_ctx.Event()
+            self._fatal_ack_event = self._mp_ctx.Event()
         self._cohort_shutdown_flag = self._mp_ctx.RawValue("b", 0)
         self._cohort_rendezvous_flag = self._mp_ctx.RawValue("b", 0)
 
@@ -1304,7 +1503,7 @@ class WorkerManager:
         this process, and ``close()`` releases the descriptors.
         """
         for label, channel in (
-            ("request", self.request_queue),
+            *(("request", q) for q in getattr(self, "request_queues", [self.request_queue])),
             ("response", self.response_queue),
         ):
             if channel is None:
@@ -1322,6 +1521,7 @@ class WorkerManager:
                         step,
                         exc_info=True,
                     )
+        self.request_queues = []
         self.request_queue = None
         self.response_queue = None
         # The flags belong to the cohort that was just torn down; the next
@@ -1330,7 +1530,10 @@ class WorkerManager:
         self._cohort_rendezvous_flag = None
 
     def _release_host_kv_sequences(self) -> None:
-        for manager in (self.host_kv_manager, self.host_kv_aux_manager):
+        managers = [self.host_kv_manager, self.host_kv_aux_manager]
+        if self.num_islands > 1:
+            managers = [m for island in self._islands for m in (island.kv, island.aux)]
+        for manager in managers:
             if manager is None:
                 continue
             release_all = getattr(manager, "release_all_sequences", None)
@@ -1565,6 +1768,7 @@ class WorkerManager:
         # Every phase runs inside one recovery scope: a restart that fails at
         # ANY point leaves the manager in the retryable workers_down state,
         # never stuck in "restarting".
+        spawning = False
         teardown_owned = False
         ready_everywhere = False
         phase = self._RESTART_PHASE_ARMED
@@ -1682,6 +1886,7 @@ class WorkerManager:
             self._worker_exit_state.clear()
             self._abort_restart_if_stopping()
             self._spawning_epoch = epoch
+            spawning = True
             self._call_spawn_on_main_thread(self._spawn_unless_stopping, timeout_s)
             self._start_worker_monitor()
             if coordinated:
@@ -1701,11 +1906,12 @@ class WorkerManager:
             # with hardcoded defaults.
             if self._pool_init_params_hook is None:
                 raise RuntimeError("worker restart requires a pool_init_params hook")
-            init_params = self._pool_init_params_hook()
-            self.request_queue.put({
-                "type": "init",
-                "max_output_len": init_params.get("max_output_len", 4096),
-            })
+            if self.num_islands == 1:
+                init_params = self._pool_init_params_hook()
+                self.request_queue.put({
+                    "type": "init",
+                    "max_output_len": init_params.get("max_output_len", 4096),
+                })
             spawn_to_ready_s = time.monotonic() - spawn_start
             if coordinated:
                 # P2 is the last ack, taken before the node-local scheduler
@@ -1726,6 +1932,17 @@ class WorkerManager:
         except BaseException as exc:
             reason = self._restart_failure_reason(exc)
             self._last_restart_error = reason
+            if self.num_islands > 1 and spawning and not self._stopping:
+                # The monitor deliberately defers to the restart owner while
+                # restarting. Reap the entire partial generation here.
+                self._monitor_stop_event.set()
+                with self._teardown_lock:
+                    if self.worker_process is not None and not self._stopping:
+                        try:
+                            self._stop_workers()
+                            self.worker_process = None
+                        except Exception:
+                            logger.exception("Could not reap failed island restart")
             self._coordinated_phase = None
             if teardown_owned:
                 self._teardown_lock.release()
@@ -1903,6 +2120,87 @@ class WorkerManager:
         _diag("  <<< _configure_host_kv_cache_budget")
         logger.info("Model Loaded. SHM: %s", self.model_info.get("shm_name"))
 
+    def _prepare_islands(self):
+        from batchgen.hardware.numa import gpu_numa_nodes, validate_allowed_numa_nodes
+        from batchgen.worker.server_config import island_layout_log_line
+
+        ports = _port_slices(self.args, self.num_islands, self._lane_lease)
+        width = self.island_layout.island_size
+        # Use CUDA's actual enumeration, including any inherited visibility
+        # mask. Physical NVML indices need not match CUDA ordinals.
+        devices = [str(torch.cuda.get_device_properties(i).uuid)
+                   for i in range(self._local_world_size)]
+        devices = [d if d.startswith("GPU-") else f"GPU-{d}" for d in devices]
+        if len(set(devices)) != width * self.num_islands:
+            raise ValueError("island GPU UUIDs must be distinct")
+        topology = gpu_numa_nodes(devices)
+        devices.sort(key=topology.__getitem__)
+        budget = self.args.host_kv_cache_size / self.num_islands
+        identity = self.args.runtime_identity
+        for i, section in enumerate(ports):
+            members = tuple(devices[i * width:(i + 1) * width])
+            nodes = validate_allowed_numa_nodes(sorted({topology[d] for d in members}))
+            island = _Island(i, members, nodes, *section)
+            self._islands.append(island)
+            with _placement(nodes):
+                result = self.allocate_host_kv_cache(
+                    budget, self.args.model,
+                    primary_shm_name=identity.host_kv_shm_name,
+                    aux_shm_name=identity.host_kv_aux_shm_name,
+                    enable_thp=self.args.fast_init, allowed_numa_nodes=nodes,
+                )
+                island.kv, island.aux = result if isinstance(result, tuple) else (result, None)
+                if self.args.enable_prefix_cache:
+                    _, island.prefix = self._create_prefix_owner(budget)
+                island.flash_fd = create_memfd(f"flash_host_pages_{i}")
+                island.kda_fd = create_memfd(f"kda_record_map_{i}")
+        logger.info("%s", island_layout_log_line(self.island_layout, self.args.host_kv_cache_size))
+
+    def _load_socket_weights(self):
+        from batchgen.hardware.numa import numa_node_meminfo
+        from batchgen.server.process_utils import get_model_aux_host_state
+
+        if os.getenv(PARAMETER_SERVER_ENDPOINT_ENV):
+            raise ValueError("replicated weights require a local parameter server")
+        aux = get_model_aux_host_state(self.args.model, cache_dir=self.args.cache_dir)
+        budget = int(self.args.host_kv_cache_size * (1 << 30) / self.num_islands)
+        query = int(self.args.input_ids_pool_size_gb * (1 << 30) / self.num_islands)
+        # KV and prefix regions already exist. Reserve outstanding worker
+        # allocations once per island and the parameter server once per node.
+        by_node = {}
+        for island in self._islands:
+            if len(island.nodes) != 1:
+                raise ValueError("replicated weights require one NUMA node per island")
+            by_node.setdefault(island.nodes[0], []).append(island)
+        # The launch preflight already covers one copy. Use its actual
+        # allocator lengths (including metadata), never the checkpoint
+        # tensor sum or an envelope, to admit all additional copies.
+        def load_node(node):
+            with _placement((node,)):
+                original = self._allowed_numa_nodes
+                try:
+                    self._allowed_numa_nodes = (node,)
+                    self._load_model_resources()
+                finally:
+                    self._allowed_numa_nodes = original
+                for island in by_node[node]:
+                    island.weights = self.parameter_server_instance
+
+        first = next(iter(by_node))
+        load_node(first)
+        weight_bytes = sum(os.fstat(fd).st_size for fd in (
+            self._get_weights_memfd_fd(), self._get_tensor_meta_memfd_fd()
+        ))
+        for node, islands in by_node.items():
+            required = (0 if node == first else weight_bytes) + len(islands) * (
+                query + (aux.bytes_for(budget) if aux else 0)
+            )
+            if required > numa_node_meminfo(node).mem_free_bytes:
+                raise MemoryError(f"NUMA node {node} needs {required} bytes for replicated serving")
+        for node in by_node:
+            if node != first:
+                load_node(node)
+
     def _spawn_workers(self) -> None:
         local_device_count = torch.cuda.device_count()
         if local_device_count == 0:
@@ -2019,7 +2317,7 @@ class WorkerManager:
             prefix_memfd_pid=self._get_prefix_memfd_pid(),
             prefix_memfd_fd=self._get_prefix_memfd_fd(),
             kda_record_map_memfd_pid=os.getpid(),
-            kda_record_map_memfd_fd=self._get_kda_record_map_memfd_fd(),
+            kda_record_map_memfd_fd=-1 if getattr(self, "_islands", None) else self._get_kda_record_map_memfd_fd(),
             kv_memfd_pid=self._get_kv_memfd_pid(),
             kv_memfd_fd=self._get_kv_memfd_fd(),
             kv_aux_memfd_fd=self._get_kv_aux_memfd_fd(),
@@ -2027,7 +2325,7 @@ class WorkerManager:
             weights_memfd_fd=self._get_weights_memfd_fd(),
             tensor_meta_memfd_fd=self._get_tensor_meta_memfd_fd(),
             flash_host_pages_memfd_pid=os.getpid(),
-            flash_host_pages_memfd_fd=self._get_flash_host_pages_memfd_fd(),
+            flash_host_pages_memfd_fd=-1 if getattr(self, "_islands", None) else self._get_flash_host_pages_memfd_fd(),
             island_id=self._island_id,
             allowed_numa_nodes=self._allowed_numa_nodes,
             distributed_weight_config=(
@@ -2067,33 +2365,95 @@ class WorkerManager:
                 f"spawned from {threading.current_thread().name!r} would be "
                 "killed when that thread exits."
             )
-        # This cohort's slots must not still hold the phases of the cohort a
-        # restart replaced: the record outlives one cohort, its slots do not.
         if self._startup_phases is not None:
-            self._startup_phases.reset(
-                range(1, self._startup_phases.slots)
-            )
+            self._startup_phases.reset(range(1, self._startup_phases.slots))
         # Match torchrun/vLLM/SGLang: default each spawned GPU worker rank to 1
         # OpenMP thread unless the caller explicitly configured OMP_NUM_THREADS,
         # preventing N_ranks * N_cores OpenMP barrier/mutex thrashing on
         # many-core hosts (e.g. BuildPageTable during decode page boundaries).
         os.environ.setdefault("OMP_NUM_THREADS", "1")
-        self.worker_process = mp.spawn(
-            server_worker_main,
-            args=(
-                self.request_queue,
-                self.response_queue,
-                args,
-                self._ready_event,
-                self._fatal_ack_event,
-                self._cohort_shutdown_flag,
-                self._cohort_rendezvous_flag,
-                self._startup_phases,
-            ),
-            nprocs=local_world_size,  # Use world_size-derived count, not device_count
-            join=False,
-            daemon=True,
+        if not getattr(self, "_islands", None):
+            self.worker_process = mp.spawn(
+                server_worker_main,
+                args=(
+                    self.request_queue,
+                    self.response_queue,
+                    args,
+                    self._ready_event,
+                    self._fatal_ack_event,
+                    self._cohort_shutdown_flag,
+                    self._cohort_rendezvous_flag,
+                    self._startup_phases,
+                ),
+                nprocs=local_world_size,
+                join=False,
+                daemon=True,
+            )
+            return
+
+        # Own each context immediately, including during a partial spawn.
+        group = _ProcessGroup()
+        for island in self._islands:
+            group.add(self._spawn_island(island, args))
+            self.worker_process = group
+
+    def _spawn_island(self, island, template):
+        from copy import copy
+
+        args = copy(template)
+        layout = self.island_layout.cohort_layout
+        args.local_world_size = args.world_size = local_world_size = self.island_layout.island_size
+        args.island_id = island.index
+        args.allowed_numa_nodes = island.nodes
+        args.dist_init_addr = island.dist_addr
+        args.pynccl_port_base = island.port_base
+        args.pynccl_port_span = island.port_span
+        args.prefill_attention_tp = layout.prefill.attention.group_size
+        args.decode_attention_tp = layout.decode.attention.group_size
+        args.prefill_moe_ep = layout.prefill.moe.group_size
+        args.decode_moe_ep = layout.decode.moe.group_size
+        args.host_kv_cache_size = args.global_host_kv_cache_size_gb = (
+            self.args.host_kv_cache_size / self.num_islands
         )
+        args.input_ids_pool_size_gb /= self.num_islands
+        args.query_book_shm_prefix += f"i{island.index}_"
+        args.kda_record_map_memfd_fd = island.kda_fd
+        args.flash_host_pages_memfd_fd = island.flash_fd
+        args.kv_memfd_pid = os.getpid()
+        args.kv_memfd_fd = island.kv.memfd_fd()
+        if island.aux is not None:
+            args.kv_aux_memfd_fd = island.aux.memfd_fd()
+        if island.prefix is not None:
+            args.prefix_memfd_pid = os.getpid()
+            args.prefix_memfd_fd = island.prefix.memfd_fd()
+        if island.weights is not None:
+            ps = island.weights.parameter_server
+            args.weights_memfd_fd = ps.weights_memfd_fd()
+            args.tensor_meta_memfd_fd = ps.tensor_meta_memfd_fd()
+        # Set CUDA_VISIBLE_DEVICES in the spawn environment before child Python
+        # starts: spawn imports worker_manager (and CUDA-probing extensions)
+        # before calling _island_worker, so setting the env var inside the
+        # child entrypoint is too late and causes every island to bind GPUs 0..k-1.
+        # _spawn_workers runs exclusively on the main thread, and mp.spawn
+        # executes posix_spawn/execve for all nprocs synchronously before returning.
+        previous_cuda_visible = os.environ.get("CUDA_VISIBLE_DEVICES")
+        os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(island.devices)
+        try:
+            return mp.spawn(
+                _island_worker,
+                args=(island.devices, self.request_queues[island.index],
+                      self.response_queue.wire, args, self._island_ready[island.index],
+                      self._fatal_ack_event, self._cohort_shutdown_flag,
+                      self._cohort_rendezvous_flag, self._startup_phases),
+                nprocs=local_world_size,
+                join=False,
+                daemon=True,
+            )
+        finally:
+            if previous_cuda_visible is None:
+                os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+            else:
+                os.environ["CUDA_VISIBLE_DEVICES"] = previous_cuda_visible
 
     # The durable KDA record map region is an anonymous memfd owned by this
     # process, published to the workers like the host-KV regions below. It is
@@ -2183,6 +2543,67 @@ class WorkerManager:
             return ps.parameter_server.tensor_meta_memfd_fd()
         return -1
 
+    def _start_island_consumer(self):
+        # Only this generation's daemon ever blocks on its startup wire.
+        # On worker death a truncated frame can hang get() even with timeout.
+        responses = self.response_queue
+        events = self._island_ready
+        epoch = self.response_generation
+        errors = queue.Queue()
+        cancelled = threading.Event()
+        done = threading.Event()
+
+        def consume():
+            deployments = {}
+            capacities = set()
+            try:
+                while not cancelled.is_set():
+                    if len(deployments) == len(capacities) == len(events):
+                        return
+                    try:
+                        item = responses.wire.get(timeout=0.2)
+                    except queue.Empty:
+                        continue
+                    i = item["island_id"]
+                    if item["generation"] != epoch or i not in range(len(events)):
+                        raise ValueError("invalid island startup identity")
+                    kind = item["type"]
+                    if kind == "pool_shutdown":
+                        raise RuntimeError(item.get("error") or "island stopped during startup")
+                    if kind in ("deployment_capacity", "trajectory_pool_capacity"):
+                        if item["local_rank"] != 0:
+                            raise ValueError("capacity publication requires island leader")
+                    if kind == "deployment_capacity":
+                        signature = (
+                            item["max_model_len"],
+                            item["code_identity"],
+                            _startup_transient_contract(item["startup_transient"]),
+                        )
+                        if deployments and signature != next(iter(deployments.values())):
+                            raise ValueError(
+                                f"island {i} deployment capacity mismatch: "
+                                "('max_model_len', 'code_identity', 'startup_transient')"
+                            )
+                        deployments[i] = signature
+                        config = ServerConfig.from_dict(item["server_config"])
+                        logger.info("%s", config.log_line(epoch + 1, self.args.node_rank, island_id=i))
+                    elif kind == "trajectory_pool_capacity":
+                        if (item.get("capacity_semantics_version") != 1
+                                or type(item.get("total_capacity")) is not int
+                                or item["total_capacity"] <= 0):
+                            raise ValueError(f"invalid trajectory_pool_capacity for island {i}")
+                        capacities.add(i)
+                    responses.pending.append(item)
+            except BaseException as error:
+                errors.put(error)
+            finally:
+                done.set()
+
+        params = self._pool_init_params_hook() if self._pool_init_params_hook else {}
+        threading.Thread(target=consume, name="island-readiness", daemon=True).start()
+        self.request_queue.put({"type": "init", "max_output_len": params.get("max_output_len", 4096)})
+        return done, errors, cancelled
+
     def _wait_for_workers_ready(
         self,
         timeout_s: Optional[float] = None,
@@ -2191,24 +2612,40 @@ class WorkerManager:
         if self.worker_process is None:
             return
         deadline = None if timeout_s is None else time.monotonic() + timeout_s
-        while not self._ready_event.wait(timeout=self._monitor_interval_s):
-            # A local rank blocked in a rendezvous its peers will never join
-            # shows no failure of its own, so the peers' verdict is polled
-            # beside the local one rather than waited out.
-            if peer_check is not None:
-                peer_check()
-            if deadline is not None and time.monotonic() >= deadline:
-                raise TimeoutError("worker cohort did not become ready before restart timeout")
-            if self._worker_exit_state.is_failed():
-                reason = (
-                    self._worker_exit_state.reason
-                    or "Worker failed during startup"
-                )
-                raise RuntimeError(reason)
-            exit_reason = self._collect_worker_exit_reason()
-            if exit_reason:
-                self._worker_exit_state.set_failure(exit_reason)
-                raise RuntimeError(exit_reason)
+        if self.num_islands > 1:
+            done, errors, cancelled = self._start_island_consumer()
+        try:
+            while True:
+                if self.num_islands == 1:
+                    if self._ready_event.wait(timeout=self._monitor_interval_s):
+                        return
+                elif done.wait(timeout=self._monitor_interval_s):
+                    if not errors.empty():
+                        raise errors.get()
+                    if all(event.is_set() for event in self._island_ready):
+                        self._ready_event.set()
+                        return
+                    time.sleep(0.01)
+                # A local rank blocked in a rendezvous its peers will never join
+                # shows no failure of its own, so the peers' verdict is polled
+                # beside the local one rather than waited out.
+                if peer_check is not None:
+                    peer_check()
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise TimeoutError("worker cohort did not become ready before restart timeout")
+                if self._worker_exit_state.is_failed():
+                    reason = (
+                        self._worker_exit_state.reason
+                        or "Worker failed during startup"
+                    )
+                    raise RuntimeError(reason)
+                exit_reason = self._collect_worker_exit_reason()
+                if exit_reason:
+                    self._worker_exit_state.set_failure(exit_reason)
+                    raise RuntimeError(exit_reason)
+        finally:
+            if self.num_islands > 1:
+                cancelled.set()
 
     def _start_worker_monitor(self) -> None:
         if self.worker_process is None:
@@ -2933,7 +3370,7 @@ class WorkerManager:
             return primary_mgr, aux_mgr
 
         config = build_server_host_kv_config(
-            host_kv_cache_size=host_kv_cache_size_gb * (1024**3),
+            host_kv_cache_size=int(host_kv_cache_size_gb * (1024**3)),
             model_name=model_name,
             shm_name=primary_shm_name,
             kv_dtype=kv_dtype,
@@ -2950,6 +3387,11 @@ class WorkerManager:
         return host_paged_kv_manager
 
     def _initialize_prefix_cache_owner(self) -> None:
+        self.prefix_cache_runtime_config, self.prefix_cache_coordinator = (
+            self._create_prefix_owner(self.args.host_kv_cache_size)
+        )
+
+    def _create_prefix_owner(self, budget_gib):
         from batchgen.kv_cache.dual_host_kv_coordinator import (
             DualHostKVCoordinator,
         )
@@ -2959,7 +3401,7 @@ class WorkerManager:
         )
 
         # Size the index from the same Host-KV split the workers use.
-        host_budget = int(self.args.host_kv_cache_size * (1024**3))
+        host_budget = int(budget_gib * (1024**3))
         identity = self.args.runtime_identity
         configs = DualHostKVCoordinator.build_host_configs(
             self.args.model, host_budget,
@@ -2973,7 +3415,7 @@ class WorkerManager:
             aux_config = None
         else:
             host_config, aux_config = configs
-        self.prefix_cache_runtime_config = build_prefix_cache_runtime_config(
+        config = build_prefix_cache_runtime_config(
             model_name=self.args.model,
             kv_dtype=self.args.kv_dtype,
             host_kv_config=host_config,
@@ -2981,9 +3423,9 @@ class WorkerManager:
             shm_name=self.args.runtime_identity.prefix_cache_shm_name,
             debug_stats=self.args.prefix_cache_debug_stats,
         )
-        self.prefix_cache_coordinator = create_host_prefix_cache_coordinator(
+        return config, create_host_prefix_cache_coordinator(
             core_engine_module=bg_lib,
-            runtime_config=self.prefix_cache_runtime_config,
+            runtime_config=config,
             create_region=True,
         )
 
