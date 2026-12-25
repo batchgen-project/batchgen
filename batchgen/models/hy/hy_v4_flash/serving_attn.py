@@ -135,7 +135,7 @@ def _append_fp8_ds_mla(cache, new_kv, slots, stage, stage_slots):
 def attention(module, hidden, positions, slots, block_table, kv_slots, kv_store, *,
               decode, index_rows=None, dense_cu_seqlens=None, max_fresh_length=None,
               dense_tiles=None, rotary_pair=None, swa_cached=None, dense_dsa_cached=None,
-              kv_staging_row=None, stage_kv_slots=None):
+              kv_staging_row=None, stage_kv_slots=None, selection_callback=None):
     """index_rows updates the compressed group state and returns logical indices."""
     cos, sin = module.rotary_emb(positions) if rotary_pair is None else rotary_pair
     qc, nope, rope, new_kv = project_mla_2d(module, hidden, cos, sin)
@@ -165,6 +165,8 @@ def attention(module, hidden, positions, slots, block_table, kv_slots, kv_store,
         if index_rows is None:
             raise ValueError("DSA requires its compressed index state")
         logical = index_rows(module.compressed_indexer, hidden, qc)
+        if selection_callback is not None:
+            selection_callback(logical)
     if dense_cu_seqlens is not None:
         if decode or max_fresh_length is None:
             raise ValueError("Dense prefill requires fresh sequence lengths")

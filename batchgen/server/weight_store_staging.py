@@ -27,21 +27,19 @@ written into the run's runtime directory, that names the staged files.
 from __future__ import annotations
 
 import contextlib
-import ctypes
 import fcntl
 import json
 import logging
 import os
-import platform
 import shlex
 import shutil
-import sys
 import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, ContextManager, Iterator, List, Optional, Tuple
 
+from batchgen.hardware import numa
 from batchgen.worker.engine.composition_root import get_distributed_weight_store_adapter
 
 MODULE_CONTRACT = {
@@ -89,11 +87,6 @@ _GIB = 1 << 30
 # copying holds LOCK_EX, which a start waits out in a blocking LOCK_SH instead.
 _EXCLUSIVE_RETRY_S = 0.1
 _EXCLUSIVE_RETRIES = 100
-
-_MPOL_DEFAULT = 0
-_MPOL_INTERLEAVE = 3
-_SYS_SET_MEMPOLICY = {"x86_64": 238, "amd64": 238, "aarch64": 237, "arm64": 237}
-_NODE_ONLINE_PATH = "/sys/devices/system/node/online"
 
 
 class WeightStoreStagingError(RuntimeError):
@@ -222,62 +215,36 @@ def shm_remount_command(
 # --------------------------------------------------------------------------- #
 
 
-def _online_nodes() -> List[int]:
-    try:
-        text = Path(_NODE_ONLINE_PATH).read_text().strip()
-    except OSError:
-        return []
-    nodes: List[int] = []
-    for part in filter(None, text.split(",")):
-        low, _, high = part.partition("-")
-        nodes.extend(range(int(low), int(high or low) + 1))
-    return nodes
-
-
 @contextlib.contextmanager
 def interleave_all_nodes() -> Iterator[None]:
-    """Run the body under an all-nodes ``MPOL_INTERLEAVE`` task mempolicy.
+    """Run the body under an ``MPOL_INTERLEAVE`` task mempolicy across every
+    node this process may allocate on.
 
     The policy is per thread, so the staged copy's tmpfs pages, allocated
-    when this thread writes them, are spread across every NUMA node instead
-    of landing on the copying thread's node. A thread started inside the
-    body inherits the policy (the kernel copies it on clone), which is how
-    the copy threads get it. ``MPOL_DEFAULT`` is restored on exit. Without NUMA syscalls (not Linux, an unknown architecture) or with
-    a single node there is nothing to interleave and the body runs as is.
+    when this thread writes them, are spread across the nodes instead of
+    landing on the copying thread's node. A thread started inside the body
+    inherits the policy (the kernel copies it on clone), which is how the
+    copy threads get it. The node set is the effective one
+    (:func:`batchgen.hardware.numa.resolve_effective_numa_nodes`): online
+    nodes narrowed by the cpuset and by a ``numactl --membind`` the server
+    was started under, so staging never spreads pages onto a socket the
+    launch excluded. The previous policy is restored on exit. Without NUMA
+    syscalls (not Linux, an unknown architecture) or with a single node
+    there is nothing to interleave and the body runs as is.
     """
-    number = _SYS_SET_MEMPOLICY.get(platform.machine())
-    nodes = _online_nodes() if sys.platform.startswith("linux") else []
-    if number is None or len(nodes) < 2:
-        yield
-        return
-    libc = ctypes.CDLL(None, use_errno=True)
-    words = max(nodes) // 64 + 1
-    mask = (ctypes.c_ulong * words)()
-    for node in nodes:
-        mask[node // 64] |= 1 << (node % 64)
-    if libc.syscall(
-        ctypes.c_long(number),
-        ctypes.c_int(_MPOL_INTERLEAVE),
-        mask,
-        ctypes.c_ulong(words * 64 + 1),
-    ) != 0:
-        logger.warning(
-            "set_mempolicy(MPOL_INTERLEAVE, nodes %s) failed: %s; the staged "
-            "weight store is placed by the default policy",
-            nodes,
-            os.strerror(ctypes.get_errno()),
-        )
-        yield
-        return
     try:
-        yield
-    finally:
-        libc.syscall(
-            ctypes.c_long(number),
-            ctypes.c_int(_MPOL_DEFAULT),
-            None,
-            ctypes.c_ulong(0),
+        nodes = numa.resolve_effective_numa_nodes()
+    except numa.NumaPlacementError as error:
+        logger.warning(
+            "%s; the staged weight store is placed by the default policy", error
         )
+        nodes = ()
+    if len(nodes) < 2 or not numa.numa_syscalls_available():
+        yield
+        return
+    # A refused policy is logged by task_mempolicy; the copy still runs.
+    with numa.task_mempolicy(numa.MPOL_INTERLEAVE, nodes):
+        yield
 
 
 # --------------------------------------------------------------------------- #

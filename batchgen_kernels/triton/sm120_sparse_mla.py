@@ -77,11 +77,11 @@ def _sparse_stage1(q_rope, q_abs, cache, indices, lengths, output, lse,
     r = tl.arange(0, 64)
     rows = n * H + h
     q = q_abs + rows[:, None] * 512 + d[None, :]
-    q0 = tl.load(q, mask=h_mask[:, None], other=0.0)
-    q1 = tl.load(q + 128, mask=h_mask[:, None], other=0.0)
-    q2 = tl.load(q + 256, mask=h_mask[:, None], other=0.0)
-    q3 = tl.load(q + 384, mask=h_mask[:, None], other=0.0)
-    qr = tl.load(q_rope + rows[:, None] * 64 + r[None, :], mask=h_mask[:, None], other=0.0)
+    q0 = tl.load(q, h_mask[:, None], other=0.0)
+    q1 = tl.load(q + 128, h_mask[:, None], other=0.0)
+    q2 = tl.load(q + 256, h_mask[:, None], other=0.0)
+    q3 = tl.load(q + 384, h_mask[:, None], other=0.0)
+    qr = tl.load(q_rope + rows[:, None] * 64 + r[None, :], h_mask[:, None], other=0.0)
     m = tl.full((16,), float("-inf"), tl.float32)
     denom = tl.zeros((16,), tl.float32)
     a0 = tl.zeros((16, 128), tl.float32)
@@ -126,12 +126,12 @@ def _sparse_stage1(q_rope, q_abs, cache, indices, lengths, output, lse,
     safe = tl.where(denom > 0.0, denom, 1.0)
     inv = 1.0 / safe
     result = (n * SPLITS + split) * H + h
-    tl.store(lse + result, m * 0.6931471805599453 + tl.log(safe), mask=h_mask)
+    tl.store(lse + result, m * 0.6931471805599453 + tl.log(safe), h_mask)
     out = output + result[:, None] * 512 + d[None, :]
-    tl.store(out, a0 * inv[:, None], mask=h_mask[:, None])
-    tl.store(out + 128, a1 * inv[:, None], mask=h_mask[:, None])
-    tl.store(out + 256, a2 * inv[:, None], mask=h_mask[:, None])
-    tl.store(out + 384, a3 * inv[:, None], mask=h_mask[:, None])
+    tl.store(out, a0 * inv[:, None], h_mask[:, None])
+    tl.store(out + 128, a1 * inv[:, None], h_mask[:, None])
+    tl.store(out + 256, a2 * inv[:, None], h_mask[:, None])
+    tl.store(out + 384, a3 * inv[:, None], h_mask[:, None])
 
 
 @triton.jit

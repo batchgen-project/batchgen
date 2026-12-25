@@ -27,6 +27,7 @@ MODULE_CONTRACT = {
     ),
     "state_lifetime": "phase",
     "owned_mutable_state": (
+        "PhaseLifecycleObserver._target",
         "PhaseRuntime._held_decode_phase_context",
         "PhaseRuntime.phase",
         "PhaseRuntime.live_phase_key",
@@ -65,6 +66,28 @@ def assert_decode_phase_active(held_context: Any, *, rank: Any) -> None:
             "decode-phase context; a decode phase enters through "
             "_enter_decode_phase_context in generate()"
         )
+
+
+class PhaseLifecycleObserver:
+    """Let a decode context outlive its model without forwarding late events."""
+
+    def __init__(self, target):
+        self._target = target
+
+    def detach(self):
+        self._target = None
+
+    def on_sequences_evicted(self, ids):
+        if self._target is not None:
+            self._target.on_sequences_evicted(ids)
+
+    def on_sequences_resumed(self, ids):
+        if self._target is not None:
+            self._target.on_sequences_resumed(ids)
+
+    def on_sequences_finished(self, ids):
+        if self._target is not None:
+            self._target.on_sequences_finished(ids)
 
 
 class PhaseRuntime:

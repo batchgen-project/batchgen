@@ -31,7 +31,6 @@ _DOWN = "model.layers.1.mlp.experts.down_proj"
 _SINK = "model.layers.0.self_attn.learnable_sink_param"
 _IHC = "model.hc_head.hc_head_fn"
 _NORM = "model.norm.weight"
-_VIT = "vit.embeddings.position_embedding.weight"
 _DFLY = "model.dfly_layers.final_norm.weight"
 
 
@@ -50,7 +49,7 @@ def _write_checkpoint(directory, hf, *, full_depth):
     for i, name in enumerate(sorted(expected_tensor_names(config))):
         group, is_deferred = classify(name)
         if is_deferred:
-            if name in (_VIT, _DFLY):
+            if name == _DFLY:
                 shards[i % len(shards)][name] = torch.full((37,), -1)
             continue
         param = params[_target_name(name)]
@@ -141,7 +140,7 @@ def test_manifest_matches_legacy_leases_and_only_reads_served_headers(tiny_publi
     served = {name for name in index if not classify(name)[1]}
     assert set(headers) == served and len(headers) == len(served)
     assert payloads == []
-    assert set(index) - served == {_VIT, _DFLY}
+    assert set(index) - served == {_DFLY}
     assert manifest.deferred_counts == Counter(classify(name)[0] for name in set(index) - served)
 
     extents = [extent for shard in manifest.shards for extent in shard.extents]
@@ -299,7 +298,7 @@ def test_converted_file_refusals(tiny_publication, tmp_path, missing):
             manifest.validate_converted(converted)
 
 
-@pytest.mark.parametrize("key, group", [("vit", "vit"), (_DFLY, "dfly")])
+@pytest.mark.parametrize("key, group", [(_DFLY, "dfly")])
 def test_publication_request_and_leases_refuse_deferred_keys(tiny_publication, key, group):
     directory, config, _ = tiny_publication
     message = f"HY4 deferred weight group {group!r} requested by key {key!r}"

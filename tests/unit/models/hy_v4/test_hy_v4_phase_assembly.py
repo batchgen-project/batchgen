@@ -476,3 +476,30 @@ def test_manager_refuses_missing_initializer_parameter_server(checkpoint):
     initializer.loaded_model_config = replace(initializer.loaded_model_config)
     with pytest.raises(ValueError, match=r"__init__: loaded_model_config\.parameter_server"):
         _build_manager(initializer)
+
+
+@pytest.mark.parametrize("share", [False, True])
+def test_vision_weights_only_materialize_in_prefill(make_manager, monkeypatch, share):
+    from batchgen.models.hy.hy_v4.vision import HyV4VisionConfig, HyV4VisionEncoder
+
+    manager, _, _, _ = make_manager()
+    monkeypatch.setattr(manager, "_cuda_device", lambda operation: torch.device("cpu"))
+    config = manager.loaded_model_config
+    vision = SimpleNamespace(**vars(HyV4VisionConfig()))
+    vision.hidden_size, vision.intermediate_size = 16, 32
+    vision.max_image_size, vision.out_hidden_size = 32, config.hidden_size
+    config.vision_config = vision
+    state = HyV4VisionEncoder(vision).state_dict()
+    manager.parameter_server.skeleton_state_dict.update({"vit." + k: v for k, v in state.items()})
+    if share:
+        manager.share_skeleton_on_device()
+        assert not any(k.startswith("vit.") for k in manager._device_skeleton)
+    ctx = PhaseEnterContext(comm=object(), max_num_seq=1)
+    for phase in ("prefill", "decode"):
+        key = PhaseKey(phase, "streamed")
+        model, _ = manager.phase_enter(key, ctx)
+        if phase == "prefill":
+            torch.testing.assert_close(model.vit.state_dict(), state)
+        else:
+            assert not hasattr(model, "vit")
+        manager.phase_exit(key, ExitMode.RETIRE)

@@ -182,8 +182,10 @@ def _ids(input_ids):
     return ids
 
 
-def compute_mrope_positions(input_ids, grid_thw=(), config=_DEFAULT_CONFIG):
+def compute_mrope_positions(input_ids, grid_thw=(), config=None):
     """Return CPU [T,H,W] positions and the offset to add to physical decode positions."""
+    if config is None:
+        config = _DEFAULT_CONFIG
     ids = _ids(input_ids)
     grids = media_grids(grid_thw, config)
     pos = torch.empty((3, len(ids)), dtype=torch.long)
@@ -295,7 +297,9 @@ def smart_resize_video(h, w, config):
 class HYV4FlashProcessor:
     """Consumes tokenized template output and media in placeholder order."""
 
-    def __init__(self, config=_DEFAULT_CONFIG, processor_config=None):
+    def __init__(self, config=None, processor_config=None):
+        if config is None:
+            config = _DEFAULT_CONFIG
         self.config = config
         # Published processor_config.json image_processor defaults.
         opts = (

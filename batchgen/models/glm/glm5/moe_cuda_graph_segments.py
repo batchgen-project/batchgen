@@ -432,7 +432,11 @@ class Glm5MoEGraphBufferPool:
         return self._deepep_request is not None
 
     def _capacity_for(self, bucket_size: int) -> int:
-        from batchgen.models.glm.glm5.moe_backend import decode_row_alignment
+        from .fp8_backend import is_sm120
+        from .moe_backend import decode_row_alignment
+
+        if is_sm120(self.device):
+            return 0
         return ragged_row_capacity(
             self.world_size * int(bucket_size),
             self.num_experts_per_tok,
@@ -788,6 +792,9 @@ class Glm5MoEGraphSegment:
         # from the server's --enable-deepep; absent or False keeps the NCCL
         # all_gather / reduce_scatter path, which stays the default.
         self.deepep_ll = bool(getattr(moe, "glm5_deepep_ll", False))
+        self._sm120 = getattr(moe, "_sm120", False)
+        if self._sm120 and self.deepep_ll:
+            raise ValueError("SM120 grouped MoE requires BF16 tokens before dispatch")
         # The routed weights of the masked m-grouped GEMM chain, bound once:
         # the stacks are process-lifetime after ``_init_fp8_blockwise_weights``
         # (the PSM's preallocated stacks keep their addresses across a
@@ -831,7 +838,7 @@ class Glm5MoEGraphSegment:
         # quantize already relies on -- but it does move work off the
         # overlapped stream, so it is the site to disable first
         # (GLM5_NORM_QUANT_FUSE_DISABLED_SITES) if the step gets slower.
-        self._fuse_shared_expert_norm_quant = glm5_norm_quant_fuse_site_enabled(
+        self._fuse_shared_expert_norm_quant = not self._sm120 and glm5_norm_quant_fuse_site_enabled(
             "shared_expert"
         )
         if self._fuse_shared_expert_norm_quant:
@@ -1216,33 +1223,40 @@ class Glm5MoEGraphSegment:
             rows_per_rank=bucket_size,
         )
 
-        # No memset (see the eager path): TMA extents clip to seqlens[e] and
-        # act_quant_ragged skips every row that is not a live token.
-        from batchgen.models.glm.glm5.moe_backend import decode_row_alignment
-        expert_counts, cu_seqlens, topk_pos = dispatch_scatter_ragged(
-            bufs.all_tokens,
-            bufs.topk_indices,
-            bufs.dispatched_x,
-            self.expert_start,
-            self.num_local_experts,
-            bufs.expert_counts,
-            bufs.expert_counters,
-            bufs.cu_seqlens,
-            bufs.topk_pos,
-            row_align=decode_row_alignment(self.device),
-        )
+        if self._sm120:
+            from .moe_backend import sm120_decode_moe
 
-        self._fp8_blockwise_gemm_3d(bufs, expert_counts, cu_seqlens)
+            routed_global_output = sm120_decode_moe(
+                self.moe, bufs.all_tokens, bufs.topk_weights, bufs.topk_indices,
+            )
+        else:
+            # No memset (see the eager path): TMA extents clip to seqlens[e] and
+            # act_quant_ragged skips every row that is not a live token.
+            from batchgen.models.glm.glm5.moe_backend import decode_row_alignment
+            expert_counts, cu_seqlens, topk_pos = dispatch_scatter_ragged(
+                bufs.all_tokens,
+                bufs.topk_indices,
+                bufs.dispatched_x,
+                self.expert_start,
+                self.num_local_experts,
+                bufs.expert_counts,
+                bufs.expert_counters,
+                bufs.cu_seqlens,
+                bufs.topk_pos,
+                row_align=decode_row_alignment(self.device),
+            )
 
-        routed_global_output = reduce_weighted_scatter(
-            bufs.expert_out,
-            topk_pos,
-            bufs.topk_weights,
-            global_rows,
-            self.hidden_size,
-            self.num_experts_per_tok,
-            output=bufs.routed_global_output,
-        )
+            self._fp8_blockwise_gemm_3d(bufs, expert_counts, cu_seqlens)
+
+            routed_global_output = reduce_weighted_scatter(
+                bufs.expert_out,
+                topk_pos,
+                bufs.topk_weights,
+                global_rows,
+                self.hidden_size,
+                self.num_experts_per_tok,
+                output=bufs.routed_global_output,
+            )
 
         import torch.distributed as dist
 

@@ -23,12 +23,15 @@ from typing import Optional, Tuple
 
 import torch
 
+logger = logging.getLogger(__name__)
+
 try:
     import triton
     import triton.language as tl
 
     HAS_TRITON = True
-except ImportError:  # pragma: no cover - CPU-only test environments
+except ImportError as exc:  # pragma: no cover - CPU-only test environments
+    logger.warning("Triton unavailable (%s); HY4-Flash fused Triton ops disabled", exc)
     HAS_TRITON = False
     triton = None
     tl = None

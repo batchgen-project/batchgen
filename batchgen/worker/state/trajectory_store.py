@@ -52,6 +52,7 @@ MODULE_CONTRACT = {
         "TrajectoryStore.input_ids_pool_size_gb",
     ),
     "allowed_collaborators": (
+        "batchgen.sequence.multimodal",
         "batchgen.kv_cache.dual_host_kv_coordinator",
         "batchgen.contracts.parallel_declaration",
         "batchgen.prefix_reuse.kda_record_map",
@@ -64,6 +65,8 @@ MODULE_CONTRACT = {
 
 import logging
 from typing import Any, Callable, Iterable, Optional
+
+from batchgen.sequence.multimodal import prefix_namespace
 
 
 class TrajectoryStore:
@@ -814,7 +817,7 @@ class TrajectoryStore:
             if global_id in self.trajectory_attachments:
                 continue
             attachment = restorer.lookup(
-                namespace_digest=namespace_digest,
+                namespace_digest=prefix_namespace(seq, namespace_digest),
                 prompt_token_ids=self.tokens(
                     seq, length=seq.prompt_length
                 ).tolist(),
@@ -866,12 +869,13 @@ class TrajectoryStore:
         token_ids,
         commit_tokens: int,
         prefix_reuse,
+        seq=None,
     ):
         """Resident Host pages backing a committed prefix, per KV group."""
         runtime = prefix_reuse.prefix_cache_runtime_config
         coordinator = prefix_reuse.prefix_cache_coordinator
         estimate = coordinator.estimate_lookup(
-            list(runtime.namespace_digest),
+            list(prefix_namespace(seq, runtime.namespace_digest)),
             [int(token_id) for token_id in token_ids[: int(commit_tokens)]],
         )
         if int(estimate.common_cached_tokens) != int(commit_tokens):
@@ -900,6 +904,7 @@ class TrajectoryStore:
     ):
         """Snapshot the KDA slot into Host KV pages inside the retention transaction."""
         pages = self.resident_frontier_page_ids(
+            seq=seq,
             token_ids=token_ids,
             commit_tokens=commit_tokens,
             prefix_reuse=prefix_reuse,
@@ -923,7 +928,7 @@ class TrajectoryStore:
             parallel_manager=parallel_manager,
         )
         return committer.commit(
-            namespace_digest=prefix_reuse.prefix_cache_runtime_config.namespace_digest,
+            namespace_digest=prefix_namespace(seq, prefix_reuse.prefix_cache_runtime_config.namespace_digest),
             frontier_token_ids=token_ids[: int(commit_tokens)],
             page_ids_by_group=pages,
             owning_group_id=int(seq.decode_dp_group or 0),
@@ -1317,7 +1322,7 @@ class TrajectoryStore:
             arena = committer.reserve_arena(
                 sequence_id=global_id,
                 prefix_page_count=commit_tokens // page_tokens,
-                namespace_digest=runtime.namespace_digest,
+                namespace_digest=prefix_namespace(seq, runtime.namespace_digest),
                 frontier_token_ids=trajectory_tokens(
                     seq, length=int(commit_tokens)
                 ).tolist(),
@@ -1379,7 +1384,7 @@ class TrajectoryStore:
             if not self.trajectory_book.has_sequence(seq.uuid):
                 continue
             entry = index.resolve(
-                namespace_digest=namespace_digest,
+                namespace_digest=prefix_namespace(seq, namespace_digest),
                 prompt_token_ids=trajectory_tokens(
                     seq, length=seq.prompt_length
                 ).tolist(),

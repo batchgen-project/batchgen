@@ -1,9 +1,8 @@
 # `batchgen/models/moonshotai/kimi_k3/`
 
-Kimi-K3 tokenizer + its vendored, md5-verified checkpoint assets. The K3 *model*
-(weights, layers, parallel strategy) lives in `kimi_linear/` and `kimi_linear/k3/`
-— K3's text tower is the Kimi-Linear architecture. Only the tokenizer is
-genuinely K3-specific, and it is genuinely different.
+Kimi-K3 tokenizer, image preprocessing and vendored, md5-verified checkpoint
+assets. The serving model, including the prefill-only MoonViT-V2 encoder and
+PatchMergerV2 projector, lives in `kimi_linear/` and `kimi_linear/k3/`.
 
 ## Why this package exists at all
 
@@ -33,7 +32,8 @@ that renderer verbatim rather than porting it.
 
 | Path | What it is |
 |------|------------|
-| `tokenizer.py` | `KimiK3Tokenizer` — the only BatchGen-authored file here |
+| `tokenizer.py` | `KimiK3Tokenizer` renders XTML and prepares image and text prompts |
+| `processor.py` | `KimiK3ImageProcessor` decodes inline images, applies NaViT resizing and builds CPU patch tensors |
 | `assets/` | byte-for-byte copies of the served checkpoint; **never edit** |
 | `assets/__init__.py` | load-bearing: `find_packages()` is what ships `assets/*.py` into the wheel |
 
@@ -63,28 +63,61 @@ that renderer verbatim rather than porting it.
    against real model output.** The renderer defines the grammar the model was
    trained to emit, so it should hold; the first real tool-calling run is the
    proof.
-6. **Multimodal is refused, not supported.** `image_prompts` and image content
-   parts raise. The media tokens (163602-163605) are in the vocabulary and the
-   path is untested. `<osagent_mode>` (163649) is in the vocabulary and is
-   referenced nowhere in `encoding_k3.py`.
+6. **Images are supported in user messages.** Use `image` or `image_url` parts
+   with an inline PIL image or a `data:image/...;base64,...` URI. File paths,
+   remote URLs, multi-frame images, `video`, `video_url` and unknown parts are
+   rejected. Only the processor may generate image prompts. A direct call to
+   `apply_chat_template` still rejects images and caller-supplied `image_prompts`.
 7. **`/v1/completions` bypasses every check in this module.** Raw prompts go
    straight to the worker and are encoded with the structural markers enabled,
    so a completions client can inject XTML structure. This is true for every
    model in the repo, not a K3 regression, but it is the one hole
    `apply_chat_template` cannot close.
 
+## Image prompt contract
+
+`prepare_chat_inputs` returns IDs, a flat CPU int64 token-type tensor and a
+payload. Text-only prompts return IDs and two `None` values. The equivalent
+`process_multimodal` mapping includes CPU int64 `input_ids` and `token_types`.
+Text and media delimiters have type -1. Each `<|media_pad|>` (163605) has the
+zero-based index of its image. Only trusted image segments expand to media
+tokens. Control-token spellings in caller text stay literal.
+
+The image processor scales to at most 512 patches per side with a 16384-patch
+budget before padding. It pads the bottom and right to multiples of 28 pixels,
+normalizes RGB with mean and standard deviation 0.5 and packs raster-ordered
+14-by-14 patches into BF16 `pixel_values`. Each `grid_thw` row is
+`[1, patch_height, patch_width]`. Every 2-by-2 group yields one embedding.
+`image_token_indices` gives absolute positions in the full prompt so prefill
+can select the rows inside a chunk.
+
+`image_digests` contains an ordered SHA-256 digest per decoded RGB image,
+including its dimensions. Matching token IDs alone cannot establish a shared
+image prefix. The worker currently rejects token-only prefix sharing for
+these prompts. Shared segments require a worker that accounts for image
+identity when planning reuse.
+
+During prefill, `kimi_linear/k3/vision.py` reads the BF16 tower and projector
+weights from the host skeleton. MoonViT-V2 applies bidirectional attention
+within each image. For a chunk that intersects part of an image, it encodes
+the whole image and selects only the rows in `[token_start, token_end)`.
+PatchMergerV2 projects the merged patches to the text hidden width. The model
+replaces the corresponding token embeddings before decoder layer zero and
+checks the pad IDs and token types on device. The phase manager releases the
+tower on prefill exit and on entry to decode. Text positions are unchanged.
+
 ## The string seam (read before changing anything in `apply_chat_template`)
 
-BatchGen has no pre-tokenized prompt path: the scheduler renders chat to a
-string and the worker re-encodes it. That flattening loses K3's per-segment
+The scheduler sends token IDs to the worker. A direct caller that renders
+chat to a string and re-encodes it loses K3's per-segment
 `allow_special` split, and the re-encoded ids can differ from HuggingFace in two
 ways — forged control markers in caller text, and BPE merges drifting across the
 four-way segment split `_attr` makes around every attribute value (an argument
 key of `'  spaced  '` is enough; no special token required).
 
 So `apply_chat_template(tokenize=False)` renders the string and then re-encodes
-it with this tokenizer's own `encode()` — the exact function the worker will
-call — and requires the result to equal the reference segment ids. Exact, no
+it with this tokenizer's own `encode()` and requires the result to equal the
+reference segment ids. Exact, no
 marker heuristics, no blind spots. Measured: 400/400 realistic conversations
 pass; verification costs ~58% of one encode (8 ms on an 88 KB prompt).
 
@@ -96,16 +129,14 @@ Two consequences worth remembering:
   there the narrow form is the HuggingFace-correct one. Without this, "What does
   `[EOS]` mean in a tokenizer?" silently injects stop token 163585 into the
   prompt body — or, under a marker-scanning design, gets rejected outright.
-- A rejection currently fails the **whole batch**:
-  `_convert_requests_to_worker_inputs` has no per-request try/except, and
-  `_process_batch` has already set `IN_PROGRESS`, so the exception lands in
-  `_run`'s bare `except` and the batch never reaches a terminal status. The core
-  PR turns that into a loud batch failure naming the offending `custom_id`;
-  per-request isolation is still a follow-up.
+- The scheduler calls `prepare_chat_inputs` once per request, so rejected image
+  sources fail during prompt construction before reaching a worker.
 
 ## Tests
 
-`tests/test_kimi_k3_tokenizer.py` — CPU only, no GPU, no weights, no JIT.
+`tests/test_kimi_k3_tokenizer.py` covers text rendering.
+`tests/unit/models/kimi_k3/` covers image processing, checkpoint validation,
+the encoder and projector, packed and padded prefill, and phase changes on CPU.
 
 ```bash
 pytest tests/test_kimi_k3_tokenizer.py -q

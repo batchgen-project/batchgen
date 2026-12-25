@@ -1,7 +1,9 @@
 """Native block-FP8 expert operands and fixed-shape grouped dispatch."""
 from dataclasses import dataclass
 from functools import lru_cache
+from inspect import signature
 from math import prod
+from types import SimpleNamespace
 
 import torch
 
@@ -14,8 +16,24 @@ BF16 = torch.bfloat16
 I32 = torch.int32
 
 
-@lru_cache(maxsize=1)
-def require_kernels():
+@lru_cache(maxsize=2)
+def require_kernels(major=9):
+    if major == 12:
+        try:
+            from batchgen_kernels.triton.sm120_fp8_gemm import sm120_block_fp8_linear
+            from batchgen_kernels.triton.sm120_fp8_moe import sm120_grouped_fp8_moe
+        except ImportError as exc:
+            raise RuntimeError("HY4 SM120 requires Triton sm120_fp8_gemm and sm120_fp8_moe") from exc
+        # Older builds hard-code the activation clamp and cannot honor the model contract.
+        try:
+            signature(sm120_block_fp8_linear).bind(None, None, None, flashinfer_min_m=1)
+            signature(sm120_grouped_fp8_moe).bind(None, None, None, None, swiglu_limit=10.0)
+        except (TypeError, ValueError) as exc:
+            raise RuntimeError("HY4 SM120 requires Triton-only linear and configurable swiglu_limit") from exc
+        return sm120_block_fp8_linear, sm120_grouped_fp8_moe
+    if major != 9:
+        raise RuntimeError("HY4 block-FP8 serving requires SM90 or SM120")
+
     import deep_gemm
 
     from batchgen.ops.quantization.act_quant import act_quant
@@ -155,7 +173,6 @@ def _use_masked_path(rows, scratch):
 def grouped_moe(stack, x, weights, ids, *, swiglu_limit, out=None, scratch=None, shared_add=None,
                 shared_add_row_offset=0, shared_add_rows_per_group=None, shared_add_group_stride=None,
                 total_experts=None):
-    deep_gemm, act_quant, routing = require_kernels()
     experts, hidden, inter = stack.w2_fp8.shape
     if (x.ndim != 2 or x.shape[1] != hidden or x.dtype != BF16
             or ids.ndim != 2 or ids.shape != weights.shape or ids.shape[0] != x.shape[0]
@@ -165,13 +182,32 @@ def grouped_moe(stack, x, weights, ids, *, swiglu_limit, out=None, scratch=None,
         raise ValueError("invalid HY4 grouped FP8 input or route layout")
     if swiglu_limit != 10.0:
         raise ValueError("HY4 routed FP8 experts require a SwiGLU limit of 10")
-    out = x.new_empty(x.shape) if out is None else out
-    if out.shape != x.shape or out.device != x.device or out.dtype != BF16 or not out.is_contiguous():
+    if out is not None and (out.shape != x.shape or out.device != x.device
+                            or out.dtype != BF16 or not out.is_contiguous()):
         raise ValueError("invalid HY4 grouped FP8 output buffer")
-    if x.shape[0] == 0:
-        return out
     group_rows = shared_add_rows_per_group or (len(shared_add) if shared_add is not None else 1)
     stride = shared_add_group_stride or group_rows
+    if x.is_cuda and torch.cuda.get_device_capability(x.device)[0] == 12:
+        _, moe = require_kernels(major=12)
+        operands = SimpleNamespace(
+            gate_up_proj=stack.w13_fp8, gate_up_proj_scale_inv=stack.w13_scale,
+            down_proj=stack.w2_fp8, down_proj_scale_inv=stack.w2_scale,
+        )
+        routed = moe(x, weights, ids, operands, swiglu_limit=swiglu_limit)
+        if shared_add is not None and len(shared_add):
+            # DP/TP graph layouts insert one shared shard per strided group.
+            groups = len(shared_add) // group_rows
+            if (shared_add_row_offset < 0 or stride < group_rows or len(shared_add) % group_rows
+                    or shared_add_row_offset + (groups - 1) * stride + group_rows > len(routed)):
+                raise ValueError("invalid HY4 shared expert row grouping")
+            dest = routed[shared_add_row_offset:].unfold(0, group_rows, stride)[:groups]
+            dest.transpose(1, 2).add_(shared_add.view(groups, group_rows, hidden))
+        return routed if out is None else out.copy_(routed)
+
+    deep_gemm, act_quant, routing = require_kernels()
+    out = x.new_empty(x.shape) if out is None else out
+    if x.shape[0] == 0:
+        return out
     if _use_masked_path(x.shape[0], scratch):
         if total_experts is None or int(total_experts) < experts:
             raise ValueError("HY4 masked FP8 MoE requires total_experts >= local experts")
@@ -255,13 +291,19 @@ def native_linear(x, projection, out=None):
             or scale.shape != ((n + 127) // 128, (k + 127) // 128)
             or x.dtype != torch.bfloat16 or x.ndim != 2 or x.shape[1] != k):
         raise ValueError("invalid HY4 FP8 projection operands")
-    if not x.is_cuda or torch.cuda.get_device_capability(x.device) != (9, 0):
-        raise RuntimeError("HY4 block-FP8 serving requires SM90")
+    if out is not None and (out.shape != (x.shape[0], n) or out.dtype != BF16
+                            or out.device != x.device or not out.is_contiguous()):
+        raise ValueError("invalid HY4 FP8 projection output buffer")
+    capability = torch.cuda.get_device_capability(x.device) if x.is_cuda else None
+    if capability and capability[0] == 12:
+        linear, _ = require_kernels(major=12)
+        # Keep every row count on the Triton branch, including large prefill waves.
+        result = linear(x, weight, scale, flashinfer_min_m=x.shape[0] + 1)
+        return result if out is None else out.copy_(result)
+    if capability != (9, 0):
+        raise RuntimeError("HY4 block-FP8 serving requires SM90 or SM120")
     if out is None:
         out = x.new_empty((x.shape[0], n))
-    elif (out.shape != (x.shape[0], n) or out.dtype != BF16 or out.device != x.device
-          or not out.is_contiguous()):
-        raise ValueError("invalid HY4 FP8 projection output buffer")
     if x.shape[0]:
         deep_gemm, act_quant, _ = require_kernels()
 

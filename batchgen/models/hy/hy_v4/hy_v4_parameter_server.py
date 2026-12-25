@@ -16,6 +16,7 @@ from .config import HyV4Config, load_checkpoint_config, refuse_debug_num_layers
 from .fp8_config import validate_fp8_config
 from .hy_v4_native import NativeParameterServer
 from .model import HyV4ForCausalLM, HyV4IndexerProjections
+from .vision import HyV4VisionEncoder
 from .weight_map import (
     GROUP_DFLY,
     GROUP_VIT,
@@ -62,9 +63,11 @@ def _true_module_shapes():
             module.__init__ = patched
 
 
-def _build_skeleton(config, model_cls=HyV4ForCausalLM):
+def _build_skeleton(config, model_cls=HyV4ForCausalLM, *, include_vision=True):
     with _true_module_shapes(), torch.device("meta"):
         model = model_cls(config)
+        if include_vision and config.vision_config is not None:
+            model.vit = HyV4VisionEncoder(config.vision_config)
         for layer, indexer_type in zip(model.model.layers, config.indexer_types, strict=True):
             if indexer_type == "full":
                 layer.self_attn.indexer = HyV4IndexerProjections(config)
@@ -114,9 +117,10 @@ def _read_index(checkpoint_dir, config, load_dfly: bool = False):
     classified = {name: classify(name, load_dfly=load_dfly) for name in expected}
     missing = sorted(name for name in expected - weight_map.keys() if not classified[name][1])
     if missing:
+        kind = "model" if any(name.startswith("vit.") for name in missing) else "text"
         raise ValueError(
             f"HY4 checkpoint index {index_path} missing {len(missing)} required "
-            f"text tensors (first: {missing[:5]})"
+            f"{kind} tensors (first: {missing[:5]})"
         )
     return by_shard, classified
 
@@ -183,7 +187,7 @@ def _dfly_parameters(config):
     }
 
 
-def _load_text_weights(by_shard, classified, skeleton):
+def _load_weights(by_shard, classified, skeleton):
     params = dict(skeleton.named_parameters())
     dfly = (_dfly_parameters(skeleton.config)
             if any(group == GROUP_DFLY and not deferred for group, deferred in classified.values())
@@ -205,7 +209,7 @@ def _load_text_weights(by_shard, classified, skeleton):
         tensor = reader.get_tensor(name)
         expected_params = dfly if group == GROUP_DFLY else params
         _check_shape(name, shard, expected_params[target].shape, tensor.shape)
-        if group == GROUP_DFLY or name.endswith(".learnable_sink_param"):
+        if group in (GROUP_DFLY, GROUP_VIT) or name.endswith(".learnable_sink_param"):
             allowed = expected_header_dtype(name, group, skeleton.config.quantization)
             dtype = {torch.bfloat16: "BF16", torch.float32: "F32"}.get(tensor.dtype)
             if dtype not in allowed:
@@ -279,7 +283,7 @@ class HyV4ParameterServer:
     parameter names and retains the fused sources. `skeleton_state_dict`
     holds embedding, head, iHC, norms, dense MLP, router and full-layer indexer
     weights for the resident part of a streamed model. The meta graph itself
-    stays unmaterialized. Deferred DFly and vision entries are checked against
+    stays unmaterialized. Deferred DFly entries are checked against
     shard headers and counted without fetching their tensors. With load_dfly,
     every configured DFly tensor is required and published under its checkpoint
     name in both dfly_state_dict and the resident skeleton_state_dict.
@@ -291,7 +295,7 @@ class HyV4ParameterServer:
         self.load_dfly = load_dfly
         by_shard, classified = _read_index(Path(checkpoint_dir), config, load_dfly=load_dfly)
         self.skeleton = _build_skeleton(config)
-        self.state_dict, self.load_summary = _load_text_weights(by_shard, classified, self.skeleton)
+        self.state_dict, self.load_summary = _load_weights(by_shard, classified, self.skeleton)
         self.skeleton_state_dict, self._module_weights = _partition_weights(
             self.skeleton, self.state_dict
         )
@@ -320,7 +324,8 @@ class HyV4NativeParameterServer:
 
     def __init__(self, huggingface_ckpt_name, cache_dir, converted_ckpt_dir,
                  enable_hugetlbfs, enable_thp, debug_num_layers=None, *,
-                 requested_weight_keys=(), num_hidden_layers=None, load_dfly: bool = False):
+                 requested_weight_keys=(), num_hidden_layers=None, load_dfly: bool = False,
+                 allowed_numa_nodes=()):
         refuse_debug_num_layers(debug_num_layers)
         refuse_deferred_requests(requested_weight_keys, load_dfly=load_dfly)
         self.load_dfly = load_dfly
@@ -332,6 +337,7 @@ class HyV4NativeParameterServer:
         )
         self.enable_hugetlbfs = enable_hugetlbfs
         self.enable_thp = enable_thp
+        self.allowed_numa_nodes = allowed_numa_nodes
         self._requested_layers = num_hidden_layers
         self.parameter_server = None
         self._labels = None
@@ -353,7 +359,7 @@ class HyV4NativeParameterServer:
             )
             manifest.validate_converted(Path(self.converted_ckpt_dir))
             labels = (f"/shm_{uuid4()}", f"/shm_{uuid4()}")
-            owner = NativeParameterServer(self.enable_hugetlbfs, self.enable_thp)
+            owner = NativeParameterServer(self.enable_hugetlbfs, self.enable_thp, self.allowed_numa_nodes)
             owner.Init(
                 *labels, manifest.reservation_bytes, self.converted_ckpt_dir,
                 manifest.name_map, [shard.json_name for shard in manifest.shards], [],

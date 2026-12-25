@@ -825,31 +825,31 @@ class KimiLinearParallelStrategyManager:
                 "streamed-SP8 final hidden state has the wrong local row count"
             )
 
-        selected = hidden_states.new_zeros(
-            (last_token_indices.numel(), hidden_states.shape[-1])
-        )
+        # Keep the result shape fixed on every rank. Boolean indexing would
+        # first have to read the number of locally owned rows back from CUDA.
         owned = (last_token_indices >= start) & (last_token_indices < end)
-        selected[owned] = hidden_states[
-            0, (last_token_indices[owned] - start).long(), :
-        ]
+        if end > start:
+            local = (last_token_indices - start).clamp(0, end - start - 1)
+            selected = hidden_states[0].index_select(0, local)
+            selected.masked_fill_(~owned[:, None], 0)
+        else:
+            selected = hidden_states.new_zeros(
+                (last_token_indices.numel(), hidden_states.shape[-1])
+            )
         # Canary for the s4/s5 gather bug (an int32 row-offset wrap in the
         # Triton RMSNorm, since fixed): every last-token row this rank owns must
         # carry a real hidden state, so an all-zero owned row means the gather
-        # dropped it. Check the owned rows directly and warn only on the anomaly
-        # -- the old form sampled a fixed trailing window (range(-8, 0)), which
-        # both missed non-tail drops and IndexError'd on <8-sequence batches.
-        owned_all_zero = 0
-        if owned.any():
-            owned_all_zero = int(
-                (selected[owned].abs().sum(dim=-1) == 0).sum().item()
+        # dropped it. The serving path must not read a device scalar here.
+        owned_all_zero = owned & (selected.abs().sum(dim=-1) == 0)
+        if selected.is_cuda:
+            torch._assert_async(~owned_all_zero.any(), "K3 prefill gathered an all-zero owned row")
+        elif owned_all_zero.any():
+            logging.warning(
+                "[K3_PREFILL_GATHER] rank %s: %d of %d owned last-token rows "
+                "are all-zero (shard=[%d, %d), global_rows=%d)",
+                self.global_rank, int(owned_all_zero.sum()), int(owned.sum()),
+                start, end, num_global_rows,
             )
-            if owned_all_zero:
-                logging.warning(
-                    "[K3_PREFILL_GATHER] rank %s: %d of %d owned last-token rows "
-                    "are all-zero (shard=[%d, %d), global_rows=%d)",
-                    self.global_rank, owned_all_zero, int(owned.sum().item()),
-                    start, end, num_global_rows,
-                )
 
         output_norm = getattr(
             self.model.model, "output_attn_res_norm", None
@@ -883,7 +883,7 @@ class KimiLinearParallelStrategyManager:
                     owned=owned.detach().cpu().tolist(),
                     pre_norms=pre_norms,
                     post_norms=selected.detach().float().norm(dim=-1).tolist(),
-                    canary_zero_rows=(owned_all_zero if owned.any() else 0),
+                    canary_zero_rows=int(owned_all_zero.sum()),
                 ),
                 rank=self.global_rank,
             )
@@ -1594,10 +1594,33 @@ class KimiLinearParallelStrategyManager:
         else:
             self._release_streamed_sp8_prefill()
             self._set_resident_ep_prefill_enabled(False)
+        moe_done = time.perf_counter()
+        self._load_prefill_vision()
         return {
             "copy_task": copy_task_done - start,
-            "moe_mode": time.perf_counter() - copy_task_done,
+            "moe_mode": moe_done - copy_task_done,
+            "vision": time.perf_counter() - moe_done,
         }
+
+    def _load_prefill_vision(self):
+        """Attach the replicated BF16 tower only after releasing decode state."""
+        vision = getattr(self.loaded_model_config, "vision_config", None)
+        if vision is None or self.model.vision_tower is not None:
+            return
+        from .k3.tensor_map import K3_VISION_PREFIXES
+        from .k3.vision import KimiK3VisionTower
+
+        # Validate the complete host mapping before copying anything. Assigning
+        # into a meta module avoids an extra initialized host or device copy.
+        tower = KimiK3VisionTower(vision, device="meta").requires_grad_(False)
+        weights = {
+            name: value for name, value in self.skeleton_state_dict.items()
+            if name.startswith(K3_VISION_PREFIXES)
+        }
+        tower.load_hf_weights(weights, assign=True)
+        self.model.vision_tower = tower.eval().to(
+            self.engine_config.Basic_Config.device_torch, non_blocking=True
+        )
 
     def configure_decoding(self, padding_bsz=None, comm=None):
         """Build the model if needed and switch to decode phase.
@@ -1674,6 +1697,7 @@ class KimiLinearParallelStrategyManager:
         graphs bake the shard's fixed addresses). Returns stage timings in
         seconds.
         """
+        self.model.vision_tower = None
         self._active_phase = "decode"
         self.loaded_model_config.phase = "decode"
         _t0 = time.perf_counter()
@@ -3029,6 +3053,7 @@ class KimiLinearParallelStrategyManager:
         # 256 experts/layer are never allocated on the host).
         with torch.device("meta"):
             self.model = KimiLinearForCausalLM(cfg)
+        self.model.gather_prefill_last_token_hidden = self.gather_prefill_last_token_hidden
         # A new model carries none of the previous one's attachments, so the
         # bookkeeping that says otherwise is dropped HERE, before any configure
         # step consults it to decide whether to stage something.
@@ -3108,10 +3133,9 @@ class KimiLinearParallelStrategyManager:
 
           * model-name -> ckpt-name is a total function (prepend a constant).
             The reverse is not: K3's `skeleton_state_dict_` ALSO holds the 168
-            unprefixed `vision_tower.` / `mm_projector.` tensors (they are in
-            neither the name map nor the skeleton declaration, so the C++ side
-            promotes them), and a strip-on-ingest pass would have to guess which
-            keys are text before it could rewrite them.
+            unprefixed `vision_tower.` / `mm_projector.` tensors (loaded
+            separately on prefill entry), and a strip-on-ingest pass would
+            have to guess which keys are text before it could rewrite them.
           * one lookup per parameter, never two. A "try prefixed, else bare"
             probe would trade a genuinely missing tensor for a silent wrong-name
             hit somewhere in the 1026-name space, which is exactly the class of
@@ -3884,6 +3908,10 @@ class KimiLinearParallelStrategyManager:
         """
         if key.phase not in ("prefill", "decode"):
             raise ValueError(f"phase_exit: unsupported phase {key.phase!r}")
+        if mode is not ExitMode.RETIRE and mode is not ExitMode.SUSPEND:
+            raise ValueError(f"phase_exit: unsupported mode {mode!r}")
+        if key.phase == "prefill" and hasattr(getattr(self, "model", None), "vision_tower"):
+            self.model.vision_tower = None
         if mode is ExitMode.RETIRE:
             self._release_streamed_sp8_prefill()
             # The resident EP shard is manager-owned. Its arena stays mapped
@@ -3901,8 +3929,6 @@ class KimiLinearParallelStrategyManager:
             self.model = None
             self.weight_copy_task = {}
             return
-        if mode is not ExitMode.SUSPEND:
-            raise ValueError(f"phase_exit: unsupported mode {mode!r}")
         if key.phase == "prefill":
             return
         # Worker guard at ``batchgen/batchgen`` + ``_worker.py:12076`` requires

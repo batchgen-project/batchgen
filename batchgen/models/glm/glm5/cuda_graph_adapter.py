@@ -557,12 +557,15 @@ class Glm5CudaGraphAdapter(ModelCudaGraphAdapter):
             None,
         )
         index_topk_cfg = int(getattr(first_indexer, "index_topk", 0) or 0)
+        # Only specialize a graph when its entire lifetime fits under top-k.
         all_short = False
+        if getattr(getattr(self.engine_config, "Basic_Config", None), "gpu_arch", None) == "sm120":
+            all_short = bool(index_topk_cfg) and graph_max_seqlen <= index_topk_cfg
         if setup_ctx.rank == 0:
             logger.info(
                 "Rank %s: GLM-5 whole-model graph attention span "
                 "required_seqlen=%s index_topk=%s all_short=%s "
-                "(general lifetime pinned)",
+                "(capacity-based lifetime)",
                 setup_ctx.rank,
                 required_seqlen,
                 index_topk_cfg,

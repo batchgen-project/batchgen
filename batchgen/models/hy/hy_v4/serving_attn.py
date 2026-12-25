@@ -1,4 +1,4 @@
-"""HY4-A49B serving attention fast path (absorbed FlashMLA / FA3 + FP8 DSA + FP32 sink).
+"""HY4-A49B serving attention fast path (absorbed MLA + FP8 DSA + FP32 sink).
 
 All three serving regimes share the exact same projection, absorption, FP32
 learnable-sink scaling, pre-``o_proj`` elementwise sigmoid gate, and intra-group
@@ -6,7 +6,7 @@ TP all-reduce:
 
   - Dense decode (``max_seqlen <= index_topk``): ``mla_paged_decode(..., return_lse=True)``
   - Sparse decode (``max_seqlen > index_topk`` or CUDA graph): page-split FP8
-    DSA indexer (``fused_indexer_k_norm_rope_write_fp8`` + DeepGEMM
+    DSA indexer (``fused_indexer_k_norm_rope_write_fp8`` +
     ``fp8_paged_mqa_logits`` + ``fast_topk_2048_out``) on ``full`` layers,
     reused on ``shared`` layers, followed by ``sparse_mla_decode(..., return_lse=True)``
   - Packed prefill: ``sparse_mla_prefill(..., return_lse=True)`` (or dense FA3
@@ -28,13 +28,65 @@ from typing import Callable, Optional, Tuple
 import torch
 import torch.nn.functional as F
 
-from batchgen.ops.attention.mla.paged_decode import DecodeSchedule, mla_paged_decode
-from batchgen.ops.attention.mla.sparse_dispatch import sparse_mla_decode, sparse_mla_prefill
+from batchgen.ops.attention.mla import paged_decode, sparse_dispatch
+from batchgen.ops.attention.mla.paged_decode import DecodeSchedule
 from batchgen.models.hy.hy_v4.rotary import apply_rope_interleaved
 
 from .fp8_moe import native_linear
+from .serving_indexer import _is_sm120
 
 logger = logging.getLogger(__name__)
+
+
+def mla_paged_decode(query, blocked_k, *args, **kwargs):
+    """Require the Triton LSE backend on SM120, including during graph capture."""
+    if _is_sm120():
+        if blocked_k.dtype != torch.bfloat16:
+            raise ValueError("HY4 SM120 paged MLA requires BF16 KV")
+        if paged_decode._backend() != "triton-sm120":
+            raise RuntimeError("HY4 SM120 paged MLA requires the triton-sm120 backend")
+    return paged_decode.mla_paged_decode(query, blocked_k, *args, **kwargs)
+
+
+def _sm120_sparse_mla(q_pe, q_latent, kv, token_rows, lengths, softmax_scale, return_lse):
+    if kv.dtype != torch.bfloat16:
+        raise ValueError("HY4 SM120 sparse MLA requires BF16 KV")
+    try:
+        from batchgen_kernels.triton.sm120_sparse_mla import sm120_sparse_mla_forward
+    except ImportError as exc:
+        raise RuntimeError("HY4 SM120 requires sm120_sparse_mla_forward") from exc
+
+    result = sm120_sparse_mla_forward(
+        q_pe, q_latent, kv, token_rows, lengths, float(softmax_scale), kv_format="bf16",
+    )
+    return result if return_lse else result[0]
+
+
+def sparse_mla_decode(
+    q_pe, q_latent, blocked_k, token_rows, lengths, softmax_scale, *,
+    return_lse=False, num_splits=None,
+):
+    """FA3's split override does not apply to Triton's internal split scheduler."""
+    if _is_sm120():
+        return _sm120_sparse_mla(
+            q_pe, q_latent, blocked_k, token_rows, lengths, softmax_scale, return_lse,
+        )
+    return sparse_dispatch.sparse_mla_decode(
+        q_pe, q_latent, blocked_k, token_rows, lengths, softmax_scale,
+        return_lse=return_lse, num_splits=num_splits,
+    )
+
+
+def sparse_mla_prefill(
+    q_pe, q_latent, kv_rows, token_rows, lengths, softmax_scale, *, return_lse=False,
+):
+    if _is_sm120():
+        return _sm120_sparse_mla(
+            q_pe, q_latent, kv_rows, token_rows, lengths, softmax_scale, return_lse,
+        )
+    return sparse_dispatch.sparse_mla_prefill(
+        q_pe, q_latent, kv_rows, token_rows, lengths, softmax_scale, return_lse=return_lse,
+    )
 
 
 @dataclass
@@ -279,6 +331,19 @@ def _reduce_tp(module, tensor: torch.Tensor, tp_comm=None) -> torch.Tensor:
 
             dist.all_reduce(tensor, group=module.attn_tp_group)
     return tensor
+
+
+def prefill_cos_sin(rotary, positions, max_pos, *, rope_positions=None):
+    """Share one rotation between MLA and DSA without changing packed KV addresses."""
+    from .serving_indexer import ensure_rotary_tables
+
+    if rope_positions is not None:
+        if rope_positions.shape != (3, positions.numel()):
+            raise ValueError("HY4 MRoPE must cover every packed prefill token")
+        return rotary(rope_positions)
+    cos, sin = ensure_rotary_tables(rotary, max_pos, positions.device)
+    rows = positions.long()
+    return cos.index_select(0, rows), sin.index_select(0, rows)
 
 
 def project_mla_2d(
@@ -541,7 +606,7 @@ def decode_dense_mla(
     schedule: Optional[DecodeSchedule] = None,
     flashinfer_plan=None,
 ) -> torch.Tensor:
-    """Dense paged absorbed MLA decode via FlashMLA + exact FP32 learnable sink."""
+    """Dense paged absorbed MLA decode with exact FP32 learnable sink."""
     q_abs = absorb_q(module, q_nope)
     query = torch.cat((q_abs, q_rope), dim=-1).unsqueeze(1).to(blocked_k.dtype).contiguous()
     o_latent, lse = mla_paged_decode(
@@ -576,7 +641,7 @@ def decode_sparse_mla(
     tp_comm=None,
     gate_logits: Optional[torch.Tensor] = None,
 ):
-    """Sparse paged absorbed MLA decode via FA3 + exact FP32 learnable sink."""
+    """Sparse paged absorbed MLA decode with exact FP32 learnable sink."""
     if physical_indices is None or valid_lengths is None:
         from batchgen_kernels.attention.dsa.selected_page_table import (
             transform_selected_positions_out,
@@ -716,7 +781,7 @@ def prefill_sparse_mla(
     topk_indices: torch.Tensor,
     causal_lengths: torch.Tensor,
 ) -> torch.Tensor:
-    """Packed sparse absorbed MLA prefill (``max_seqlen > index_topk``) via FA3."""
+    """Packed sparse absorbed MLA prefill (``max_seqlen > index_topk``)."""
     q_abs = absorb_q(module, q_nope)
     active_lengths = causal_lengths.clamp(max=topk_indices.shape[1]).to(torch.int32).contiguous()
     o_latent, lse = sparse_mla_prefill(
