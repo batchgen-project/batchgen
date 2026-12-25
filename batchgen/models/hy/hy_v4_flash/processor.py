@@ -74,9 +74,11 @@ def _ids(input_ids):
 
 
 def compute_mrope_positions(
-    input_ids, grid_thw=(), config=HyV4FlashVisionConfig()
+    input_ids, grid_thw=(), config=None
 ):
     """Return CPU [T,H,W] positions and the offset to add to physical decode positions."""
+    if config is None:
+        config = HyV4FlashVisionConfig()
     ids = _ids(input_ids)
     grids = image_grids(grid_thw, config)
     pos = torch.empty((3, len(ids)), dtype=torch.long)
@@ -165,7 +167,9 @@ def mrope_cos_sin(positions, layer_type, *, mrope_section=(12, 10, 10)):
 class HYV4FlashProcessor:
     """Consumes tokenized template output and PIL images in placeholder order."""
 
-    def __init__(self, config=HyV4FlashVisionConfig(), processor_config=None):
+    def __init__(self, config=None, processor_config=None):
+        if config is None:
+            config = HyV4FlashVisionConfig()
         self.config = config
         # Published processor_config.json image_processor defaults.
         opts = (
