@@ -140,6 +140,36 @@ def test_raw_converted_passes_only_when_marlin_is_disabled(tmp_path, cfg, monkey
     assert reconcile(tmp_path, cfg, converted).ok
 
 
+def _native_records(cfg):
+    state = records(cfg, False)
+    for name, meta in state.items():
+        if ".w2.weight_packed" in name or ".w2.weight_scale" in name:
+            meta["shape"] = list(reversed(meta["shape"]))
+    return state
+
+
+def test_preconverted_native_passes_with_transposed_w2(tmp_path, cfg):
+    converted = write_converted(tmp_path / "converted_ckpt_native", _native_records(cfg))
+    tm.mxfp4_layout.write_expert_layout_sidecar(converted, "native")
+    report = reconcile(tmp_path, cfg, converted)
+    assert report.ok and not report.skipped, report.render()
+    assert tm.k3_module_shapes(cfg)[0]["routed_expert"]["w2.weight_packed"] == [128, 32]
+
+
+def test_preconverted_native_rejects_untransposed_w2(tmp_path, cfg):
+    converted = write_converted(tmp_path / "converted_ckpt_native", records(cfg, False))
+    tm.mxfp4_layout.write_expert_layout_sidecar(converted, "native")
+    report = reconcile(tmp_path, cfg, converted)
+    assert not report.ok and report.counts["tensor_mismatch"] > 0
+
+
+def test_preconverted_native_rejects_marlin_int32(tmp_path, cfg):
+    converted = write_converted(tmp_path / "converted_ckpt_native", records(cfg, True))
+    tm.mxfp4_layout.write_expert_layout_sidecar(converted, "native")
+    with pytest.raises(ValueError, match="layout='native'"):
+        reconcile(tmp_path, cfg, converted)
+
+
 def test_reservation_works_with_only_sidecars_and_hf_index(tmp_path, cfg):
     state = records(cfg, True)
     converted = write_converted(tmp_path / "converted_ckpt_marlin", state)
