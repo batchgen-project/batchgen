@@ -164,3 +164,28 @@ def test_prefill_mirror_keeps_gather_unconditional_and_fold_before_leader_return
         and any(isinstance(t, ast.Name) and t.id == "leader" for t in node.targets)
     )
     assert gather_line < fold_line < leader_line
+
+
+def test_config_prefill_keeps_decode_group_ownership_separate_from_prefill_subset() -> None:
+    """Under cross-group prefill (DP8 prefill + TP8 decode), every decode
+    participant must bind and mirror the full decode group's sequences via
+    owns_seq_fn, while owns_prefill_sequence filters only resident-EP sizing.
+    """
+    from batchgen.worker import prefill_engine
+
+    tree = ast.parse(Path(prefill_engine.__file__).read_text(encoding="utf-8"))
+    fn = next(
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "_config_prefill_for_batch"
+    )
+    owns_seq_assigns = [
+        ast.unparse(node.value)
+        for node in ast.walk(fn)
+        if isinstance(node, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "owns_seq_fn" for t in node.targets)
+    ]
+    assert len(owns_seq_assigns) == 1
+    assert "owns_prefill_sequence" not in owns_seq_assigns[0]
+    assert "rank_ctx.owns_sequence" in owns_seq_assigns[0]
+
