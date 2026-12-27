@@ -18,7 +18,7 @@ MODULE_CONTRACT = {
 	"purpose": "Resolve request sampling parameters and compute filtered FP32 token distributions.",
 	"state_lifetime": "process",
 	"owned_mutable_state": ("SAMPLED_DRAW_SYNC_FREE",),
-	"allowed_collaborators": (),
+	"allowed_collaborators": ("batchgen.ops.moe.routing",),
 }
 
 MAX_SAMPLING_TOP_K = (1 << 63) - 1
@@ -151,8 +151,8 @@ def _draw_one_per_row(probs: torch.Tensor) -> torch.Tensor:
 	    div_out(q, self, q)
 	    argmax_out(result, q, -1, keepdim=True)
 
-	This is that tail, statement for statement: same allocation shape, dtype
-	and layout, same default generator, same single `exponential_` over
+	The draw keeps the same allocation shape, dtype
+	and layout, the same default generator, and a single `exponential_` over
 	`probs.numel()` elements -- so the Philox (CUDA) / mt19937 (CPU) stream
 	consumed, the values drawn, and the generator state left behind are the
 	ones `torch.multinomial` would produce. Nothing else in `sample_tokens`
@@ -165,6 +165,19 @@ def _draw_one_per_row(probs: torch.Tensor) -> torch.Tensor:
 	draw -- see `_invalid_draw_rows`.
 	"""
 	q = torch.empty_like(probs).exponential_(1)
+	if (
+		probs.is_cuda
+		and probs.dtype == torch.float32
+		and probs.is_contiguous()
+		and probs.ndim == 2
+		and probs.shape[0] >= 320
+		and probs.shape[1] > 0
+	):
+		from batchgen.ops.moe import routing
+
+		has_fn = getattr(routing, "has_sampling_div_argmax", None)
+		if has_fn is not None and has_fn():
+			return routing.sampling_div_argmax_cuda(probs, q)
 	torch.div(probs, q, out=q)
 	return q.argmax(dim=-1, keepdim=True)
 
@@ -356,8 +369,6 @@ def compute_filtered_sampling_probs(
 	scores = logits.float()
 	shape = (scores.shape[0],) + (1,) * (scores.ndim - 1)
 	temps = temperature.to(device=logits.device, dtype=torch.float32).reshape(shape)
-	top_ps = top_p.to(device=logits.device, dtype=torch.float32).reshape(shape)
-	top_ks = top_k.to(device=logits.device, dtype=torch.int64).reshape(shape)
 	safe_temp = torch.where(temps > 0, temps, torch.ones_like(temps))
 	# Shift before division: finite positive logits can overflow at tiny temps.
 	# Keep nonfinite rows invalid so the caller's bad-row policy still sees them.
@@ -368,9 +379,11 @@ def compute_filtered_sampling_probs(
 	if apply_top_k or apply_top_p:
 		masked, indices = torch.sort(scaled, dim=-1, descending=True, stable=True)
 		if apply_top_k:
+			top_ks = top_k.to(device=logits.device, dtype=torch.int64).reshape(shape)
 			rank = torch.arange(scores.shape[-1], device=scores.device)
 			masked = masked.masked_fill((top_ks > 0) & (rank >= top_ks), -torch.inf)
 		if apply_top_p:
+			top_ps = top_p.to(device=logits.device, dtype=torch.float32).reshape(shape)
 			probs = F.softmax(masked, dim=-1)
 			over = probs.cumsum(dim=-1) > top_ps
 			shifted = torch.zeros_like(over)
@@ -446,17 +459,26 @@ def sample_tokens(
 	else:
 		temps = temperature.to(device=logits.device, dtype=torch.float32)
 
-	if isinstance(top_p, (int, float)):
-		top_ps = torch.full((B,), top_p, device=logits.device, dtype=torch.float32)
-	elif top_p is None:
-		top_ps = torch.ones(B, device=logits.device, dtype=torch.float32)
-	else:
-		top_ps = top_p.to(device=logits.device, dtype=torch.float32)
+	unfiltered_host_fast = (
+		host_decisions is not None
+		and host_decisions.max_top_k <= 0
+		and not host_decisions.needs_top_p
+	)
+	if not unfiltered_host_fast:
+		if isinstance(top_p, (int, float)):
+			top_ps = torch.full((B,), top_p, device=logits.device, dtype=torch.float32)
+		elif top_p is None:
+			top_ps = torch.ones(B, device=logits.device, dtype=torch.float32)
+		else:
+			top_ps = top_p.to(device=logits.device, dtype=torch.float32)
 
-	if isinstance(top_k, int):
-		top_ks = torch.full((B,), top_k, device=logits.device, dtype=torch.int64)
+		if isinstance(top_k, int):
+			top_ks = torch.full((B,), top_k, device=logits.device, dtype=torch.int64)
+		else:
+			top_ks = top_k.to(device=logits.device, dtype=torch.int64)
 	else:
-		top_ks = top_k.to(device=logits.device, dtype=torch.int64)
+		top_ps = None
+		top_ks = None
 
 	# --- Split greedy vs sampling ---
 	# The split is derived from values the host wrote, so deciding it on device
@@ -486,9 +508,45 @@ def sample_tokens(
 
 	s_raw_logits = split.sampling(logits)  # [B_s, V]
 	s_temps = split.sampling(temps)    # [B_s]
-	s_top_ps = split.sampling(top_ps)  # [B_s]
-	s_top_ks = split.sampling(top_ks)  # [B_s]
+	s_top_ps = split.sampling(top_ps) if top_ps is not None else None  # [B_s]
+	s_top_ks = split.sampling(top_ks) if top_ks is not None else None  # [B_s]
 	B_s = s_raw_logits.shape[0]
+
+	# --- Fast fused Split-V softmax + argmax + validate/draw when unfiltered ---
+	if (
+		unfiltered_host_fast
+		and SAMPLED_DRAW_SYNC_FREE
+		and s_raw_logits.is_cuda
+		and s_raw_logits.is_contiguous()
+		and s_raw_logits.dtype in (torch.bfloat16, torch.float32)
+	):
+		from batchgen.ops.moe import routing
+
+		has_draw = getattr(routing, "has_sampling_splitv_softmax_draw", None)
+		if has_draw is not None and has_draw():
+			q = torch.empty_like(s_raw_logits).exponential_(1)
+			sampled, bad_rows = routing.sampling_splitv_softmax_draw_cuda(
+				s_raw_logits, s_temps, q
+			)
+			del s_raw_logits, q
+			if bad_row_counter is not None:
+				bad_row_counter.add_(bad_rows.sum())
+			split.write_sampling(result, sampled)
+			return result
+
+		has_validate = getattr(routing, "has_sampling_splitv_softmax_validate", None)
+		if has_validate is not None and has_validate():
+			probs, fallback_tokens_all, bad_rows = routing.sampling_splitv_softmax_validate_cuda(
+				s_raw_logits, s_temps
+			)
+			del s_raw_logits
+			bad_col = bad_rows.unsqueeze(-1)
+			sampled = _draw_one_per_row(probs)
+			sampled = torch.where(bad_col, fallback_tokens_all, sampled)
+			if bad_row_counter is not None:
+				bad_row_counter.add_(bad_rows.sum())
+			split.write_sampling(result, sampled)
+			return result
 
 	# The invalid-probability fallback below is an argmax over the UNSCALED
 	# masked logits. On the sync-free path it has to be available without
@@ -514,50 +572,42 @@ def sample_tokens(
 	)
 	del s_raw_logits
 
-	# Per-sequence NaN fallback: if filtering removed all tokens, use argmax
-	bad_rows = torch.isnan(probs).any(dim=-1) | (probs.sum(dim=-1) < 1e-10)
-
 	if host_decisions is not None:
-		# Sync-free form: `bad_rows.any()` is a genuine data dependency on
-		# `probs`, so it cannot be answered host-side -- it has to stop being
-		# asked. Draw over all B_s rows and select, which keeps the common
-		# (no bad row) case bitwise identical to the branched form: the filled
-		# tensor equals `probs` element-for-element, and the one-sample draw
-		# (an `exponential_` over the whole [B_s, V] tensor, with either
-		# switch setting) consumes the same random numbers at the same
-		# positions regardless of the rows' values.
-		#
-		# When a bad row IS present the good rows' draws differ from the
-		# branched form, because that form compacts the good rows into a
-		# smaller tensor and so shifts which random numbers each row consumes. The
-		# fallback rows themselves are bit-identical (same unscaled argmax) and
-		# the good rows are still correct draws from their own distributions;
-		# only the branched form's incidental row-to-uniform mapping is lost,
-		# and that was never a contract.
-		bad_col = bad_rows.unsqueeze(-1)
-		# In place: `probs` is a fresh softmax output with no other reader, so
-		# this adds no allocation over the branched form. Bad rows become
-		# uniform-over-vocab purely so the draw has a valid distribution;
-		# their draw is discarded by the select below.
-		probs = probs.masked_fill_(bad_col, 1.0)
-		if SAMPLED_DRAW_SYNC_FREE:
-			# Same draw as multinomial, without its validity readbacks. The
-			# check it skipped is re-done per row on the filled tensor (what
-			# the draw actually consumes), and every row it would have
-			# rejected is selected away from the unvalidated draw below.
-			bad_rows = _invalid_draw_rows(probs, bad_rows)
+		# Sync-free form: validate probs and mask bad rows to 1.0 in one CUDA
+		# kernel when available (bit-identical to the multi-op PyTorch path).
+		used_fused_val = False
+		if (
+			SAMPLED_DRAW_SYNC_FREE
+			and probs.is_cuda
+			and probs.is_contiguous()
+			and probs.dtype in (torch.bfloat16, torch.float32)
+		):
+			from batchgen.ops.moe import routing
+
+			has_val = getattr(routing, "has_sampling_validate_and_mask", None)
+			if has_val is not None and has_val():
+				bad_rows = routing.sampling_validate_and_mask_cuda(probs)
+				bad_col = bad_rows.unsqueeze(-1)
+				sampled = _draw_one_per_row(probs)
+				used_fused_val = True
+		if not used_fused_val:
+			bad_rows = torch.isnan(probs).any(dim=-1) | (probs.sum(dim=-1) < 1e-10)
 			bad_col = bad_rows.unsqueeze(-1)
-			sampled = _draw_one_per_row(probs)
-		else:
-			sampled = torch.multinomial(probs, num_samples=1)
+			probs = probs.masked_fill_(bad_col, 1.0)
+			if SAMPLED_DRAW_SYNC_FREE:
+				bad_rows = _invalid_draw_rows(probs, bad_rows)
+				bad_col = bad_rows.unsqueeze(-1)
+				sampled = _draw_one_per_row(probs)
+			else:
+				sampled = torch.multinomial(probs, num_samples=1)
 		sampled = torch.where(bad_col, fallback_tokens_all, sampled)
 		if bad_row_counter is not None:
-			# The host can no longer see this count without the readback this
-			# path exists to remove, so accumulate on device and let the
-			# caller drain it where the device is already caught up.
 			bad_row_counter.add_(bad_rows.sum())
 		split.write_sampling(result, sampled)
 		return result
+
+	# Per-sequence NaN fallback: if filtering removed all tokens, use argmax
+	bad_rows = torch.isnan(probs).any(dim=-1) | (probs.sum(dim=-1) < 1e-10)
 
 	if bad_rows.any():
 		logger.warning(
