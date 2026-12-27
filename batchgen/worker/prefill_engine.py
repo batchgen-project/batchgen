@@ -986,7 +986,13 @@ class PrefillEngine:
         if attn_group_size is not None:
             return int(attn_group_size)
         if self._rank_ctx is not None:
-            return int(self._rank_ctx.decode_group_size)
+            return int(
+                getattr(
+                    self._rank_ctx,
+                    "prefill_group_size",
+                    self._rank_ctx.decode_group_size,
+                )
+            )
         return 1
 
     @staticmethod

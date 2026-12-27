@@ -189,3 +189,38 @@ def test_config_prefill_keeps_decode_group_ownership_separate_from_prefill_subse
     assert "owns_prefill_sequence" not in owns_seq_assigns[0]
     assert "rank_ctx.owns_sequence" in owns_seq_assigns[0]
 
+
+def test_prefill_engine_default_attn_group_size_prefers_prefill_group() -> None:
+    from batchgen.worker.prefill_engine import PrefillEngine
+
+    engine = PrefillEngine.__new__(PrefillEngine)
+    engine._rank_ctx = RankContext(
+        rank=0,
+        world_size=8,
+        local_rank=0,
+        local_world_size=8,
+        decode_group_size=8,
+        prefill_group_size=1,
+    )
+    assert engine._attn_group_size(None) == 1
+    assert engine._attn_group_size(4) == 4
+
+
+def test_kv_capacity_engine_imports_sharded_replicated_host_kv_loader() -> None:
+    kv_path = (
+        Path(__file__).resolve().parents[2]
+        / "batchgen"
+        / "worker"
+        / "kv_capacity_engine.py"
+    )
+    tree = ast.parse(kv_path.read_text(encoding="utf-8"))
+    imported = {
+        alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom)
+        and node.module == "batchgen.kv_cache.dual_host_kv_coordinator"
+        for alias in node.names
+    }
+    assert "load_replicated_host_kv_sharded" in imported
+
+
