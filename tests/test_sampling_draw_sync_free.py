@@ -463,3 +463,50 @@ def test_cuda_sample_tokens_is_unchanged_by_the_switch(mode, dtype):
         assert torch.equal(on, off), tag
         assert on_bad == off_bad, tag
         assert torch.equal(on_state, off_state), tag
+
+
+@pytest.mark.parametrize("device,dtype,contiguous,shape,available,expected", [
+    ("cuda", torch.float32, True, (1, 8), True, False),
+    ("cuda", torch.float32, True, (256, 8), True, False),
+    ("cuda", torch.float32, True, (319, 8), True, False),
+    ("cuda", torch.float32, True, (320, 8), True, True),
+    ("cuda", torch.float32, True, (321, 8), True, True),
+    ("cuda", torch.float32, True, (512, 8), True, True),
+    ("cuda", torch.float32, True, (320, 8), False, False),
+    ("cpu", torch.float32, True, (320, 8), True, False),
+    ("cuda", torch.bfloat16, True, (320, 8), True, False),
+    ("cuda", torch.float32, False, (320, 8), True, False),
+    ("cuda", torch.float32, True, (320,), True, False),
+    ("cuda", torch.float32, True, (320, 0), True, False),
+])
+def test_draw_fused_dispatch_preserves_exponential_call(
+    monkeypatch, device, dtype, contiguous, shape, available, expected,
+):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from batchgen.ops.moe import routing
+
+    probs = SimpleNamespace(is_cuda=device == "cuda", dtype=dtype,
+                            is_contiguous=lambda: contiguous, ndim=len(shape), shape=shape)
+    q = Mock()
+    q.exponential_.return_value = q
+    empty = Mock(return_value=q)
+    fused = Mock(return_value=object())
+    divide = Mock()
+    monkeypatch.setattr(torch, "empty_like", empty)
+    monkeypatch.setattr(torch, "div", divide)
+    monkeypatch.setattr(routing, "has_sampling_div_argmax", lambda: available, raising=False)
+    monkeypatch.setattr(routing, "sampling_div_argmax_cuda", fused, raising=False)
+    result = _draw_one_per_row(probs)
+    empty.assert_called_once_with(probs)
+    q.exponential_.assert_called_once_with(1)
+    if expected:
+        fused.assert_called_once_with(probs, q)
+        divide.assert_not_called()
+        q.argmax.assert_not_called()
+        assert result is fused.return_value
+    else:
+        fused.assert_not_called()
+        divide.assert_called_once_with(probs, q, out=q)
+        q.argmax.assert_called_once_with(dim=-1, keepdim=True)
