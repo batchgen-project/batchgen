@@ -25,6 +25,7 @@ MODULE_CONTRACT = {
         "batchgen.distributed.decode_dp_group",
         "batchgen.kv_cache.dual_host_kv_coordinator",
         "batchgen.kv_cache.dual_kv_cache_coordinator",
+        "batchgen.ops.attention.mla.context_parallel",
         "batchgen.sequence.lifespan",
         "batchgen.sequence",
         "batchgen.worker.admission.boundary_planner",

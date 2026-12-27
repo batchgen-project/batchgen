@@ -19,6 +19,7 @@ MODULE_CONTRACT = {
     "owned_mutable_state": (),
     "allowed_collaborators": (
         "batchgen.distributed.decode_dp_group",
+        "batchgen.ops.attention.mla.context_parallel",
         "batchgen.sequence",
         "batchgen.worker.admission.intake",
         "batchgen.worker.decode",
