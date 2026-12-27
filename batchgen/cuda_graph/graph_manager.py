@@ -22,8 +22,9 @@ Usage:
 import logging
 import os
 import time
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Protocol, Sequence, Tuple, runtime_checkable
+from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple, runtime_checkable
 
 import torch
 
@@ -167,9 +168,12 @@ class CUDAGraphManager:
         self,
         bucketing: BatchSizeBucketing,
         device: Optional[torch.device] = None,
+        *,
+        capture_context: Optional[Callable[[], AbstractContextManager]] = None,
     ):
         self.bucketing = bucketing
         self.device = device or torch.device("cuda")
+        self._capture_context = capture_context or nullcontext
 
         # Shared memory pool across all graphs to minimize HBM usage.
         self._pool = torch.cuda.graph_pool_handle()
@@ -335,7 +339,9 @@ class CUDAGraphManager:
         # 3. Capture on current stream with shared pool
         _capture_start = time.perf_counter()
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, pool=self._pool):
+        # The transport registers graph-buffer addresses after CUDA capture
+        # exits and before this graph can replay. Eager warmup runs outside it.
+        with self._capture_context(), torch.cuda.graph(graph, pool=self._pool):
             with torch.inference_mode():
                 static_outputs = segment.forward(**static_inputs)
         torch.cuda.synchronize(self.device)

@@ -169,11 +169,6 @@ static_assert(offsetof(SharedHeader, sequences_inserted) == 96);
 static_assert(offsetof(SharedHeader, sequences_released) == 104);
 static_assert(offsetof(SharedHeader, acquire_failures) == 112);
 
-std::size_t SafeHardwareConcurrency() {
-    const unsigned int hint = std::thread::hardware_concurrency() / 4;
-    return hint == 0 ? 1 : static_cast<std::size_t>(hint);
-}
-
 int memfd_create_wrapper(const char* name, unsigned int flags) {
     return static_cast<int>(syscall(SYS_memfd_create, name, flags));
 }
@@ -268,6 +263,7 @@ struct HostPagedKVBackend::SharedState {
         const std::vector<std::int64_t>& sequence_ids,
         const std::vector<std::size_t>& num_tokens);
     void ReleaseSequence(std::int64_t sequence_id);
+    void ReleaseSequences(const std::vector<std::int64_t>& sequence_ids);
 
     void ReleaseAllSequences();
     std::vector<std::int32_t> ReleasePrefixPages(std::int64_t sequence_id,
@@ -612,7 +608,8 @@ void HostPagedKVBackend::SharedState::Initialize(bool create_region) {
                                     "mmap on host KV memfd failed");
         }
 
-        AdviseTransparentHugePages(BackendLogger(config), mapped, total_bytes,
+        const auto logger = BackendLogger(config);
+        AdviseTransparentHugePages(logger, mapped, total_bytes,
                                    config.enable_thp);
         placement.bind_mapping(mapped, total_bytes);
         // Fault every base page before ConstructSharedState's serial memset.
@@ -705,7 +702,7 @@ std::vector<std::int32_t> HostPagedKVBackend::SharedState::AcquirePages(
         }
         std::uint32_t new_top = top - static_cast<std::uint32_t>(num_pages);
         for (std::size_t i = 0; i < num_pages; ++i) {
-            pages[i] = free_stack[new_top + i];
+            pages[i] = free_stack[top - 1 - i];
         }
         header->free_stack_top.store(new_top, std::memory_order_relaxed);
     }
@@ -748,8 +745,8 @@ std::vector<std::int32_t> HostPagedKVBackend::SharedState::AcquirePages(
         ScopedMutexLock lock(&header->allocation_mutex);
         std::uint32_t top =
             header->free_stack_top.load(std::memory_order_relaxed);
-        for (const std::int32_t page : pages) {
-            free_stack[top++] = page;
+        for (auto it = pages.rbegin(); it != pages.rend(); ++it) {
+            free_stack[top++] = *it;
         }
         header->free_stack_top.store(top, std::memory_order_relaxed);
         header->acquire_failures.fetch_add(1, std::memory_order_relaxed);
@@ -828,7 +825,7 @@ HostPagedKVBackend::SharedState::AcquirePagesForSequences(
         old_top - static_cast<std::uint32_t>(total_required);
     for (std::size_t i = 0; i < allocations.size(); ++i) {
         for (std::size_t j = 0; j < required_pages[i]; ++j) {
-            allocations[i][j] = free_stack[new_top + offset++];
+            allocations[i][j] = free_stack[old_top - 1 - offset++];
         }
     }
     header->free_stack_top.store(new_top, std::memory_order_relaxed);
@@ -939,77 +936,107 @@ void HostPagedKVBackend::SharedState::ReleaseSequence(
         ScopedMutexLock lock(&header->allocation_mutex);
         std::uint32_t top =
             header->free_stack_top.load(std::memory_order_relaxed);
-        for (std::int32_t page : pages) {
-            free_stack[top++] = page;
+        for (auto it = pages.rbegin(); it != pages.rend(); ++it) {
+            free_stack[top++] = *it;
         }
         header->free_stack_top.store(top, std::memory_order_relaxed);
     }
 }
 
-void HostPagedKVBackend::SharedState::ReleaseAllSequences() {
-    std::vector<std::int64_t> sequence_ids;
+void HostPagedKVBackend::SharedState::ReleaseSequences(
+    const std::vector<std::int64_t>& sequence_ids) {
+    if (sequence_ids.empty()) {
+        return;
+    }
+    std::vector<std::int32_t> pages;
+    std::exception_ptr first_error;
     {
+        // Acquire sequence_mutex ONCE for the entire batch.
         ScopedMutexLock lock(&header->sequence_mutex);
-        // A writer killed between inserting a sequence and counting it lets
-        // the counter wrap; it is only a size hint here.
-        sequence_ids.reserve(std::min<std::size_t>(
-            header->active_sequences.load(std::memory_order_relaxed),
-            sequence_capacity));
-        for (std::size_t i = 0; i < sequence_capacity; ++i) {
-            const SequenceEntry& entry = sequence_table[i];
-            if (entry.sequence_id != kEmptySequenceId &&
-                entry.sequence_id != kTombstoneSequenceId) {
-                sequence_ids.push_back(entry.sequence_id);
+        for (std::int64_t sequence_id : sequence_ids) {
+            SequenceEntry* entry = FindSequenceEntryLocked(sequence_id);
+            if (entry == nullptr) {
+                first_error = std::make_exception_ptr(std::out_of_range(
+                    "Sequence ID " + std::to_string(sequence_id) +
+                    " not found during release"));
+                break;
             }
+            pages.reserve(pages.size() + entry->num_pages);
+            std::int32_t page = entry->head_page;
+            while (page != kInvalidPageIndex) {
+                pages.push_back(page);
+                const std::int32_t next = page_links[page];
+                page_links[page] = kInvalidPageIndex;
+                page_owners[page] = kEmptySequenceId;
+                page = next;
+            }
+            entry->sequence_id = kTombstoneSequenceId;
+            entry->num_pages = 0;
+            entry->head_page = kInvalidPageIndex;
+            entry->tail_page = kInvalidPageIndex;
+            header->active_sequences.fetch_sub(1, std::memory_order_relaxed);
+            header->sequences_released.fetch_add(1, std::memory_order_relaxed);
         }
     }
 
-    // ReleaseSequence owns the page-chain and free-stack updates.  The caller
-    // invokes this only after the worker cohort has exited, so no producer can
-    // insert a new sequence between the table walk and these releases.
-    for (std::int64_t sequence_id : sequence_ids) {
-        ReleaseSequence(sequence_id);
+    // Release sequence_mutex BEFORE acquiring allocation_mutex so release paths
+    // never hold both locks at once (preserving lock order against
+    // AcquirePagesForSequences' allocation -> sequence). Return any pages
+    // already detached before rethrowing so an error mid-batch never leaks.
+    if (!pages.empty()) {
+        ScopedMutexLock lock(&header->allocation_mutex);
+        std::uint32_t top =
+            header->free_stack_top.load(std::memory_order_relaxed);
+        for (auto it = pages.rbegin(); it != pages.rend(); ++it) {
+            free_stack[top++] = *it;
+        }
+        header->free_stack_top.store(top, std::memory_order_relaxed);
     }
 
+    if (first_error) {
+        std::rethrow_exception(first_error);
+    }
+}
+
+void HostPagedKVBackend::SharedState::ReleaseAllSequences() {
     // Same allocation -> sequence order as AcquirePagesForSequences.
+    // The caller invokes this only during cohort reconcile after every
+    // attached worker has exited. Count live entries in sequence_table
+    // without walking potentially torn or cyclic page_links; RebuildFreeStateLocked
+    // then unconditionally resets all metadata arrays without touching data_base.
     ScopedMutexLock allocation_lock(&header->allocation_mutex);
     ScopedMutexLock sequence_lock(&header->sequence_mutex);
+    std::uint64_t live_sequences = 0;
+    for (std::size_t i = 0; i < sequence_capacity; ++i) {
+        const std::int64_t id = sequence_table[i].sequence_id;
+        if (id != kEmptySequenceId && id != kTombstoneSequenceId) {
+            ++live_sequences;
+        }
+    }
+    if (live_sequences > 0) {
+        header->sequences_released.fetch_add(live_sequences,
+                                             std::memory_order_relaxed);
+    }
     RebuildFreeStateLocked();
 }
 
 // Invariant: after ReleaseAllSequences the allocator state is identical to a
-// fresh region plus the prefix-resident set.
+// fresh region (all config.num_pages pages free, including previously
+// prefix-resident pages) without touching data_base.
 //
-// A writer killed inside an allocation or a release can strand pages: the
-// free-stack commit and the sequence-metadata update are separate steps (and,
-// for AcquirePages and the release paths, separate critical sections), so a
-// SIGKILL between them leaves pages that are neither on the free stack nor
-// reachable from any sequence chain, and can leave active_sequences wrapped.
-// The only caller is the server's cohort reconcile, which runs after every
-// worker attached to this region has exited, so nothing else mutates it now.
-// With every chain released, page ownership is ground truth: a page is either
-// prefix-resident (owned by the prefix cache, which tracks those page ids in
-// its own structures and links them through no backend chain) or free.
-// The free stack, the free pages' owner/link slots, the sequence table, and
-// active_sequences are rewritten from that, in ConstructSharedState's layout.
+// A writer killed inside an allocation or a release can strand pages or leave
+// torn/cyclic page_links, and an exiting worker cohort orphans worker-local
+// prefix-cache attachments. The only caller is the server's cohort reconcile,
+// which runs after every worker attached to this region has exited and after
+// the prefix-cache coordinator has been reset. Rewriting the free stack
+// (descending so pops from top yield ascending page ids 0, 1, 2, ...), page
+// owners, page links, sequence table, and active_sequences restores
+// ConstructSharedState's exact metadata layout while preserving the
+// MPOL_INTERLEAVE / THP data_base mappings untouched.
 void HostPagedKVBackend::SharedState::RebuildFreeStateLocked() {
-    for (std::size_t i = 0; i < sequence_capacity; ++i) {
-        const std::int64_t id = sequence_table[i].sequence_id;
-        if (id != kEmptySequenceId && id != kTombstoneSequenceId) {
-            // Freeing this sequence's pages would hand them out twice.
-            throw std::logic_error(
-                "Host KV free-state rebuild found live sequence " +
-                std::to_string(id) +
-                " after releasing all sequences; ReleaseAllSequences "
-                "requires that no worker is attached to the region");
-        }
-    }
     std::uint32_t top = 0;
     for (std::size_t i = 0; i < config.num_pages; ++i) {
         const std::size_t page = config.num_pages - 1 - i;
-        if (page_owners[page] == kPrefixResidentSequenceId) {
-            continue;
-        }
         page_owners[page] = kEmptySequenceId;
         page_links[page] = kInvalidPageIndex;
         free_stack[top++] = static_cast<std::int32_t>(page);
@@ -1068,8 +1095,8 @@ std::vector<std::int32_t> HostPagedKVBackend::SharedState::ReleasePrefixPages(
         ScopedMutexLock lock(&header->allocation_mutex);
         std::uint32_t top =
             header->free_stack_top.load(std::memory_order_relaxed);
-        for (std::int32_t page : pages) {
-            free_stack[top++] = page;
+        for (auto it = pages.rbegin(); it != pages.rend(); ++it) {
+            free_stack[top++] = *it;
         }
         header->free_stack_top.store(top, std::memory_order_relaxed);
     }
@@ -1188,8 +1215,8 @@ void HostPagedKVBackend::SharedState::ReleaseResidentPages(
     ScopedMutexLock lock(&header->allocation_mutex);
     std::uint32_t top =
         header->free_stack_top.load(std::memory_order_relaxed);
-    for (const std::int32_t page : page_ids) {
-        free_stack[top++] = page;
+    for (auto it = page_ids.rbegin(); it != page_ids.rend(); ++it) {
+        free_stack[top++] = *it;
     }
     header->free_stack_top.store(top, std::memory_order_relaxed);
 }
@@ -1328,26 +1355,7 @@ void HostPagedKVBackend::ReleaseSequence(std::int64_t sequence_id) {
 
 void HostPagedKVBackend::ReleaseSequences(
     const std::vector<std::int64_t>& sequence_ids) {
-    if (sequence_ids.empty()) {
-        return;
-    }
-    if (sequence_ids.size() == 1 || SafeHardwareConcurrency() == 1) {
-        for (std::int64_t sequence_id : sequence_ids) {
-            state_->ReleaseSequence(sequence_id);
-        }
-        return;
-    }
-    std::vector<std::future<void>> futures;
-    futures.reserve(sequence_ids.size());
-    for (std::int64_t sequence_id : sequence_ids) {
-        futures.emplace_back(std::async(std::launch::async,
-                                        [state = state_.get(), sequence_id]() {
-                                            state->ReleaseSequence(sequence_id);
-                                        }));
-    }
-    for (auto& future : futures) {
-        future.get();
-    }
+    state_->ReleaseSequences(sequence_ids);
 }
 
 void HostPagedKVBackend::ReleaseAllSequences() {

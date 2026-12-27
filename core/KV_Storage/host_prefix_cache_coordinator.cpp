@@ -18,22 +18,24 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <new>
 #include <numeric>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
-#include <vector>
 
 namespace batchgen::kv {
 
 namespace {
 
 constexpr std::uint64_t kPrefixCacheMagic = 0x484f535450434348ULL;
-constexpr std::uint32_t kPrefixCacheAbiVersion = 5;
+constexpr std::uint32_t kPrefixCacheAbiVersion = 6;
+constexpr std::uint32_t kInvalidNodeIndex = UINT32_MAX;
 constexpr std::uint32_t kNodeIndexRebuildMinTombstones = 1024;
 constexpr std::uint32_t kPageRefRebuildMinTombstones = 1024;
 constexpr std::uint32_t kArenaCompactMinDeadGroupEntries = 1024;
@@ -67,7 +69,17 @@ struct SharedHeader {
     std::uint32_t max_group_entries = 0;
     std::uint32_t max_page_handles = 0;
 
-    std::atomic<std::uint32_t> next_node_cursor{0};
+    // All allocator and accounting fields are protected by mutex. Node
+    // indices stay stable across arena compaction and index rebuilds.
+    std::uint32_t next_unused_node = 0;
+    std::uint32_t free_node_head = kInvalidNodeIndex;
+    std::uint32_t resident_nodes = 0;
+    std::uint32_t resident_groups = 0;
+    std::uint32_t resident_handles = 0;
+    std::uint32_t node_tombstones = 0;
+    std::uint32_t page_tombstones = 0;
+    std::uint32_t pending_entries = 0;
+    std::uint32_t pending_refs = 0;
     std::atomic<std::uint32_t> next_group_entry{0};
     std::atomic<std::uint32_t> next_page_handle{0};
     std::atomic<std::uint64_t> global_epoch{0};
@@ -84,10 +96,12 @@ struct SharedGroupSpec {
     std::uint32_t required_for_reuse = 0;
     std::uint32_t raw_page_tokens = 0;
     std::uint32_t compression_ratio = 1;
+    std::uint32_t releasable_pages = 0;
 };
 
 struct SharedPrefixNode {
     std::uint32_t state = static_cast<std::uint32_t>(EntryState::kEmpty);
+    std::uint32_t next_free = kInvalidNodeIndex;
     PrefixDigest namespace_digest{};
     PrefixDigest digest{};
     std::uint32_t raw_start_token = 0;
@@ -123,7 +137,13 @@ struct SharedPageRefSlot {
     std::uint32_t group_id = 0;
     std::uint32_t page_id = 0;
     std::uint32_t ref_count = 0;
+    std::uint32_t protected_refs = 0;
 };
+
+static_assert(std::is_trivially_copyable_v<SharedHeader>);
+static_assert(std::is_trivially_copyable_v<SharedPrefixNode>);
+static_assert(std::is_trivially_copyable_v<SharedPageRefSlot>);
+static_assert(std::is_trivially_copyable_v<SharedGroupSpec>);
 
 std::uint64_t NowNs() {
     const auto now = std::chrono::steady_clock::now().time_since_epoch();
@@ -164,9 +184,9 @@ std::uint64_t PageRefHash(std::uint32_t group_id, std::uint32_t page_id) {
                       static_cast<std::uint64_t>(page_id));
 }
 
+template <typename TokenT>
 PrefixDigest HashPrefixBlock(PrefixDigest namespace_digest,
-                             PrefixDigest parent_digest,
-                             const std::int64_t* tokens,
+                             PrefixDigest parent_digest, const TokenT* tokens,
                              std::uint32_t token_count) {
     PrefixDigest state{
         0x243f6a8885a308d3ULL,
@@ -179,7 +199,8 @@ PrefixDigest HashPrefixBlock(PrefixDigest namespace_digest,
         state[lane] ^= SplitMix64(parent_digest[lane] + lane);
     }
     for (std::uint32_t idx = 0; idx < token_count; ++idx) {
-        const auto token = static_cast<std::uint64_t>(tokens[idx]);
+        const auto token =
+            static_cast<std::uint64_t>(static_cast<std::int64_t>(tokens[idx]));
         const std::size_t lane = idx % state.size();
         state[lane] = SplitMix64(state[lane] ^ token ^
                                  (static_cast<std::uint64_t>(idx) << 32));
@@ -189,6 +210,27 @@ PrefixDigest HashPrefixBlock(PrefixDigest namespace_digest,
         state[lane] = SplitMix64(state[lane] ^ token_count ^ lane);
     }
     return state;
+}
+
+template <typename TokenT>
+std::vector<std::pair<std::uint32_t, PrefixDigest>> BuildPrefixHashChainSpan(
+    PrefixDigest namespace_digest, PrefixDigest parent_digest,
+    std::uint32_t start_token, const TokenT* token_ids,
+    std::size_t token_count, std::uint32_t block_tokens) {
+    if (block_tokens == 0) {
+        throw std::invalid_argument("block_tokens must be > 0");
+    }
+    std::vector<std::pair<std::uint32_t, PrefixDigest>> chain;
+    const std::uint32_t full_tokens =
+        static_cast<std::uint32_t>(token_count) -
+        (static_cast<std::uint32_t>(token_count) % block_tokens);
+    chain.reserve(full_tokens / block_tokens);
+    for (std::uint32_t rel = 0; rel < full_tokens; rel += block_tokens) {
+        parent_digest = HashPrefixBlock(namespace_digest, parent_digest,
+                                        token_ids + rel, block_tokens);
+        chain.emplace_back(start_token + rel + block_tokens, parent_digest);
+    }
+    return chain;
 }
 
 bool DigestEquals(const PrefixDigest& lhs, const PrefixDigest& rhs) {
@@ -358,17 +400,29 @@ struct HostPrefixCacheCoordinator::SharedState {
     }
 
     void Initialize(bool create_region);
-    PrefixCommitResult CommitPrefixPages(
-        PrefixDigest namespace_digest,
-        const std::vector<std::int64_t>& token_ids, std::uint32_t commit_tokens,
+    template <typename TokenT>
+    PrefixCommitResult CommitPrefixPagesSpan(
+        PrefixDigest namespace_digest, const TokenT* token_ids,
+        std::size_t token_count, std::uint32_t commit_tokens,
         const std::vector<GroupCommitPages>& group_pages,
         bool protect_active);
-    PrefixLookupResult LookupAndAttach(
-        PrefixDigest namespace_digest,
-        const std::vector<std::int64_t>& token_ids);
-    PrefixLookupResult EstimateLookup(
-        PrefixDigest namespace_digest,
-        const std::vector<std::int64_t>& token_ids);
+    template <typename TokenT>
+    PrefixCommitResult CommitPrefixPagesFromAttachmentSpan(
+        PrefixDigest namespace_digest, std::uint64_t base_attachment_handle,
+        const TokenT* suffix_token_ids, std::size_t suffix_token_count,
+        std::uint32_t total_commit_tokens,
+        const std::vector<GroupCommitPages>& suffix_group_pages,
+        bool protect_active);
+    template <typename TokenT>
+    PrefixLookupResult LookupAndAttachSpan(
+        PrefixDigest namespace_digest, const TokenT* token_ids,
+        std::size_t token_count, bool include_spans);
+    template <typename TokenT>
+    PrefixLookupResult EstimateLookupSpan(
+        PrefixDigest namespace_digest, const TokenT* token_ids,
+        std::size_t token_count);
+    std::uint64_t CloneAttachment(std::uint64_t attachment_handle);
+    std::uint32_t AttachmentEndToken(std::uint64_t attachment_handle) const;
     void ReleaseAttachment(std::uint64_t attachment_handle);
     void BeginAttachmentLoad(std::uint64_t attachment_handle);
     void EndAttachmentLoad(std::uint64_t attachment_handle);
@@ -383,6 +437,7 @@ struct HostPrefixCacheCoordinator::SharedState {
     PrefixEvictionResult ClearNamespace(PrefixDigest namespace_digest);
     std::uint64_t CountReleasablePages(std::uint32_t group_id) const;
     HostPrefixCacheStats GetStats() const;
+    void Reset();
 
     HostPrefixCacheConfig config;
     std::uint32_t hash_block_tokens = 0;
@@ -445,16 +500,16 @@ struct HostPrefixCacheCoordinator::SharedState {
                                std::uint32_t node_index);
     void RemoveNodeIndexLocked(const PrefixDigest& digest);
     void RebuildNodeIndexLocked();
-    std::uint32_t CountNodeIndexTombstonesLocked() const;
     std::uint32_t MaxPageRefSlots() const;
     std::optional<std::uint32_t> FindPageRefSlotLocked(
         std::uint32_t group_id, std::uint32_t page_id) const;
     SharedPageRefSlot& InsertOrGetPageRefSlotLocked(std::uint32_t group_id,
                                                     std::uint32_t page_id);
     void IncrementPageRefLocked(std::uint32_t group_id, std::uint32_t page_id);
+    SharedGroupSpec& GroupLocked(std::uint32_t group_id) const;
+    void ProtectPagesLocked(const SharedGroupEntry& entry, bool protect);
     bool DecrementPageRefLocked(std::uint32_t group_id, std::uint32_t page_id);
     void RebuildPageRefIndexLocked();
-    std::uint32_t CountPageRefTombstonesLocked() const;
     void RebuildPageRefIndexIfNeededLocked();
     ArenaUsage ResidentArenaUsageLocked() const;
     bool TailArenaCapacityEnoughLocked(std::uint32_t min_group_entries,
@@ -520,8 +575,7 @@ void HostPrefixCacheCoordinator::SharedState::MapPointers() {
 void HostPrefixCacheCoordinator::SharedState::ConstructSharedState() {
     std::memset(mapping, 0, total_bytes);
     MapPointers();
-    header->magic = kPrefixCacheMagic;
-    header->abi_version = kPrefixCacheAbiVersion;
+    new (header) SharedHeader{};
     header->create_time_ns = NowNs();
     header->group_count = static_cast<std::uint32_t>(config.group_specs.size());
     header->hash_block_tokens = hash_block_tokens;
@@ -531,7 +585,6 @@ void HostPrefixCacheCoordinator::SharedState::ConstructSharedState() {
     header->max_page_ref_slots = MaxPageRefSlots();
     header->max_group_entries = config.max_group_entries;
     header->max_page_handles = config.max_page_handles;
-    header->next_node_cursor.store(0, std::memory_order_relaxed);
     header->next_group_entry.store(0, std::memory_order_relaxed);
     header->next_page_handle.store(0, std::memory_order_relaxed);
     header->global_epoch.store(0, std::memory_order_relaxed);
@@ -546,6 +599,7 @@ void HostPrefixCacheCoordinator::SharedState::ConstructSharedState() {
         group_specs[i].semantic = static_cast<std::uint32_t>(spec.semantic);
         group_specs[i].required_for_reuse = spec.required_for_reuse ? 1 : 0;
         group_specs[i].raw_page_tokens = spec.raw_page_tokens;
+        group_specs[i].releasable_pages = 0;
         group_specs[i].compression_ratio = spec.compression_ratio;
     }
 
@@ -602,6 +656,41 @@ void HostPrefixCacheCoordinator::SharedState::ValidateSharedState() const {
             throw std::runtime_error("Host prefix cache group spec mismatch");
         }
     }
+    ScopedPthreadMutexLock lock(&header->mutex);
+    const auto head = header->free_node_head;
+    if (header->next_unused_node > config.max_nodes ||
+        header->resident_nodes > header->next_unused_node ||
+        (head == kInvalidNodeIndex) !=
+            (header->resident_nodes == header->next_unused_node) ||
+        (head != kInvalidNodeIndex &&
+         (head >= header->next_unused_node ||
+          nodes[head].state !=
+              static_cast<std::uint32_t>(EntryState::kTombstone))) ||
+        header->next_group_entry > config.max_group_entries ||
+        header->next_page_handle > config.max_page_handles ||
+        header->resident_groups > header->next_group_entry ||
+        header->resident_handles > header->next_page_handle ||
+        header->pending_entries > header->resident_groups ||
+        header->node_tombstones > MaxNodeIndexSlots() ||
+        header->page_tombstones > MaxPageRefSlots()) {
+        throw std::runtime_error("Invalid host prefix cache allocator state");
+    }
+}
+
+void HostPrefixCacheCoordinator::SharedState::Reset() {
+    if (mapping == nullptr || header == nullptr || total_bytes == 0) {
+        throw std::runtime_error(
+            "HostPrefixCacheCoordinator::Reset called before Initialize");
+    }
+    {
+        std::lock_guard<std::mutex> attachment_lock(local_attachment_mutex);
+        local_attachments.clear();
+        next_local_attachment_handle = 1;
+    }
+    header->init_state.store(
+        static_cast<std::uint32_t>(SharedMemoryInitState::kInitializing),
+        std::memory_order_relaxed);
+    ConstructSharedState();
 }
 
 void HostPrefixCacheCoordinator::SharedState::Initialize(bool create_region) {
@@ -736,6 +825,9 @@ void HostPrefixCacheCoordinator::SharedState::InsertNodeIndexLocked(
         const std::uint32_t target =
             first_tombstone.has_value() ? first_tombstone.value() : slot_index;
         SharedNodeIndexSlot& target_slot = node_index_slots[target];
+        if (first_tombstone) {
+            --header->node_tombstones;
+        }
         target_slot.state =
             static_cast<std::uint32_t>(IndexSlotState::kResident);
         target_slot.node_index = node_index;
@@ -745,6 +837,7 @@ void HostPrefixCacheCoordinator::SharedState::InsertNodeIndexLocked(
 
     if (first_tombstone.has_value()) {
         SharedNodeIndexSlot& slot = node_index_slots[first_tombstone.value()];
+        --header->node_tombstones;
         slot.state = static_cast<std::uint32_t>(IndexSlotState::kResident);
         slot.node_index = node_index;
         slot.digest = digest;
@@ -761,34 +854,22 @@ void HostPrefixCacheCoordinator::SharedState::RemoveNodeIndexLocked(
     }
     SharedNodeIndexSlot& slot = node_index_slots[slot_index.value()];
     slot.state = static_cast<std::uint32_t>(IndexSlotState::kTombstone);
+    ++header->node_tombstones;
     slot.node_index = 0;
     slot.digest = PrefixDigest{};
 }
 
 void HostPrefixCacheCoordinator::SharedState::RebuildNodeIndexLocked() {
+    header->node_tombstones = 0;
     std::fill(node_index_slots, node_index_slots + MaxNodeIndexSlots(),
               SharedNodeIndexSlot{});
-    for (std::uint32_t node_index = 0; node_index < config.max_nodes;
+    for (std::uint32_t node_index = 0; node_index < header->next_unused_node;
          ++node_index) {
         const SharedPrefixNode& node = nodes[node_index];
         if (node.state == static_cast<std::uint32_t>(EntryState::kResident)) {
             InsertNodeIndexLocked(node.digest, node_index);
         }
     }
-}
-
-std::uint32_t
-HostPrefixCacheCoordinator::SharedState::CountNodeIndexTombstonesLocked()
-    const {
-    std::uint32_t tombstones = 0;
-    for (std::uint32_t slot_index = 0; slot_index < MaxNodeIndexSlots();
-         ++slot_index) {
-        if (node_index_slots[slot_index].state ==
-            static_cast<std::uint32_t>(IndexSlotState::kTombstone)) {
-            ++tombstones;
-        }
-    }
-    return tombstones;
 }
 
 std::uint32_t
@@ -848,6 +929,9 @@ HostPrefixCacheCoordinator::SharedState::InsertOrGetPageRefSlotLocked(
         const std::uint32_t target =
             first_tombstone.has_value() ? first_tombstone.value() : slot_index;
         SharedPageRefSlot& target_slot = page_ref_slots[target];
+        if (first_tombstone) {
+            --header->page_tombstones;
+        }
         target_slot.state =
             static_cast<std::uint32_t>(IndexSlotState::kResident);
         target_slot.group_id = group_id;
@@ -858,6 +942,7 @@ HostPrefixCacheCoordinator::SharedState::InsertOrGetPageRefSlotLocked(
 
     if (first_tombstone.has_value()) {
         SharedPageRefSlot& slot = page_ref_slots[first_tombstone.value()];
+        --header->page_tombstones;
         slot.state = static_cast<std::uint32_t>(IndexSlotState::kResident);
         slot.group_id = group_id;
         slot.page_id = page_id;
@@ -873,7 +958,9 @@ void HostPrefixCacheCoordinator::SharedState::IncrementPageRefLocked(
     if (slot.ref_count == std::numeric_limits<std::uint32_t>::max()) {
         throw std::runtime_error("Host prefix cache page ref count overflow");
     }
-    ++slot.ref_count;
+    if (slot.ref_count++ == 0) {
+        ++GroupLocked(group_id).releasable_pages;
+    }
 }
 
 bool HostPrefixCacheCoordinator::SharedState::DecrementPageRefLocked(
@@ -891,6 +978,8 @@ bool HostPrefixCacheCoordinator::SharedState::DecrementPageRefLocked(
         return false;
     }
     slot.state = static_cast<std::uint32_t>(IndexSlotState::kTombstone);
+    ++header->page_tombstones;
+    --GroupLocked(group_id).releasable_pages;
     slot.group_id = 0;
     slot.page_id = 0;
     return true;
@@ -898,7 +987,7 @@ bool HostPrefixCacheCoordinator::SharedState::DecrementPageRefLocked(
 
 void HostPrefixCacheCoordinator::SharedState::RebuildPageRefIndexLocked() {
     std::vector<SharedPageRefSlot> refs;
-    refs.reserve(MaxPageRefSlots());
+    refs.reserve(header->resident_handles);
     for (std::uint32_t slot_index = 0; slot_index < MaxPageRefSlots();
          ++slot_index) {
         const SharedPageRefSlot& slot = page_ref_slots[slot_index];
@@ -906,31 +995,19 @@ void HostPrefixCacheCoordinator::SharedState::RebuildPageRefIndexLocked() {
             refs.push_back(slot);
         }
     }
+    header->page_tombstones = 0;
     std::fill(page_ref_slots, page_ref_slots + MaxPageRefSlots(),
               SharedPageRefSlot{});
     for (const SharedPageRefSlot& ref : refs) {
         SharedPageRefSlot& slot =
             InsertOrGetPageRefSlotLocked(ref.group_id, ref.page_id);
-        slot.ref_count = ref.ref_count;
+        slot = ref;
     }
-}
-
-std::uint32_t
-HostPrefixCacheCoordinator::SharedState::CountPageRefTombstonesLocked() const {
-    std::uint32_t tombstones = 0;
-    for (std::uint32_t slot_index = 0; slot_index < MaxPageRefSlots();
-         ++slot_index) {
-        if (page_ref_slots[slot_index].state ==
-            static_cast<std::uint32_t>(IndexSlotState::kTombstone)) {
-            ++tombstones;
-        }
-    }
-    return tombstones;
 }
 
 void HostPrefixCacheCoordinator::SharedState::
     RebuildPageRefIndexIfNeededLocked() {
-    const std::uint32_t tombstones = CountPageRefTombstonesLocked();
+    const std::uint32_t tombstones = header->page_tombstones;
     const std::uint32_t threshold =
         std::max(kPageRefRebuildMinTombstones, MaxPageRefSlots() / 4);
     if (tombstones >= threshold) {
@@ -940,25 +1017,7 @@ void HostPrefixCacheCoordinator::SharedState::
 
 HostPrefixCacheCoordinator::SharedState::ArenaUsage
 HostPrefixCacheCoordinator::SharedState::ResidentArenaUsageLocked() const {
-    ArenaUsage usage;
-    for (std::uint32_t node_index = 0; node_index < config.max_nodes;
-         ++node_index) {
-        const SharedPrefixNode& node = nodes[node_index];
-        if (node.state != static_cast<std::uint32_t>(EntryState::kResident)) {
-            continue;
-        }
-        usage.group_entries += node.group_entry_count;
-        for (std::uint32_t offset = 0; offset < node.group_entry_count;
-             ++offset) {
-            const SharedGroupEntry& entry =
-                group_entries[node.first_group_entry + offset];
-            if (entry.state ==
-                static_cast<std::uint32_t>(EntryState::kResident)) {
-                usage.page_handles += entry.page_handle_count;
-            }
-        }
-    }
-    return usage;
+    return {header->resident_groups, header->resident_handles};
 }
 
 bool HostPrefixCacheCoordinator::SharedState::TailArenaCapacityEnoughLocked(
@@ -994,7 +1053,7 @@ void HostPrefixCacheCoordinator::SharedState::CompactArenasForCapacityLocked(
 
 void HostPrefixCacheCoordinator::SharedState::
     RebuildNodeIndexIfNeededLocked() {
-    const std::uint32_t tombstones = CountNodeIndexTombstonesLocked();
+    const std::uint32_t tombstones = header->node_tombstones;
     const std::uint32_t threshold = std::max(
         kNodeIndexRebuildMinTombstones, MaxNodeIndexSlots() / 4);
     if (tombstones >= threshold) {
@@ -1059,21 +1118,23 @@ HostPrefixCacheCoordinator::SharedState::FindNodeLocked(
 }
 
 std::uint32_t HostPrefixCacheCoordinator::SharedState::AllocateNodeLocked() {
-    const std::uint32_t start =
-        header->next_node_cursor.load(std::memory_order_relaxed) %
-        config.max_nodes;
-    for (std::uint32_t step = 0; step < config.max_nodes; ++step) {
-        const std::uint32_t index = (start + step) % config.max_nodes;
-        SharedPrefixNode& node = nodes[index];
-        if (node.state == static_cast<std::uint32_t>(EntryState::kEmpty) ||
-            node.state == static_cast<std::uint32_t>(EntryState::kTombstone)) {
-            node = SharedPrefixNode();
-            header->next_node_cursor.store((index + 1) % config.max_nodes,
-                                           std::memory_order_relaxed);
-            return index;
+    std::uint32_t index = header->free_node_head;
+    if (index != kInvalidNodeIndex) {
+        if (index >= header->next_unused_node ||
+            nodes[index].state !=
+                static_cast<std::uint32_t>(EntryState::kTombstone)) {
+            throw std::runtime_error("Invalid host prefix cache free node");
         }
+        header->free_node_head = nodes[index].next_free;
+    } else {
+        if (header->next_unused_node == config.max_nodes) {
+            throw std::runtime_error("Host prefix cache node table is full");
+        }
+        index = header->next_unused_node++;
     }
-    throw std::runtime_error("Host prefix cache node table is full");
+    nodes[index] = SharedPrefixNode{};
+    ++header->resident_nodes;
+    return index;
 }
 
 bool HostPrefixCacheCoordinator::SharedState::NodeHasRequiredGroupsLocked(
@@ -1193,15 +1254,7 @@ std::uint64_t HostPrefixCacheCoordinator::SharedState::AttachNodesLocked(
 
 std::uint32_t
 HostPrefixCacheCoordinator::SharedState::CountFreeNodeSlotsLocked() const {
-    std::uint32_t free_slots = 0;
-    for (std::uint32_t index = 0; index < config.max_nodes; ++index) {
-        const SharedPrefixNode& node = nodes[index];
-        if (node.state == static_cast<std::uint32_t>(EntryState::kEmpty) ||
-            node.state == static_cast<std::uint32_t>(EntryState::kTombstone)) {
-            ++free_slots;
-        }
-    }
-    return free_slots;
+    return config.max_nodes - header->resident_nodes;
 }
 
 bool HostPrefixCacheCoordinator::SharedState::NodeIsProtectedLocked(
@@ -1220,6 +1273,35 @@ bool HostPrefixCacheCoordinator::SharedState::NodeIsProtectedLocked(
     return false;
 }
 
+SharedGroupSpec& HostPrefixCacheCoordinator::SharedState::GroupLocked(
+    std::uint32_t group_id) const {
+    for (std::size_t i = 0; i < config.group_specs.size(); ++i) {
+        if (group_specs[i].group_id == group_id) {
+            return group_specs[i];
+        }
+    }
+    throw std::runtime_error("Unknown host prefix cache group");
+}
+
+// Track the union of active and pending references, as in NodeIsProtectedLocked.
+// Count each physical page once, even when multiple entries pin it.
+void HostPrefixCacheCoordinator::SharedState::ProtectPagesLocked(
+    const SharedGroupEntry& entry, bool protect) {
+    auto& group = GroupLocked(entry.group_id);
+    for (std::uint32_t i = 0; i < entry.page_handle_count; ++i) {
+        const auto page = page_handles[entry.first_page_handle + i].page_id;
+        const auto index = FindPageRefSlotLocked(entry.group_id, page);
+        auto& slot = page_ref_slots[index.value()];
+        if (protect) {
+            if (slot.protected_refs++ == 0) {
+                --group.releasable_pages;
+            }
+        } else if (--slot.protected_refs == 0) {
+            ++group.releasable_pages;
+        }
+    }
+}
+
 void HostPrefixCacheCoordinator::SharedState::IncrementActiveRefsLocked(
     const std::vector<std::uint32_t>& node_indices) {
     for (std::uint32_t node_index : node_indices) {
@@ -1232,7 +1314,11 @@ void HostPrefixCacheCoordinator::SharedState::IncrementActiveRefsLocked(
              ++offset) {
             SharedGroupEntry& entry =
                 group_entries[node.first_group_entry + offset];
-            entry.active_ref_count.fetch_add(1, std::memory_order_relaxed);
+            if (entry.active_ref_count.fetch_add(1, std::memory_order_relaxed) ==
+                    0 &&
+                entry.pending_load_count.load(std::memory_order_relaxed) == 0) {
+                ProtectPagesLocked(entry, true);
+            }
         }
     }
 }
@@ -1254,6 +1340,10 @@ void HostPrefixCacheCoordinator::SharedState::DecrementActiveRefsLocked(
                 throw std::runtime_error(
                     "host prefix cache active attachment ref underflow");
             }
+            if (refs == 1 &&
+                entry.pending_load_count.load(std::memory_order_relaxed) == 0) {
+                ProtectPagesLocked(entry, false);
+            }
             entry.active_ref_count.store(refs - 1, std::memory_order_relaxed);
         }
     }
@@ -1274,6 +1364,12 @@ void HostPrefixCacheCoordinator::SharedState::UpdateLoadRefsLocked(
             const std::uint32_t pending =
                 entry.pending_load_count.load(std::memory_order_relaxed);
             if (delta > 0) {
+                if (pending == 0 &&
+                    entry.active_ref_count.load(std::memory_order_relaxed) == 0) {
+                    ProtectPagesLocked(entry, true);
+                }
+                ++header->pending_refs;
+                header->pending_entries += pending == 0;
                 entry.pending_load_count.store(pending + 1,
                                                std::memory_order_relaxed);
             } else {
@@ -1281,6 +1377,12 @@ void HostPrefixCacheCoordinator::SharedState::UpdateLoadRefsLocked(
                     throw std::runtime_error(
                         "host prefix cache pending load ref underflow");
                 }
+                if (pending == 1 &&
+                    entry.active_ref_count.load(std::memory_order_relaxed) == 0) {
+                    ProtectPagesLocked(entry, false);
+                }
+                --header->pending_refs;
+                header->pending_entries -= pending == 1;
                 entry.pending_load_count.store(pending - 1,
                                                std::memory_order_relaxed);
             }
@@ -1290,18 +1392,26 @@ void HostPrefixCacheCoordinator::SharedState::UpdateLoadRefsLocked(
 
 void HostPrefixCacheCoordinator::SharedState::EvictNodeLocked(
     SharedPrefixNode* node, PrefixEvictionResult* result) {
+    if (node->state != static_cast<std::uint32_t>(EntryState::kResident)) {
+        throw std::runtime_error("Cannot evict non-resident prefix node");
+    }
     AppendEvictedPagesLocked(*node, result);
+    header->resident_groups -= node->group_entry_count;
     RemoveNodeIndexLocked(node->digest);
     result->freed_group_entries += node->group_entry_count;
     for (std::uint32_t offset = 0; offset < node->group_entry_count; ++offset) {
         const SharedGroupEntry& entry =
             group_entries[node->first_group_entry + offset];
         if (entry.state == static_cast<std::uint32_t>(EntryState::kResident)) {
+            header->resident_handles -= entry.page_handle_count;
             result->freed_page_handles += entry.page_handle_count;
         }
     }
     *node = SharedPrefixNode();
     node->state = static_cast<std::uint32_t>(EntryState::kTombstone);
+    node->next_free = header->free_node_head;
+    header->free_node_head = static_cast<std::uint32_t>(node - nodes);
+    --header->resident_nodes;
     ++result->evicted_nodes;
 }
 
@@ -1355,8 +1465,8 @@ void HostPrefixCacheCoordinator::SharedState::CompactArenasLocked() {
     };
 
     std::vector<NodeSnapshot> snapshots;
-    snapshots.reserve(config.max_nodes);
-    for (std::uint32_t node_index = 0; node_index < config.max_nodes;
+    snapshots.reserve(header->resident_nodes);
+    for (std::uint32_t node_index = 0; node_index < header->next_unused_node;
          ++node_index) {
         const SharedPrefixNode& node = nodes[node_index];
         if (node.state != static_cast<std::uint32_t>(EntryState::kResident)) {
@@ -1439,15 +1549,16 @@ void HostPrefixCacheCoordinator::SharedState::CompactArenasLocked() {
     header->next_group_entry.store(next_group_entry, std::memory_order_relaxed);
     header->next_page_handle.store(next_page_handle, std::memory_order_relaxed);
     RebuildNodeIndexLocked();
+    RebuildPageRefIndexIfNeededLocked();
 }
 
-PrefixCommitResult HostPrefixCacheCoordinator::SharedState::CommitPrefixPages(
-    PrefixDigest namespace_digest, const std::vector<std::int64_t>& token_ids,
-    std::uint32_t commit_tokens,
-    const std::vector<GroupCommitPages>& group_pages,
-    bool protect_active) {
-    const std::uint32_t token_count =
-        static_cast<std::uint32_t>(token_ids.size());
+template <typename TokenT>
+PrefixCommitResult
+HostPrefixCacheCoordinator::SharedState::CommitPrefixPagesSpan(
+    PrefixDigest namespace_digest, const TokenT* token_ids,
+    std::size_t token_count_sz, std::uint32_t commit_tokens,
+    const std::vector<GroupCommitPages>& group_pages, bool protect_active) {
+    const std::uint32_t token_count = static_cast<std::uint32_t>(token_count_sz);
     commit_tokens = std::min(commit_tokens, token_count);
     commit_tokens -= commit_tokens % commit_boundary_tokens;
     if (commit_tokens == 0) {
@@ -1478,8 +1589,9 @@ PrefixCommitResult HostPrefixCacheCoordinator::SharedState::CommitPrefixPages(
         }
     }
 
-    const auto chain =
-        BuildPrefixHashChain(namespace_digest, token_ids, hash_block_tokens);
+    const auto chain = BuildPrefixHashChainSpan(
+        namespace_digest, PrefixDigest{}, 0, token_ids, commit_tokens,
+        hash_block_tokens);
     PrefixCommitResult result;
     result.committed_tokens = commit_tokens;
 
@@ -1489,16 +1601,21 @@ PrefixCommitResult HostPrefixCacheCoordinator::SharedState::CommitPrefixPages(
     std::uint32_t page_handles_needed = 0;
     std::map<std::uint32_t, std::vector<HostPageHandle>>
         inserted_pages_by_group;
+    std::vector<std::uint8_t> existing_flags;
+    existing_flags.reserve(chain.size());
     std::uint32_t raw_start_token = 0;
     for (const auto& [raw_end_token, digest] : chain) {
         if (raw_end_token > commit_tokens ||
             raw_end_token % commit_boundary_tokens != 0) {
+            existing_flags.push_back(2);  // skipped
             continue;
         }
         if (FindNodeLocked(digest).has_value()) {
+            existing_flags.push_back(1);
             raw_start_token = raw_end_token;
             continue;
         }
+        existing_flags.push_back(0);
         ++new_nodes_needed;
         for (const auto& spec : config.group_specs) {
             const auto iter = pages_by_group.find(spec.group_id);
@@ -1526,37 +1643,20 @@ PrefixCommitResult HostPrefixCacheCoordinator::SharedState::CommitPrefixPages(
         raw_start_token = raw_end_token;
     }
 
-    std::vector<std::uint32_t> free_node_indices;
-    free_node_indices.reserve(new_nodes_needed);
-    if (new_nodes_needed > 0) {
-        const std::uint32_t start =
-            header->next_node_cursor.load(std::memory_order_relaxed) %
-            config.max_nodes;
-        for (std::uint32_t step = 0; step < config.max_nodes; ++step) {
-            const std::uint32_t index = (start + step) % config.max_nodes;
-            const SharedPrefixNode& node = nodes[index];
-            if (node.state == static_cast<std::uint32_t>(EntryState::kEmpty) ||
-                node.state ==
-                    static_cast<std::uint32_t>(EntryState::kTombstone)) {
-                free_node_indices.push_back(index);
-                if (free_node_indices.size() >= new_nodes_needed) {
-                    break;
-                }
-            }
-        }
-    }
-    if (free_node_indices.size() < new_nodes_needed) {
+    if (CountFreeNodeSlotsLocked() < new_nodes_needed) {
         throw std::runtime_error("Host prefix cache node table is full");
     }
     CompactArenasForCapacityLocked(group_entries_needed, page_handles_needed);
-    const std::uint32_t first_group_entry =
+    const std::uint32_t first_group_entry_check =
         header->next_group_entry.load(std::memory_order_relaxed);
-    const std::uint32_t first_page_handle =
+    const std::uint32_t first_page_handle_check =
         header->next_page_handle.load(std::memory_order_relaxed);
-    if (first_group_entry + group_entries_needed > config.max_group_entries) {
+    if (first_group_entry_check + group_entries_needed >
+        config.max_group_entries) {
         throw std::runtime_error("Host prefix cache group entry table is full");
     }
-    if (first_page_handle + page_handles_needed > config.max_page_handles) {
+    if (first_page_handle_check + page_handles_needed >
+        config.max_page_handles) {
         throw std::runtime_error("Host prefix cache page handle arena is full");
     }
     result.inserted_group_pages.reserve(inserted_pages_by_group.size());
@@ -1567,14 +1667,14 @@ PrefixCommitResult HostPrefixCacheCoordinator::SharedState::CommitPrefixPages(
 
     std::vector<std::uint32_t> inserted_node_indices;
     inserted_node_indices.reserve(new_nodes_needed);
-    std::size_t free_node_cursor = 0;
     raw_start_token = 0;
-    for (const auto& [raw_end_token, digest] : chain) {
-        if (raw_end_token > commit_tokens ||
-            raw_end_token % commit_boundary_tokens != 0) {
+    for (std::size_t idx = 0; idx < chain.size(); ++idx) {
+        const auto& [raw_end_token, digest] = chain[idx];
+        const std::uint8_t flag = existing_flags[idx];
+        if (flag == 2) {
             continue;
         }
-        if (FindNodeLocked(digest).has_value()) {
+        if (flag == 1) {
             ++result.existing_nodes;
             raw_start_token = raw_end_token;
             continue;
@@ -1658,11 +1758,8 @@ PrefixCommitResult HostPrefixCacheCoordinator::SharedState::CommitPrefixPages(
             }
         }
 
-        const std::uint32_t node_index = free_node_indices[free_node_cursor++];
+        const std::uint32_t node_index = AllocateNodeLocked();
         SharedPrefixNode& node = nodes[node_index];
-        node = SharedPrefixNode();
-        header->next_node_cursor.store((node_index + 1) % config.max_nodes,
-                                       std::memory_order_relaxed);
         node.state = static_cast<std::uint32_t>(EntryState::kResident);
         node.namespace_digest = namespace_digest;
         node.digest = digest;
@@ -1676,6 +1773,8 @@ PrefixCommitResult HostPrefixCacheCoordinator::SharedState::CommitPrefixPages(
                                        std::memory_order_relaxed);
         header->next_page_handle.store(next_page_handle,
                                        std::memory_order_relaxed);
+        header->resident_groups += group_entry_count;
+        header->resident_handles += page_handle_count;
         InsertNodeIndexLocked(digest, node_index);
         inserted_node_indices.push_back(node_index);
         ++result.inserted_nodes;
@@ -1690,10 +1789,312 @@ PrefixCommitResult HostPrefixCacheCoordinator::SharedState::CommitPrefixPages(
     return result;
 }
 
-PrefixLookupResult HostPrefixCacheCoordinator::SharedState::LookupAndAttach(
-    PrefixDigest namespace_digest, const std::vector<std::int64_t>& token_ids) {
-    const auto chain =
-        BuildPrefixHashChain(namespace_digest, token_ids, hash_block_tokens);
+template <typename TokenT>
+PrefixCommitResult
+HostPrefixCacheCoordinator::SharedState::CommitPrefixPagesFromAttachmentSpan(
+    PrefixDigest namespace_digest, std::uint64_t base_attachment_handle,
+    const TokenT* suffix_token_ids, std::size_t suffix_token_count,
+    std::uint32_t total_commit_tokens,
+    const std::vector<GroupCommitPages>& suffix_group_pages,
+    bool protect_active) {
+    if (base_attachment_handle == 0) {
+        throw std::invalid_argument(
+            "base_attachment_handle must be non-zero for suffix commit");
+    }
+    std::uint32_t last_node_index = kInvalidNodeIndex;
+    std::size_t attached_node_count = 0;
+    {
+        std::lock_guard<std::mutex> attachment_lock(local_attachment_mutex);
+        auto iter = local_attachments.find(base_attachment_handle);
+        if (iter == local_attachments.end()) {
+            throw std::out_of_range(
+                "unknown host prefix cache attachment handle");
+        }
+        if (iter->second.release_requested) {
+            throw std::runtime_error(
+                "cannot commit suffix from a released attachment handle");
+        }
+        if (iter->second.node_indices.empty()) {
+            throw std::runtime_error(
+                "host prefix cache attachment has no nodes");
+        }
+        last_node_index = iter->second.node_indices.back();
+        attached_node_count = iter->second.node_indices.size();
+    }
+
+    std::uint32_t base_tokens = 0;
+    PrefixDigest base_digest{};
+    {
+        ScopedPthreadMutexLock lock(&header->mutex);
+        if (last_node_index >= config.max_nodes) {
+            throw std::out_of_range("prefix cache node index out of range");
+        }
+        const SharedPrefixNode& base_node = nodes[last_node_index];
+        if (base_node.state !=
+            static_cast<std::uint32_t>(EntryState::kResident)) {
+            throw std::runtime_error(
+                "base attachment terminal node is not resident");
+        }
+        if (!DigestEquals(base_node.namespace_digest, namespace_digest)) {
+            throw std::invalid_argument(
+                "base attachment namespace does not match commit namespace");
+        }
+        base_tokens = base_node.raw_end_token;
+        base_digest = base_node.digest;
+    }
+    if (base_tokens == 0 || base_tokens % commit_boundary_tokens != 0 ||
+        attached_node_count != base_tokens / commit_boundary_tokens) {
+        throw std::runtime_error(
+            "base attachment does not cover a contiguous prefix from token 0");
+    }
+
+    total_commit_tokens -= total_commit_tokens % commit_boundary_tokens;
+    if (total_commit_tokens == 0) {
+        return {};
+    }
+    if (total_commit_tokens <= base_tokens) {
+        PrefixCommitResult result;
+        result.committed_tokens = total_commit_tokens;
+        result.existing_nodes = total_commit_tokens / commit_boundary_tokens;
+        return result;
+    }
+
+    const std::uint32_t suffix_commit_tokens = total_commit_tokens - base_tokens;
+    if (suffix_token_count < suffix_commit_tokens) {
+        throw std::invalid_argument(
+            "insufficient suffix tokens for total_commit_tokens");
+    }
+
+    std::unordered_map<std::uint32_t, const std::vector<HostPageHandle>*>
+        pages_by_group;
+    pages_by_group.reserve(suffix_group_pages.size());
+    for (const auto& pages : suffix_group_pages) {
+        pages_by_group[pages.group_id] = &pages.pages;
+    }
+    for (const auto& spec : config.group_specs) {
+        if (!spec.required_for_reuse) {
+            continue;
+        }
+        const auto iter = pages_by_group.find(spec.group_id);
+        if (iter == pages_by_group.end()) {
+            throw std::invalid_argument("missing pages for required group " +
+                                        std::to_string(spec.group_id));
+        }
+        const std::uint32_t required_pages =
+            suffix_commit_tokens / spec.raw_page_tokens;
+        if (iter->second->size() < required_pages) {
+            throw std::invalid_argument(
+                "insufficient suffix pages for required group " +
+                std::to_string(spec.group_id));
+        }
+    }
+
+    const auto chain = BuildPrefixHashChainSpan(
+        namespace_digest, base_digest, base_tokens, suffix_token_ids,
+        suffix_commit_tokens, hash_block_tokens);
+    PrefixCommitResult result;
+    result.committed_tokens = total_commit_tokens;
+    result.existing_nodes = base_tokens / commit_boundary_tokens;
+
+    ScopedPthreadMutexLock lock(&header->mutex);
+    std::uint32_t new_nodes_needed = 0;
+    std::uint32_t group_entries_needed = 0;
+    std::uint32_t page_handles_needed = 0;
+    std::map<std::uint32_t, std::vector<HostPageHandle>>
+        inserted_pages_by_group;
+    std::vector<std::uint8_t> existing_flags;
+    existing_flags.reserve(chain.size());
+    std::uint32_t raw_start_token = base_tokens;
+    for (const auto& [raw_end_token, digest] : chain) {
+        if (raw_end_token > total_commit_tokens ||
+            raw_end_token % commit_boundary_tokens != 0) {
+            existing_flags.push_back(2);
+            continue;
+        }
+        if (FindNodeLocked(digest).has_value()) {
+            existing_flags.push_back(1);
+            raw_start_token = raw_end_token;
+            continue;
+        }
+        existing_flags.push_back(0);
+        ++new_nodes_needed;
+        for (const auto& spec : config.group_specs) {
+            const auto iter = pages_by_group.find(spec.group_id);
+            if (iter == pages_by_group.end()) {
+                continue;
+            }
+            if (raw_start_token % spec.raw_page_tokens != 0 ||
+                raw_end_token % spec.raw_page_tokens != 0) {
+                continue;
+            }
+            const std::uint32_t first_page =
+                (raw_start_token - base_tokens) / spec.raw_page_tokens;
+            const std::uint32_t pages_needed =
+                (raw_end_token - raw_start_token) / spec.raw_page_tokens;
+            if (iter->second->size() < first_page + pages_needed) {
+                continue;
+            }
+            ++group_entries_needed;
+            page_handles_needed += pages_needed;
+            auto& inserted_pages = inserted_pages_by_group[spec.group_id];
+            inserted_pages.insert(
+                inserted_pages.end(), iter->second->begin() + first_page,
+                iter->second->begin() + first_page + pages_needed);
+        }
+        raw_start_token = raw_end_token;
+    }
+
+    if (CountFreeNodeSlotsLocked() < new_nodes_needed) {
+        throw std::runtime_error("Host prefix cache node table is full");
+    }
+    CompactArenasForCapacityLocked(group_entries_needed, page_handles_needed);
+    const std::uint32_t first_group_entry_check =
+        header->next_group_entry.load(std::memory_order_relaxed);
+    const std::uint32_t first_page_handle_check =
+        header->next_page_handle.load(std::memory_order_relaxed);
+    if (first_group_entry_check + group_entries_needed >
+        config.max_group_entries) {
+        throw std::runtime_error("Host prefix cache group entry table is full");
+    }
+    if (first_page_handle_check + page_handles_needed >
+        config.max_page_handles) {
+        throw std::runtime_error("Host prefix cache page handle arena is full");
+    }
+    result.inserted_group_pages.reserve(inserted_pages_by_group.size());
+    for (auto& [group_id, pages] : inserted_pages_by_group) {
+        result.inserted_group_pages.push_back(
+            GroupCommitPages{group_id, std::move(pages)});
+    }
+
+    std::vector<std::uint32_t> inserted_node_indices;
+    inserted_node_indices.reserve(new_nodes_needed);
+    raw_start_token = base_tokens;
+    for (std::size_t idx = 0; idx < chain.size(); ++idx) {
+        const auto& [raw_end_token, digest] = chain[idx];
+        const std::uint8_t flag = existing_flags[idx];
+        if (flag == 2) {
+            continue;
+        }
+        if (flag == 1) {
+            ++result.existing_nodes;
+            raw_start_token = raw_end_token;
+            continue;
+        }
+
+        std::uint32_t group_entry_count = 0;
+        std::uint32_t page_handle_count = 0;
+        for (const auto& spec : config.group_specs) {
+            const auto iter = pages_by_group.find(spec.group_id);
+            if (iter == pages_by_group.end()) {
+                continue;
+            }
+            if (raw_start_token % spec.raw_page_tokens != 0 ||
+                raw_end_token % spec.raw_page_tokens != 0) {
+                if (spec.required_for_reuse) {
+                    throw std::runtime_error(
+                        "required group is not aligned to raw page tokens");
+                }
+                continue;
+            }
+            const std::uint32_t first_page =
+                (raw_start_token - base_tokens) / spec.raw_page_tokens;
+            const std::uint32_t pages_needed =
+                (raw_end_token - raw_start_token) / spec.raw_page_tokens;
+            if (iter->second->size() < first_page + pages_needed) {
+                if (spec.required_for_reuse) {
+                    throw std::runtime_error(
+                        "required group page list became too short");
+                }
+                continue;
+            }
+            ++group_entry_count;
+            page_handle_count += pages_needed;
+        }
+
+        const std::uint32_t first_group_entry =
+            header->next_group_entry.load(std::memory_order_relaxed);
+        const std::uint32_t first_page_handle =
+            header->next_page_handle.load(std::memory_order_relaxed);
+        if (first_group_entry + group_entry_count > config.max_group_entries) {
+            throw std::runtime_error(
+                "Host prefix cache group entry table is full");
+        }
+        if (first_page_handle + page_handle_count > config.max_page_handles) {
+            throw std::runtime_error(
+                "Host prefix cache page handle arena is full");
+        }
+
+        std::uint32_t next_group_entry = first_group_entry;
+        std::uint32_t next_page_handle = first_page_handle;
+        for (const auto& spec : config.group_specs) {
+            const auto iter = pages_by_group.find(spec.group_id);
+            if (iter == pages_by_group.end() ||
+                raw_start_token % spec.raw_page_tokens != 0 ||
+                raw_end_token % spec.raw_page_tokens != 0) {
+                continue;
+            }
+            const std::uint32_t first_page =
+                (raw_start_token - base_tokens) / spec.raw_page_tokens;
+            const std::uint32_t pages_needed =
+                (raw_end_token - raw_start_token) / spec.raw_page_tokens;
+            if (iter->second->size() < first_page + pages_needed) {
+                continue;
+            }
+
+            SharedGroupEntry& entry = group_entries[next_group_entry++];
+            ResetGroupEntry(entry);
+            entry.state = static_cast<std::uint32_t>(EntryState::kResident);
+            entry.group_id = spec.group_id;
+            entry.raw_start_token = raw_start_token;
+            entry.raw_end_token = raw_end_token;
+            entry.first_page_handle = next_page_handle;
+            entry.page_handle_count = pages_needed;
+            for (std::uint32_t page_idx = 0; page_idx < pages_needed;
+                 ++page_idx) {
+                const HostPageHandle& handle =
+                    (*iter->second)[first_page + page_idx];
+                page_handles[next_page_handle++] =
+                    SharedPageHandle{handle.page_id};
+                IncrementPageRefLocked(spec.group_id, handle.page_id);
+            }
+        }
+
+        const std::uint32_t node_index = AllocateNodeLocked();
+        SharedPrefixNode& node = nodes[node_index];
+        node.state = static_cast<std::uint32_t>(EntryState::kResident);
+        node.namespace_digest = namespace_digest;
+        node.digest = digest;
+        node.raw_start_token = raw_start_token;
+        node.raw_end_token = raw_end_token;
+        node.first_group_entry = first_group_entry;
+        node.group_entry_count = group_entry_count;
+        node.last_access_epoch =
+            header->global_epoch.fetch_add(1, std::memory_order_relaxed) + 1;
+        header->next_group_entry.store(next_group_entry,
+                                       std::memory_order_relaxed);
+        header->next_page_handle.store(next_page_handle,
+                                       std::memory_order_relaxed);
+        header->resident_groups += group_entry_count;
+        header->resident_handles += page_handle_count;
+        InsertNodeIndexLocked(digest, node_index);
+        inserted_node_indices.push_back(node_index);
+        ++result.inserted_nodes;
+        raw_start_token = raw_end_token;
+    }
+    if (protect_active && !inserted_node_indices.empty()) {
+        result.active_attachment_handle =
+            AttachNodesLocked(inserted_node_indices);
+    }
+    return result;
+}
+
+template <typename TokenT>
+PrefixLookupResult HostPrefixCacheCoordinator::SharedState::LookupAndAttachSpan(
+    PrefixDigest namespace_digest, const TokenT* token_ids,
+    std::size_t token_count, bool include_spans) {
+    const auto chain = BuildPrefixHashChainSpan(
+        namespace_digest, PrefixDigest{}, 0, token_ids, token_count,
+        hash_block_tokens);
     PrefixLookupResult result;
     ScopedPthreadMutexLock lock(&header->mutex);
     std::vector<std::uint32_t> hit_node_indices;
@@ -1714,8 +2115,10 @@ PrefixLookupResult HostPrefixCacheCoordinator::SharedState::LookupAndAttach(
     }
     if (!hit_node_indices.empty()) {
         result.attachment_handle = AttachNodesLocked(hit_node_indices);
-        result.materialization_spans =
-            BuildMaterializationSpansLocked(hit_node_indices);
+        if (include_spans) {
+            result.materialization_spans =
+                BuildMaterializationSpansLocked(hit_node_indices);
+        }
         header->lookup_hits.fetch_add(1, std::memory_order_relaxed);
         return result;
     }
@@ -1724,10 +2127,13 @@ PrefixLookupResult HostPrefixCacheCoordinator::SharedState::LookupAndAttach(
     return result;
 }
 
-PrefixLookupResult HostPrefixCacheCoordinator::SharedState::EstimateLookup(
-    PrefixDigest namespace_digest, const std::vector<std::int64_t>& token_ids) {
-    const auto chain =
-        BuildPrefixHashChain(namespace_digest, token_ids, hash_block_tokens);
+template <typename TokenT>
+PrefixLookupResult HostPrefixCacheCoordinator::SharedState::EstimateLookupSpan(
+    PrefixDigest namespace_digest, const TokenT* token_ids,
+    std::size_t token_count) {
+    const auto chain = BuildPrefixHashChainSpan(
+        namespace_digest, PrefixDigest{}, 0, token_ids, token_count,
+        hash_block_tokens);
     PrefixLookupResult result;
     ScopedPthreadMutexLock lock(&header->mutex);
     std::vector<std::uint32_t> hit_node_indices;
@@ -1753,6 +2159,63 @@ PrefixLookupResult HostPrefixCacheCoordinator::SharedState::EstimateLookup(
     }
     result.miss_reason_mask = 1;
     return result;
+}
+
+std::uint64_t HostPrefixCacheCoordinator::SharedState::CloneAttachment(
+    std::uint64_t attachment_handle) {
+    if (attachment_handle == 0) {
+        throw std::invalid_argument(
+            "host prefix cache clone attachment handle must be non-zero");
+    }
+    std::vector<std::uint32_t> node_indices;
+    {
+        std::lock_guard<std::mutex> attachment_lock(local_attachment_mutex);
+        auto iter = local_attachments.find(attachment_handle);
+        if (iter == local_attachments.end()) {
+            throw std::out_of_range(
+                "unknown host prefix cache attachment handle");
+        }
+        if (iter->second.release_requested) {
+            throw std::runtime_error(
+                "cannot clone a released host prefix cache attachment");
+        }
+        node_indices = iter->second.node_indices;
+    }
+    ScopedPthreadMutexLock lock(&header->mutex);
+    return AttachNodesLocked(node_indices);
+}
+
+std::uint32_t HostPrefixCacheCoordinator::SharedState::AttachmentEndToken(
+    std::uint64_t attachment_handle) const {
+    if (attachment_handle == 0) {
+        throw std::invalid_argument(
+            "host prefix cache attachment handle must be non-zero");
+    }
+    std::uint32_t last_node = kInvalidNodeIndex;
+    {
+        std::lock_guard<std::mutex> attachment_lock(local_attachment_mutex);
+        auto iter = local_attachments.find(attachment_handle);
+        if (iter == local_attachments.end()) {
+            throw std::out_of_range(
+                "unknown host prefix cache attachment handle");
+        }
+        if (iter->second.release_requested) {
+            throw std::runtime_error(
+                "host prefix cache attachment was already released");
+        }
+        if (iter->second.node_indices.empty()) {
+            return 0;
+        }
+        last_node = iter->second.node_indices.back();
+    }
+    ScopedPthreadMutexLock lock(&header->mutex);
+    if (last_node >= config.max_nodes ||
+        nodes[last_node].state !=
+            static_cast<std::uint32_t>(EntryState::kResident)) {
+        throw std::runtime_error(
+            "host prefix cache attachment terminal node is not resident");
+    }
+    return nodes[last_node].raw_end_token;
 }
 
 void HostPrefixCacheCoordinator::SharedState::ReleaseAttachment(
@@ -1885,8 +2348,8 @@ PrefixEvictionResult HostPrefixCacheCoordinator::SharedState::EvictUntilFree(
     }
 
     std::vector<std::uint32_t> candidates;
-    candidates.reserve(config.max_nodes);
-    for (std::uint32_t index = 0; index < config.max_nodes; ++index) {
+    candidates.reserve(header->resident_nodes);
+    for (std::uint32_t index = 0; index < header->next_unused_node; ++index) {
         if (nodes[index].state ==
             static_cast<std::uint32_t>(EntryState::kResident)) {
             candidates.push_back(index);
@@ -1944,8 +2407,8 @@ HostPrefixCacheCoordinator::SharedState::EvictUntilReleasablePages(
     ScopedPthreadMutexLock lock(&header->mutex);
 
     std::vector<std::uint32_t> candidates;
-    candidates.reserve(config.max_nodes);
-    for (std::uint32_t index = 0; index < config.max_nodes; ++index) {
+    candidates.reserve(header->resident_nodes);
+    for (std::uint32_t index = 0; index < header->next_unused_node; ++index) {
         if (nodes[index].state ==
             static_cast<std::uint32_t>(EntryState::kResident)) {
             candidates.push_back(index);
@@ -1991,51 +2454,13 @@ HostPrefixCacheCoordinator::SharedState::EvictUntilReleasablePages(
 
 std::uint64_t HostPrefixCacheCoordinator::SharedState::CountReleasablePages(
     std::uint32_t group_id) const {
-    // Page refs come only from resident nodes' group entries, so a page is
-    // freed exactly when no resident node keeps a ref on it
-    // (AppendEvictedPagesLocked / DecrementPageRefLocked). Counting handles
-    // would over-state the supply wherever two nodes share a physical page,
-    // and a budget short by that much turns the reserve-time reclaim
-    // deterministically insufficient. So: distinct pages of the unprotected
-    // nodes, minus those a protected node still holds. Page IDs index the
-    // host pool, so the coordinator's handle count is not an ID bound.
-    constexpr std::uint8_t kUnprotected = 1;
-    constexpr std::uint8_t kProtected = 2;
-    std::vector<std::uint8_t> page_flags;
-
     ScopedPthreadMutexLock lock(&header->mutex);
-
-    for (std::uint32_t node_index = 0; node_index < config.max_nodes;
-         ++node_index) {
-        const SharedPrefixNode& node = nodes[node_index];
-        if (node.state != static_cast<std::uint32_t>(EntryState::kResident)) {
-            continue;
-        }
-        const auto flag =
-            NodeIsProtectedLocked(node) ? kProtected : kUnprotected;
-        for (std::uint32_t offset = 0; offset < node.group_entry_count;
-             ++offset) {
-            const SharedGroupEntry& entry =
-                group_entries[node.first_group_entry + offset];
-            if (entry.state !=
-                    static_cast<std::uint32_t>(EntryState::kResident) ||
-                entry.group_id != group_id) {
-                continue;
-            }
-            for (std::uint32_t page_idx = 0; page_idx < entry.page_handle_count;
-                 ++page_idx) {
-                const std::size_t page_id =
-                    page_handles[entry.first_page_handle + page_idx].page_id;
-                if (page_id >= page_flags.size()) {
-                    page_flags.resize(page_id + 1);
-                }
-                page_flags[page_id] |= flag;
-            }
+    for (std::size_t i = 0; i < config.group_specs.size(); ++i) {
+        if (group_specs[i].group_id == group_id) {
+            return group_specs[i].releasable_pages;
         }
     }
-
-    // A page with both bits set still has at least one protected reference.
-    return std::count(page_flags.begin(), page_flags.end(), kUnprotected);
+    return 0;
 }
 
 PrefixEvictionResult
@@ -2043,7 +2468,7 @@ HostPrefixCacheCoordinator::SharedState::ClearUnprotected() {
     PrefixEvictionResult result;
     ScopedPthreadMutexLock lock(&header->mutex);
 
-    for (std::uint32_t node_index = 0; node_index < config.max_nodes;
+    for (std::uint32_t node_index = 0; node_index < header->next_unused_node;
          ++node_index) {
         SharedPrefixNode& node = nodes[node_index];
         if (node.state != static_cast<std::uint32_t>(EntryState::kResident)) {
@@ -2071,7 +2496,7 @@ PrefixEvictionResult HostPrefixCacheCoordinator::SharedState::ClearNamespace(
     PrefixEvictionResult result;
     ScopedPthreadMutexLock lock(&header->mutex);
 
-    for (std::uint32_t node_index = 0; node_index < config.max_nodes;
+    for (std::uint32_t node_index = 0; node_index < header->next_unused_node;
          ++node_index) {
         SharedPrefixNode& node = nodes[node_index];
         if (node.state != static_cast<std::uint32_t>(EntryState::kResident)) {
@@ -2101,27 +2526,9 @@ HostPrefixCacheStats HostPrefixCacheCoordinator::SharedState::GetStats() const {
     HostPrefixCacheStats stats;
     {
         ScopedPthreadMutexLock lock(&header->mutex);
-        for (std::uint32_t index = 0; index < config.max_nodes; ++index) {
-            if (nodes[index].state ==
-                static_cast<std::uint32_t>(EntryState::kResident)) {
-                ++stats.resident_nodes;
-            }
-        }
-        for (std::uint32_t index = 0;
-             index < header->next_group_entry.load(std::memory_order_relaxed);
-             ++index) {
-            const SharedGroupEntry& entry = group_entries[index];
-            if (entry.state !=
-                static_cast<std::uint32_t>(EntryState::kResident)) {
-                continue;
-            }
-            const std::uint32_t pending =
-                entry.pending_load_count.load(std::memory_order_relaxed);
-            if (pending != 0) {
-                ++stats.pending_load_entries;
-                stats.pending_load_refs += pending;
-            }
-        }
+        stats.resident_nodes = header->resident_nodes;
+        stats.pending_load_entries = header->pending_entries;
+        stats.pending_load_refs = header->pending_refs;
         stats.used_group_entries =
             header->next_group_entry.load(std::memory_order_relaxed);
         stats.used_page_handles =
@@ -2195,25 +2602,109 @@ void HostPrefixCacheCoordinator::Initialize(bool create_region) {
     state_->Initialize(create_region);
 }
 
+void HostPrefixCacheCoordinator::Reset() { state_->Reset(); }
+
 int HostPrefixCacheCoordinator::memfd_fd() const { return state_->shm_fd; }
 
 PrefixCommitResult HostPrefixCacheCoordinator::CommitPrefixPages(
     PrefixDigest namespace_digest, const std::vector<std::int64_t>& token_ids,
     std::uint32_t commit_tokens,
-    const std::vector<GroupCommitPages>& group_pages,
+    const std::vector<GroupCommitPages>& group_pages, bool protect_active) {
+    return state_->CommitPrefixPagesSpan(namespace_digest, token_ids.data(),
+                                         token_ids.size(), commit_tokens,
+                                         group_pages, protect_active);
+}
+
+PrefixCommitResult HostPrefixCacheCoordinator::CommitPrefixPagesSpan(
+    PrefixDigest namespace_digest, const std::int64_t* token_ids,
+    std::size_t token_count, std::uint32_t commit_tokens,
+    const std::vector<GroupCommitPages>& group_pages, bool protect_active) {
+    return state_->CommitPrefixPagesSpan(namespace_digest, token_ids,
+                                         token_count, commit_tokens,
+                                         group_pages, protect_active);
+}
+
+PrefixCommitResult HostPrefixCacheCoordinator::CommitPrefixPagesSpan(
+    PrefixDigest namespace_digest, const std::int32_t* token_ids,
+    std::size_t token_count, std::uint32_t commit_tokens,
+    const std::vector<GroupCommitPages>& group_pages, bool protect_active) {
+    return state_->CommitPrefixPagesSpan(namespace_digest, token_ids,
+                                         token_count, commit_tokens,
+                                         group_pages, protect_active);
+}
+
+PrefixCommitResult
+HostPrefixCacheCoordinator::CommitPrefixPagesFromAttachmentSpan(
+    PrefixDigest namespace_digest, std::uint64_t base_attachment_handle,
+    const std::int64_t* suffix_token_ids, std::size_t suffix_token_count,
+    std::uint32_t total_commit_tokens,
+    const std::vector<GroupCommitPages>& suffix_group_pages,
     bool protect_active) {
-    return state_->CommitPrefixPages(namespace_digest, token_ids, commit_tokens,
-                                     group_pages, protect_active);
+    return state_->CommitPrefixPagesFromAttachmentSpan(
+        namespace_digest, base_attachment_handle, suffix_token_ids,
+        suffix_token_count, total_commit_tokens, suffix_group_pages,
+        protect_active);
+}
+
+PrefixCommitResult
+HostPrefixCacheCoordinator::CommitPrefixPagesFromAttachmentSpan(
+    PrefixDigest namespace_digest, std::uint64_t base_attachment_handle,
+    const std::int32_t* suffix_token_ids, std::size_t suffix_token_count,
+    std::uint32_t total_commit_tokens,
+    const std::vector<GroupCommitPages>& suffix_group_pages,
+    bool protect_active) {
+    return state_->CommitPrefixPagesFromAttachmentSpan(
+        namespace_digest, base_attachment_handle, suffix_token_ids,
+        suffix_token_count, total_commit_tokens, suffix_group_pages,
+        protect_active);
 }
 
 PrefixLookupResult HostPrefixCacheCoordinator::LookupAndAttach(
     PrefixDigest namespace_digest, const std::vector<std::int64_t>& token_ids) {
-    return state_->LookupAndAttach(namespace_digest, token_ids);
+    return state_->LookupAndAttachSpan(namespace_digest, token_ids.data(),
+                                       token_ids.size(), true);
+}
+
+PrefixLookupResult HostPrefixCacheCoordinator::LookupAndAttachSpan(
+    PrefixDigest namespace_digest, const std::int64_t* token_ids,
+    std::size_t token_count, bool include_spans) {
+    return state_->LookupAndAttachSpan(namespace_digest, token_ids, token_count,
+                                       include_spans);
+}
+
+PrefixLookupResult HostPrefixCacheCoordinator::LookupAndAttachSpan(
+    PrefixDigest namespace_digest, const std::int32_t* token_ids,
+    std::size_t token_count, bool include_spans) {
+    return state_->LookupAndAttachSpan(namespace_digest, token_ids, token_count,
+                                       include_spans);
 }
 
 PrefixLookupResult HostPrefixCacheCoordinator::EstimateLookup(
     PrefixDigest namespace_digest, const std::vector<std::int64_t>& token_ids) {
-    return state_->EstimateLookup(namespace_digest, token_ids);
+    return state_->EstimateLookupSpan(namespace_digest, token_ids.data(),
+                                      token_ids.size());
+}
+
+PrefixLookupResult HostPrefixCacheCoordinator::EstimateLookupSpan(
+    PrefixDigest namespace_digest, const std::int64_t* token_ids,
+    std::size_t token_count) {
+    return state_->EstimateLookupSpan(namespace_digest, token_ids, token_count);
+}
+
+PrefixLookupResult HostPrefixCacheCoordinator::EstimateLookupSpan(
+    PrefixDigest namespace_digest, const std::int32_t* token_ids,
+    std::size_t token_count) {
+    return state_->EstimateLookupSpan(namespace_digest, token_ids, token_count);
+}
+
+std::uint64_t HostPrefixCacheCoordinator::CloneAttachment(
+    std::uint64_t attachment_handle) {
+    return state_->CloneAttachment(attachment_handle);
+}
+
+std::uint32_t HostPrefixCacheCoordinator::AttachmentEndToken(
+    std::uint64_t attachment_handle) const {
+    return state_->AttachmentEndToken(attachment_handle);
 }
 
 void HostPrefixCacheCoordinator::ReleaseAttachment(

@@ -22,6 +22,7 @@
 #include "KV_Storage/host_paged_kv_manager.h"
 #include "KV_Storage/host_paged_kv_worker_view.h"
 #include "KV_Storage/host_prefix_cache_coordinator.h"
+#include "KV_Storage/kda_snapshot_page_transfer.h"
 #include "KV_Storage/compressed_state_host_manager.h"
 #include "KV_Storage/compressed_ratio_host_paged_kv_worker_view.h"
 #include "KV_Storage/swa_host_paged_kv_worker_view.h"
@@ -31,13 +32,21 @@
 #include "Weights_Storage/distributed_weight_daemon.h"
 #include "allocator.h"
 #include "data_structures.h"
+#include "utils.h"
 #include <ATen/cuda/CachingHostAllocator.h>
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <string>
+#include <thread>
+#include <tuple>
 #include <type_traits>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #include <pybind11/pybind11.h>
@@ -48,6 +57,62 @@ namespace py = pybind11;
 namespace kv = batchgen::kv;
 
 namespace {
+
+struct VerifiedHostPtrKey {
+    int device = 0;
+    std::uintptr_t ptr = 0;
+    bool operator==(const VerifiedHostPtrKey& other) const {
+        return device == other.device && ptr == other.ptr;
+    }
+};
+
+struct VerifiedHostPtrKeyHash {
+    std::size_t operator()(const VerifiedHostPtrKey& key) const noexcept {
+        return std::hash<std::uintptr_t>{}(key.ptr) ^
+               (std::hash<int>{}(key.device) << 1);
+    }
+};
+
+std::mutex& VerifiedHostPtrMutex() {
+    static std::mutex mu;
+    return mu;
+}
+
+std::unordered_set<VerifiedHostPtrKey, VerifiedHostPtrKeyHash>&
+VerifiedHostPtrCache() {
+    static std::unordered_set<VerifiedHostPtrKey, VerifiedHostPtrKeyHash> cache;
+    return cache;
+}
+
+std::vector<kv::GroupCommitPages> ConvertGroupPageIds(
+    const std::vector<std::pair<std::uint32_t, std::vector<std::uint32_t>>>&
+        group_page_ids) {
+    std::vector<kv::GroupCommitPages> group_pages;
+    group_pages.reserve(group_page_ids.size());
+    for (const auto& [group_id, page_ids] : group_page_ids) {
+        kv::GroupCommitPages group;
+        group.group_id = group_id;
+        group.pages.reserve(page_ids.size());
+        for (std::uint32_t page_id : page_ids) {
+            group.pages.push_back(kv::HostPageHandle{page_id});
+        }
+        group_pages.emplace_back(std::move(group));
+    }
+    return group_pages;
+}
+
+void ValidateCpuTokenTensor(const torch::Tensor& tokens,
+                            const char* caller_name) {
+    TORCH_CHECK(tokens.device().is_cpu(), caller_name,
+                " requires a CPU token tensor");
+    TORCH_CHECK(tokens.dim() == 1, caller_name,
+                " requires a 1-D token tensor");
+    TORCH_CHECK(tokens.is_contiguous(), caller_name,
+                " requires a contiguous token tensor");
+    TORCH_CHECK(tokens.scalar_type() == torch::kInt64 ||
+                    tokens.scalar_type() == torch::kInt32,
+                caller_name, " requires an int32 or int64 token tensor");
+}
 
 template <typename T, typename = void>
 struct HasCompressionRatio : std::false_type {};
@@ -258,6 +323,13 @@ void BindCommonHostPagedWorkerViewMethods(py::class_<WorkerView>& cls) {
             "The returned tensor's first dimension is physical layer id; this "
             "method does not expand or reorder logical layer ids for mapped "
             "worker views.")
+       .def("read_sequence_kv_into_buffer",
+            &WorkerView::ReadSequenceKVIntoBuffer,
+            py::arg("sequence_id"), py::arg("dst_bytes"),
+            "Read K pages for a sequence verbatim into a caller-supplied 1D "
+            "contiguous CPU uint8 tensor (no allocation). Copies up to "
+            "min(num_layers * num_pages * k_page_bytes, dst_bytes.numel()) "
+            "bytes and returns the exact byte count written.")
        .def("write_sequence_kv_from_cpu", &WorkerView::WriteSequenceKVFromCPU,
             py::arg("sequence_id"), py::arg("k_tensor"),
             py::arg("v_tensor") = std::nullopt,
@@ -355,6 +427,30 @@ void BindCommonHostPagedWorkerViewMethods(py::class_<WorkerView>& cls) {
             "tables. This loads all physical layers; destination pointer "
             "tensors are indexed by physical layer id even for mapped worker "
             "views.")
+        .def(
+            "async_load_layer_paged_kv_to_device_flat",
+            [](WorkerView& self, std::vector<std::int64_t> sequence_ids,
+               std::vector<std::int64_t> active_page_counts,
+               std::vector<std::int64_t> total_pages_per_seq,
+               torch::Tensor k_device_ptrs_2d,
+               std::optional<torch::Tensor> v_device_ptrs_2d,
+               std::vector<torch::Tensor> tensors,
+               std::optional<torch::Tensor> host_page_offsets) {
+                return self.AsyncLoadLayerPagedKVToDeviceFlat(
+                    std::move(sequence_ids), std::move(active_page_counts),
+                    std::move(total_pages_per_seq), std::move(k_device_ptrs_2d),
+                    std::move(v_device_ptrs_2d), std::move(tensors),
+                    std::move(host_page_offsets));
+            },
+            py::arg("sequence_ids"), py::arg("active_page_counts"),
+            py::arg("total_pages_per_seq"), py::arg("k_device_ptrs_2d"),
+            py::arg("v_device_ptrs_2d") = py::none(),
+            py::arg("tensors") = std::vector<torch::Tensor>{},
+            py::arg("host_page_offsets") = py::none(),
+            "Load active per-sequence KV pages directly from a flat 2D "
+            "[num_layers, sum(total_pages_per_seq)] device pointer matrix "
+            "without 3D zero-padding or un-padding, optionally starting each "
+            "sequence at host_page_offsets[i].")
         .def("__repr__",
              [](const WorkerView& self) { return self.DebugString(); })
         .def(
@@ -627,9 +723,517 @@ void BindCompressedStateHostManager(py::module& m, const char* name) {
              [](const Manager& self) { return self.DebugString(); });
 }
 
+struct KDASnapshotPagePlanInputs {
+    std::vector<kv::kda_snapshot::PageGroup> groups;
+    std::vector<kv::kda_snapshot::TransferItem> items;
+};
+
+KDASnapshotPagePlanInputs BuildKDASnapshotPagePlanInputs(
+    const torch::Tensor& buf,
+    const std::vector<std::vector<std::uintptr_t>>& group_layer_bases,
+    const std::vector<std::size_t>& group_page_bytes,
+    const std::vector<std::int64_t>& group_page_counts,
+    const std::vector<std::vector<std::vector<std::int64_t>>>& unit_page_ids,
+    std::int64_t unit_byte_len) {
+    TORCH_CHECK(buf.scalar_type() == torch::kUInt8 && buf.is_contiguous(),
+                "KDA snapshot page transfer requires a contiguous uint8 tensor");
+    TORCH_CHECK(unit_byte_len >= 0,
+                "KDA snapshot unit_byte_len must be non-negative");
+    const std::size_t num_groups = group_layer_bases.size();
+    if (group_page_bytes.size() != num_groups ||
+        group_page_counts.size() != num_groups) {
+        throw std::invalid_argument(
+            "KDA snapshot group metadata length mismatch");
+    }
+    const std::size_t num_units = unit_page_ids.size();
+    const std::size_t unit_bytes = static_cast<std::size_t>(unit_byte_len);
+    if (num_units != 0 &&
+        unit_bytes > std::numeric_limits<std::size_t>::max() / num_units) {
+        throw std::invalid_argument("KDA snapshot transfer size overflows");
+    }
+    const std::size_t expected_bytes = num_units * unit_bytes;
+    const bool valid_2d =
+        buf.dim() == 2 &&
+        static_cast<std::size_t>(buf.size(0)) == num_units &&
+        static_cast<std::size_t>(buf.size(1)) == unit_bytes;
+    const bool valid_1d =
+        buf.dim() == 1 &&
+        static_cast<std::size_t>(buf.numel()) == expected_bytes;
+    TORCH_CHECK(valid_2d || valid_1d,
+                "KDA snapshot buffer shape must be [num_units, unit_byte_len] "
+                "or 1D [num_units * unit_byte_len]");
+
+    KDASnapshotPagePlanInputs out;
+    out.groups.resize(num_groups);
+    for (std::size_t g = 0; g < num_groups; ++g) {
+        out.groups[g].layer_base_ptrs = group_layer_bases[g];
+        out.groups[g].page_bytes = group_page_bytes[g];
+        out.groups[g].page_count = group_page_counts[g];
+    }
+
+    const std::uintptr_t base_ptr =
+        expected_bytes == 0
+            ? 0
+            : reinterpret_cast<std::uintptr_t>(buf.data_ptr<uint8_t>());
+    out.items.resize(num_units);
+    for (std::size_t u = 0; u < num_units; ++u) {
+        if (unit_page_ids[u].size() != num_groups) {
+            throw std::invalid_argument(
+                "KDA snapshot unit_page_ids group count mismatch");
+        }
+        auto& item = out.items[u];
+        item.spans.push_back(kv::kda_snapshot::BufferSpan{
+            base_ptr + u * unit_bytes, unit_bytes});
+        item.windows.reserve(num_groups);
+        for (std::size_t g = 0; g < num_groups; ++g) {
+            const auto& pages = unit_page_ids[u][g];
+            kv::kda_snapshot::GroupWindow window;
+            window.group = g;
+            std::size_t idx = 0;
+            while (idx < pages.size()) {
+                const std::int64_t first = pages[idx];
+                std::int64_t count = 1;
+                while (idx + static_cast<std::size_t>(count) < pages.size()) {
+                    const std::size_t cur =
+                        idx + static_cast<std::size_t>(count);
+                    const std::int64_t prev = pages[cur - 1];
+                    const std::int64_t next = pages[cur];
+                    if (prev < std::numeric_limits<std::int64_t>::max() &&
+                        next == prev + 1) {
+                        ++count;
+                    } else {
+                        break;
+                    }
+                }
+                window.runs.push_back(kv::kda_snapshot::PageRun{first, count});
+                idx += static_cast<std::size_t>(count);
+            }
+            item.windows.push_back(std::move(window));
+        }
+    }
+    return out;
+}
+
+class RefillBatchPlan {
+   public:
+    using OpSpec = std::tuple<std::uint64_t, std::uint64_t, std::uint64_t,
+                              std::uint64_t, std::uint64_t, std::uint64_t, int,
+                              int>;
+
+    explicit RefillBatchPlan(const std::vector<OpSpec>& ops) {
+        raw_ops_.reserve(ops.size());
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+        cuda_ops_.reserve(ops.size());
+#endif
+        for (std::size_t i = 0; i < ops.size(); ++i) {
+            const auto& [src_ptr_or_off, src_pitch, dst_ptr_or_off, dst_pitch,
+                         width_bytes, height_rows, patch_mode, src_is_device] =
+                ops[i];
+            if (patch_mode < 0 || patch_mode > 2) {
+                throw std::invalid_argument(
+                    "RefillBatchPlan: invalid patch_mode (expected 0, 1, or "
+                    "2)");
+            }
+            if (src_is_device != 0 && src_is_device != 1) {
+                throw std::invalid_argument(
+                    "RefillBatchPlan: invalid src_is_device (expected 0 or 1)");
+            }
+            if (width_bytes == 0 || height_rows == 0) {
+                throw std::invalid_argument(
+                    "RefillBatchPlan: width_bytes and height_rows must be > 0");
+            }
+            RawOp raw{};
+            raw.src_ptr_or_off = src_ptr_or_off;
+            raw.src_pitch = src_pitch;
+            raw.dst_ptr_or_off = dst_ptr_or_off;
+            raw.dst_pitch = dst_pitch;
+            raw.width_bytes = width_bytes;
+            raw.height_rows = height_rows;
+            raw.patch_mode = patch_mode;
+            raw.src_is_device = src_is_device;
+            raw_ops_.push_back(raw);
+
+            if (patch_mode != 0) {
+                patch_targets_.push_back(PatchTarget{
+                    i,
+                    patch_mode == 1 ? dst_ptr_or_off : src_ptr_or_off,
+                    patch_mode,
+                });
+            }
+
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+            cudaMemcpy3DBatchOp op{};
+            op.src.type = cudaMemcpyOperandTypePointer;
+            op.src.op.ptr.ptr = reinterpret_cast<void*>(
+                static_cast<std::uintptr_t>(src_ptr_or_off));
+            op.src.op.ptr.rowLength = static_cast<std::size_t>(src_pitch);
+            op.src.op.ptr.layerHeight = static_cast<std::size_t>(height_rows);
+            op.dst.type = cudaMemcpyOperandTypePointer;
+            op.dst.op.ptr.ptr = reinterpret_cast<void*>(
+                static_cast<std::uintptr_t>(dst_ptr_or_off));
+            op.dst.op.ptr.rowLength = static_cast<std::size_t>(dst_pitch);
+            op.dst.op.ptr.layerHeight = static_cast<std::size_t>(height_rows);
+            op.extent = make_cudaExtent(static_cast<std::size_t>(width_bytes),
+                                        static_cast<std::size_t>(height_rows),
+                                        1);
+            op.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+            op.flags = 0;
+            cuda_ops_.push_back(op);
+#endif
+        }
+    }
+
+    void Launch(std::uint64_t wire_base, std::uint64_t stream_ptr) {
+        if (raw_ops_.empty()) {
+            return;
+        }
+        if (!patch_targets_.empty() && wire_base == 0) {
+            throw std::invalid_argument(
+                "RefillBatchPlan::launch requires non-zero wire_base when "
+                "patched ops are present");
+        }
+        const cudaStream_t stream = reinterpret_cast<cudaStream_t>(
+            static_cast<std::uintptr_t>(stream_ptr));
+
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+        for (const auto& target : patch_targets_) {
+            void* patched = reinterpret_cast<void*>(
+                static_cast<std::uintptr_t>(wire_base + target.offset));
+            if (target.patch_mode == 1) {
+                cuda_ops_[target.op_index].dst.op.ptr.ptr = patched;
+            } else {
+                cuda_ops_[target.op_index].src.op.ptr.ptr = patched;
+            }
+        }
+        if (stream != nullptr) {
+            constexpr std::size_t kMaxBatchOps = 65536;
+            bool fallback_to_2d = false;
+            for (std::size_t offset = 0; offset < cuda_ops_.size();
+                 offset += kMaxBatchOps) {
+                const std::size_t count =
+                    std::min(kMaxBatchOps, cuda_ops_.size() - offset);
+#if CUDART_VERSION >= 13000
+                const cudaError_t err = cudaMemcpy3DBatchAsync(
+                    count, cuda_ops_.data() + offset, 0ULL, stream);
+#else
+                std::size_t fail_idx = 0;
+                const cudaError_t err = cudaMemcpy3DBatchAsync(
+                    count, cuda_ops_.data() + offset, &fail_idx, 0ULL, stream);
+#endif
+                if (err == cudaErrorNotSupported && offset == 0) {
+                    (void)cudaGetLastError();
+                    fallback_to_2d = true;
+                    break;
+                }
+                if (err != cudaSuccess) {
+                    throw std::runtime_error(
+                        std::string("RefillBatchPlan: cudaMemcpy3DBatchAsync "
+                                    "failed: ") +
+                        cudaGetErrorString(err));
+                }
+            }
+            if (!fallback_to_2d) {
+                return;
+            }
+        }
+#endif
+        for (const auto& op : raw_ops_) {
+            const std::uint64_t src_addr =
+                op.patch_mode == 2 ? (wire_base + op.src_ptr_or_off)
+                                   : op.src_ptr_or_off;
+            const std::uint64_t dst_addr =
+                op.patch_mode == 1 ? (wire_base + op.dst_ptr_or_off)
+                                   : op.dst_ptr_or_off;
+            const cudaMemcpyKind kind = op.src_is_device
+                                            ? cudaMemcpyDeviceToDevice
+                                            : cudaMemcpyHostToDevice;
+            const std::size_t spitch = static_cast<std::size_t>(
+                op.src_pitch == 0 ? op.width_bytes : op.src_pitch);
+            const std::size_t dpitch = static_cast<std::size_t>(
+                op.dst_pitch == 0 ? op.width_bytes : op.dst_pitch);
+            const cudaError_t err = cudaMemcpy2DAsync(
+                reinterpret_cast<void*>(static_cast<std::uintptr_t>(dst_addr)),
+                dpitch,
+                reinterpret_cast<const void*>(
+                    static_cast<std::uintptr_t>(src_addr)),
+                spitch, static_cast<std::size_t>(op.width_bytes),
+                static_cast<std::size_t>(op.height_rows), kind, stream);
+            if (err != cudaSuccess) {
+                throw std::runtime_error(
+                    std::string("RefillBatchPlan: cudaMemcpy2DAsync failed: ") +
+                    cudaGetErrorString(err));
+            }
+        }
+    }
+
+    [[nodiscard]] std::size_t Size() const noexcept { return raw_ops_.size(); }
+
+   private:
+    struct RawOp {
+        std::uint64_t src_ptr_or_off = 0;
+        std::uint64_t src_pitch = 0;
+        std::uint64_t dst_ptr_or_off = 0;
+        std::uint64_t dst_pitch = 0;
+        std::uint64_t width_bytes = 0;
+        std::uint64_t height_rows = 0;
+        int patch_mode = 0;
+        int src_is_device = 0;
+    };
+
+    struct PatchTarget {
+        std::size_t op_index = 0;
+        std::uint64_t offset = 0;
+        int patch_mode = 0;
+    };
+
+    std::vector<RawOp> raw_ops_;
+    std::vector<PatchTarget> patch_targets_;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+    std::vector<cudaMemcpy3DBatchOp> cuda_ops_;
+#endif
+};
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def(
+        "dma_kda_snapshot_pages_batch",
+        [](const torch::Tensor& device_buf,
+           const std::vector<std::vector<std::uintptr_t>>& group_layer_bases,
+           const std::vector<std::size_t>& group_page_bytes,
+           const std::vector<std::int64_t>& group_page_counts,
+           const std::vector<std::vector<std::vector<std::int64_t>>>&
+               unit_page_ids,
+           std::int64_t unit_byte_len, bool to_host) -> bool {
+            TORCH_CHECK(
+                device_buf.is_cuda(),
+                "dma_kda_snapshot_pages_batch requires a CUDA uint8 tensor");
+            auto plan_inputs = BuildKDASnapshotPagePlanInputs(
+                device_buf, group_layer_bases, group_page_bytes,
+                group_page_counts, unit_page_ids, unit_byte_len);
+            const c10::cuda::CUDAGuard device_guard(device_buf.device());
+            const cudaStream_t stream =
+                c10::cuda::getCurrentCUDAStream(device_buf.get_device())
+                    .stream();
+            py::gil_scoped_release release;
+            const auto segments = kv::kda_snapshot::PlanSnapshotPageCopies(
+                plan_inputs.groups, plan_inputs.items);
+            if (segments.empty()) {
+                return true;
+            }
+            const int device_id = static_cast<int>(device_buf.get_device());
+            std::vector<std::vector<std::uint8_t>> checked(
+                plan_inputs.groups.size());
+            for (std::size_t g = 0; g < plan_inputs.groups.size(); ++g) {
+                checked[g].assign(
+                    plan_inputs.groups[g].layer_base_ptrs.size(), 0);
+            }
+            std::vector<std::uintptr_t> unique_bases;
+            for (const auto& seg : segments) {
+                if (checked[seg.group][seg.layer]) {
+                    continue;
+                }
+                checked[seg.group][seg.layer] = 1;
+                unique_bases.push_back(
+                    plan_inputs.groups[seg.group].layer_base_ptrs[seg.layer]);
+            }
+            std::vector<std::uintptr_t> uncached_bases;
+            {
+                std::lock_guard<std::mutex> lock(VerifiedHostPtrMutex());
+                const auto& cache = VerifiedHostPtrCache();
+                for (std::uintptr_t base : unique_bases) {
+                    if (cache.find(VerifiedHostPtrKey{device_id, base}) ==
+                        cache.end()) {
+                        uncached_bases.push_back(base);
+                    }
+                }
+            }
+            if (!uncached_bases.empty()) {
+                for (std::uintptr_t base : uncached_bases) {
+                    const void* layer_base =
+                        reinterpret_cast<const void*>(base);
+                    cudaPointerAttributes attrs{};
+                    const cudaError_t attr_err =
+                        cudaPointerGetAttributes(&attrs, layer_base);
+                    if (attr_err != cudaSuccess) {
+                        (void)cudaGetLastError();
+                        return false;
+                    }
+                    if (attrs.type != cudaMemoryTypeHost) {
+                        return false;
+                    }
+                }
+                std::lock_guard<std::mutex> lock(VerifiedHostPtrMutex());
+                auto& cache = VerifiedHostPtrCache();
+                for (std::uintptr_t base : uncached_bases) {
+                    cache.insert(VerifiedHostPtrKey{device_id, base});
+                }
+            }
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+            bool submitted = false;
+            if (stream != nullptr) {
+                constexpr std::size_t kMaxBatchOps = 65536;
+                std::vector<cudaMemcpy3DBatchOp> ops;
+                ops.reserve(std::min(segments.size(), kMaxBatchOps));
+                bool fallback_to_loop = false;
+                for (std::size_t offset = 0; offset < segments.size();
+                     offset += kMaxBatchOps) {
+                    const std::size_t count =
+                        std::min(kMaxBatchOps, segments.size() - offset);
+                    ops.resize(count);
+                    for (std::size_t i = 0; i < count; ++i) {
+                        const auto& seg = segments[offset + i];
+                        cudaMemcpy3DBatchOp op{};
+                        const std::uintptr_t src_addr =
+                            to_host ? seg.buffer : seg.host;
+                        const std::uintptr_t dst_addr =
+                            to_host ? seg.host : seg.buffer;
+                        op.src.type = cudaMemcpyOperandTypePointer;
+                        op.src.op.ptr.ptr = reinterpret_cast<void*>(src_addr);
+                        op.src.op.ptr.rowLength = seg.bytes;
+                        op.src.op.ptr.layerHeight = 1;
+                        op.dst.type = cudaMemcpyOperandTypePointer;
+                        op.dst.op.ptr.ptr = reinterpret_cast<void*>(dst_addr);
+                        op.dst.op.ptr.rowLength = seg.bytes;
+                        op.dst.op.ptr.layerHeight = 1;
+                        op.extent = make_cudaExtent(seg.bytes, 1, 1);
+                        op.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+                        op.flags = 0;
+                        ops[i] = op;
+                    }
+#if CUDART_VERSION >= 13000
+                    const cudaError_t err = cudaMemcpy3DBatchAsync(
+                        count, ops.data(), 0ULL, stream);
+#else
+                    std::size_t fail_idx = 0;
+                    const cudaError_t err = cudaMemcpy3DBatchAsync(
+                        count, ops.data(), &fail_idx, 0ULL, stream);
+#endif
+                    if (err == cudaErrorNotSupported && offset == 0) {
+                        (void)cudaGetLastError();
+                        fallback_to_loop = true;
+                        break;
+                    }
+                    CUDA_CHECK(err);
+                }
+                submitted = !fallback_to_loop;
+            }
+            if (!submitted)
+#endif
+            {
+                const cudaMemcpyKind kind =
+                    to_host ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice;
+                for (const auto& seg : segments) {
+                    void* dst = reinterpret_cast<void*>(
+                        to_host ? seg.host : seg.buffer);
+                    const void* src = reinterpret_cast<const void*>(
+                        to_host ? seg.buffer : seg.host);
+                    CUDA_CHECK(
+                        cudaMemcpyAsync(dst, src, seg.bytes, kind, stream));
+                }
+            }
+            return true;
+        },
+        py::arg("device_buf"), py::arg("group_layer_bases"),
+        py::arg("group_page_bytes"), py::arg("group_page_counts"),
+        py::arg("unit_page_ids"), py::arg("unit_byte_len"), py::arg("to_host"));
+    m.def(
+        "copy_kda_snapshot_pages_cpu",
+        [](const torch::Tensor& host_buf,
+           const std::vector<std::vector<std::uintptr_t>>& group_layer_bases,
+           const std::vector<std::size_t>& group_page_bytes,
+           const std::vector<std::int64_t>& group_page_counts,
+           const std::vector<std::vector<std::vector<std::int64_t>>>&
+               unit_page_ids,
+           std::int64_t unit_byte_len, bool to_host) {
+            TORCH_CHECK(
+                host_buf.device().is_cpu(),
+                "copy_kda_snapshot_pages_cpu requires a CPU uint8 tensor");
+            auto plan_inputs = BuildKDASnapshotPagePlanInputs(
+                host_buf, group_layer_bases, group_page_bytes,
+                group_page_counts, unit_page_ids, unit_byte_len);
+            py::gil_scoped_release release;
+            if (plan_inputs.items.empty()) {
+                (void)kv::kda_snapshot::PlanSnapshotPageCopies(
+                    plan_inputs.groups, {});
+                return;
+            }
+            const std::size_t num_units = plan_inputs.items.size();
+            std::vector<std::vector<kv::kda_snapshot::CopySegment>> per_unit(
+                num_units);
+            for (std::size_t u = 0; u < num_units; ++u) {
+                per_unit[u] = kv::kda_snapshot::PlanSnapshotPageCopies(
+                    plan_inputs.groups, {plan_inputs.items[u]});
+            }
+            if (num_units == 1) {
+                kv::kda_snapshot::CopySnapshotPagesCpu(per_unit[0], to_host);
+                return;
+            }
+            const std::size_t worker_count =
+                std::min<std::size_t>(num_units, 8);
+            std::vector<std::thread> workers;
+            workers.reserve(worker_count - 1);
+            auto run_range = [&](std::size_t begin_u, std::size_t end_u) {
+                for (std::size_t u = begin_u; u < end_u; ++u) {
+                    kv::kda_snapshot::CopySnapshotPagesCpu(per_unit[u],
+                                                           to_host);
+                }
+            };
+            const std::size_t base_chunk = num_units / worker_count;
+            const std::size_t extra = num_units % worker_count;
+            std::size_t cursor = 0;
+            for (std::size_t w = 0; w < worker_count; ++w) {
+                const std::size_t count = base_chunk + (w < extra ? 1 : 0);
+                const std::size_t begin_u = cursor;
+                const std::size_t end_u = cursor + count;
+                cursor = end_u;
+                if (w + 1 == worker_count) {
+                    run_range(begin_u, end_u);
+                } else {
+                    workers.emplace_back(run_range, begin_u, end_u);
+                }
+            }
+            for (auto& worker : workers) {
+                worker.join();
+            }
+        },
+        py::arg("host_buf"), py::arg("group_layer_bases"),
+        py::arg("group_page_bytes"), py::arg("group_page_counts"),
+        py::arg("unit_page_ids"), py::arg("unit_byte_len"), py::arg("to_host"));
+    m.def("copy_kda_snapshot_rows_to_host",
+          [](const torch::Tensor& source, const torch::Tensor& destination) {
+              TORCH_CHECK(source.is_cuda() && destination.device().is_cpu() &&
+                              source.scalar_type() == torch::kUInt8 &&
+                              destination.scalar_type() == torch::kUInt8 &&
+                              source.dim() == 2 && source.sizes() == destination.sizes() &&
+                              source.stride(1) == 1 && destination.stride(1) == 1,
+                          "KDA snapshot copy requires matching byte rows on CUDA and CPU");
+              const c10::cuda::CUDAGuard device_guard(source.device());
+              TORCH_CHECK(destination.is_pinned(),
+                          "KDA snapshot copy requires pinned CPU rows");
+              const auto stream = c10::cuda::getCurrentCUDAStream(source.get_device());
+              CUDA_CHECK(cudaMemcpy2DAsync(
+                  destination.data_ptr(), destination.stride(0),
+                  source.data_ptr(), source.stride(0), source.size(1),
+                  source.size(0), cudaMemcpyDeviceToHost, stream.stream()));
+          });
+    m.def("copy_kda_snapshot_rows_from_host",
+          [](const torch::Tensor& source, const torch::Tensor& destination) {
+              TORCH_CHECK(source.device().is_cpu() && destination.is_cuda() &&
+                              source.scalar_type() == torch::kUInt8 &&
+                              destination.scalar_type() == torch::kUInt8 &&
+                              source.dim() == 2 && source.sizes() == destination.sizes() &&
+                              source.stride(1) == 1 && destination.stride(1) == 1,
+                          "KDA snapshot restore copy requires matching byte rows on CPU and CUDA");
+              const c10::cuda::CUDAGuard device_guard(destination.device());
+              TORCH_CHECK(source.is_pinned(),
+                          "KDA snapshot restore copy requires pinned CPU rows");
+              const auto stream = c10::cuda::getCurrentCUDAStream(destination.get_device());
+              CUDA_CHECK(cudaMemcpy2DAsync(
+                  destination.data_ptr(), destination.stride(0),
+                  source.data_ptr(), source.stride(0), source.size(1),
+                  source.size(0), cudaMemcpyHostToDevice, stream.stream()));
+          });
     // Cohort replica control block helpers: python owns the shared host
     // mapping (a node memfd tensor); rank 0 initializes the header once and
     // the engine attaches at plan install.
@@ -692,6 +1296,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("ring_segments", &BatchGen::ring_segments)
         .def("ring_field_layout", &BatchGen::ring_field_layout)
         .def("clear_kv_buffer", &BatchGen::clear_kv_buffer)
+        .def("suspend_prefill_buffer", &BatchGen::suspend_prefill_buffer)
+        .def("resume_prefill_buffer", &BatchGen::resume_prefill_buffer)
         .def("reset_prefill_buffer", &BatchGen::reset_prefill_buffer)
         .def("create_fake_kv_storage", &BatchGen::create_fake_kv_storage)
         // .def("get_tensor", &BatchGen::get_tensor,py::return_value_policy::take_ownership)
@@ -699,6 +1305,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("start_h2d_worker", &BatchGen::start_h2d_worker)
         .def("save_compressed_kv", &BatchGen::save_compressed_kv)
         .def("set_weight_copy_queue", &BatchGen::set_weight_copy_queue)
+        .def("set_module_copy_plan", &BatchGen::set_module_copy_plan)
         .def("reset_weight_stream_profile",
              &BatchGen::reset_weight_stream_profile)
         .def("get_weight_stream_profile",
@@ -817,6 +1424,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def_readwrite("v_head_dim", &kv::HostPagedKVConfig::v_head_dim)
         .def_readwrite("k_element_size_bytes",
                        &kv::HostPagedKVConfig::k_element_size_bytes)
+        .def_readwrite("k_dtype", &kv::HostPagedKVConfig::k_dtype)
         .def_readwrite("v_element_size_bytes",
                        &kv::HostPagedKVConfig::v_element_size_bytes)
         .def_readwrite("sequence_table_capacity",
@@ -1051,12 +1659,43 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("initialize", &kv::HostPrefixCacheCoordinator::Initialize,
              py::arg("create_region"),
              py::call_guard<py::gil_scoped_release>())
+        .def("reset", &kv::HostPrefixCacheCoordinator::Reset,
+             py::call_guard<py::gil_scoped_release>())
         .def("memfd_fd", &kv::HostPrefixCacheCoordinator::memfd_fd)
         .def("commit_prefix_pages",
              &kv::HostPrefixCacheCoordinator::CommitPrefixPages,
              py::arg("namespace_digest"), py::arg("token_ids"),
              py::arg("commit_tokens"), py::arg("group_pages"),
              py::arg("protect_active") = false)
+        .def(
+            "commit_prefix_page_ids",
+            [](kv::HostPrefixCacheCoordinator& self,
+               kv::PrefixDigest namespace_digest, const torch::Tensor& token_ids,
+               std::uint32_t commit_tokens,
+               const std::vector<
+                   std::pair<std::uint32_t, std::vector<std::uint32_t>>>&
+                   group_page_ids,
+               bool protect_active) {
+                ValidateCpuTokenTensor(token_ids, "commit_prefix_page_ids");
+                auto group_pages = ConvertGroupPageIds(group_page_ids);
+                const std::size_t count =
+                    static_cast<std::size_t>(token_ids.numel());
+                if (token_ids.scalar_type() == torch::kInt64) {
+                    const auto* ptr = token_ids.data_ptr<std::int64_t>();
+                    py::gil_scoped_release release;
+                    return self.CommitPrefixPagesSpan(
+                        namespace_digest, ptr, count, commit_tokens,
+                        group_pages, protect_active);
+                }
+                const auto* ptr = token_ids.data_ptr<std::int32_t>();
+                py::gil_scoped_release release;
+                return self.CommitPrefixPagesSpan(namespace_digest, ptr, count,
+                                                  commit_tokens, group_pages,
+                                                  protect_active);
+            },
+            py::arg("namespace_digest"), py::arg("token_ids"),
+            py::arg("commit_tokens"), py::arg("group_page_ids"),
+            py::arg("protect_active") = false)
         .def(
             "commit_prefix_page_ids",
             [](kv::HostPrefixCacheCoordinator& self,
@@ -1067,17 +1706,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
                    std::pair<std::uint32_t, std::vector<std::uint32_t>>>&
                    group_page_ids,
                bool protect_active) {
-                std::vector<kv::GroupCommitPages> group_pages;
-                group_pages.reserve(group_page_ids.size());
-                for (const auto& [group_id, page_ids] : group_page_ids) {
-                    kv::GroupCommitPages group;
-                    group.group_id = group_id;
-                    group.pages.reserve(page_ids.size());
-                    for (std::uint32_t page_id : page_ids) {
-                        group.pages.push_back(kv::HostPageHandle{page_id});
-                    }
-                    group_pages.emplace_back(std::move(group));
-                }
+                auto group_pages = ConvertGroupPageIds(group_page_ids);
+                py::gil_scoped_release release;
                 return self.CommitPrefixPages(namespace_digest, token_ids,
                                               commit_tokens, group_pages,
                                               protect_active);
@@ -1085,12 +1715,143 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
             py::arg("namespace_digest"), py::arg("token_ids"),
             py::arg("commit_tokens"), py::arg("group_page_ids"),
             py::arg("protect_active") = false)
+        .def(
+            "commit_prefix_suffix_page_ids",
+            [](kv::HostPrefixCacheCoordinator& self,
+               kv::PrefixDigest namespace_digest,
+               std::uint64_t base_attachment_handle,
+               const torch::Tensor& suffix_token_ids,
+               std::uint32_t total_commit_tokens,
+               const std::vector<
+                   std::pair<std::uint32_t, std::vector<std::uint32_t>>>&
+                   suffix_group_page_ids,
+               bool protect_active) {
+                ValidateCpuTokenTensor(suffix_token_ids,
+                                       "commit_prefix_suffix_page_ids");
+                auto group_pages = ConvertGroupPageIds(suffix_group_page_ids);
+                const std::size_t count =
+                    static_cast<std::size_t>(suffix_token_ids.numel());
+                if (suffix_token_ids.scalar_type() == torch::kInt64) {
+                    const auto* ptr = suffix_token_ids.data_ptr<std::int64_t>();
+                    py::gil_scoped_release release;
+                    return self.CommitPrefixPagesFromAttachmentSpan(
+                        namespace_digest, base_attachment_handle, ptr, count,
+                        total_commit_tokens, group_pages, protect_active);
+                }
+                const auto* ptr = suffix_token_ids.data_ptr<std::int32_t>();
+                py::gil_scoped_release release;
+                return self.CommitPrefixPagesFromAttachmentSpan(
+                    namespace_digest, base_attachment_handle, ptr, count,
+                    total_commit_tokens, group_pages, protect_active);
+            },
+            py::arg("namespace_digest"), py::arg("base_attachment_handle"),
+            py::arg("suffix_token_ids"), py::arg("total_commit_tokens"),
+            py::arg("suffix_group_page_ids"), py::arg("protect_active") = false)
+        .def(
+            "commit_prefix_suffix_page_ids",
+            [](kv::HostPrefixCacheCoordinator& self,
+               kv::PrefixDigest namespace_digest,
+               std::uint64_t base_attachment_handle,
+               const std::vector<std::int64_t>& suffix_token_ids,
+               std::uint32_t total_commit_tokens,
+               const std::vector<
+                   std::pair<std::uint32_t, std::vector<std::uint32_t>>>&
+                   suffix_group_page_ids,
+               bool protect_active) {
+                auto group_pages = ConvertGroupPageIds(suffix_group_page_ids);
+                py::gil_scoped_release release;
+                return self.CommitPrefixPagesFromAttachmentSpan(
+                    namespace_digest, base_attachment_handle,
+                    suffix_token_ids.data(), suffix_token_ids.size(),
+                    total_commit_tokens, group_pages, protect_active);
+            },
+            py::arg("namespace_digest"), py::arg("base_attachment_handle"),
+            py::arg("suffix_token_ids"), py::arg("total_commit_tokens"),
+            py::arg("suffix_group_page_ids"), py::arg("protect_active") = false)
+        .def(
+            "lookup_and_attach",
+            [](kv::HostPrefixCacheCoordinator& self,
+               kv::PrefixDigest namespace_digest,
+               const torch::Tensor& token_ids) {
+                ValidateCpuTokenTensor(token_ids, "lookup_and_attach");
+                const std::size_t count =
+                    static_cast<std::size_t>(token_ids.numel());
+                if (token_ids.scalar_type() == torch::kInt64) {
+                    const auto* ptr = token_ids.data_ptr<std::int64_t>();
+                    py::gil_scoped_release release;
+                    return self.LookupAndAttachSpan(namespace_digest, ptr,
+                                                    count, true);
+                }
+                const auto* ptr = token_ids.data_ptr<std::int32_t>();
+                py::gil_scoped_release release;
+                return self.LookupAndAttachSpan(namespace_digest, ptr, count,
+                                                true);
+            },
+            py::arg("namespace_digest"), py::arg("token_ids"))
         .def("lookup_and_attach",
              &kv::HostPrefixCacheCoordinator::LookupAndAttach,
              py::arg("namespace_digest"), py::arg("token_ids"))
+        .def(
+            "attach_prefix_chain",
+            [](kv::HostPrefixCacheCoordinator& self,
+               kv::PrefixDigest namespace_digest,
+               const torch::Tensor& token_ids) {
+                ValidateCpuTokenTensor(token_ids, "attach_prefix_chain");
+                const std::size_t count =
+                    static_cast<std::size_t>(token_ids.numel());
+                if (token_ids.scalar_type() == torch::kInt64) {
+                    const auto* ptr = token_ids.data_ptr<std::int64_t>();
+                    py::gil_scoped_release release;
+                    return self.LookupAndAttachSpan(namespace_digest, ptr,
+                                                    count, false);
+                }
+                const auto* ptr = token_ids.data_ptr<std::int32_t>();
+                py::gil_scoped_release release;
+                return self.LookupAndAttachSpan(namespace_digest, ptr, count,
+                                                false);
+            },
+            py::arg("namespace_digest"), py::arg("token_ids"))
+        .def(
+            "attach_prefix_chain",
+            [](kv::HostPrefixCacheCoordinator& self,
+               kv::PrefixDigest namespace_digest,
+               const std::vector<std::int64_t>& token_ids) {
+                py::gil_scoped_release release;
+                return self.LookupAndAttachSpan(namespace_digest,
+                                                token_ids.data(),
+                                                token_ids.size(), false);
+            },
+            py::arg("namespace_digest"), py::arg("token_ids"))
+        .def(
+            "estimate_lookup",
+            [](kv::HostPrefixCacheCoordinator& self,
+               kv::PrefixDigest namespace_digest,
+               const torch::Tensor& token_ids) {
+                ValidateCpuTokenTensor(token_ids, "estimate_lookup");
+                const std::size_t count =
+                    static_cast<std::size_t>(token_ids.numel());
+                if (token_ids.scalar_type() == torch::kInt64) {
+                    const auto* ptr = token_ids.data_ptr<std::int64_t>();
+                    py::gil_scoped_release release;
+                    return self.EstimateLookupSpan(namespace_digest, ptr,
+                                                   count);
+                }
+                const auto* ptr = token_ids.data_ptr<std::int32_t>();
+                py::gil_scoped_release release;
+                return self.EstimateLookupSpan(namespace_digest, ptr, count);
+            },
+            py::arg("namespace_digest"), py::arg("token_ids"))
         .def("estimate_lookup",
              &kv::HostPrefixCacheCoordinator::EstimateLookup,
              py::arg("namespace_digest"), py::arg("token_ids"))
+        .def("clone_attachment",
+             &kv::HostPrefixCacheCoordinator::CloneAttachment,
+             py::arg("attachment_handle"),
+             py::call_guard<py::gil_scoped_release>())
+        .def("attachment_end_token",
+             &kv::HostPrefixCacheCoordinator::AttachmentEndToken,
+             py::arg("attachment_handle"),
+             py::call_guard<py::gil_scoped_release>())
         .def("release_attachment",
              &kv::HostPrefixCacheCoordinator::ReleaseAttachment,
              py::arg("attachment_handle"))
@@ -1264,6 +2025,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("module_weights_shm", &Parameter_Server::module_weights_shm)
         .def("weights_memfd_fd", &Parameter_Server::weights_memfd_fd)
         .def("tensor_meta_memfd_fd", &Parameter_Server::tensor_meta_memfd_fd);
+
+    py::class_<RefillBatchPlan>(m, "RefillBatchPlan")
+        .def(py::init<const std::vector<RefillBatchPlan::OpSpec>&>(),
+             py::arg("ops"))
+        .def("launch", &RefillBatchPlan::Launch, py::arg("wire_base"),
+             py::arg("stream_ptr"),
+             py::call_guard<py::gil_scoped_release>())
+        .def("__len__", &RefillBatchPlan::Size)
+        .def_property_readonly("num_ops", &RefillBatchPlan::Size);
 
     m.def(
         "set_data",

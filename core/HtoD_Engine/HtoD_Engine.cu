@@ -1533,58 +1533,129 @@ void HtoD_Engine::HtoD_Worker() {
                     }
                 }
                 auto dst = buffer->get();
-                void* src_ptr;
-                int64_t src_byte_size;
-                for (auto& [tensor_name, host_tensor_storage] : src) {
-                    src_ptr = host_tensor_storage.data_ptr;
-                    src_byte_size = host_tensor_storage.byte_size;
-                    // find(), not operator[]: dst is an unordered_map and
-                    // operator[] DEFAULT-INSERTS an undefined torch::Tensor on
-                    // every miss, permanently growing a buffer map that is
-                    // reused across ring slots.
-                    auto slot = dst.find(tensor_name);
-                    if (slot == dst.end() || !slot->second.defined() ||
-                        !slot->second.has_storage()) {
-                        // The host map carries a tensor module_shapes declares
-                        // no slot for. Continuing drops it silently and the
-                        // consumer reads whatever the slot last held.
-                        this->logger_->error(
-                            "Module {}: host tensor {} has no GPU slot -- "
-                            "module_shapes declares no such key",
-                            module_name, tensor_name);
-                        throw std::runtime_error(
-                            "HtoD: host tensor has no GPU slot: " +
-                            tensor_name);
-                    }
-                    int64_t dst_byte_size = slot->second.nbytes();
-                    if (src_byte_size != dst_byte_size) {
-                        // blocking_copy_ writes src_byte_size bytes with no
-                        // bound check: a short slot is overrun into its
-                        // neighbour, a long one keeps a stale tail. Both are
-                        // silent and both produce wrong weights.
-                        this->logger_->error(
-                            "Module {}: tensor {} size mismatch -- host {} B, "
-                            "GPU slot {} B (module_shapes/dtype disagrees with "
-                            "the checkpoint)",
-                            module_name, tensor_name, src_byte_size,
-                            dst_byte_size);
-                        throw std::runtime_error(
-                            "HtoD: host/GPU byte size mismatch for " +
-                            tensor_name);
-                    }
+                auto plan_it = this->copy_plans_.find(module_type);
+                if (plan_it != this->copy_plans_.end()) {
+                    // Plan copy: each entry is one window of a host tensor
+                    // landing contiguously in one slot tensor (rows > 1: one
+                    // pitched copy). Bounds are checked on both sides; a
+                    // short or long slot would silently corrupt weights.
                     CUDA_CHECK(cudaSetDevice(
                         this->engine_config_.basic_config.device));
-                    CUDA_CHECK(cudaMemcpyAsync(
-                        slot->second.data_ptr(), src_ptr, src_byte_size,
-                        cudaMemcpyHostToDevice, this->HtoD_stream));
-                    landing.bytes += static_cast<uint64_t>(src_byte_size);
-                    {
+                    for (const auto& entry : plan_it->second) {
+                        auto host = src.find(entry.src);
+                        if (host == src.end()) {
+                            throw std::runtime_error(
+                                "HtoD copy plan: module " + module_name +
+                                " has no host tensor " + entry.src);
+                        }
+                        const int64_t nbytes = entry.rows * entry.row_len;
+                        const int64_t span_end =
+                            entry.base + (entry.rows - 1) * entry.stride +
+                            entry.row_len;
+                        if (entry.base < 0 || entry.rows <= 0 ||
+                            entry.row_len <= 0 ||
+                            (entry.rows > 1 && entry.stride < entry.row_len) ||
+                            span_end > host->second.byte_size) {
+                            throw std::runtime_error(
+                                "HtoD copy plan: window of " + entry.src +
+                                " exceeds its " +
+                                std::to_string(host->second.byte_size) +
+                                "-byte host tensor in module " + module_name);
+                        }
+                        auto slot = dst.find(entry.dst);
+                        if (slot == dst.end() || !slot->second.defined() ||
+                            !slot->second.has_storage()) {
+                            throw std::runtime_error(
+                                "HtoD copy plan: no GPU slot " + entry.dst +
+                                " for module " + module_name);
+                        }
+                        if (slot->second.nbytes() != nbytes) {
+                            throw std::runtime_error(
+                                "HtoD copy plan: slot " + entry.dst + " holds " +
+                                std::to_string(slot->second.nbytes()) +
+                                " B, the window is " + std::to_string(nbytes) +
+                                " B");
+                        }
+                        char* host_base =
+                            static_cast<char*>(host->second.data_ptr) +
+                            entry.base;
+                        if (entry.rows == 1) {
+                            CUDA_CHECK(cudaMemcpyAsync(
+                                slot->second.data_ptr(), host_base,
+                                static_cast<size_t>(nbytes),
+                                cudaMemcpyHostToDevice, this->HtoD_stream));
+                        } else {
+                            CUDA_CHECK(cudaMemcpy2DAsync(
+                                slot->second.data_ptr(),
+                                static_cast<size_t>(entry.row_len), host_base,
+                                static_cast<size_t>(entry.stride),
+                                static_cast<size_t>(entry.row_len),
+                                static_cast<size_t>(entry.rows),
+                                cudaMemcpyHostToDevice, this->HtoD_stream));
+                        }
+                        landing.bytes += static_cast<uint64_t>(nbytes);
                         std::lock_guard<std::mutex> lock(
                             this->weight_profile_mutex_);
                         if (this->weight_profile_enabled_) {
                             this->weight_profile_tensors_[module_type] += 1;
                             this->weight_profile_bytes_[module_type] +=
-                                static_cast<uint64_t>(src_byte_size);
+                                static_cast<uint64_t>(nbytes);
+                        }
+                    }
+                } else {
+                    void* src_ptr;
+                    int64_t src_byte_size;
+                    for (auto& [tensor_name, host_tensor_storage] : src) {
+                        src_ptr = host_tensor_storage.data_ptr;
+                        src_byte_size = host_tensor_storage.byte_size;
+                        // find(), not operator[]: dst is an unordered_map and
+                        // operator[] DEFAULT-INSERTS an undefined torch::Tensor on
+                        // every miss, permanently growing a buffer map that is
+                        // reused across ring slots.
+                        auto slot = dst.find(tensor_name);
+                        if (slot == dst.end() || !slot->second.defined() ||
+                            !slot->second.has_storage()) {
+                            // The host map carries a tensor module_shapes declares
+                            // no slot for. Continuing drops it silently and the
+                            // consumer reads whatever the slot last held.
+                            this->logger_->error(
+                                "Module {}: host tensor {} has no GPU slot -- "
+                                "module_shapes declares no such key",
+                                module_name, tensor_name);
+                            throw std::runtime_error(
+                                "HtoD: host tensor has no GPU slot: " +
+                                tensor_name);
+                        }
+                        int64_t dst_byte_size = slot->second.nbytes();
+                        if (src_byte_size != dst_byte_size) {
+                            // blocking_copy_ writes src_byte_size bytes with no
+                            // bound check: a short slot is overrun into its
+                            // neighbour, a long one keeps a stale tail. Both are
+                            // silent and both produce wrong weights.
+                            this->logger_->error(
+                                "Module {}: tensor {} size mismatch -- host {} B, "
+                                "GPU slot {} B (module_shapes/dtype disagrees with "
+                                "the checkpoint)",
+                                module_name, tensor_name, src_byte_size,
+                                dst_byte_size);
+                            throw std::runtime_error(
+                                "HtoD: host/GPU byte size mismatch for " +
+                                tensor_name);
+                        }
+                        CUDA_CHECK(cudaSetDevice(
+                            this->engine_config_.basic_config.device));
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            slot->second.data_ptr(), src_ptr, src_byte_size,
+                            cudaMemcpyHostToDevice, this->HtoD_stream));
+                        landing.bytes += static_cast<uint64_t>(src_byte_size);
+                        {
+                            std::lock_guard<std::mutex> lock(
+                                this->weight_profile_mutex_);
+                            if (this->weight_profile_enabled_) {
+                                this->weight_profile_tensors_[module_type] += 1;
+                                this->weight_profile_bytes_[module_type] +=
+                                    static_cast<uint64_t>(src_byte_size);
+                            }
                         }
                     }
                 }
@@ -1669,6 +1740,22 @@ void HtoD_Engine::HtoD_Worker() {
     this->flush_landings_(true);
 };
 
+
+void HtoD_Engine::set_module_copy_plan(
+    const std::string& module_type, const std::vector<CopyPlanEntry>& entries) {
+    // The producer reads the plans without the engine mutex.
+    if (this->HtoD_worker_.joinable()) {
+        throw std::runtime_error(
+            "Cannot install a copy plan while the HtoD producer is running; "
+            "stop it first");
+    }
+    std::lock_guard<std::mutex> lock(this->mutex_);
+    if (entries.empty()) {
+        this->copy_plans_.erase(module_type);
+    } else {
+        this->copy_plans_[module_type] = entries;
+    }
+}
 
 void HtoD_Engine::set_weight_copy_queue(
     std::unordered_map<std::string, std::vector<std::string>>&

@@ -69,6 +69,22 @@ std::vector<std::int32_t> HostKVPageTable::Pages(
     return record.pages;
 }
 
+std::vector<std::vector<std::int32_t>> HostKVPageTable::PagesBatch(
+    const std::vector<std::int64_t>& sequence_ids) const {
+    std::vector<std::vector<std::int32_t>> table(sequence_ids.size());
+    if (sequence_ids.empty()) {
+        return table;
+    }
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    for (std::size_t i = 0; i < sequence_ids.size(); ++i) {
+        const auto it = records_.find(sequence_ids[i]);
+        if (it != records_.end()) {
+            table[i] = it->second.pages;
+        }
+    }
+    return table;
+}
+
 bool HostKVPageTable::Contains(std::int64_t sequence_id) const {
     std::shared_lock<std::shared_mutex> lock(mutex_);
     return records_.find(sequence_id) != records_.end();

@@ -245,7 +245,7 @@ class CompressedStateHostManager {
         std::vector<std::int64_t> sequence_ids,
         SequenceLengths raw_positions) {
         if (entries.empty() || sequence_ids.empty()) {
-            return transformed_detail::MakeAsyncTask([] {});
+            return KVAsyncTask{};
         }
         EnsureDeviceReady();
         const std::size_t batch = sequence_ids.size();
@@ -258,27 +258,20 @@ class CompressedStateHostManager {
                 "AsyncAppendDecodeStateToHostBatchedKernel");
         }
 
-        auto producer_event = RecordProducerEvent();
+        const std::size_t num_entries = entries.size();
+        const std::size_t total = num_entries * batch;
+        const std::size_t row_bytes = config_.state_token_bytes;
+        const std::size_t entry_bytes = batch * row_bytes;
+        const std::size_t total_bytes = num_entries * entry_bytes;
 
-        const std::size_t total = entries.size() * batch;
-        // Pointer arrays the UVA kernel reads from pinned host memory,
-        // allocated here on the calling thread: a cudaMalloc/cudaFree or a
-        // pageable H2D copy on the task's background thread serializes with
-        // the compute stream and can hang decode with NCCL in flight.
-        auto pointer_slots = torch::empty(
-            {static_cast<std::int64_t>(2 * total)},
-            torch::TensorOptions().dtype(torch::kInt64).pinned_memory(true));
-        auto** src_host =
-            reinterpret_cast<uint8_t**>(pointer_slots.data_ptr<std::int64_t>());
-        auto** dst_host = src_host + total;
+        std::vector<std::byte*> dst_host;
+        dst_host.reserve(total);
         std::vector<OverlapRollingUpdate> rolling_updates;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            for (std::size_t entry_idx = 0; entry_idx < entries.size();
+            for (std::size_t entry_idx = 0; entry_idx < num_entries;
                  ++entry_idx) {
                 const auto& entry = entries[entry_idx];
-                auto* src_base =
-                    static_cast<uint8_t*>(entry.state_tensor.data_ptr());
                 for (std::size_t batch_idx = 0; batch_idx < batch;
                      ++batch_idx) {
                     const std::int64_t sequence_id = sequence_ids[batch_idx];
@@ -293,36 +286,163 @@ class CompressedStateHostManager {
                             "batched append");
                     }
                     EnsureStateItemLocked(sequence_id);
-                    const SlotAddress slot = ResolveSlotLocked(
+                    const SlotAddress slot_addr = ResolveSlotLocked(
                         sequence_id, raw_position, entry.layer_idx,
                         "AsyncAppendDecodeStateToHostBatchedKernel");
                     AppendOverlapRollingUpdateIfNeeded(
                         rolling_updates, raw_position, entry.layer_idx,
-                        slot.state_item_id);
-                    const std::size_t idx = entry_idx * batch + batch_idx;
-                    src_host[idx] =
-                        src_base + batch_idx * config_.state_token_bytes;
-                    dst_host[idx] = reinterpret_cast<uint8_t*>(slot.host_ptr);
+                        slot_addr.state_item_id);
+                    dst_host.push_back(slot_addr.host_ptr);
                 }
             }
         }
 
-        auto task = transformed_detail::MakeAsyncTask(
-            [this, pointer_slots = std::move(pointer_slots), src_host,
-             dst_host, total,
-             rolling_updates = std::move(rolling_updates),
-             producer_event]() mutable {
-                c10::cuda::OptionalCUDAGuard device_guard(device_index_);
-                const auto cuda_stream =
-                    CopyStream(CopyDirection::kDeviceToHost);
-                WaitForProducerEvent(cuda_stream, *producer_event);
+        auto slot = decode_staging_pool_->Acquire();
+        slot->EnsureCapacity(total_bytes);
+        auto* pinned_base = static_cast<std::byte*>(slot->pinned_buf);
 
-                worker_detail::LaunchUvaPageCopyKernel(
-                    src_host, dst_host, config_.state_token_bytes,
-                    static_cast<int>(total), cuda_stream);
-                SynchronizeWithEvent(cuda_stream);
-                ApplyOverlapRollingUpdates(rolling_updates);
-            });
+        {
+            c10::cuda::OptionalCUDAGuard device_guard(device_index_);
+            const auto producer_stream =
+                at::cuda::getCurrentCUDAStream(device_index_).stream();
+            const auto cuda_stream = CopyStream(CopyDirection::kDeviceToHost);
+            CUDA_CHECK(cudaEventRecord(slot->producer_event, producer_stream));
+            CUDA_CHECK(
+                cudaStreamWaitEvent(cuda_stream, slot->producer_event, 0));
+
+            worker_detail::EnqueueCoalescedD2H(
+                num_entries, entry_bytes, pinned_base, cuda_stream,
+                [&](std::size_t li) -> const std::byte* {
+                    return static_cast<const std::byte*>(
+                        entries[li].state_tensor.data_ptr());
+                });
+
+            CUDA_CHECK(cudaEventRecord(slot->done_event, cuda_stream));
+        }
+
+        std::vector<torch::Tensor> gpu_refs;
+        gpu_refs.reserve(num_entries);
+        for (auto& e : entries) {
+            gpu_refs.push_back(std::move(e.state_tensor));
+        }
+
+        class DecodeStateScatterCompletion final
+            : public worker_detail::AsyncTaskCompletion {
+           public:
+            DecodeStateScatterCompletion(
+                CompressedStateHostManager* owner,
+                std::weak_ptr<worker_detail::DecodeDmaStagingPool> pool,
+                std::unique_ptr<worker_detail::DecodeDmaStagingPool::Slot> slot,
+                int device_index, std::vector<std::byte*> dst_host,
+                std::vector<OverlapRollingUpdate> rolling_updates,
+                std::vector<torch::Tensor> gpu_refs, std::size_t row_bytes)
+                : owner_(owner),
+                  pool_(std::move(pool)),
+                  slot_(std::move(slot)),
+                  device_index_(device_index),
+                  dst_host_(std::move(dst_host)),
+                  rolling_updates_(std::move(rolling_updates)),
+                  gpu_refs_(std::move(gpu_refs)),
+                  row_bytes_(row_bytes) {}
+
+            ~DecodeStateScatterCompletion() override {
+                std::lock_guard<std::mutex> lock(mu_);
+                if (!finalized_ && slot_ != nullptr) {
+                    try {
+                        c10::cuda::OptionalCUDAGuard guard(device_index_);
+                        cudaEventSynchronize(slot_->done_event);
+                    } catch (...) {
+                    }
+                    gpu_refs_.clear();
+                    ReleaseSlotLocked();
+                    finalized_ = true;
+                }
+            }
+
+            bool Done() override {
+                std::lock_guard<std::mutex> lock(mu_);
+                if (finalized_) {
+                    return true;
+                }
+                c10::cuda::OptionalCUDAGuard guard(device_index_);
+                const cudaError_t status = cudaEventQuery(slot_->done_event);
+                if (status == cudaErrorNotReady) {
+                    return false;
+                }
+                if (status != cudaSuccess) {
+                    ReleaseSlotLocked();
+                    gpu_refs_.clear();
+                    finalized_ = true;
+                    CUDA_CHECK(status);
+                }
+                ScatterAndReleaseLocked();
+                return true;
+            }
+
+            void Wait() override {
+                std::lock_guard<std::mutex> lock(mu_);
+                if (finalized_) {
+                    return;
+                }
+                try {
+                    c10::cuda::OptionalCUDAGuard guard(device_index_);
+                    CUDA_CHECK(cudaEventSynchronize(slot_->done_event));
+                } catch (...) {
+                    gpu_refs_.clear();
+                    ReleaseSlotLocked();
+                    finalized_ = true;
+                    throw;
+                }
+                ScatterAndReleaseLocked();
+            }
+
+           private:
+            void ReleaseSlotLocked() noexcept {
+                if (slot_ == nullptr) {
+                    return;
+                }
+                if (auto pool = pool_.lock()) {
+                    pool->Release(std::move(slot_));
+                } else {
+                    slot_.reset();
+                }
+            }
+
+            void ScatterAndReleaseLocked() {
+                gpu_refs_.clear();
+                const auto* src_base =
+                    static_cast<const std::byte*>(slot_->pinned_buf);
+                for (std::size_t idx = 0; idx < dst_host_.size(); ++idx) {
+                    std::memcpy(dst_host_[idx], src_base + idx * row_bytes_,
+                                row_bytes_);
+                }
+                ReleaseSlotLocked();
+                finalized_ = true;
+                if (!rolling_updates_.empty()) {
+                    owner_->ApplyOverlapRollingUpdates(rolling_updates_);
+                }
+            }
+
+            CompressedStateHostManager* owner_ = nullptr;
+            std::mutex mu_;
+            bool finalized_ = false;
+            std::weak_ptr<worker_detail::DecodeDmaStagingPool> pool_;
+            std::unique_ptr<worker_detail::DecodeDmaStagingPool::Slot> slot_;
+            int device_index_ = -1;
+            std::vector<std::byte*> dst_host_;
+            std::vector<OverlapRollingUpdate> rolling_updates_;
+            std::vector<torch::Tensor> gpu_refs_;
+            std::size_t row_bytes_ = 0;
+        };
+
+        auto completion = std::make_shared<DecodeStateScatterCompletion>(
+            this, decode_staging_pool_, std::move(slot), device_index_,
+            std::move(dst_host), std::move(rolling_updates),
+            std::move(gpu_refs), row_bytes);
+        static std::atomic<std::uint64_t> state_task_id{1ULL << 62};
+        KVAsyncTask task{
+            state_task_id.fetch_add(1, std::memory_order_relaxed) + 1,
+            std::move(completion)};
         TrackTask(task);
         return task;
     }
@@ -606,11 +726,18 @@ class CompressedStateHostManager {
             /* isHighPriority */ false, device_index_));
         d2h_stream_.emplace(at::cuda::getStreamFromPool(
             /* isHighPriority */ false, device_index_));
+        decode_staging_pool_ =
+            std::make_shared<worker_detail::DecodeDmaStagingPool>(
+                device_index_);
         copy_streams_ready_ = true;
     }
 
     void ResetCopyStreams() noexcept {
         copy_streams_ready_ = false;
+        if (decode_staging_pool_ != nullptr) {
+            decode_staging_pool_->Clear();
+            decode_staging_pool_.reset();
+        }
         h2d_stream_.reset();
         d2h_stream_.reset();
     }
@@ -1036,6 +1163,7 @@ class CompressedStateHostManager {
     bool copy_streams_ready_ = false;
     std::optional<at::cuda::CUDAStream> h2d_stream_;
     std::optional<at::cuda::CUDAStream> d2h_stream_;
+    std::shared_ptr<worker_detail::DecodeDmaStagingPool> decode_staging_pool_;
     std::vector<std::byte> storage_;
     std::vector<std::int32_t> free_state_items_;
     std::unordered_map<std::int64_t, SequenceState> sequence_states_;

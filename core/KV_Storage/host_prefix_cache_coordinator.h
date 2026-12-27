@@ -117,19 +117,71 @@ class HostPrefixCacheCoordinator {
 
     void Initialize(bool create_region);
 
+    // Cohort-boundary metadata reset on the existing memfd. Precondition: no
+    // worker is attached. Clears local attachments, zeroes metadata regions,
+    // restores header/group specs with releasable_pages=0, and re-initializes
+    // header->mutex via InitProcessSharedRobustMutex to unconditionally heal
+    // EOWNERDEAD / ENOTRECOVERABLE.
+    void Reset();
+
     PrefixCommitResult CommitPrefixPages(
         PrefixDigest namespace_digest,
         const std::vector<std::int64_t>& token_ids, std::uint32_t commit_tokens,
         const std::vector<GroupCommitPages>& group_pages,
         bool protect_active = false);
 
+    PrefixCommitResult CommitPrefixPagesSpan(
+        PrefixDigest namespace_digest, const std::int64_t* token_ids,
+        std::size_t token_count, std::uint32_t commit_tokens,
+        const std::vector<GroupCommitPages>& group_pages,
+        bool protect_active = false);
+
+    PrefixCommitResult CommitPrefixPagesSpan(
+        PrefixDigest namespace_digest, const std::int32_t* token_ids,
+        std::size_t token_count, std::uint32_t commit_tokens,
+        const std::vector<GroupCommitPages>& group_pages,
+        bool protect_active = false);
+
+    PrefixCommitResult CommitPrefixPagesFromAttachmentSpan(
+        PrefixDigest namespace_digest, std::uint64_t base_attachment_handle,
+        const std::int64_t* suffix_token_ids, std::size_t suffix_token_count,
+        std::uint32_t total_commit_tokens,
+        const std::vector<GroupCommitPages>& suffix_group_pages,
+        bool protect_active = false);
+
+    PrefixCommitResult CommitPrefixPagesFromAttachmentSpan(
+        PrefixDigest namespace_digest, std::uint64_t base_attachment_handle,
+        const std::int32_t* suffix_token_ids, std::size_t suffix_token_count,
+        std::uint32_t total_commit_tokens,
+        const std::vector<GroupCommitPages>& suffix_group_pages,
+        bool protect_active = false);
+
     PrefixLookupResult LookupAndAttach(
         PrefixDigest namespace_digest,
         const std::vector<std::int64_t>& token_ids);
 
+    PrefixLookupResult LookupAndAttachSpan(
+        PrefixDigest namespace_digest, const std::int64_t* token_ids,
+        std::size_t token_count, bool include_spans = true);
+
+    PrefixLookupResult LookupAndAttachSpan(
+        PrefixDigest namespace_digest, const std::int32_t* token_ids,
+        std::size_t token_count, bool include_spans = true);
+
     PrefixLookupResult EstimateLookup(
         PrefixDigest namespace_digest,
         const std::vector<std::int64_t>& token_ids);
+
+    PrefixLookupResult EstimateLookupSpan(
+        PrefixDigest namespace_digest, const std::int64_t* token_ids,
+        std::size_t token_count);
+
+    PrefixLookupResult EstimateLookupSpan(
+        PrefixDigest namespace_digest, const std::int32_t* token_ids,
+        std::size_t token_count);
+
+    std::uint64_t CloneAttachment(std::uint64_t attachment_handle);
+    std::uint32_t AttachmentEndToken(std::uint64_t attachment_handle) const;
 
     void ReleaseAttachment(std::uint64_t attachment_handle);
 

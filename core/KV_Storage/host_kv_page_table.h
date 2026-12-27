@@ -41,6 +41,9 @@ class HostKVPageTable {
     [[nodiscard]] std::vector<std::int32_t> Pages(
         std::int64_t sequence_id) const;
 
+    [[nodiscard]] std::vector<std::vector<std::int32_t>> PagesBatch(
+        const std::vector<std::int64_t>& sequence_ids) const;
+
     [[nodiscard]] bool Contains(std::int64_t sequence_id) const;
 
     void Remove(std::int64_t sequence_id);

@@ -522,7 +522,7 @@ PINS = {
             "bases": [],
             "fields": [],
             "members": {},
-            "public_methods": ["carve", "is_mapped", "map", "unmap"],
+            "public_methods": ["carve", "close", "is_mapped", "map", "unmap"],
             "methods": {
                 "is_mapped": {
                     "params": ["self"],
@@ -533,6 +533,10 @@ PINS = {
                     "returns": "None",
                 },
                 "unmap": {
+                    "params": ["self"],
+                    "returns": "None",
+                },
+                "close": {
                     "params": ["self"],
                     "returns": "None",
                 },
