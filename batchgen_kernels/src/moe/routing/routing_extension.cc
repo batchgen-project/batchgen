@@ -104,6 +104,146 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("rank_token_counts") = c10::nullopt,
           py::arg("rows_per_rank") = c10::nullopt);
 
+    m.def("gate_sigmoid_topk_mxfp8_bf16",
+          [](torch::Tensor router_logits_bf16,
+             torch::Tensor e_score_correction,
+             int k,
+             float routed_scaling_factor,
+             torch::Tensor topk_indices,
+             torch::Tensor topk_weights,
+             c10::optional<torch::Tensor> num_valid_tokens,
+             torch::Tensor latent_q_out,
+             torch::Tensor latent_sf_out,
+             int64_t latent_offset,
+             c10::optional<torch::Tensor> latent_gathered_bf16) {
+              return gate_sigmoid_topk_mxfp8_bf16_cuda(
+                  router_logits_bf16, e_score_correction, k, routed_scaling_factor,
+                  topk_indices, topk_weights,
+                  num_valid_tokens.value_or(torch::Tensor()),
+                  latent_q_out, latent_sf_out, latent_offset,
+                  latent_gathered_bf16.value_or(torch::Tensor()));
+          },
+          "Fused BF16 sigmoid top-k routing + vectorized MXFP8 latent quant (PDL)",
+          py::arg("router_logits_bf16"),
+          py::arg("e_score_correction"),
+          py::arg("k"),
+          py::arg("routed_scaling_factor"),
+          py::arg("topk_indices"),
+          py::arg("topk_weights"),
+          py::arg("num_valid_tokens") = c10::nullopt,
+          py::arg("latent_q_out"),
+          py::arg("latent_sf_out"),
+          py::arg("latent_offset"),
+          py::arg("latent_gathered_bf16") = c10::nullopt);
+
+    m.def("gate_sigmoid_topk_bf16_bitonic",
+          [](torch::Tensor router_logits_bf16,
+             torch::Tensor e_score_correction,
+             int k,
+             float routed_scaling_factor,
+             torch::Tensor topk_indices,
+             torch::Tensor topk_weights,
+             c10::optional<torch::Tensor> num_valid_tokens) {
+              return gate_sigmoid_topk_bf16_bitonic_cuda(
+                  router_logits_bf16, e_score_correction, k, routed_scaling_factor,
+                  topk_indices, topk_weights,
+                  num_valid_tokens.value_or(torch::Tensor()));
+          },
+          "Decoupled uint64 bitonic-merge BF16 sigmoid top-16 router (PDL)",
+          py::arg("router_logits_bf16"),
+          py::arg("e_score_correction"),
+          py::arg("k"),
+          py::arg("routed_scaling_factor"),
+          py::arg("topk_indices"),
+          py::arg("topk_weights"),
+          py::arg("num_valid_tokens") = c10::nullopt);
+
+    m.def("mxfp8_quant_gathered_bf16",
+          [](torch::Tensor latent_gathered_bf16,
+             c10::optional<torch::Tensor> num_valid_tokens,
+             torch::Tensor latent_q_out,
+             torch::Tensor latent_sf_out) {
+              mxfp8_quant_gathered_bf16_cuda(
+                  latent_gathered_bf16,
+                  num_valid_tokens.value_or(torch::Tensor()),
+                  latent_q_out,
+                  latent_sf_out);
+          },
+          "Multi-CTA rank-major gathered BF16 -> MXFP8 + UE8M0 quantizer (PDL)",
+          py::arg("latent_gathered_bf16"),
+          py::arg("num_valid_tokens") = c10::nullopt,
+          py::arg("latent_q_out"),
+          py::arg("latent_sf_out"));
+
+    m.def("fused_rmsnorm_up_proj_add",
+          &fused_rmsnorm_up_proj_add_cuda,
+          "Fused RMSNorm + rank-slice + row-sharded up_proj + shared_add (M in {1, 2}, PDL)",
+          py::arg("routed_full"),
+          py::arg("norm_weight"),
+          py::arg("up_weight"),
+          py::arg("shared_out"),
+          py::arg("out"),
+          py::arg("eps"),
+          py::arg("lo"));
+
+    m.def("build_trtllm_moe_routing_metadata_pdl", &build_trtllm_moe_routing_metadata_pdl_cuda,
+          "Build TRT-LLM MoE routing metadata from unpacked top-k routes (PDL)");
+
+    m.def("extract_strided_bf16_pdl", &extract_strided_bf16_pdl_cuda,
+          "128-bit PDL strided BF16 slice extract");
+
+    m.def("rmsnorm_slice_pdl",
+          &rmsnorm_slice_pdl_cuda,
+          "PDL RMSNorm writing only the contiguous rank slice [lo : lo + cols)",
+          py::arg("x"),
+          py::arg("weight"),
+          py::arg("out"),
+          py::arg("eps"),
+          py::arg("lo"));
+
+    m.def("situ_and_mul_pdl",
+          &situ_and_mul_pdl_cuda,
+          "PDL BF16 SiTU-and-multiply ([M, 2*d] -> [M, d])",
+          py::arg("x"),
+          py::arg("out"),
+          py::arg("beta"),
+          py::arg("has_linear_beta"),
+          py::arg("linear_beta"));
+
+    m.def("fused_sigmoid_mul_pdl",
+          &fused_sigmoid_mul_pdl_cuda,
+          "PDL BF16 x * sigmoid(gate) -> out",
+          py::arg("x"),
+          py::arg("gate"),
+          py::arg("out"));
+
+    m.def("sampling_div_argmax_cuda", &sampling_div_argmax_cuda,
+          "Exact FP32 division and row argmax without an intermediate tensor",
+          py::arg("probs"), py::arg("q"));
+
+    m.def("sampling_validate_and_mask",
+          &sampling_validate_and_mask_cuda,
+          "Single-pass sampling probs validation + in-place bad-row mask",
+          py::arg("probs"));
+
+    m.def("sampling_splitv_softmax_validate",
+          &sampling_splitv_softmax_validate_cuda,
+          "Split-V 2-pass PDL fused argmax + temp-scale + softmax + validate/mask",
+          py::arg("logits"),
+          py::arg("temps"));
+
+    m.def("sampling_splitv_softmax_draw",
+          &sampling_splitv_softmax_draw_cuda,
+          "Vectorized Split-V PDL fused softmax + validate + exponential-race draw",
+          py::arg("logits"),
+          py::arg("temps"),
+          py::arg("q"));
+
+    m.def("assemble_gathered_logits_bf16",
+          &assemble_gathered_logits_bf16_cuda,
+          "Coalesced 128-bit PDL [G, B, C] -> [B, G*C] gathered BF16 logits transpose",
+          py::arg("gathered"));
+
     m.def("router_bias_cast", &router_bias_cast_cuda,
           "Router epilogue: fused BF16 bias add + BF16->FP32 cast (CUDA)",
           py::arg("logits"),

@@ -260,6 +260,7 @@ _sm90a_extensions = [
             "src/moe/routing/gate_sigmoid_topk.cu",
             "src/moe/routing/glm5_router_gemm.cu",
         ],
+        depends=["src/moe/routing/mxfp8_scale.cuh"],
         extra_compile_args={
             "cxx": ["-O3"],
             "nvcc": ["-O3", "--use_fast_math", _CXX_STD,
@@ -426,6 +427,20 @@ _sm80_extensions = [
                      "--threads", _nvcc_threads] + _sm80_gencode,
         },
     ),
+    # Vectorized SiTU-and-multiply activation (BF16 uint4 fast path + generic
+    # BF16/FP16/FP32 path). No --use_fast_math for exact FP32 tanh/sigmoid.
+    CUDAExtension(
+        name="batchgen_kernels.common._C_situ_and_mul",
+        sources=["src/common/situ_and_mul.cu"],
+        extra_compile_args={
+            "cxx": ["-O3"],
+            "nvcc": ["-O3", _CXX_STD, "--expt-relaxed-constexpr",
+                     "-U__CUDA_NO_HALF_OPERATORS__",
+                     "-U__CUDA_NO_HALF_CONVERSIONS__",
+                     "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
+                     "--threads", _nvcc_threads] + _sm80_gencode,
+        },
+    ),
     # Attention fused ops (RMSNorm, RoPE, QKV split)
     CUDAExtension(
         name="batchgen_kernels.attention._C_fused_ops",
@@ -560,6 +575,18 @@ _sm80_extensions = [
         },
     ),
 
+    # AOT NVLS multicast BF16 prefill reduce-scatter (SM90+ multimem guarded)
+    CUDAExtension(
+        name="batchgen_kernels.moe._C_prefill_nvls_rs",
+        sources=["src/moe/prefill_nvls_rs.cu"],
+        extra_compile_args={
+            "cxx": ["-O3"],
+            "nvcc": ["-O3", _CXX_STD,
+                     "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
+                     "--threads", _nvcc_threads] + _sm80_gencode,
+        },
+    ),
+
     # ── AOT DSA indexer kernels (SM80+, no WGMMA) ──
 
     # Radix top-2048 selector over indexer scores
@@ -670,6 +697,38 @@ elif _build_sm103a or _build_sm120:
 else:
     print(f"[batchgen_kernels] BUILD_ARCH={_build_arch}: skipping SM90a-only kernels")
 _ext_modules.extend(_sm80_extensions)
+
+# tcgen05 block-scaled MMA (.scale_vec::1X) requires architecture-specific
+# targets (sm_100a and the sm_103 arch target); family targets such as sm_100f
+# are rejected by ptxas on newer CUDA toolkits. Registered in SM103A_ALLOWLIST
+# in tests/contracts/test_kernel_arch_policy.py.
+if _build_sm100 or _build_sm103a:
+    _cuda = tuple(map(int, (torch.version.cuda or "0.0").split(".")[:2]))
+    if _cuda < ((12, 9) if _build_sm103a else (12, 8)):
+        if _build_arch != "all":
+            raise RuntimeError(f"CUDA {torch.version.cuda} cannot build MXFP4 for {_build_arch}")
+    else:
+        _mxfp4_gencode = []
+        if _build_sm100:
+            _mxfp4_gencode += ["-gencode", "arch=compute_100a,code=sm_100a"]
+        if _build_sm103a:
+            _mxfp4_gencode += ["-gencode", "arch=compute_103a,code=sm_103a"]  # noqa: hygiene - tcgen05 block-scaled MMA
+        _ext_modules.append(CUDAExtension(
+            name="batchgen_kernels.moe._C_mxfp4_decode_sm100",
+            sources=["src/moe/mxfp4_decode_sm100.cu"],
+            depends=[
+                "src/moe/mxfp4_decode/pdl.cuh",
+                "src/moe/mxfp4_decode/persistent.cuh",
+                "src/moe/mxfp4_decode/nvlink.cuh",
+                "src/moe/mxfp4_decode/nvlink_attn_res.cuh",
+                "src/moe/routing/mxfp8_scale.cuh",
+                "src/moe/mxfp4_decode/tensor_core.cuh",
+                "src/utils/cuda_tensormap_compat.cuh",
+            ],
+            extra_compile_args={"cxx": ["-O3"], "nvcc": [
+                _CXX_STD, "-O3", "--threads", _nvcc_threads,
+            ] + _mxfp4_gencode},
+        ))
 
 # Share the CUDA header resolver with op_builder (single source of truth).
 # Loaded by file path because setup.py runs with batchgen_kernels/ as the
