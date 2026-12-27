@@ -2613,7 +2613,7 @@ class BatchGenWorker:
 
     def _run_prefill_wave_config(self, prefill_uuids: List[str]) -> None:
         decode_ctx = self._decode_phase_context()
-        decode_group = self._phase_runtime.server_layout.decode.attention.group_size
+        prefill_group = self._phase_runtime.server_layout.prefill.attention.group_size
         query_book = ensure_query_book(self)
         self._prefill_engine.bind_runtime(query_book=query_book)
         self._prefill_engine._config_prefill_for_batch(
@@ -2625,7 +2625,7 @@ class BatchGenWorker:
             persistent_phase_enabled=self._persistent_phase_enabled,
             request_phase_instance_reuse=self._request_phase_instance_reuse,
             transition_phase=self._transition_phase,
-            set_phase=self.set_phase, attn_group_size=decode_group,
+            set_phase=self.set_phase, attn_group_size=prefill_group,
             owns_prefill_sequence=self.rank_ctx.owns_prefill_sequence,
         )
 

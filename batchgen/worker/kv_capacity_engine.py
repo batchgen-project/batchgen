@@ -400,6 +400,7 @@ except ImportError:
 from batchgen.kv_cache.dual_host_kv_coordinator import (
     NoOpAsyncKVTask,
     invoke_flat_paged_kv_load,
+    load_replicated_host_kv_sharded,
 )
 
 _KV_PREFLIGHT_GLOO_CACHE: Dict[Tuple[int, int], object] = {}
