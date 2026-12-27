@@ -2593,7 +2593,7 @@ class BatchGenWorker:
                 decode_ctx=decode_ctx, rank_ctx=self.rank_ctx, core_engine=self.core_engine,
                 parallel_manager=self.parallel_manager, model_context_length=self.model_context_length,
                 debug_values=self._debug_state_values,
-                huggingface_ckpt_name=getattr(self, "_kv_profile_source", self.huggingface_ckpt_name),
+                huggingface_ckpt_name=self.huggingface_ckpt_name,
                 pool_enabled=self._prefill_engine._prefill_prefix_pool_enabled,
                 plan_prefill_pool_wave=self._prefill_engine._plan_prefill_pool_wave,
                 token_cap=self._server_prefill_token_cap(), attn_group_size=prefill_group,
