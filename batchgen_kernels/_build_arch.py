@@ -100,7 +100,7 @@ def resolve_from_environment() -> str:
 
 if __name__ == "__main__":
     try:
-        print(resolve_from_environment())
+        sys.stdout.write(f"{resolve_from_environment()}\n")
     except BuildArchError as exc:
-        print(f"BUILD_ARCH: {exc}", file=sys.stderr)
+        sys.stderr.write(f"BUILD_ARCH: {exc}\n")
         sys.exit(1)
