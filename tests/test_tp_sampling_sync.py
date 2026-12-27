@@ -2,98 +2,71 @@
 fail-fast serve-group boundary consistency.
 
 Root cause covered:
-When ``attn_tp_size > 1`` (e.g. intra-node TP=8 on HY4-A49B / Kimi-K3) and
-``temperature > 0``, every rank in a TP group previously drew independent
-random tokens in ``BatchGenWorker._select_tokens`` without broadcasting over
-``parallel_manager.attn_tp_group``. Each rank then embedded and cached a
-different token on its 1/G attention-head shard, causing pervasive stuttering,
-garbled outputs, and cross-rank EOS / repetition divergence that boundary merge
-masked via last-writer-wins.
+When ``attn_tp_size > 1`` and ``temperature > 0``, every rank in a TP group
+must broadcast sampled tokens from the group leader over
+``parallel_manager.attn_tp_group`` so all ranks embed and cache the same token
+and never diverge across EOS / repetition / length state.
 """
 
 from __future__ import annotations
 
 import ast
-import logging
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Optional
 
 import pytest
 import torch
 
 from batchgen.worker.engine.continuous_batching import validate_boundary_payload_alignment
-from batchgen.worker.phase_runtime import PhaseRuntime
+from batchgen.worker.sampling_residency import select_tokens
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-WORKER_FILE = REPO_ROOT / "batchgen" / "worker" / "engine" / "batchgen_worker.py"
 HYV4_PSM_FILE = (
     REPO_ROOT / "batchgen" / "models" / "hy" / "hy_v4" / "Parallel_Strategy_Manager.py"
 )
 
 
-def _lift_worker_methods(names, namespace):
-    tree = ast.parse(WORKER_FILE.read_text(encoding="utf-8"))
-    worker_cls = next(
-        node for node in tree.body
-        if isinstance(node, ast.ClassDef) and node.name == "BatchGenWorker"
-    )
-    wanted = set(names)
-    methods = {}
-    for node in worker_cls.body:
-        if isinstance(node, ast.FunctionDef) and node.name in wanted:
-            mod = ast.Module(body=[node], type_ignores=[])
-            ast.fix_missing_locations(mod)
-            ns = dict(namespace)
-            exec(compile(mod, str(WORKER_FILE), "exec"), ns)
-            methods[node.name] = ns[node.name]
-    missing = wanted - set(methods)
-    assert not missing, f"missing methods on BatchGenWorker: {missing}"
-    return methods
-
-
-def _make_fake_worker(*, rank: int, prefill_tp: int, decode_tp: int, tp_group):
-    ns = {"torch": torch, "logging": logging, "Optional": Optional}
-    methods = _lift_worker_methods(
-        [
-            "_decode_attn_tp_size",
-            "_prefill_attn_tp_size",
-            "_decode_batch_all_greedy",
-            "_select_prefill_tokens",
-            "_select_decode_tokens",
-            "_select_tokens",
-            "_select_tokens_resident",
-        ],
-        ns,
-    )
+def _select_for_phase(
+    logits,
+    seqs,
+    *,
+    rank: int,
+    prefill_tp: int,
+    decode_tp: int,
+    tp_group,
+    phase: str = "decode",
+    batch_logprobs=None,
+):
     layout = SimpleNamespace(
         prefill=SimpleNamespace(attention=SimpleNamespace(group_size=prefill_tp)),
         decode=SimpleNamespace(attention=SimpleNamespace(group_size=decode_tp)),
     )
-    # Wave 2: the worker reads the per-phase layout from its PhaseRuntime
-    # owner (no flat `_server_layout` mirror).
-    phase_runtime = PhaseRuntime()
-    phase_runtime.update_phase_state(server_layout=layout)
-    worker = SimpleNamespace(
+    attn_tp = prefill_tp if phase == "prefill" else decode_tp
+    selected, _ = select_tokens(
+        logits,
+        seqs,
+        attn_tp_size=attn_tp,
         rank=rank,
-        _logged_sampling=False,
-        _phase_runtime=phase_runtime,
+        server_layout=layout,
         parallel_manager=SimpleNamespace(attn_tp_group=tp_group),
-        _batch_logprobs=None,
+        batch_logprobs=batch_logprobs,
+        owns_host_kv=lambda seq: True,
+        is_sequence_completed=lambda seq: False,
+        decode_batch_all_greedy=lambda batch: False,
+        build_sampling_tensors=lambda batch: (
+            torch.tensor([1.0] * len(batch)),
+            torch.tensor([1.0] * len(batch)),
+            torch.tensor([0] * len(batch), dtype=torch.long),
+        ),
+        logged_sampling=True,
     )
-    for name, fn in methods.items():
-        setattr(worker, name, fn.__get__(worker))
-    worker._build_sampling_tensors = lambda seqs: (
-        torch.tensor([1.0] * len(seqs)),
-        torch.tensor([1.0] * len(seqs)),
-        torch.tensor([0] * len(seqs), dtype=torch.long),
-    )
-    return worker
+    return selected
 
 
 def test_select_tokens_broadcasts_across_tp_group_and_stages_broadcast_token(monkeypatch):
     import torch.distributed as dist
+
     import batchgen.ops.sampling as sampling
 
     sentinel_group = object()
@@ -114,22 +87,26 @@ def test_select_tokens_broadcasts_across_tp_group_and_stages_broadcast_token(mon
         def stage(self, decoded_len, row_logits, tok):
             staged.append((decoded_len, int(tok.item())))
 
-    worker = _make_fake_worker(rank=19, prefill_tp=8, decode_tp=8, tp_group=sentinel_group)
-    worker._batch_logprobs = {"u0": FakeHistory(), "u1": FakeHistory()}
-    worker._owns_host_kv = lambda seq: True
-    worker._is_sequence_completed = lambda seq: False
-
     seqs = [
         SimpleNamespace(uuid="u0", decoded_length=5, sampling_params={"temperature": 1.0}),
         SimpleNamespace(uuid="u1", decoded_length=6, sampling_params={"temperature": 1.0}),
     ]
     logits = torch.zeros((2, 128), dtype=torch.float32)
 
-    out = worker._select_decode_tokens(logits, seqs)
+    out = _select_for_phase(
+        logits,
+        seqs,
+        rank=19,
+        prefill_tp=8,
+        decode_tp=8,
+        tp_group=sentinel_group,
+        phase="decode",
+        batch_logprobs={"u0": FakeHistory(), "u1": FakeHistory()},
+    )
     assert torch.equal(out, leader_tokens)
     # Rank 19 in TP=8 group [16..23] must receive from global group leader rank 16.
     assert broadcast_calls == [(16, sentinel_group, (2, 1), torch.long)]
-    # Logprobs must stage the broadcast-agreed token, not the follower's local draw.
+    # Logprobs must stage the broadcast-agreed token.
     assert staged == [(5, 7), (6, 42)]
 
 
@@ -142,25 +119,29 @@ def test_select_tokens_respects_per_phase_tp_size(monkeypatch):
     )
 
     sentinel_group = object()
-    # C1 asymmetric layout: prefill is pure DP (G_p=1), decode is TP=4 (G_d=4).
-    worker = _make_fake_worker(rank=6, prefill_tp=1, decode_tp=4, tp_group=sentinel_group)
     logits = torch.tensor([[0.1, 0.9], [2.0, 0.0]])
 
-    out_prefill = worker._select_prefill_tokens(logits, None)
+    # C1 asymmetric layout: prefill is pure DP (G_p=1), decode is TP=4 (G_d=4).
+    out_prefill = _select_for_phase(
+        logits, None, rank=6, prefill_tp=1, decode_tp=4, tp_group=sentinel_group, phase="prefill"
+    )
     assert torch.equal(out_prefill, torch.tensor([[1], [0]]))
     assert broadcast_calls == []
 
-    out_decode = worker._select_decode_tokens(logits, None)
+    out_decode = _select_for_phase(
+        logits, None, rank=6, prefill_tp=1, decode_tp=4, tp_group=sentinel_group, phase="decode"
+    )
     assert torch.equal(out_decode, torch.tensor([[1], [0]]))
     assert broadcast_calls == [(4, sentinel_group)]
 
 
 def test_select_tokens_fails_fast_when_tp_group_missing_for_gt1():
-    worker = _make_fake_worker(rank=3, prefill_tp=8, decode_tp=8, tp_group=None)
     logits = torch.tensor([[0.1, 0.9], [2.0, 0.0]])
 
     with pytest.raises(RuntimeError, match="attn_tp_group"):
-        worker._select_decode_tokens(logits, None)
+        _select_for_phase(
+            logits, None, rank=3, prefill_tp=8, decode_tp=8, tp_group=None, phase="decode"
+        )
 
 
 def test_select_tokens_skips_broadcast_on_empty_batch(monkeypatch):
@@ -169,12 +150,14 @@ def test_select_tokens_skips_broadcast_on_empty_batch(monkeypatch):
     monkeypatch.setattr(
         dist, "broadcast", lambda *a, **kw: pytest.fail("empty batch must not broadcast")
     )
-    worker = _make_fake_worker(rank=0, prefill_tp=8, decode_tp=8, tp_group=object())
     logits = torch.empty((0, 16), dtype=torch.float32)
-    out = worker._select_decode_tokens(logits, [])
+    out = _select_for_phase(
+        logits, [], rank=0, prefill_tp=8, decode_tp=8, tp_group=object(), phase="decode"
+    )
     assert out.shape == (0, 1)
 
 
+@pytest.mark.skipif(not HYV4_PSM_FILE.exists(), reason="hy_v4 not present on this branch")
 def test_hyv4_psm_bind_active_attn_tp_sets_group_and_clears_for_tp1():
     tree = ast.parse(HYV4_PSM_FILE.read_text(encoding="utf-8"))
     psm_cls = next(
@@ -186,7 +169,6 @@ def test_hyv4_psm_bind_active_attn_tp_sets_group_and_clears_for_tp1():
     }
     assert "_bind_active_attn_tp" in method_nodes
 
-    # Verify both _materialize_phase and phase_enter bind active attn_tp_group.
     for caller in ("_materialize_phase", "phase_enter"):
         calls = [
             c.func.attr
@@ -259,9 +241,7 @@ def _make_group_payloads(group_size: int, overrides=None):
 )
 def test_boundary_validator_rejects_tp_rank_state_divergence(field, bad_value):
     G = 4
-    # All ranks agree -> valid
     validate_boundary_payload_alignment(["seq-0"], _make_group_payloads(G), group_size=G)
-    # Last rank diverges (reproduces the nqa64k-distinct-v1-00157 rank-23 failure mode)
     bad_payloads = _make_group_payloads(G, overrides={G - 1: {field: bad_value}})
     with pytest.raises(RuntimeError, match=f"{field.upper()} diverged across serve-group ranks"):
         validate_boundary_payload_alignment(["seq-0"], bad_payloads, group_size=G)

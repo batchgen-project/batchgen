@@ -37,6 +37,15 @@ Schemes
     ``none``
         The module does not exist in this model (a dense model's MoE slot).
 
+KV ownership (decode attention only)
+    ``replicated``
+        Every rank of the attention group keeps the whole KV of the sequences
+        the group serves. The default.
+    ``context_parallel``
+        The group shards each sequence's KV along the context dimension
+        (decode context parallel, DCP). Legal only on the decode attention
+        slot, only with a ``tp`` scheme, and only over at least two ranks.
+
 Residency
     ``resident``
         The phase's weights for this module stay on the device.
@@ -64,6 +73,13 @@ SCHEMES = (SCHEME_DP, SCHEME_TP, SCHEME_EP, SCHEME_NONE)
 
 # The schemes whose rendered token carries the shard-group width.
 _GROUPED_SCHEMES = (SCHEME_TP, SCHEME_EP)
+
+# Who owns a decode sequence's KV inside the attention group. Decode context
+# parallel (DCP) applies to the ranks the attention is already TP-sharded over,
+# so matrix sharding is unchanged and only KV ownership differs.
+KV_REPLICATED = "replicated"
+KV_CONTEXT_PARALLEL = "context_parallel"
+KV_SHARDS = (KV_REPLICATED, KV_CONTEXT_PARALLEL)
 
 RESIDENCY_RESIDENT = "resident"
 RESIDENCY_STREAMED = "streamed"
@@ -164,8 +180,29 @@ class ModuleParallelism:
     # declares the rank count its experts are partitioned over, a tp module
     # the ranks one head/dim shard group spans.
     group_size: int = 1
+    # KV ownership inside the group; only the decode attention slot may shard
+    # it (decode context parallel). ``PhaseLayout`` enforces where it is legal,
+    # because a module on its own does not know which slot it fills.
+    kv_shard: str = KV_REPLICATED
 
     def __post_init__(self) -> None:
+        if self.kv_shard not in KV_SHARDS:
+            raise ParallelDeclarationError(
+                f"kv_shard {self.kv_shard!r} is not one of {KV_SHARDS}"
+            )
+        if self.kv_shard == KV_CONTEXT_PARALLEL:
+            if self.scheme != SCHEME_TP:
+                raise ParallelDeclarationError(
+                    "context-parallel KV needs a tp attention group; got "
+                    f"scheme {self.scheme!r}"
+                )
+            if not isinstance(self.group_size, int) or isinstance(
+                self.group_size, bool
+            ) or self.group_size < 2:
+                raise ParallelDeclarationError(
+                    "context-parallel KV needs a group of at least 2 ranks; got "
+                    f"group_size {self.group_size!r}"
+                )
         if self.scheme not in SCHEMES:
             raise ParallelDeclarationError(
                 f"parallelism scheme {self.scheme!r} is not one of {SCHEMES}"
@@ -201,7 +238,54 @@ class ModuleParallelism:
         scheme = self.scheme
         if scheme in _GROUPED_SCHEMES:
             scheme = f"{scheme}{self.group_size}"
+        if self.kv_shard == KV_CONTEXT_PARALLEL:
+            scheme = f"{scheme}+cp"
         return f"{scheme}:{self.residency}"
+
+
+def parse_module_token(token: str) -> ModuleParallelism:
+    """The slot the space-free token ``token`` renders, or a refusal.
+
+    The inverse of ``ModuleParallelism.render`` and the one place the token
+    grammar is read: ``none``, or ``<scheme>[<width>][+cp]:<residency>``.
+    The parsed slot is validated by ``ModuleParallelism`` itself and must
+    render back to exactly ``token``, so a token is legal if and only if some
+    declarable slot renders it - a consumer can never accept a token the
+    renderer cannot produce, or refuse one it can.
+    """
+    if not isinstance(token, str):
+        raise ParallelDeclarationError(
+            f"a parallelism token must be a str, got {token!r}"
+        )
+    if token == SCHEME_NONE:
+        return ModuleParallelism(SCHEME_NONE, None)
+    head, sep, residency = token.partition(":")
+    if not sep:
+        raise ParallelDeclarationError(
+            f"parallelism token {token!r} has no ':<residency>' part"
+        )
+    kv_shard = KV_REPLICATED
+    if head.endswith("+cp"):
+        head = head[: -len("+cp")]
+        kv_shard = KV_CONTEXT_PARALLEL
+    scheme = head.rstrip("0123456789")
+    width = head[len(scheme):]
+    if scheme in _GROUPED_SCHEMES and not width:
+        raise ParallelDeclarationError(
+            f"parallelism token {token!r}: a {scheme} slot carries its width"
+        )
+    slot = ModuleParallelism(
+        scheme,
+        residency,
+        group_size=int(width) if width else 1,
+        kv_shard=kv_shard,
+    )
+    if slot.render() != token:
+        raise ParallelDeclarationError(
+            f"parallelism token {token!r} is not canonical; the slot renders "
+            f"{slot.render()!r}"
+        )
+    return slot
 
 
 @dataclass(frozen=True)
@@ -314,6 +398,19 @@ class PhaseLayout:
                 )
         if self.attention.scheme == SCHEME_NONE:
             raise ParallelDeclarationError(f"{self.phase} attention cannot be 'none'")
+        if self.moe.kv_shard != KV_REPLICATED:
+            raise ParallelDeclarationError(
+                f"{self.phase} moe carries no KV; kv_shard must be "
+                f"{KV_REPLICATED!r}"
+            )
+        if (
+            self.attention.kv_shard == KV_CONTEXT_PARALLEL
+            and self.phase != PHASE_DECODE
+        ):
+            raise ParallelDeclarationError(
+                "context-parallel KV is a decode layout: prefill has no decode "
+                f"KV to shard, so {self.phase} attention cannot declare it"
+            )
         if (
             not isinstance(self.world_size, int)
             or isinstance(self.world_size, bool)
@@ -562,8 +659,17 @@ class ModuleSupport:
     scheme: str
     residencies: Tuple[str, ...] = ()
     group: object = GROUP_ONE
+    # The KV ownerships this entry admits. The default admits only replicated
+    # KV, so a family that has not implemented decode context parallel refuses
+    # it by name without touching its table.
+    kv_shards: Tuple[str, ...] = (KV_REPLICATED,)
 
     def __post_init__(self) -> None:
+        if not self.kv_shards or any(k not in KV_SHARDS for k in self.kv_shards):
+            raise ParallelDeclarationError(
+                f"kv_shards {self.kv_shards!r} must be a non-empty subset of "
+                f"{KV_SHARDS}"
+            )
         if self.scheme not in SCHEMES:
             raise ParallelDeclarationError(
                 f"parallelism scheme {self.scheme!r} is not one of {SCHEMES}"
@@ -599,6 +705,8 @@ class ModuleSupport:
             return True
         if module.residency not in self.residencies:
             return False
+        if module.kv_shard not in self.kv_shards:
+            return False
         size = module.group_size
         if _is_fixed_group(self.group):
             return size == self.group
@@ -616,6 +724,8 @@ class ModuleSupport:
         scheme = self.scheme
         if scheme in _GROUPED_SCHEMES:
             scheme = f"{scheme}<{self.group}>"
+        if self.kv_shards != (KV_REPLICATED,):
+            scheme = f"{scheme}+kv({'|'.join(self.kv_shards)})"
         return f"{scheme}:{'|'.join(self.residencies)}"
 
 
@@ -695,6 +805,29 @@ def read_supported_layouts(parallel_manager) -> Optional[dict]:
     return table
 
 
+def require_supported_layouts(parallel_manager) -> dict:
+    """The manager's ``SUPPORTED_LAYOUTS``, refusing by name when it has none.
+
+    Every path that starts a server goes through here: K5 is "no declared
+    layout means no start", so a family that declares nothing must stop the
+    server instead of skipping the check. ``read_supported_layouts`` stays the
+    tolerant reader for inventory and rendering, which must be able to report
+    that a family declares nothing.
+    """
+    table = read_supported_layouts(parallel_manager)
+    if table is None:
+        name = getattr(
+            parallel_manager, "__name__", type(parallel_manager).__name__
+        )
+        raise ParallelDeclarationError(
+            f"{name} declares no SUPPORTED_LAYOUTS: a model family must list "
+            "the parallel layouts it implements before a server may start "
+            "(every other layout is refused by name). Add the table to the "
+            "family's Parallel_Strategy_Manager."
+        )
+    return table
+
+
 def max_supported_attention_group_size(supported: Optional[dict], world_size: int) -> int:
     """The largest attention shard-group size any implemented layout admits
     on a server of ``world_size`` ranks.
@@ -759,40 +892,96 @@ def resolve_server_layout(
     as implemented."""
     declaration = read_parallel_declaration(parallel_manager, decode_graph_owner)
     layout = server_layout_from_declaration(declaration, world_size)
-    supported = read_supported_layouts(parallel_manager)
-    if supported is not None:
-        check_layout_supported(type(parallel_manager).__name__, supported, layout)
+    supported = require_supported_layouts(parallel_manager)
+    check_layout_supported(type(parallel_manager).__name__, supported, layout)
     return layout, declaration
 
 
+# Every layout-request launch flag, keyed by the slot AND the scheme it names:
+# a flag asks for a scheme over a group, so it is honoured only when the
+# resolved slot has that scheme at that group size. A group of one rank is the
+# module run per rank, whatever the scheme word, so width 1 matches any scheme
+# with group size 1.
 REQUESTED_GROUP_FLAGS = {
-    (PHASE_PREFILL, "attention"): "--prefill-attention-tp",
-    (PHASE_PREFILL, "moe"): "--prefill-moe-ep",
-    (PHASE_DECODE, "attention"): "--decode-attention-tp",
-    (PHASE_DECODE, "moe"): "--decode-moe-ep",
+    (PHASE_PREFILL, "attention", SCHEME_TP): "--prefill-attention-tp",
+    (PHASE_PREFILL, "moe", SCHEME_EP): "--prefill-moe-ep",
+    (PHASE_PREFILL, "moe", SCHEME_TP): "--prefill-moe-tp",
+    (PHASE_DECODE, "attention", SCHEME_TP): "--decode-attention-tp",
+    (PHASE_DECODE, "moe", SCHEME_EP): "--decode-moe-ep",
+    (PHASE_DECODE, "moe", SCHEME_TP): "--decode-moe-tp",
+}
+
+_LEGACY_REQUESTED_GROUP_SLOTS = {
+    (PHASE_PREFILL, "attention"): (PHASE_PREFILL, "attention", SCHEME_TP),
+    (PHASE_PREFILL, "moe"): (PHASE_PREFILL, "moe", SCHEME_EP),
+    (PHASE_DECODE, "attention"): (PHASE_DECODE, "attention", SCHEME_TP),
+    (PHASE_DECODE, "moe"): (PHASE_DECODE, "moe", SCHEME_EP),
 }
 
 
 def check_requested_group_sizes(
     model: str, layout: ServerLayout, requested: dict
 ) -> None:
-    """Refuse, by name, a launch flag whose group size the model did not
-    resolve to. ``requested`` maps ``(phase, "attention"|"moe")`` to the
-    flag's value or None."""
-    for slot, flag in REQUESTED_GROUP_FLAGS.items():
-        value = requested.get(slot)
+    """Refuse, by name, a launch flag whose scheme or group size the model did
+    not resolve to. ``requested`` maps ``(phase, "attention"|"moe", scheme)``
+    (the keys of ``REQUESTED_GROUP_FLAGS``) to the flag's value or None; two
+    flags asking for different schemes of one slot are refused together."""
+    normalized = {}
+    for key, value in requested.items():
+        canon = _LEGACY_REQUESTED_GROUP_SLOTS.get(key, key)
+        if canon not in REQUESTED_GROUP_FLAGS:
+            raise ParallelDeclarationError(
+                f"no layout-request flag for slot(s) {[key]}"
+            )
+        if canon in normalized and normalized[canon] is not None and value is not None:
+            raise ParallelDeclarationError(
+                f"duplicate layout-request flag for slot {canon}"
+            )
+        if canon not in normalized or value is not None:
+            normalized[canon] = value
+    asked = {}
+    for key, flag in REQUESTED_GROUP_FLAGS.items():
+        if normalized.get(key) is not None:
+            asked.setdefault(key[:2], []).append(f"{flag} {normalized[key]}")
+    for (phase, module), flags in asked.items():
+        if len(flags) > 1:
+            raise UnsupportedLayoutError(
+                f"{' and '.join(flags)} ask for two schemes of the {phase} "
+                f"{module} slot; a slot has one scheme, request one of them"
+            )
+    for (phase, module, scheme), flag in REQUESTED_GROUP_FLAGS.items():
+        value = normalized.get((phase, module, scheme))
         if value is None:
             continue
-        phase, module = slot
         parallelism = getattr(layout.phase(phase), module)
         actual = parallelism.group_size
         rendered = f"{phase} {module}={parallelism.render()}"
-        if int(value) != actual:
+        honoured = int(value) == actual and (
+            actual == 1 or parallelism.scheme == scheme
+        )
+        if not honoured:
             raise UnsupportedLayoutError(
                 f"{flag} {value} was requested, but {model} resolved "
                 f"{rendered} (group size {actual}) on this deployment; the "
                 "requested layout is not implemented for it"
             )
+
+
+def check_requested_kv_shard(
+    model: str, layout: "ServerLayout", *, decode_attention_cp: bool
+) -> None:
+    """Refuse, by name, ``--decode-attention-cp`` when the resolved decode
+    attention slot does not shard its KV over the group: a request flag is
+    honoured or refused, never ignored."""
+    if not decode_attention_cp:
+        return
+    attention = layout.decode.attention
+    if attention.kv_shard != KV_CONTEXT_PARALLEL:
+        raise UnsupportedLayoutError(
+            f"--decode-attention-cp was requested, but {model} resolved decode "
+            f"attention={attention.render()} on this deployment; decode "
+            "context parallel is not implemented for it"
+        )
 
 
 def planned_resident_experts(ep_config, world_size: int, num_routed_experts: int) -> tuple:
@@ -873,9 +1062,8 @@ def check_planned_server_layout(manager_class, planned, world_size: int) -> None
             f"the planned layout of {name} is over {planned.decode.world_size} "
             f"ranks but the server runs {int(world_size)}"
         )
-    supported = read_supported_layouts(manager_class)
-    if supported is not None:
-        check_layout_supported(name, supported, planned)
+    supported = require_supported_layouts(manager_class)
+    check_layout_supported(name, supported, planned)
 
 
 def check_built_layout_is_planned(

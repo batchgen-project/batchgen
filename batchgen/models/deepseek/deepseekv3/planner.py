@@ -71,6 +71,9 @@ class DeepSeekV3Planner(BasePlanner):
         # - Attention mode (1 for single-node, 3 for dual-node)
         # - Decoding buffers
         # - Prefill batch sizes based on prompt length
+        # - Prefill weight rings (_plan_prefill_rings): two layers of the
+        #   replicated streamed prefill = attn 2, shared_expert 2,
+        #   routed_expert 2 x 256 = 512 slots per GPU
         pass
 
     def get_module_shapes(self) -> dict:

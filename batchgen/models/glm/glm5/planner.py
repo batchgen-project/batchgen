@@ -13,7 +13,7 @@ from batchgen.contracts.parallel_declaration import (
     planned_resident_experts,
     replicated_prefill_world_ep_decode_layout,
 )
-from batchgen.planner.base_planner import BasePlanner
+from batchgen.planner.base_planner import BasePlanner, two_layer_prefill_ring
 
 
 GLM5_NUM_ROUTED_EXPERTS = 256
@@ -168,30 +168,30 @@ class GLM5Planner(BasePlanner):
         return float(total) / (1024 ** 3) * self.DEFAULT_MEM_FRAC
 
     def _adjust_config_for_model(self):
-        """GLM-5 specific config adjustments."""
-        if self.is_fp8 or self._sm120 is not None:
-            # Pure-DP grouped prefill acquires every one of the 256 routed
-            # experts for a layer at once. Two layers let the core-engine H2D
-            # worker fill L+1 while L computes; the staggered per-member walk
-            # (weight_replica_group.stagger_task_for_member) is what spreads
-            # the replica pulls across the owners' egress; deeper rings
-            # alone do not move the wall and only cost device memory.
-            self.config.GPU_Buffer_Config.num_prefill_module_buffer[
-                "routed_expert"
-            ] = 2 * self.NUM_EXPERTS
-            self.config.GPU_Buffer_Config.num_prefill_module_buffer[
-                "shared_expert"
-            ] = 2
-            # Replica transport keeps two attention frames in flight.
-            self.config.GPU_Buffer_Config.num_prefill_module_buffer["attn"] = 2
-            if self._sm120 is not None:
-                batching = self.config.Module_Batching_Config
-                batching.prefill_prefix_pool_workspace_bytes = self._sm120.prefill_workspace(
-                    self._usable_bytes,
-                    max(self.max_prompt_length, batching.prefill_micro_batch_token_cap),
-                    self.config.GPU_Buffer_Config.num_prefill_module_buffer,
-                )
-                return
+        """GLM-5 specific config adjustments.
+
+        The prefill rings are the base planner's two-layer default for both
+        precisions (``BasePlanner._plan_prefill_rings``): pure-DP grouped
+        prefill acquires every one of the 256 routed experts for a layer at
+        once, two layers let the core-engine H2D worker fill L+1 while L
+        computes, and the replica transport keeps two attention frames in
+        flight. The staggered per-member walk
+        (weight_replica_group.stagger_task_for_member) is what spreads the
+        replica pulls across the owners' egress; deeper rings alone do not
+        move the wall and only cost device memory.
+        """
+        if self._sm120 is not None:
+            batching = self.config.Module_Batching_Config
+            prefill_buffers = two_layer_prefill_ring(
+                self._prefill_streamed_modules_per_layer()
+            )
+            batching.prefill_prefix_pool_workspace_bytes = self._sm120.prefill_workspace(
+                self._usable_bytes,
+                max(self.max_prompt_length, batching.prefill_micro_batch_token_cap),
+                prefill_buffers,
+            )
+            return
+        if self.is_fp8:
             # Device memory the prefill prefix pool leaves for the forward.
             # Measured on a pooled 64k-token-prefix wave (8xH200, 2026-11-03):
             # between the budget measurement and the chunk forward the prefill
