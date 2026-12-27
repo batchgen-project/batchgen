@@ -196,8 +196,10 @@ def test_prefix_rank_launch_parameters_reach_the_worker(field):
 LAYOUT_GROUP_FLAGS = {
     "prefill_attention_tp": "--prefill-attention-tp",
     "prefill_moe_ep": "--prefill-moe-ep",
+    "prefill_moe_tp": "--prefill-moe-tp",
     "decode_attention_tp": "--decode-attention-tp",
     "decode_moe_ep": "--decode-moe-ep",
+    "decode_moe_tp": "--decode-moe-tp",
 }
 
 
@@ -543,6 +545,60 @@ def test_output_parsing_flags_are_tri_state(tmp_path, monkeypatch, flags, expect
 def test_output_parsing_dataclass_defaults_are_model_default():
     args = ServerArgs(model="openai/gpt-oss-120b")
     assert (args.parse_thinking, args.parse_tool_call) == (None, None)
+
+
+def test_decode_context_parallel_with_the_prefix_cache_is_allowed_at_startup(
+    tmp_path, monkeypatch,
+):
+    import batchgen.prefix_reuse.config as prefix_config
+
+    monkeypatch.setattr(
+        prefix_config, "require_prefix_cache_model_support", lambda model: None
+    )
+    validate_server_args(
+        _args(
+            tmp_path,
+            distributed_weight_config=None,
+            nnodes=1,
+            world_size=8,
+            enable_prefix_cache=True,
+            decode_attention_cp=True,
+        )
+    )
+
+
+def test_kda_capacity_flags_reach_server_args(tmp_path):
+    args = server_args_module.prepare_server_args([
+        "--model", "moonshotai/Kimi-K3.1-Pro", "--world-size", "8",
+        "--host-kv-cache-size", "1", "--storage-path", str(tmp_path),
+        "--decode-attention-tp", "8", "--kv-dtype", "fp8_e4m3",
+        "--num-kda-slots", "512", "--planned-row-context", "2048",
+    ])
+    assert (args.num_kda_slots, args.planned_row_context) == (512, 2048)
+
+
+def test_decode_attention_cp_parses_and_reaches_the_worker():
+    parser = server_args_module._build_parser()
+    base = ["--model", "m", "--host-kv-cache-size", "1"]
+    assert parser.parse_args(base).decode_attention_cp is False
+    assert parser.parse_args(base + ["--decode-attention-cp"]).decode_attention_cp is True
+    assert ServerArgs(model="m").decode_attention_cp is False
+    root = Path(server_args_module.__file__).resolve().parents[1]
+    field = "decode_attention_cp"
+    assert f"{field}=parsed.{field}," in Path(server_args_module.__file__).read_text()
+    assert f"{field}=self.args.{field}," in (root / "server" / "worker_manager.py").read_text()
+    worker_source = (root / "worker/engine/batchgen_worker.py").read_text()
+    assert f'"{field}": self.args.{field},' in worker_source
+    declarations = [line.strip() for line in worker_source.splitlines()]
+    assert declarations.count(f"{field}: bool = False") == 2
+
+
+def test_startup_timeout_defaults_to_3600_seconds_and_can_be_set():
+    parser = server_args_module._build_parser()
+    base = ["--model", "m", "--host-kv-cache-size", "1"]
+    assert parser.parse_args(base).startup_timeout == 3600.0
+    assert ServerArgs(model="m").startup_timeout == 3600.0
+    assert parser.parse_args(base + ["--startup-timeout", "5400"]).startup_timeout == 5400.0
 
 
 @pytest.mark.parametrize("model", ["tencent/Hy4-flash", "tencent/Hy4-flash-FP8"])

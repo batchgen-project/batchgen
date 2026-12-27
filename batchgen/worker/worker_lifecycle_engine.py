@@ -87,6 +87,7 @@ def build_rank_context(
     local_rank: int,
     local_world_size: int,
     decode_group_size: int,
+    prefill_group_size: int | None = None,
 ) -> RankContext:
     """Build the frozen rank identity; the worker binds it to ``rank_ctx``."""
     return RankContext(
@@ -95,6 +96,7 @@ def build_rank_context(
         local_rank=local_rank,
         local_world_size=local_world_size,
         decode_group_size=decode_group_size,
+        prefill_group_size=prefill_group_size,
     )
 
 

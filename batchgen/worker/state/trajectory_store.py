@@ -16,8 +16,9 @@ imports a model package: the worker injects ``recurrent_state_owner``, a
 callable returning the owner the served model declares through its parallel
 strategy manager, or ``None`` for a model that keeps no such state.  The owner
 exposes ``state_manager`` and ``slot_manager`` (both ``None`` until the pools
-exist) and ``free_sequences(ids)``; every call site resolves it lazily, so a
-model without the state is a no-op or a raise exactly where it was.  The
+exist) and ``free_sequences(ids)``.  Models with distinct prefill and decode
+pools expose phase-specific providers through the parallel strategy manager.
+The providers are resolved lazily so a phase switch may replace a pool.  The
 trajectory modules are imported inside the builders, matching the old lazy
 timing.
 """
@@ -80,6 +81,8 @@ class TrajectoryStore:
     def __init__(self, recurrent_state_owner: Optional[Callable[[], Any]] = None) -> None:
         self._recurrent_state_owner = recurrent_state_owner
         self._parallel_manager = None
+        self._prefill_kda_provider = None
+        self._decode_kda_provider = None
         # Use None until the corresponding resource is installed.
         self.trajectory_book = None
         self.trajectory_memfd = None
@@ -95,6 +98,7 @@ class TrajectoryStore:
         self.trajectory_mirrored_restores = {}
         self.trajectory_session_groups = None
         self.kda_record_map_memfd_identity = None
+        self.kda_host_configs = (None, None)
         self.buffer_pool = None
         self.buffer_pool_generation = 0
         self.retired_buffer_pools = []
@@ -454,16 +458,37 @@ class TrajectoryStore:
         return None if owner is None else owner.state_manager
 
     def kda_state_manager(self):
-        """Return the optional KDA state manager, or ``None`` when absent."""
+        """The persistent KDA pool used for decode admission."""
+        if self._decode_kda_provider is not None:
+            return self._decode_kda_provider()
         owner = self._state_owner()
         if owner is None or owner.slot_manager is None:
             return None
         return owner.state_manager
 
+    def prefill_kda_state_manager(self):
+        """The current prefill pool, including slots for pooled segments."""
+        if self._prefill_kda_provider is not None:
+            return self._prefill_kda_provider()
+        return self.kda_state_manager()
+
     def free_kda_sequences(self, global_sequence_ids: Iterable[int]) -> None:
-        """Free KDA slots; a no-op for a model that keeps no such state."""
+        """Release decode slots, including ON_HOLD rows evicted during prefill."""
+        self._free_kda_sequences(global_sequence_ids, self._decode_kda_provider)
+
+    def free_prefill_kda_sequences(self, global_sequence_ids: Iterable[int]) -> None:
+        """Release prefill slots without disturbing the persistent decode pool."""
+        self._free_kda_sequences(global_sequence_ids, self._prefill_kda_provider)
+
+    def _free_kda_sequences(self, global_sequence_ids, provider) -> None:
         ids = list(global_sequence_ids)
         if not ids:
+            return
+        if provider is not None:
+            manager = provider()
+            if manager is None:
+                raise RuntimeError("cannot release KDA slots after their pool was dropped")
+            manager.release_sequence_states(ids)
             return
         owner = self._state_owner()
         if owner is not None and owner.slot_manager is not None:
@@ -497,7 +522,9 @@ class TrajectoryStore:
         ]
         if not summaries and self.trajectory_session_groups is None:
             return
-        from batchgen.prefix_reuse.trajectory_frontier import TrajectorySessionGroupIndex
+        from batchgen.prefix_reuse.trajectory_frontier import (
+            TrajectorySessionGroupIndex,
+        )
 
         index = self.trajectory_session_groups
         if index is None:
@@ -639,6 +666,11 @@ class TrajectoryStore:
             prefix_reuse=prefix_reuse,
             core_engine=core_engine,
         )
+        from batchgen.prefix_reuse.trajectory_commit import snapshot_host_views
+
+        snapshot_provider = snapshot_host_views(
+            views_provider, getattr(self, "kda_host_configs", (None, None))
+        )
         unit_count = self.record_unit_count(
             rank_ctx=rank_ctx,
             parallel_manager=parallel_manager,
@@ -646,14 +678,18 @@ class TrajectoryStore:
         page_tokens = int(kv_state.host_kv_page_tokens)
         host_page_bytes_all_layers = int(kv_state.host_kv_page_bytes_all_layers)
         memfd_identity = self.kda_record_map_memfd_identity
+        prefill_size = int(getattr(rank_ctx, "prefill_group_size", rank_ctx.decode_group_size))
+        prefill_rank = int(rank_ctx.rank) % prefill_size
         return self.build_kda_record_store(
             rank=rank_ctx.rank,
             group_geometry=self.group_geometry(
                 decode_attn_tp_size=rank_ctx.decode_group_size,
                 rank=rank_ctx.rank,
             ),
+            prefill_group_geometry=(prefill_size, prefill_rank, prefill_rank == 0),
+            parallel_manager=parallel_manager,
             unit_count=unit_count,
-            host_views_provider=views_provider,
+            host_views_provider=snapshot_provider,
             next_pseudo_sid=prefix_reuse.next_pool_segment_sid,
             page_tokens=page_tokens,
             host_page_bytes_all_layers=host_page_bytes_all_layers,
@@ -962,9 +998,14 @@ class TrajectoryStore:
             TrajectoryFrontierCommitter,
             TrajectoryStateUnavailable,
             profile_from_kda_state_config,
+            rank_unit_window,
         )
 
-        manager = self._owner_state_manager()
+        manager = (
+            self._owner_state_manager()
+            if self._decode_kda_provider is None
+            else self._decode_kda_provider()
+        )
         if manager is None:
             raise TrajectoryStateUnavailable(
                 "prefix_trajectory_commit needs a live KDA state pool; this "
@@ -973,6 +1014,27 @@ class TrajectoryStore:
         page_tokens = int(runtime.group_specs[0].raw_page_tokens)
         page_bytes = int(runtime.host_page_bytes_all_layers)
         group_size, group_rank, is_leader = group_geometry
+        profile = profile_from_kda_state_config(manager.config)
+        if self._decode_kda_provider is None:
+            reader = KDAStateSnapshotReader(
+                state_manager_provider=self._owner_state_manager,
+                profile=profile,
+            )
+        else:
+            # The frontier registry follows the host-KV allocator. Its ranks
+            # can read their shards only after the prefill writers have
+            # published and retained the sequence's complete host record.
+            from batchgen.prefix_reuse.kda_record_store import (
+                KDARecordSnapshotReader,
+            )
+
+            reader = KDARecordSnapshotReader(
+                store=self.kda_record_store,
+                profile=profile,
+                unit_indices=rank_unit_window(
+                    unit_count=unit_count, group_size=group_size, group_rank=group_rank
+                ),
+            )
         self.trajectory_frontier_committer = TrajectoryFrontierCommitter(
             rank=rank,
             page_tokens=page_tokens,
@@ -987,10 +1049,7 @@ class TrajectoryStore:
                 host_page_bytes_all_layers=page_bytes,
                 next_pseudo_sid=next_pseudo_sid,
             ),
-            snapshot_reader=KDAStateSnapshotReader(
-                state_manager_provider=self._owner_state_manager,
-                profile=profile_from_kda_state_config(manager.config),
-            ),
+            snapshot_reader=reader,
         )
         return self.trajectory_frontier_committer
 
@@ -1013,6 +1072,15 @@ class TrajectoryStore:
         )
 
         committer = self.trajectory_frontier_committer
+        # Frontier hits feed suffix prefill, so both leader and mirrored
+        # restores must bind the prefill shard, not the registry's shard.
+        if self._prefill_kda_provider is None:
+            group_size, group_rank = committer.group_size, committer.group_rank
+            profile = committer.rank_profile
+            provider = self._owner_state_manager
+        else:
+            group_size, group_rank, profile = self.kda_record_store.prefill_shard
+            provider = self._prefill_kda_provider
         self.trajectory_restorer = TrajectoryRestorer(
             rank=rank,
             committer=committer,
@@ -1021,11 +1089,11 @@ class TrajectoryStore:
                 next_pseudo_sid=next_pseudo_sid,
             ),
             state_writer=KDAStateSnapshotWriter(
-                state_manager_provider=self._owner_state_manager,
-                profile=committer.rank_profile,
+                state_manager_provider=provider,
+                profile=profile,
             ),
-            attention_group_size=committer.group_size,
-            group_rank=committer.group_rank,
+            attention_group_size=group_size,
+            group_rank=group_rank,
         )
         return self.trajectory_restorer
 
@@ -1034,6 +1102,8 @@ class TrajectoryStore:
         *,
         rank: int,
         group_geometry: tuple,
+        prefill_group_geometry: tuple | None = None,
+        parallel_manager=None,
         unit_count: int,
         host_views_provider: Callable[[], Any],
         next_pseudo_sid: Callable[[], int],
@@ -1054,11 +1124,27 @@ class TrajectoryStore:
         sequence-id -> pages map (the restart-survival home of the store's
         map), sized to exactly ``record_pages`` Host pages per record; it is
         called only here, after the model proved it keeps recurrent state.
+
+        ``group_geometry`` sizes the persistent decode shard.  The prefill
+        group owns the write window, which can span several decode shards.
         """
         if self.kda_record_store is not None:
             return self.kda_record_store
-        manager = self._owner_state_manager()
-        if manager is None:
+
+        def single_manager():
+            owner = self._state_owner()
+            if owner is None:
+                return getattr(parallel_manager, "state_manager", None)
+            return owner.state_manager
+
+        decode_provider = getattr(
+            parallel_manager, "get_decode_kda_state_manager", single_manager
+        )
+        prefill_provider = getattr(
+            parallel_manager, "get_prefill_kda_state_manager", single_manager
+        )
+        decode_manager = decode_provider()
+        if decode_manager is None:
             return None
         from batchgen.prefix_reuse.kda_record_store import (
             KDARecordStore,
@@ -1074,8 +1160,51 @@ class TrajectoryStore:
             KDAStateSnapshotWriter,
         )
 
-        group_size, group_rank, _is_leader = group_geometry
-        rank_profile = profile_from_kda_state_config(manager.config)
+        decode_size = int(group_geometry[0])
+        group_size, group_rank, _is_leader = (
+            group_geometry if prefill_group_geometry is None else prefill_group_geometry
+        )
+        decode_profile = profile_from_kda_state_config(decode_manager.config)
+        rank_profile = decode_profile
+        reader_provider = prefill_provider
+        if group_size != decode_size:
+            # Admission charges host pages while the ephemeral prefill pool
+            # may not exist yet. Reconstruct the exact prefill shard from
+            # the persistent pool's unit geometry, then check the live pool
+            # when it is used. Never retain a GPU manager across waves.
+            from dataclasses import replace
+
+            from batchgen.prefix_reuse.trajectory_commit import (
+                TrajectorySnapshotShapeMismatch,
+                rank_unit_window,
+            )
+            from batchgen.prefix_reuse.trajectory_frontier import unit_profile
+
+            unit = unit_profile(
+                decode_profile, group_size=decode_size, unit_count=unit_count
+            )
+            width = len(
+                rank_unit_window(
+                    unit_count=unit_count, group_size=group_size, group_rank=group_rank
+                )
+            )
+            rank_profile = replace(
+                unit, num_heads=unit.num_heads * width, conv_dim=unit.conv_dim * width
+            )
+
+            def live_prefill_manager():
+                manager = prefill_provider()
+                if manager is None:
+                    return None
+                actual = profile_from_kda_state_config(manager.config)
+                if actual != rank_profile:
+                    raise TrajectorySnapshotShapeMismatch(
+                        f"KDA prefill pool has profile {actual}, expected {rank_profile}"
+                    )
+                return manager
+
+            reader_provider = live_prefill_manager
+
         shared_map = shared_map_factory(
             record_page_count(
                 rank_profile=rank_profile,
@@ -1102,15 +1231,18 @@ class TrajectoryStore:
                 next_pseudo_sid=next_pseudo_sid,
             ),
             snapshot_reader=KDAStateSnapshotReader(
-                state_manager_provider=self._owner_state_manager,
+                state_manager_provider=reader_provider,
                 profile=rank_profile,
             ),
             state_writer=KDAStateSnapshotWriter(
-                state_manager_provider=self._owner_state_manager,
-                profile=rank_profile,
+                state_manager_provider=decode_provider,
+                profile=decode_profile,
             ),
             shared_map=shared_map,
         )
+        if group_size != decode_size:
+            self._prefill_kda_provider = reader_provider
+            self._decode_kda_provider = decode_provider
         return self.kda_record_store
 
     def arena_from_payload(self, entry: dict):
@@ -1142,7 +1274,9 @@ class TrajectoryStore:
 
     def commit_requested(self, debug_payload) -> bool:
         """Resolve the batch debug flag without importing it in the worker."""
-        from batchgen.prefix_reuse.trajectory_commit import trajectory_commit_enabled
+        from batchgen.prefix_reuse.trajectory_commit import (
+            trajectory_commit_enabled,
+        )
 
         return trajectory_commit_enabled(debug_payload)
 

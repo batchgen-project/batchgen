@@ -393,9 +393,12 @@ This allows serving more concurrent sequences than the host KV cache can hold at
 | `--prefix-rank-cost-profile` | `on` | Whether the wave packer scores its targets by predicted prefill seconds (`on`) or balances computed tokens (`off`), for every wave of this server. |
 | `--prefill-attention-tp` | model default | Ranks one prefill attention shard group (tensor parallel) spans. The server refuses, by name, a value the model does not resolve to on this deployment. Kimi-Linear / Kimi-K3 run one attention group for both phases: this flag and `--decode-attention-tp` must agree, and either one alone sets both. |
 | `--decode-attention-tp` | model default | Ranks one decode attention shard group spans; same refusal rule. For Kimi-K3 this is the attention group size (for example `8` for the TP8 layout); it replaces the retired `BATCHGEN_KIMI_ATTENTION_GROUP_SIZE` environment variable, which is now refused by name. |
+| `--decode-attention-cp` | off | Decode context parallel: the decode attention group keeps every sequence on all its ranks but stores each KV token on exactly one of them, and the ranks merge their partial attention by log-sum-exp. Needs a tensor-parallel decode attention group (refused by name on a one-rank group). A model that does not implement it refuses the planned layout (rendered `tp<G>+cp`) by name at start-up. |
+| `--decode-custom-allreduce` | off | Use vLLM CustomAllreduce for eligible Kimi-K3 family decode attention output and fused MoE output TP sums. Ineligible tensors use the existing NCCL TP group. Only single-node world size 8 with decode attention TP8 is supported. Startup fails if the topology or vLLM backend is unavailable. The custom kernel can produce different rounding from NCCL. |
 | `--prefill-moe-ep` | model default | Ranks one prefill expert partition (expert parallel) spans; `1` means every rank runs all experts. Same refusal rule. |
 | `--decode-moe-ep` | model default | Ranks one decode expert partition spans (the world size for the resident expert-parallel decode). Same refusal rule. |
 | `--prefill-moe-mode` | model default | Prefill MoE mode of every prefill wave of this server: `streamed` (default) or `resident_ep`, on models that declare prefill MoE modes (Kimi-K3, HY4-A49B). With `streamed`, `--prefill-moe-ep` gives the ranks one expert partition spans: `1` (every rank streams all experts; only with unsharded latent projections and node-local weights) or `8` (each of a node's eight TP ranks streams its share); unset, the model picks what the weight topology needs. The retired value `streamed_sp8` is refused with its replacement, `--prefill-moe-mode streamed --prefill-moe-ep 8`. The mode is fixed for the server's lifetime: no batch and no debug switch can change it. The model refuses a mode its topology cannot run at startup; a model without prefill MoE modes refuses the flag. `resident_ep` can be combined with `--enable-prefix-cache` only on models that declare group-safe pool prefill (such as HY4-A49B). |
+| `--prefill-wave-micro-batches` | `4` | Prefill waves are formed against a compute-token budget per prefill attention group (the ranks that plan one micro-batch sequence together): this many forward passes of the server prefill mode's per-micro-batch token cap. Computed tokens are counted: a prefix restored from cache counts zero, a prefix shared by rows of one worker in the wave counts once. A row that would take its worker past the budget waits for the next wave; a worker's first row is always taken. Range `[2, 8]`; the budget appears as `prefill_wave_tokens` in the `[SERVER_CONFIG]` line, and each wave logs its binding cap (`token_budget` when the budget ended it). |
 
 Prepack optimization packs multiple sequences into a single batch for efficient prefill. This is always enabled.
 
@@ -570,13 +573,13 @@ The watchdog monitors worker processes and reports health via the `/health` endp
 |------|---------|-------------|
 | `--watchdog-timeout` | Disabled | General per-step/micro-batch timeout in seconds. Recommended: 600 for production. |
 | `--decode-step-timeout` | Disabled | Max seconds for a single decode iteration. Recommended: 300 for production. |
-| `--startup-timeout` | Disabled | Max seconds from process launch to server ready. Recommended: 1800 for large models. |
+| `--startup-timeout` | 3600 | Max seconds from process launch to server ready; past it the server exits with code 1. |
 | `--no-watchdog` | - | Disable watchdog (default behavior, kept for compatibility) |
 | `--watchdog-heartbeat-interval` | None | Idle heartbeat interval in seconds when watchdog is enabled |
 | `--watchdog-test-stuck-time` | `0.0` | Deliberately sleep during watchdog feed (testing only) |
 
 **When to enable watchdog:**
-- For production deployments: use `--watchdog-timeout 600 --decode-step-timeout 300 --startup-timeout 1800`
+- For production deployments: use `--watchdog-timeout 600 --decode-step-timeout 300` (the startup timeout is on by default at 3600 s)
 - Increase timeouts for very long sequences or slow hardware
 
 ---

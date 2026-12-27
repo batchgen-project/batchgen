@@ -30,6 +30,9 @@ MODULE_CONTRACT = {
         "RankSyncEngine._nvshmem_initialized_this_run",
         "RankSyncEngine._cohort_shutdown_probe_value",
         "RankSyncEngine._cohort_shutdown_observed",
+        "RankSyncEngine._decode_local_count_cpu",
+        "RankSyncEngine._decode_all_rank_counts_cpu",
+        "RankSyncEngine._decode_all_rank_counts_gpu",
     ),
     "allowed_collaborators": (
         "batchgen.worker.bounded_collective",
@@ -63,6 +66,11 @@ MODULE_CONTRACT = {
         "decode_state.record_rank_counts",
         "decode_state.update_batch_sizing",
         "parallel_manager.set_num_tokens_per_rank",
+        "layout.decode",
+        "layout.prefill",
+        "layout.prefill.moe.group_size",
+        "layout.prefill.moe.residency",
+        "layout.prefill.moe.scheme",
         "pending_tasks[].done",
         "pool.get_sequence",
         "pool.get_sequence().current_context_length",
@@ -116,6 +124,7 @@ import os
 import socket
 import threading
 import time
+from dataclasses import dataclass
 from typing import Any, Callable, List, Set, Tuple
 
 import torch
@@ -196,6 +205,75 @@ def _find_available_port(host: str, start_port: int, max_attempts: int = 100) ->
     raise RuntimeError(f"No available port found in range [{start_port}, {start_port + max_attempts})")
 
 
+def require_phase_group(group, *, size: int, world_size: int, name: str):
+    """NCCL's default group is valid only for a world-wide layout slot."""
+    if group is None:
+        if size != world_size:
+            raise RuntimeError(f"{name} requires a process group of size {size}")
+    elif dist.get_world_size(group) != size:
+        raise RuntimeError(f"{name} process group does not match declared size {size}")
+    return group
+
+
+@dataclass(frozen=True)
+class StreamedPrefillSync:
+    """Agree on a pass count per wave and one padded row count per pass."""
+
+    device: Any
+    group: Any
+    set_rows: Callable
+    empty_pass: Callable
+    world_transport: bool
+
+    @classmethod
+    def from_layout(cls, layout, manager, *, device, world_size, replica=False):
+        from batchgen.contracts.parallel_declaration import RESIDENCY_STREAMED, SCHEME_EP
+
+        attention = layout.prefill.attention.group_size
+        if attention >= layout.decode.attention.group_size:
+            return None
+        moe = layout.prefill.moe
+        if (moe.scheme != SCHEME_EP or moe.residency != RESIDENCY_STREAMED
+                or attention >= moe.group_size):
+            return None
+        if moe.group_size % attention:
+            raise ValueError("streamed expert group must contain whole attention groups")
+        setter = getattr(manager, "set_streamed_sp8_local_rows_pad", None)
+        empty = getattr(manager, "run_streamed_sp8_empty_prefill_pass", None)
+        if not callable(setter) or not callable(empty):
+            raise RuntimeError(
+                "cross-group streamed EP prefill requires "
+                "set_streamed_sp8_local_rows_pad and run_streamed_sp8_empty_prefill_pass"
+            )
+        group = require_phase_group(
+            getattr(manager, "_weight_tp_group", None),
+            size=moe.group_size, world_size=world_size, name="streamed prefill EP",
+        )
+        hierarchical = getattr(manager, "streamed_sp8_requires_global_pass_alignment", None)
+        world_transport = moe.group_size < world_size and (
+            replica or (hierarchical is not None and hierarchical())
+        )
+        return cls(device, group, setter, empty, world_transport)
+
+    def maximum(self, local: int, *, world: bool = False) -> int:
+        value = torch.tensor([local], dtype=torch.int64, device=self.device)
+        dist.all_reduce(value, op=dist.ReduceOp.MAX, group=None if world else self.group)
+        # Both the pass loop and the model's collective shapes are host-sized.
+        return int(value.item())
+
+    def forward(self, local_rows: int, forward=None, *args, **kwargs):
+        padded = self.maximum(local_rows)
+        if not local_rows:
+            if padded:
+                self.empty_pass(padded)
+            return None
+        try:
+            self.set_rows(padded)
+            return forward(*args, **kwargs)
+        finally:
+            self.set_rows(None)
+
+
 class RankSyncEngine:
     """Cross-rank coordination and its communication-service lifecycle."""
 
@@ -216,6 +294,11 @@ class RankSyncEngine:
         self._nvshmem_initialized_this_run = False
         self._cohort_shutdown_probe_value = None
         self._cohort_shutdown_observed = False
+        # Persistent host/device buffers for _sync_decode_moe_rank_counts so
+        # decode boundaries never allocate pinned host memory per call.
+        self._decode_local_count_cpu = None
+        self._decode_all_rank_counts_cpu = None
+        self._decode_all_rank_counts_gpu = None
 
     # ---- Cohort shutdown and the bounded local quiesce ---------------------
 
@@ -396,6 +479,20 @@ class RankSyncEngine:
         except BaseException:
             pass
         return WORKER_SELF_EXIT_CODE
+
+    @staticmethod
+    def _safe_abort_pending_kda_restore(pending_async_task, *, rank: int) -> None:
+        try:
+            abort_kda = getattr(pending_async_task, "abort_kda_restore", None)
+            if callable(abort_kda):
+                abort_kda()
+        except BaseException:
+            logging.warning(
+                "Rank %s: aborting pending async KDA restores at the decode "
+                "teardown boundary failed; continuing the ordered teardown",
+                rank,
+                exc_info=True,
+            )
 
     # ---- Communicator handles ----------------------------------------------
 
@@ -734,28 +831,101 @@ class RankSyncEngine:
                 raise BoundedCollectiveShutdown("cohort shutdown before boundary MoE rank counts")
         local_count = int(len(batch))
         if decode_state.decode_local_count_tensor is None:
-            decode_state.update_batch_sizing(
-                local_count_tensor=torch.empty((1,), dtype=torch.int64, device=ctx.facts.device)
-            )
+            with torch.inference_mode(False):
+                decode_state.update_batch_sizing(
+                    local_count_tensor=torch.empty((1,), dtype=torch.int64, device=ctx.facts.device)
+                )
         if (
             not isinstance(decode_state.decode_all_rank_counts, torch.Tensor)
             or decode_state.decode_all_rank_counts.shape[0] != ctx.facts.world_size
         ):
-            decode_state.update_batch_sizing(
-                all_rank_counts=torch.empty(
-                    (ctx.facts.world_size,), dtype=torch.int64, device=ctx.facts.device
+            with torch.inference_mode(False):
+                decode_state.update_batch_sizing(
+                    all_rank_counts=torch.empty(
+                        (ctx.facts.world_size,), dtype=torch.int64, device=ctx.facts.device
+                    )
                 )
-            )
         local_count_tensor = decode_state.decode_local_count_tensor
         all_rank_counts = decode_state.decode_all_rank_counts
-        local_count_tensor.fill_(local_count)
-        if probe is None:
-            dist.all_gather_into_tensor(all_rank_counts, local_count_tensor)
-        elif not bounded_all_gather(
-            list(all_rank_counts.split(1)), local_count_tensor, probe=probe,
+        _G = int(
+            getattr(ctx.parallel_manager, "attn_tp_size", None)
+            or getattr(ctx.facts, "attn_tp_size", 1)
+        )
+        if (
+            probe is None
+            and ctx.facts.world_size > 1
+            and callable(getattr(dist, "new_group", None))
+            and callable(getattr(dist, "is_initialized", None))
+            and dist.is_initialized()
         ):
-            raise BoundedCollectiveShutdown("cohort shutdown during boundary MoE rank counts")
-        max_batch_size = int(all_rank_counts.max().item())
+            _use_pinned = (
+                torch.cuda.is_available()
+                and str(ctx.facts.device).startswith("cuda")
+            )
+            if (
+                self._decode_all_rank_counts_cpu is None
+                or self._decode_all_rank_counts_cpu.shape[0] != ctx.facts.world_size
+                or bool(self._decode_all_rank_counts_cpu.is_pinned()) != bool(_use_pinned)
+            ):
+                with torch.inference_mode(False):
+                    self._decode_all_rank_counts_cpu = torch.empty(
+                        (ctx.facts.world_size,),
+                        dtype=torch.int64,
+                        pin_memory=_use_pinned,
+                    )
+            all_rank_counts_cpu = self._decode_all_rank_counts_cpu
+            if _G == ctx.facts.world_size:
+                with torch.inference_mode(False):
+                    all_rank_counts_cpu.fill_(local_count)
+                max_batch_size = local_count
+            else:
+                if self._rank is None or self._world_size is None:
+                    self.bind_runtime(
+                        rank=ctx.facts.rank, world_size=ctx.facts.world_size
+                    )
+                gloo_group = self.get_or_create_gloo_group()
+                if self._decode_local_count_cpu is None:
+                    with torch.inference_mode(False):
+                        self._decode_local_count_cpu = torch.empty(
+                            (1,), dtype=torch.int64
+                        )
+                local_cpu = self._decode_local_count_cpu
+                with torch.inference_mode(False):
+                    local_cpu[0] = local_count
+                dist.all_gather_into_tensor(
+                    all_rank_counts_cpu, local_cpu, group=gloo_group
+                )
+                max_batch_size = int(all_rank_counts_cpu.max().item())
+            target_device = torch.device(ctx.facts.device)
+            if (
+                self._decode_all_rank_counts_gpu is None
+                or self._decode_all_rank_counts_gpu.shape[0] != ctx.facts.world_size
+                or self._decode_all_rank_counts_gpu.device != target_device
+            ):
+                with torch.inference_mode(False):
+                    self._decode_all_rank_counts_gpu = torch.empty(
+                        (ctx.facts.world_size,),
+                        dtype=torch.int64,
+                        device=ctx.facts.device,
+                    )
+            with torch.inference_mode(False):
+                self._decode_all_rank_counts_gpu.copy_(
+                    all_rank_counts_cpu, non_blocking=_use_pinned
+                )
+            self._decode_all_rank_counts_gpu._host_counts = tuple(
+                [int(c) for c in all_rank_counts_cpu.tolist()]
+            )
+            all_rank_counts = self._decode_all_rank_counts_gpu
+            decode_state.update_batch_sizing(all_rank_counts=all_rank_counts)
+        else:
+            local_count_tensor.fill_(local_count)
+            if probe is None:
+                dist.all_gather_into_tensor(all_rank_counts, local_count_tensor)
+            elif not bounded_all_gather(
+                list(all_rank_counts.split(1)), local_count_tensor, probe=probe,
+            ):
+                raise BoundedCollectiveShutdown("cohort shutdown during boundary MoE rank counts")
+            max_batch_size = int(all_rank_counts.max().item())
         # The max this sync replaces: its unit is the one the phase ran at
         # until now, so a changed unit is reported once, here, not per step.
         previous_max_batch_size = int(
@@ -785,7 +955,12 @@ class RankSyncEngine:
             moe_ntp = moe_ntp_from_group_max(max_batch_size, _G)
             if hasattr(ctx.parallel_manager, 'set_num_tokens_per_rank'):
                 ctx.parallel_manager.set_num_tokens_per_rank(moe_ntp)
-            if hasattr(ctx.parallel_manager, 'set_rank_token_counts'):
+            if (
+                hasattr(ctx.parallel_manager, "set_rank_token_counts_host")
+                and all_rank_counts_cpu is not None
+            ):
+                ctx.parallel_manager.set_rank_token_counts_host(all_rank_counts_cpu)
+            elif hasattr(ctx.parallel_manager, 'set_rank_token_counts'):
                 ctx.parallel_manager.set_rank_token_counts(all_rank_counts)
             # Per-group rows behind this unit, stated by rank 0 at decode-phase
             # entry and when an in-phase sync changes the unit. The count
@@ -793,16 +968,25 @@ class RankSyncEngine:
             if _G > 1 and ctx.facts.rank == 0 and decode_groups_log_due(
                 reason, moe_ntp, moe_ntp_from_group_max(previous_max_batch_size, _G)
             ):
+                _counts_list = (
+                    all_rank_counts_cpu.tolist()
+                    if all_rank_counts_cpu is not None
+                    else all_rank_counts.tolist()
+                )
                 logging.info(format_decode_groups_line(
                     reason,
-                    decode_group_rows(all_rank_counts.tolist(), _G),
+                    decode_group_rows(_counts_list, _G),
                     _G,
                     moe_ntp,
                 ))
 
         if BATCHGEN_MULTI_BATCH_DIAG:
             try:
-                counts_list = all_rank_counts.detach().cpu().tolist()
+                counts_list = (
+                    all_rank_counts_cpu.tolist()
+                    if all_rank_counts_cpu is not None
+                    else all_rank_counts.detach().cpu().tolist()
+                )
             except RuntimeError:
                 counts_list = ["<unavailable>"]
             logging.info(

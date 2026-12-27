@@ -33,6 +33,8 @@ def _cand(
     budget=100000,
     host_kv_replication_factor=1,
     cached_prefix_pages=0,
+    computed_tokens=None,
+    shared_prefix_segments=(),
 ):
     return PrefillCandidate(
         uuid=uuid,
@@ -46,6 +48,8 @@ def _cand(
         page_size=_PAGE,
         host_kv_replication_factor=host_kv_replication_factor,
         cached_prefix_pages=cached_prefix_pages,
+        computed_tokens=computed_tokens,
+        shared_prefix_segments=tuple(shared_prefix_segments),
     )
 
 
@@ -58,6 +62,8 @@ def _req(
     per_rank_sequence_free=None,
     per_node_sequence_free=None,
     per_node_host_reclaimable=None,
+    wave_budget=None,
+    prefill_attn_group_size=1,
 ):
     return PrefillSelectionRequest(
         candidates=tuple(candidates),
@@ -77,6 +83,8 @@ def _req(
             tuple(per_node_host_reclaimable)
             if per_node_host_reclaimable is not None else None
         ),
+        group_compute_token_budget=wave_budget,
+        prefill_attn_group_size=prefill_attn_group_size,
     )
 
 
@@ -740,3 +748,112 @@ def test_binding_cap_recorder_counts_on_every_rank_logs_on_rank0_only(caplog):
     assert not [
         r for r in caplog.records if "binding cap" in r.getMessage()
     ]
+
+
+# --------------------------------------------------------------------------- #
+#  Clause C7: the wave is formed against the per-DP-worker compute budget
+# --------------------------------------------------------------------------- #
+
+_BIG_FREE = 10**9  # Host pages never bind in these tests.
+
+
+def _wave(cands, **kwargs):
+    return PrefillScheduler.select_prefill_wave(
+        _req(cands, [_BIG_FREE], **kwargs))
+
+
+def test_the_budget_ends_the_wave_and_is_the_recorded_cap():
+    cands = [_cand(f"s{i}", gidx=i, prompt=300, budget=10**6) for i in range(3)]
+    wave = _wave(cands, wave_budget=700)
+    assert wave.admitted_uuids == ("s0", "s1")
+    record = wave.cap_record
+    assert record.cap == "token_budget"
+    assert (record.first_blocked_uuid, record.first_blocked_needed,
+            record.first_blocked_available) == ("s2", 300, 100)
+
+
+def test_a_smaller_later_candidate_still_fills_the_budget():
+    cands = [
+        _cand("a", gidx=0, prompt=400, budget=10**6),
+        _cand("b", gidx=1, prompt=400, budget=10**6),
+        _cand("c", gidx=2, prompt=100, budget=10**6),
+    ]
+    wave = _wave(cands, wave_budget=600)
+    assert wave.admitted_uuids == ("a", "c")
+    assert wave.cap_record.first_blocked_uuid == "b"
+
+
+def test_a_workers_first_candidate_is_taken_even_above_the_budget():
+    cands = [_cand("long", prompt=5000, budget=10**6),
+             _cand("next", gidx=1, prompt=10, budget=10**6)]
+    wave = _wave(cands, wave_budget=1000)
+    assert wave.admitted_uuids == ("long",)
+    assert wave.cap_record.cap == "token_budget"
+
+
+def test_each_attention_group_has_its_own_budget():
+    # Group size 1: ranks 0 and 1 are two attention groups.
+    cands = [
+        _cand("r0a", rank=0, gidx=0, prompt=600, budget=10**6),
+        _cand("r1a", rank=1, gidx=1, prompt=600, budget=10**6),
+        _cand("r0b", rank=0, gidx=2, prompt=600, budget=10**6),
+    ]
+    assert _wave(cands, wave_budget=1000).admitted_uuids == ("r0a", "r1a")
+
+
+def test_ranks_of_one_attention_group_share_one_budget():
+    # Group size 8: ranks 0..7 are one prefill attention group.
+    cands = [
+        _cand("r0", rank=0, gidx=0, prompt=600, budget=10**6),
+        _cand("r5", rank=5, gidx=1, prompt=600, budget=10**6),
+        _cand("r8", rank=8, node=0, gidx=2, prompt=600, budget=10**6),
+    ]
+    wave = _wave(cands, wave_budget=1000, prefill_attn_group_size=8)
+    assert wave.admitted_uuids == ("r0", "r8")
+
+
+def test_restored_prefix_tokens_cost_nothing():
+    cands = [
+        _cand("a", gidx=0, prompt=900, budget=10**6, computed_tokens=100),
+        _cand("b", gidx=1, prompt=900, budget=10**6, computed_tokens=100),
+    ]
+    assert _wave(cands, wave_budget=250).admitted_uuids == ("a", "b")
+
+
+def test_a_prefix_shared_inside_the_wave_counts_once_per_worker():
+    # Two rows read one 10-page (640-token) shared segment: the second adds
+    # only its 60-token tail to its worker's budget.
+    shared = ((7, 10),)
+    cands = [
+        _cand("a", gidx=0, prompt=700, budget=10**6, shared_prefix_segments=shared),
+        _cand("b", gidx=1, prompt=700, budget=10**6, shared_prefix_segments=shared),
+    ]
+    assert _wave(cands, wave_budget=760).admitted_uuids == ("a", "b")
+    assert _wave(cands, wave_budget=759).admitted_uuids == ("a",)
+
+
+def test_the_budget_is_checked_before_the_slot_capacities():
+    cands = [_cand("a", gidx=0, prompt=600, budget=10**6),
+             _cand("b", gidx=1, prompt=600, budget=10**6)]
+    wave = PrefillScheduler.select_prefill_wave(_req(
+        cands, [_BIG_FREE], wave_budget=1000, per_rank_sequence_free=[1]))
+    assert wave.admitted_uuids == ("a",)
+    assert wave.cap_record.cap == "token_budget"
+
+
+def test_no_budget_keeps_the_capacity_only_walk():
+    cands = [_cand(f"s{i}", gidx=i, prompt=300, budget=10**6) for i in range(3)]
+    wave = _wave(cands)
+    assert len(wave.admitted_uuids) == 3
+    assert wave.cap_record.cap == "all_candidates_admitted"
+
+
+@pytest.mark.parametrize("bad", [0, -1])
+def test_a_non_positive_budget_is_refused(bad):
+    with pytest.raises(ValueError, match="group_compute_token_budget"):
+        _wave([_cand("a")], wave_budget=bad)
+
+
+def test_computed_tokens_outside_the_prompt_are_refused():
+    with pytest.raises(ValueError, match="computed_tokens"):
+        _wave([_cand("a", prompt=100, computed_tokens=101)], wave_budget=1000)

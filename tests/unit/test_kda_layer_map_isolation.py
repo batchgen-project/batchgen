@@ -214,3 +214,29 @@ def test_the_construction_seam_is_a_refusal_and_not_a_log_line():
     assert "physical.count(row) > 1" in body
     assert "raise ValueError" in body
     assert "logging.error" not in body
+
+
+@pytest.mark.parametrize("heads", [3, 6, 12])
+def test_combined_pools_keep_legacy_views_and_null_rows(heads):
+    mgr = _MANAGER(config=_CONFIG(
+        num_kda_layers=2, num_state_items=3, num_heads=heads,
+        logical_to_physical_layer=(1, 0),
+    ), device="cpu")
+    mgr.initialize()
+    for logical in (0, 1):
+        conv, state = mgr.get_layer_pools_with_null(logical)
+        channels = heads * 128
+        assert conv.stride() == (9 * channels, 3, 1)
+        assert conv.data_ptr() % 8 == conv.stride(0) % 4 == 0
+        assert state.data_ptr() % 16 == state.stride(0) % 4 == 0
+        for i, part in enumerate(mgr.get_layer_conv_views(logical)):
+            part.fill_(1 + i)
+            assert (conv[1:, i * channels:(i + 1) * channels] == i + 1).all()
+        mgr.get_layer_recurrent_view(logical).fill_(7)
+        assert (state[1:] == 7).all()
+    mgr.reset_state_items([1])
+    for logical in (0, 1):
+        for pool in mgr.get_layer_pools_with_null(logical):
+            assert pool[0].count_nonzero() == 0
+            assert pool[2].count_nonzero() == 0
+            assert pool[1].all() and pool[3].all()

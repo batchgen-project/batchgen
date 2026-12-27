@@ -56,7 +56,7 @@ def load_rank_sync(namespace):
     nodes = [node for node in tree.body
              if isinstance(node, (ast.ClassDef, ast.FunctionDef))
              or (isinstance(node, ast.ImportFrom) and node.module in (
-                 "__future__", "batchgen.worker.quiesce_types"
+                 "__future__", "batchgen.worker.quiesce_types", "batchgen.worker.bounded_collective"
              ))
              or (isinstance(node, ast.Assign)
                  and any(isinstance(target, ast.Name)
@@ -68,7 +68,7 @@ def load_rank_sync(namespace):
         if isinstance(node, ast.FunctionDef)
         and node.name == "quiesce_decode_for_cohort_shutdown"
     ]
-    for name, value in dict(__name__=__name__, gc=gc,
+    for name, value in dict(__name__=__name__, dataclass=dataclasses.dataclass, gc=gc,
                             logging=logging, os=os, socket=socket, time=time).items():
         namespace.setdefault(name, value)
     exec(compile(ast.Module(body=nodes + dma_nodes, type_ignores=[]), str(ENGINE), "exec"), namespace)
@@ -112,7 +112,9 @@ def test_engine_never_receives_or_retains_a_worker():
     owned = {"_rank", "_world_size", "_nccl_group", "_nccl_port", "_pynccl_port_base", "_pynccl_port_span",
              "comm", "_sync_coordinator",
              "_gloo_migration_group", "_nvshmem_initialized_this_run",
-             "_cohort_shutdown_probe_value", "_cohort_shutdown_observed"}
+             "_cohort_shutdown_probe_value", "_cohort_shutdown_observed",
+             "_decode_local_count_cpu", "_decode_all_rank_counts_cpu",
+             "_decode_all_rank_counts_gpu"}
     cls = next(node for node in tree.body
                if isinstance(node, ast.ClassDef) and node.name == "RankSyncEngine")
     methods = {node.name for node in cls.body if isinstance(node, ast.FunctionDef)}
@@ -129,15 +131,16 @@ def test_engine_never_receives_or_retains_a_worker():
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             assert "batchgen_worker" not in ast.unparse(node)
             assert "BatchGenWorker" not in ast.unparse(node)
-        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-            if node.value.id == "self":
-                assert node.attr in owned | methods, (node.lineno, node.attr)
         if isinstance(node, ast.Assign):
             assert not any(isinstance(target, ast.Name) and target.id == "self"
                            for target in node.targets), node.lineno
         assert not isinstance(node, (ast.Yield, ast.YieldFrom, ast.GeneratorExp))
         if isinstance(node, ast.Call):
             assert ast.unparse(node.func) != "os._exit"
+    for node in ast.walk(cls):
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            if node.value.id == "self":
+                assert node.attr in owned | methods, (node.lineno, node.attr)
 
 
 def test_bound_migration_group_uses_world_once():

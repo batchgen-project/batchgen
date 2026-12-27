@@ -22,8 +22,10 @@ MODULE_CONTRACT = {
         "PrefillRuntimeState.progress_guard",
         "PrefillRuntimeState.reservation_outcome",
         "PrefillRuntimeState.pool_base",
+        "PrefillRuntimeState.pool_group_waves",
         "PrefillRuntimeState.pool_layout_cache",
         "PrefillRuntimeState.pool_page_budget",
+        "PrefillRuntimeState.pool_state_slots",
         "PrefillRuntimeState.pool_wave",
         "PrefillRuntimeState.prefix_kv_budget_bytes",
         "PrefillRuntimeState.wave_debug",
@@ -53,8 +55,10 @@ class PrefillRuntimeState:
         "progress_guard",
         "reservation_outcome",
         "pool_base",
+        "pool_group_waves",
         "pool_layout_cache",
         "pool_page_budget",
+        "pool_state_slots",
         "pool_wave",
         "prefix_kv_budget_bytes",
         "wave_debug",
@@ -75,8 +79,10 @@ class PrefillRuntimeState:
         self.reservation_outcome: Optional[Any] = None
 
         self.pool_base: tuple[int, int, int] = (0, 0, 0)
+        self.pool_group_waves: Dict[int, Any] = {}
         self.pool_layout_cache: Optional[Any] = None
         self.pool_page_budget: Optional[int] = None
+        self.pool_state_slots: Optional[int] = None
         self.pool_wave: Optional[Any] = None
         self.prefix_kv_budget_bytes: Optional[int] = None
 
@@ -116,18 +122,26 @@ class PrefillRuntimeState:
         self,
         *,
         pool_base: Any = _UNSET,
+        pool_group_waves: Any = _UNSET,
         pool_layout_cache: Any = _UNSET,
         pool_page_budget: Any = _UNSET,
+        pool_state_slots: Any = _UNSET,
         pool_wave: Any = _UNSET,
         prefix_kv_budget_bytes: Any = _UNSET,
     ) -> None:
         if pool_base is not _UNSET:
             self.pool_base = pool_base
+        if pool_group_waves is not _UNSET:
+            self.pool_group_waves = dict(pool_group_waves) if pool_group_waves else {}
         if pool_layout_cache is not _UNSET:
             self.pool_layout_cache = pool_layout_cache
         if pool_page_budget is not _UNSET:
             self.pool_page_budget = (
                 None if pool_page_budget is None else int(pool_page_budget)
+            )
+        if pool_state_slots is not _UNSET:
+            self.pool_state_slots = (
+                None if pool_state_slots is None else int(pool_state_slots)
             )
         if pool_wave is not _UNSET:
             self.pool_wave = pool_wave
@@ -140,6 +154,7 @@ class PrefillRuntimeState:
 
     def clear_pool_wave(self) -> None:
         self.pool_wave = None
+        self.pool_group_waves = {}
 
     def record_wave(
         self,

@@ -383,6 +383,7 @@ def test_each_module_has_only_its_named_write_surface():
             "writes": {
                 "core_engine.gpu_paged_kv_manager",
                 "core_engine.gpu_paged_kv_manager_aux",
+                "metrics[]",
             },
             "writes_via_local": set(),
             "mutates": set(),

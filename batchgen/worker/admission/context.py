@@ -98,6 +98,14 @@ class PrefillPhaseContext:
     facts: RankFacts
     sched: SchedulingState
     prefix: Any
+    # Clause C7: the planner's compute-token budget of one prefill attention
+    # group for one wave, and that group's size. The group is the unit the
+    # micro-batch planner packs for (its ranks share one plan), so the
+    # budget is N of its passes. Both are prefill-phase values (C1/C5),
+    # resolved by the worker when it builds this context; no default, so a
+    # context without a budget cannot be built.
+    wave_compute_tokens: int
+    prefill_attn_group_size: int
 
 
 @dataclass(frozen=True)

@@ -140,6 +140,7 @@ PINS = {
                 "get_global_idx_fn",
                 "group_size",
                 "per_group_seq_slots",
+                "per_group_new_state_slots",
             ],
             "returns": "Tuple[List[str], Dict[int, int]]",
         },

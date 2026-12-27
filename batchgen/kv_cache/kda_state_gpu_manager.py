@@ -25,8 +25,9 @@ MODULE_CONTRACT = {
 
 import logging
 from dataclasses import dataclass
-from typing import Optional, Sequence, Tuple, Union
+from typing import List, Optional, Sequence, Tuple, Union
 
+import numpy as np
 import torch
 
 from batchgen.kv_cache.coordinator_utils import (
@@ -62,6 +63,11 @@ class KDAStateGPUConfig:
     conv_dtype: torch.dtype = torch.bfloat16
     cuda_graph_max_slots: Optional[int] = None
     logical_to_physical_layer: Optional[Sequence[int]] = None
+    recurrent_layout: str = "kv"
+
+    def __post_init__(self) -> None:
+        if self.recurrent_layout not in ("kv", "vk"):
+            raise ValueError(f"Unknown KDA recurrent_layout {self.recurrent_layout!r}")
 
     def resolved_conv_dim(self) -> int:
         if self.conv_dim is not None:
@@ -226,6 +232,7 @@ class KDAStateGPUManager:
         device: Union[str, int, torch.device],
     ) -> None:
         self.config = config
+        self.recurrent_layout = config.recurrent_layout
         self.device = _normalize_device(device)
         if self.config.num_kda_layers <= 0:
             raise ValueError("num_kda_layers must be > 0")
@@ -299,47 +306,54 @@ class KDAStateGPUManager:
     # ------------------------------------------------------------------
     # lifecycle
     # ------------------------------------------------------------------
-    def initialize(self) -> None:
+    def initialize(self, arena=None) -> None:
         if self._is_initialized:
             return
         if self.device.type == "cuda":
             torch.cuda.set_device(self.device)
         cfg = self.config
         conv_dim = cfg.resolved_conv_dim()
-        self._recurrent_state = torch.zeros(
-            (
-                cfg.num_kda_layers,
-                cfg.num_state_items,
-                cfg.num_heads,
-                cfg.head_dim,
-                cfg.head_dim,
-            ),
-            dtype=cfg.recurrent_dtype,
-            device=self.device,
+
+        def backing(shape, dtype):
+            if arena is None:
+                return torch.zeros(shape, dtype=dtype, device=self.device)
+            tensor = arena.carve(shape, dtype)
+            tensor[:, 0].zero_()
+            return tensor
+
+        slots = (cfg.num_kda_layers, cfg.num_state_items + 1)
+        self._recurrent_state_backing = backing(
+            (*slots, cfg.num_heads, cfg.head_dim, cfg.head_dim), cfg.recurrent_dtype,
         )
-        # causal_conv1d.cu contract: a slot holds the last W-1 raw inputs,
-        # so per-layer views are contiguous (num_state_items, conv_dim, W-1)
-        # 3-D tensors satisfying the kernel's dim()==3 && size(2)==W-1 check.
-        # The 4-D allocation keeps ONE fixed base address per q/k/v pool
-        # (CUDA-graph capture requirement).
-        conv_shape = (
-            cfg.num_kda_layers,
-            cfg.num_state_items,
-            conv_dim,
-            cfg.conv_width - 1,
-        )
-        self._conv_q = torch.zeros(
-            conv_shape, dtype=cfg.conv_dtype, device=self.device
-        )
-        self._conv_k = torch.zeros(
-            conv_shape, dtype=cfg.conv_dtype, device=self.device
-        )
-        self._conv_v = torch.zeros(
-            conv_shape, dtype=cfg.conv_dtype, device=self.device
-        )
+        self._recurrent_state = self._recurrent_state_backing[:, 1:]
+        channels, history = 3 * conv_dim, cfg.conv_width - 1
+        if self.recurrent_layout == "vk":
+            self._conv_qkv_backing = backing(
+                (*slots, history, channels), cfg.conv_dtype,
+            ).transpose(2, 3)
+        else:
+            self._conv_qkv_backing = backing((*slots, channels, history), cfg.conv_dtype)
+        # The public slot numbers start at zero. The reserved row is reachable
+        # only through the combined pools used by null-aware kernels.
+        live_conv = self._conv_qkv_backing[:, 1:]
+        self._conv_q, self._conv_k, self._conv_v = live_conv.split(conv_dim, dim=2)
         self._free_state_items = _TensorStack(cfg.num_state_items)
         self._ensure_prepared_state_slot_buffer()
         self._is_initialized = True
+
+    def reset_after_remap(self) -> None:
+        """Discard refill scratch. Live slots are zeroed on allocation."""
+        self._ensure_initialized()
+        if self._sequence_state_items:
+            raise RuntimeError("Cannot reset live KDA sequence state after remap")
+        self._free_state_items = _TensorStack(self.config.num_state_items)
+        if self._prepared_state_slot_count:
+            self._write_prepared_state_slots(())
+        self._prepared_state_slots_last = None
+        self._prepared_binding = None
+        self._recurrent_state_backing[:, 0].zero_()
+        self._conv_qkv_backing[:, 0].zero_()
+
 
     def destroy(self, *, empty_cuda_cache: bool = False) -> None:
         if not self._is_initialized:
@@ -351,9 +365,11 @@ class KDAStateGPUManager:
     # ------------------------------------------------------------------
     # slot allocation / free
     # ------------------------------------------------------------------
-    def allocate_state_item(self, sequence_id: int) -> int:
+    def allocate_state_item(
+        self, sequence_id: int, *, zero_state: bool = True
+    ) -> int:
         self._ensure_initialized()
-        return self._ensure_state_item(int(sequence_id))
+        return self._ensure_state_item(int(sequence_id), zero_state=zero_state)
 
     def allocate_state_items_for_sequences(
         self, sequence_ids: Sequence[int]
@@ -363,6 +379,40 @@ class KDAStateGPUManager:
             int(seq_id): self._ensure_state_item(int(seq_id))
             for seq_id in sequence_ids
         }
+
+    def allocate_slots_without_zero(
+        self, sequence_ids: Sequence[int]
+    ) -> dict[int, int]:
+        """Bind free slots for full-slot overwrite (e.g. decode H2D restore).
+
+        Skips zeroing recurrent and conv pools because the caller immediately
+        overwrites 100% of every allocated slot. Auxiliary ``_block_reps`` rows
+        (if present) are still zeroed since H2D restore does not write them.
+        Atomic on slot exhaustion: either every requested sequence gets a slot
+        or none are taken.
+        """
+        self._ensure_initialized()
+        ordered_sids = [int(seq_id) for seq_id in sequence_ids]
+        new_sids: list[int] = []
+        seen_new: set[int] = set()
+        for sid in ordered_sids:
+            if sid not in self._sequence_state_items and sid not in seen_new:
+                new_sids.append(sid)
+                seen_new.add(sid)
+        if new_sids:
+            if self._free_state_items.size < len(new_sids):
+                raise RuntimeError("Insufficient free KDA state items")
+            popped = self._free_state_items.pop(len(new_sids)).tolist()
+            # _TensorStack.pop(n) returns slots in pop order (top of stack first),
+            # matching sequential allocate_state_item() calls.
+            new_slots = [int(slot) for slot in popped]
+            for sid, slot in zip(new_sids, new_slots):
+                self._sequence_state_items[sid] = slot
+            block_reps = getattr(self, "_block_reps", None)
+            if block_reps is not None:
+                idx = self._slot_index_tensor_async(new_slots)
+                block_reps.index_fill_(0, idx, 0)
+        return {sid: self._sequence_state_items[sid] for sid in ordered_sids}
 
     def release_sequence_states(self, sequence_ids: Sequence[int]) -> None:
         self._ensure_initialized()
@@ -381,15 +431,13 @@ class KDAStateGPUManager:
         slots = [int(s) for s in state_item_ids]
         if not slots:
             return
-        idx = torch.as_tensor(slots, dtype=torch.long, device=self.device)
         for slot in slots:
             if slot < 0 or slot >= self.config.num_state_items:
                 raise IndexError(f"state item id {slot} out of range")
+        idx = self._slot_index_tensor_async(slots)
         # index_fill_ over the state-item dim (dim=1) for every layer at once.
         self._recurrent_state.index_fill_(1, idx, 0)
-        self._conv_q.index_fill_(1, idx, 0)
-        self._conv_k.index_fill_(1, idx, 0)
-        self._conv_v.index_fill_(1, idx, 0)
+        self._conv_qkv_backing[:, 1:].index_fill_(1, idx, 0)
         # Per-slot auxiliary rows (block_reps on branches that carry them)
         # are zeroed too so the F4 zero-on-alloc covers every pool.
         block_reps = getattr(self, "_block_reps", None)
@@ -416,6 +464,12 @@ class KDAStateGPUManager:
             self._conv_k[physical],
             self._conv_v[physical],
         )
+
+    def get_layer_pools_with_null(self, logical_layer: int):
+        """Combined convolution and recurrent pools including reserved row 0."""
+        self._ensure_initialized()
+        physical = self.resolve_physical_layer(logical_layer)
+        return self._conv_qkv_backing[physical], self._recurrent_state_backing[physical]
 
     def get_recurrent_tensors(self) -> torch.Tensor:
         self._ensure_initialized()
@@ -576,13 +630,23 @@ class KDAStateGPUManager:
                 slot_indices, accepted_counts, inputs,
             )
 
+
+    def get_conv_qkv_tensor(self) -> torch.Tensor:
+        """Combined live convolution rows [layers, slots, 3 * channels, history]."""
+        self._ensure_initialized()
+        return self._conv_qkv_backing[:, 1:]
+
     # ------------------------------------------------------------------
     # decode-step slot preparation (CUDA graph static buffer)
     # ------------------------------------------------------------------
-    def prepare_decode_step(self, sequence_ids: Sequence[int]) -> torch.Tensor:
+    def prepare_decode_step(
+        self, sequence_ids: Sequence[int], *, live_count: Optional[int] = None,
+    ) -> torch.Tensor:
         """Fill the static slot-index buffer with each sequence's slot.
 
-        Returns the (view onto the) prepared slot buffer for the batch.
+        The first live_count rows select live slots. Trailing graph scratch
+        rows map to zero in the one-based buffer.
+        Returns a view of the zero-based slot buffer.
         """
         self._ensure_initialized()
         ids = tuple(int(seq_id) for seq_id in sequence_ids)
@@ -592,9 +656,9 @@ class KDAStateGPUManager:
         )
         # Bindings are host-owned. Comparing both identities and slots catches
         # reorder, retirement and slot reuse without inspecting device tensors.
-        binding = (ids, slots, self._state_slot_epoch)
+        binding = (ids, slots, self._state_slot_epoch, live_count)
         if binding != self._prepared_binding:
-            self._write_prepared_state_slots(slots)
+            self._write_prepared_state_slots(slots, live_count=live_count)
             self._prepared_binding = binding
             self._prepared_state_slot_view = self._prepared_state_slots[:len(slots)]
         return self._prepared_state_slot_view
@@ -602,6 +666,10 @@ class KDAStateGPUManager:
     def get_prepared_state_slots(self) -> torch.Tensor:
         self._ensure_initialized()
         return self._prepared_state_slot_view
+
+    def get_prepared_state_slots_plus1(self) -> torch.Tensor:
+        self._ensure_initialized()
+        return self._prepared_state_slots_plus1[: self._prepared_state_slot_count]
 
     # ------------------------------------------------------------------
     # sequence -> slot lookup
@@ -657,6 +725,8 @@ class KDAStateGPUManager:
     # ------------------------------------------------------------------
     def _reset_runtime_state(self) -> None:
         self._is_initialized = False
+        self._recurrent_state_backing: Optional[torch.Tensor] = None
+        self._conv_qkv_backing: Optional[torch.Tensor] = None
         self._recurrent_state: Optional[torch.Tensor] = None
         self._conv_q: Optional[torch.Tensor] = None
         self._conv_k: Optional[torch.Tensor] = None
@@ -664,12 +734,55 @@ class KDAStateGPUManager:
         self._free_state_items: Optional[_TensorStack] = None
         self._sequence_state_items: dict[int, int] = {}
         self._prepared_state_slots: Optional[torch.Tensor] = None
+        self._prepared_state_slots_plus1: Optional[torch.Tensor] = None
+        self._prepared_state_slots_host: Optional[torch.Tensor] = None
+        self._prepared_state_slots_last: Optional[Tuple[Tuple[int, ...], int]] = None
         self._prepared_state_slot_count = 0
         self._prepared_binding = None
         self._prepared_state_slot_view = None
         self._state_slot_epoch = 0
         self._spec_checkpoint_workspace: Optional[KDASpecCheckpointWorkspace] = None
         self._spec_verify_owner: Optional[object] = None
+        self._block_reps_idx_pinned_ring: List[Optional[torch.Tensor]] = [None, None]
+        self._block_reps_idx_ring_events: List[Optional[torch.cuda.Event]] = [None, None]
+        self._block_reps_idx_ring_slot: int = 0
+        self._block_reps_idx_device_buf: Optional[torch.Tensor] = None
+
+    def _slot_index_tensor_async(self, slots: Sequence[int]) -> torch.Tensor:
+        """Stage int64 slot indices via a 2-slot pinned ring with async H2D."""
+        num_slots = len(slots)
+        if self.device.type != "cuda" or num_slots == 0:
+            return torch.as_tensor(slots, dtype=torch.long, device=self.device)
+        write_slot = self._block_reps_idx_ring_slot
+        prior_ev = self._block_reps_idx_ring_events[write_slot]
+        if prior_ev is not None:
+            prior_ev.synchronize()
+        host_buf = self._block_reps_idx_pinned_ring[write_slot]
+        if host_buf is None or int(host_buf.numel()) < num_slots:
+            cur = 0 if host_buf is None else int(host_buf.numel())
+            cap = max(num_slots, cur * 2, 256)
+            with torch.inference_mode(False):
+                host_buf = torch.empty((cap,), dtype=torch.int64, pin_memory=True)
+            self._block_reps_idx_pinned_ring[write_slot] = host_buf
+            self._block_reps_idx_ring_events[write_slot] = None
+        dev_buf = self._block_reps_idx_device_buf
+        if dev_buf is None or int(dev_buf.numel()) < num_slots:
+            cur = 0 if dev_buf is None else int(dev_buf.numel())
+            cap = max(num_slots, cur * 2, 256)
+            with torch.inference_mode(False):
+                dev_buf = torch.empty((cap,), dtype=torch.int64, device=self.device)
+            self._block_reps_idx_device_buf = dev_buf
+        host_buf.numpy()[:num_slots] = np.asarray(slots, dtype=np.int64)
+        idx_view = dev_buf[:num_slots]
+        with torch.inference_mode(False):
+            idx_view.copy_(host_buf[:num_slots], non_blocking=True)
+        ev = self._block_reps_idx_ring_events[write_slot]
+        if ev is None:
+            ev = torch.cuda.Event()
+            self._block_reps_idx_ring_events[write_slot] = ev
+        ev.record()
+        self._block_reps_idx_ring_slot = 1 - write_slot
+        return idx_view
 
     def _ensure_initialized(self) -> None:
         if not self._is_initialized:
@@ -677,7 +790,9 @@ class KDAStateGPUManager:
                 "KDAStateGPUManager.initialize must be called before use"
             )
 
-    def _ensure_state_item(self, sequence_id: int) -> int:
+    def _ensure_state_item(
+        self, sequence_id: int, *, zero_state: bool = True
+    ) -> int:
         state_item_id = self._sequence_state_items.get(sequence_id)
         if state_item_id is not None:
             return state_item_id
@@ -686,8 +801,14 @@ class KDAStateGPUManager:
         state_item = self._free_state_items.pop(1)
         try:
             state_item_id = int(state_item[0].item())
-            # Recycled slots must be zero across all layers before publication.
-            self.reset_state_items([state_item_id])
+            if zero_state:
+                # Recycled slots must be zero across all layers before publication.
+                self.reset_state_items([state_item_id])
+            else:
+                block_reps = getattr(self, "_block_reps", None)
+                if block_reps is not None:
+                    idx = self._slot_index_tensor_async([state_item_id])
+                    block_reps.index_fill_(0, idx, 0)
         except BaseException:
             self._free_state_items.push(state_item)
             raise
@@ -708,27 +829,67 @@ class KDAStateGPUManager:
             max_slots = self.config.cuda_graph_max_slots
             if max_slots is None:
                 max_slots = 1024
-            self._prepared_state_slots = torch.full(
-                (int(max_slots),), -1, dtype=torch.int32, device=self.device
-            )
+            # Allocate persistent mutable staging buffers outside inference_mode
+            # so later in-place updates work whether the caller is inside or
+            # outside torch.inference_mode() (e.g. prewarm vs graph capture).
+            with torch.inference_mode(False):
+                self._prepared_state_slots = torch.full(
+                    (int(max_slots),), -1, dtype=torch.int32, device=self.device
+                )
+                self._prepared_state_slots_plus1 = torch.zeros_like(
+                    self._prepared_state_slots
+                )
             self._prepared_state_slot_view = self._prepared_state_slots[:0]
         return self._prepared_state_slots
 
-    def _write_prepared_state_slots(self, slots: Sequence[int]) -> None:
+    def _write_prepared_state_slots(
+        self, slots: Sequence[int], *, live_count: Optional[int] = None,
+    ) -> None:
         buffer = self._ensure_prepared_state_slot_buffer()
         count = len(slots)
         if count > int(buffer.numel()):
             raise ValueError(
                 "prepare_decode_step batch exceeds prepared state-slot buffer"
             )
+        slots_tuple = tuple(int(s) for s in slots)
+        if live_count is None:
+            live_count = count
+        if not 0 <= live_count <= count:
+            raise ValueError("live_count outside prepared batch")
+        if (slots_tuple, live_count) == self._prepared_state_slots_last:
+            return
+        live_slots = [slot for slot in slots_tuple[:live_count] if slot >= 0]
+        if len(set(live_slots)) != len(live_slots):
+            raise ValueError("live KDA decode rows must own distinct state slots")
         if count:
-            buffer[:count].copy_(
-                torch.as_tensor(slots, dtype=torch.int32, device=self.device)
-            )
+            if self.device.type == "cuda":
+                if (
+                    self._prepared_state_slots_host is None
+                    or int(self._prepared_state_slots_host.numel()) < int(buffer.numel())
+                ):
+                    with torch.inference_mode(False):
+                        self._prepared_state_slots_host = torch.empty(
+                            (int(buffer.numel()),), dtype=torch.int32, pin_memory=True
+                        )
+                host_slice = self._prepared_state_slots_host[:count]
+                host_slice.copy_(torch.tensor(slots_tuple, dtype=torch.int32))
+                buffer[:count].copy_(host_slice, non_blocking=True)
+            else:
+                buffer[:count].copy_(
+                    torch.as_tensor(slots_tuple, dtype=torch.int32, device=self.device)
+                )
         previous_count = self._prepared_state_slot_count
         if previous_count > count:
             buffer[count:previous_count].fill_(-1)
+        shifted = self._prepared_state_slots_plus1
+        if live_count:
+            torch.add(buffer[:live_count], 1, out=shifted[:live_count])
+        # Legacy graph padding points at the shared scratch slot. Null-aware
+        # kernels must never update it, even when the entire bucket is padding.
+        shifted[live_count:max(count, previous_count)].zero_()
         self._prepared_state_slot_count = count
+        self._prepared_state_slot_view = buffer[:count]
+        self._prepared_state_slots_last = (slots_tuple, live_count)
 
 
 __all__ = [

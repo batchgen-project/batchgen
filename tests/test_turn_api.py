@@ -81,6 +81,7 @@ SERVER_CONFIG = {
     "host_kv_gib": 1.0, "host_kv_pages": 8,
     "device_kv_gib": 1.0, "device_kv_pages": 8,
     "gpu_memory_frac": 0.9, "max_pool": 8,
+    "prefill_wave_tokens": 524288,
 }
 
 
@@ -246,12 +247,16 @@ class _Storage:
 
     def update_batch_status(self, batch_id, status, **kwargs):
         self.statuses.append((batch_id, status, kwargs))
+        return True
 
     def update_request_counts(self, batch_id, counts):
         pass
 
     def save_metadata(self, file_id, meta):
         self.metadata[file_id] = meta
+
+    def delete_file_metadata(self, file_id):
+        self.metadata.pop(file_id, None)
 
 
 def _scheduler(tmp_path, worker):
