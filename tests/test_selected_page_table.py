@@ -215,3 +215,73 @@ def test_wrapper_validation_fails_loud():
             page_table, seqlens, topk, ids, lengths,
             page_size=4, num_valid_tokens=torch.zeros(2, dtype=torch.int32),
         )
+
+
+@pytest.mark.skipif(not _CUDA, reason="CUDA required")
+def test_context_parallel_rows_select_by_the_whole_sequence():
+    """r3: a rank holding part of each sequence. The select-all/top-k choice
+    follows the WHOLE sequence's length; positions are bounded by the rank's
+    own length; a top-k row's selected length is its winner count."""
+    from batchgen_kernels.attention.dsa.selected_page_table import (
+        transform_selected_positions_out,
+    )
+
+    page_table = torch.tensor([[2, 3], [4, 5], [6, 7]], device="cuda", dtype=torch.int32)
+    local = torch.tensor([3, 6, 0], device="cuda", dtype=torch.int32)
+    whole = torch.tensor([3, 40, 1], device="cuda", dtype=torch.int32)
+    counts = torch.tensor([0, 2, 0], device="cuda", dtype=torch.int32)
+    # Row 0: whole sequence short -> all 3 local keys. Row 1: long sequence
+    # with only 6 local keys (< topk 4 would read select-all under r2); this
+    # rank holds 2 winners, local positions 5 and 1, then -1 padding. Row 2:
+    # a short sequence this rank holds no token of.
+    topk = torch.tensor(
+        [[-1, -1, -1, -1], [5, 1, -1, -1], [-1, -1, -1, -1]],
+        device="cuda",
+        dtype=torch.int32,
+    )
+    physical = torch.empty(3, 4, device="cuda", dtype=torch.int32)
+    lengths = torch.empty(3, device="cuda", dtype=torch.int32)
+
+    transform_selected_positions_out(
+        page_table, local, topk, physical, lengths, page_size=4,
+        selection_seqlens=whole, selected_counts=counts,
+    )
+    torch.cuda.synchronize()
+
+    assert torch.equal(lengths, torch.tensor([3, 2, 0], device="cuda", dtype=torch.int32))
+    assert torch.equal(
+        physical,
+        torch.tensor(
+            [[8, 9, 10, -1], [21, 17, -1, -1], [-1] * 4],
+            device="cuda",
+            dtype=torch.int32,
+        ),
+    )
+
+
+@pytest.mark.skipif(not _CUDA, reason="CUDA required")
+def test_r3_without_the_new_inputs_is_r2():
+    """Omitting selection_seqlens and selected_counts reproduces r2 exactly:
+    the same tensor decides and bounds, and a long row selects index_topk."""
+    from batchgen_kernels.attention.dsa.selected_page_table import (
+        transform_selected_positions_out,
+    )
+
+    torch.manual_seed(0)
+    batch, index_topk, page_size, pages = 6, 8, 4, 5
+    page_table = torch.randint(0, 50, (batch, pages), device="cuda", dtype=torch.int32)
+    cache_seqlens = torch.tensor([0, 3, 8, 9, 20, 17], device="cuda", dtype=torch.int32)
+    topk = torch.randint(-1, 20, (batch, index_topk), device="cuda", dtype=torch.int32)
+    out = []
+    for extra in ({}, {"selection_seqlens": cache_seqlens}):
+        physical = torch.empty(batch, index_topk, device="cuda", dtype=torch.int32)
+        lengths = torch.empty(batch, device="cuda", dtype=torch.int32)
+        transform_selected_positions_out(
+            page_table, cache_seqlens, topk, physical, lengths,
+            page_size=page_size, **extra,
+        )
+        out.append((physical.cpu(), lengths.cpu()))
+    ids, lens = _reference(page_table.cpu(), cache_seqlens.cpu(), topk.cpu(),
+                           page_size, None, None)
+    for physical, lengths in out:
+        assert torch.equal(physical, ids) and torch.equal(lengths, lens)

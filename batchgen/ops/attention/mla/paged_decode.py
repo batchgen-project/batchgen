@@ -116,6 +116,13 @@ def block_table_width(max_pages: int, page_size: int) -> int:
     return -(-int(max_pages) // multiple) * multiple
 
 
+def supports_context_parallel() -> bool:
+    """Whether this device's dense decode returns the natural-log LSE decode
+    context parallel merges by: the Blackwell trtllm-gen launch does; the
+    Hopper flash_mla path's LSE base is not established for the merge."""
+    return _backend() == "flashinfer-trtllm-gen"
+
+
 def decode_schedule(cache_seqlens: torch.Tensor, num_heads: int) -> DecodeSchedule:
     """The step's schedule for ``cache_seqlens``; shareable by every MLA layer
     of the step (same lengths, same local head count)."""
@@ -130,7 +137,7 @@ def decode_schedule(cache_seqlens: torch.Tensor, num_heads: int) -> DecodeSchedu
 
 
 def _trtllm_gen_dense(query, blocked_k, block_table, cache_seqlens, head_dim_v,
-                      softmax_scale):
+                      softmax_scale, return_lse=False):
     page_size = blocked_k.shape[1]
     width = block_table_width(block_table.shape[1], page_size)
     pad = width - block_table.shape[1]
@@ -146,6 +153,7 @@ def _trtllm_gen_dense(query, blocked_k, block_table, cache_seqlens, head_dim_v,
         max_seq_len=width * page_size,
         softmax_scale=softmax_scale,
         sparse_top_k=0,
+        return_lse=return_lse,
     )
 
 
@@ -157,8 +165,8 @@ def mla_paged_decode(
     head_dim_v: int,
     softmax_scale: float,
     schedule: Optional[DecodeSchedule] = None,
-    *,
     return_lse: bool = False,
+    *,
     flashinfer_plan=None,
 ):
     batch, q_len, num_heads, head_dim = query.shape
@@ -182,7 +190,7 @@ def mla_paged_decode(
         )
         return (out, lse) if return_lse else out
 
-    if backend == "flashinfer-trtllm-gen" and return_lse:
+    if backend == "flashinfer-trtllm-gen" and return_lse and flashinfer_plan is not None:
         from batchgen.ops.attention.flashinfer_plan import run_mla_decode
 
         return run_mla_decode(query, blocked_k, head_dim_v, softmax_scale, flashinfer_plan)
@@ -200,5 +208,6 @@ def mla_paged_decode(
         return (out, lse) if return_lse else out
 
     return _trtllm_gen_dense(
-        query, blocked_k, block_table, cache_seqlens, head_dim_v, softmax_scale
+        query, blocked_k, block_table, cache_seqlens, head_dim_v, softmax_scale,
+        return_lse=return_lse,
     )

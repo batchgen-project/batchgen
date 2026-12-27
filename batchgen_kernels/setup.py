@@ -441,6 +441,30 @@ _sm80_extensions = [
                      "--threads", _nvcc_threads] + _sm80_gencode,
         },
     ),
+    # Vectorized token-major Q/K/V depthwise causal conv1d (width=4, SiLU, BF16).
+    # No --use_fast_math: preserves exact FP32 FMA and IEEE round-to-nearest SiLU.
+    CUDAExtension(
+        name="batchgen_kernels.conv1d._C_kda_qkv_conv1d",
+        sources=["src/conv1d/kda_qkv_conv1d.cu"],
+        extra_compile_args={
+            "cxx": ["-O3"],
+            "nvcc": ["-O3", _CXX_STD, "--expt-relaxed-constexpr",
+                     "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
+                     "--threads", _nvcc_threads] + _sm80_gencode,
+        },
+    ),
+    # Vectorized half-warp strided gated RMSNorm for KDA output (D=128 fast path
+    # + generic warp-per-row path). No --use_fast_math for exact FP32 math.
+    CUDAExtension(
+        name="batchgen_kernels.attention._C_strided_gated_rmsnorm",
+        sources=["src/attention/strided_gated_rmsnorm.cu"],
+        extra_compile_args={
+            "cxx": ["-O3"],
+            "nvcc": ["-O3", _CXX_STD, "--expt-relaxed-constexpr",
+                     "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
+                     "--threads", _nvcc_threads] + _sm80_gencode,
+        },
+    ),
     # Attention fused ops (RMSNorm, RoPE, QKV split)
     CUDAExtension(
         name="batchgen_kernels.attention._C_fused_ops",
@@ -474,6 +498,28 @@ _sm80_extensions = [
     CUDAExtension(
         name="batchgen_kernels.attention._C_add_rmsnorm_fp8_quant_ue8m0",
         sources=["src/attention/csrc/add_rmsnorm_fp8_quant_ue8m0.cu"],
+        extra_compile_args={
+            "cxx": ["-O3"],
+            "nvcc": ["-O3", _CXX_STD, "--expt-relaxed-constexpr",
+                     "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
+                     "--threads", _nvcc_threads] + _sm80_gencode,
+        },
+    ),
+    # Single-pass multi-warp Block-Attention-Residual + RMSNorm (PDL on SM90+)
+    CUDAExtension(
+        name="batchgen_kernels.attention._C_attn_res_rmsnorm",
+        sources=["src/attention/attn_res_rmsnorm.cu"],
+        extra_compile_args={
+            "cxx": ["-O3"],
+            "nvcc": ["-O3", _CXX_STD, "--expt-relaxed-constexpr",
+                     "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
+                     "--threads", _nvcc_threads] + _sm80_gencode,
+        },
+    ),
+    # Graph-capturable 8-rank NVLink AllReduce + Block-Attention-Residual + RMSNorm
+    CUDAExtension(
+        name="batchgen_kernels.attention._C_attn_res_allreduce_nvlink",
+        sources=["src/attention/attn_res_allreduce_nvlink.cu"],
         extra_compile_args={
             "cxx": ["-O3"],
             "nvcc": ["-O3", _CXX_STD, "--expt-relaxed-constexpr",
@@ -588,6 +634,12 @@ _sm80_extensions = [
     ),
 
     # ── AOT DSA indexer kernels (SM80+, no WGMMA) ──
+
+    CUDAExtension(
+        name="batchgen_kernels.attention._C_dcp_nvlink",
+        sources=["src/attention/dcp_nvlink.cu"],
+        extra_compile_args={"cxx": ["-O3"], "nvcc": _sm80_flags},
+    ),
 
     # Radix top-2048 selector over indexer scores
     CUDAExtension(

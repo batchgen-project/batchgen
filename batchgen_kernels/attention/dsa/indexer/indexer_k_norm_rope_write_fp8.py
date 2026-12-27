@@ -101,7 +101,9 @@ def fused_indexer_k_norm_rope_write_fp8(
         aux_cache: the paged cache as the KV manager allocated it,
             ``[num_pages, page_size, 1, data_dim + 4]`` with a 1-byte element
             type.
-        k_raw: the UNNORMALIZED ``wk`` output, ``[N, 128]`` bf16, contiguous.
+        k_raw: the UNNORMALIZED ``wk`` output, ``[N, 128]`` bf16 with
+            unit column stride, nonoverlapping rows, and a 16-byte aligned
+            base and row stride.
         ln_weight / ln_bias: ``k_norm``'s gamma and beta, ``[128]`` bf16 or
             fp32 (whichever dtype the module holds).
         ln_eps: ``k_norm``'s epsilon.

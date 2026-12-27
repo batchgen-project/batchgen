@@ -14,6 +14,8 @@ MODULE_CONTRACT = {
         'batchgen.cuda_graph.vmm_arena',
         'batchgen.kv_cache.coordinator_utils',
         'batchgen.kv_cache.gpu_kv_kernels',
+        'batchgen.ops.attention.mla.context_parallel',
+        'batchgen.ops.attention.mla.kv_shard',
     ),
 }
 
