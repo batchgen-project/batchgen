@@ -953,7 +953,25 @@ def reconcile_k3_checkpoint(cache_dir: str, cfg, use_shard_headers: bool = True,
     spec = k3_reconcile_spec(cfg, **spec_kwargs)
     if converted_ckpt_dir is not None and os.path.isdir(converted_ckpt_dir):
         checkpoint = read_converted_ckpt_headers(converted_ckpt_dir)
-        if mxfp4_layout.K3_ROUTED_EXPERTS_MARLIN:
+        stored_layout = mxfp4_layout.read_expert_layout_sidecar(converted_ckpt_dir)
+        if stored_layout == "native":
+            for name, entry in spec.name_map.items():
+                if not entry["module_key"].startswith("routed_expert_"):
+                    continue
+                actual = checkpoint.tensors.get(name)
+                key = entry["tensor_key"]
+                if actual is not None and key.endswith(".weight_packed") and actual.dtype != torch.uint8:
+                    raise ValueError(
+                        f"{converted_ckpt_dir}: {name} has dtype {actual.dtype}, "
+                        "but expert_weight_layout.sidecar declares layout='native' "
+                        "(raw uint8 MXFP4 weights required)."
+                    )
+            shapes = spec.module_shapes["routed_expert"]
+            n_out, half_k = shapes["w2.weight_packed"]
+            k = half_k * 2
+            shapes["w2.weight_packed"] = [half_k, n_out]
+            shapes["w2.weight_scale"] = [k // 32, n_out]
+        elif mxfp4_layout.K3_ROUTED_EXPERTS_MARLIN:
             for name, entry in spec.name_map.items():
                 if not entry["module_key"].startswith("routed_expert_"):
                     continue
