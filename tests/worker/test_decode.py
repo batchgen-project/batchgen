@@ -250,3 +250,46 @@ def test_request_and_candidate_are_frozen():
     c = _cand("a")
     with pytest.raises((AttributeError, Exception)):
         c.uuid = "b"  # type: ignore[misc]
+
+
+def test_onhold_admitted_before_lower_global_idx_prefilled():
+    # ON_HOLD rows hold live recurrent-state slots; resuming them before newer
+    # PREFILLED rows (even with lower global_idx from prefix-tree packing)
+    # avoids exhausting state slots when max_rank_bsz caps the batch.
+    cands = [
+        DecodeCandidate("pf-0", assigned_rank=0, global_idx=0, req_pages=5),
+        DecodeCandidate("pf-1", assigned_rank=0, global_idx=1, req_pages=5),
+        DecodeCandidate("oh-2", assigned_rank=0, global_idx=100, req_pages=5, is_on_hold=True),
+        DecodeCandidate("oh-3", assigned_rank=0, global_idx=101, req_pages=5, is_on_hold=True),
+    ]
+    req = DecodeBatchRequest(
+        candidates=tuple(cands),
+        total_pages=100,
+        world_size=1,
+        free_pages=(100,),
+        max_rank_bsz=3,
+    )
+    assert DecodeScheduler.select_decode_batch(req) == ["oh-2", "oh-3", "pf-0"]
+
+
+def test_unfit_onhold_still_reserves_state_slots_against_prefilled():
+    # Even when an ON_HOLD row cannot fit free GPU KV pages right now, it
+    # still holds a live recurrent-state slot. With free_state_slots=(1,),
+    # resuming oh-fits consumes 0 new slots, oh-wait stays ON_HOLD, and at
+    # most 1 new PREFILLED row may enter even though max_rank_bsz=4 allows more.
+    cands = [
+        DecodeCandidate("oh-fits", assigned_rank=0, global_idx=10, req_pages=10, is_on_hold=True),
+        DecodeCandidate("oh-wait", assigned_rank=0, global_idx=11, req_pages=95, is_on_hold=True),
+        DecodeCandidate("pf-0", assigned_rank=0, global_idx=0, req_pages=5),
+        DecodeCandidate("pf-1", assigned_rank=0, global_idx=1, req_pages=5),
+        DecodeCandidate("pf-2", assigned_rank=0, global_idx=2, req_pages=5),
+    ]
+    req = DecodeBatchRequest(
+        candidates=tuple(cands),
+        total_pages=100,
+        world_size=1,
+        free_pages=(50,),
+        max_rank_bsz=4,
+        free_state_slots=(1,),
+    )
+    assert DecodeScheduler.select_decode_batch(req) == ["oh-fits", "pf-0"]

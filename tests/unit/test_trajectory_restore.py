@@ -27,6 +27,7 @@ What these tests are defending:
 """
 
 import ast
+import ctypes
 import pathlib
 from functools import partial
 
@@ -125,8 +126,11 @@ class _FakeHostView:
 
     def __init__(self, *, num_pages: int, page_bytes: int = GROUP_PAGE_BYTES):
         self.page_bytes = int(page_bytes)
+        # Like the native view, consecutive page IDs have page-byte stride.
+        self._region = bytearray(num_pages * self.page_bytes)
         self._pages = {
-            page_id: bytearray(self.page_bytes) for page_id in range(num_pages)
+            page: memoryview(self._region)[page * self.page_bytes : (page + 1) * self.page_bytes]
+            for page in range(num_pages)
         }
         self._free = list(range(num_pages))
         self._chains: dict[int, list[int]] = {}
@@ -192,6 +196,10 @@ class _FakeHostView:
         return list(self._chains[sequence_id])
 
     # -- byte access -------------------------------------------------------
+
+    def k_page_ptr(self, layer, page):
+        assert layer == 0
+        return ctypes.addressof(ctypes.c_ubyte.from_buffer(self._pages[page]))
 
     def read_sequence_kv_to_cpu(self, sequence_id):
         pages = self._table(int(sequence_id))
@@ -2469,3 +2477,112 @@ def test_g_equal_u_bytes_pages_and_windows_match_the_pre_unit_layout():
     assert charge.owned_host_pages == charge.page_count + (
         UNIT_COUNT * pages_per_rank
     )
+
+
+# ---------------------------------------------------------------------------
+# HostKVSnapshotArenaReader.read_into parity (single- & multi-group, fast & fallback)
+# ---------------------------------------------------------------------------
+
+
+class _FakeHostViewWithIntoBuffer(_FakeHostView):
+    """Fake Host KV view exposing the zero-alloc ``read_sequence_kv_into_buffer``."""
+
+    def read_sequence_kv_into_buffer(self, sequence_id, dst_bytes):
+        assert dst_bytes.device.type == "cpu"
+        assert dst_bytes.dtype == torch.uint8
+        assert dst_bytes.dim() == 1 and dst_bytes.is_contiguous()
+        pages = self._table(int(sequence_id))
+        self.calls.append(("read_into", int(sequence_id), tuple(pages)))
+        blob = bytearray()
+        for page_id in pages:
+            blob += self._pages[page_id]
+        to_copy = min(len(blob), int(dst_bytes.numel()))
+        if to_copy > 0:
+            dst_bytes[:to_copy].copy_(
+                torch.frombuffer(blob[:to_copy], dtype=torch.uint8)
+            )
+        return to_copy
+
+
+@pytest.mark.parametrize("groups", [1, 2])
+@pytest.mark.parametrize("use_into_buffer", [True, False])
+def test_arena_reader_read_into_matches_read_across_single_and_multi_group(
+    groups, use_into_buffer
+):
+    """``read_into`` produces byte-identical output to ``read`` for both 1-group
+    and 2-group arenas (including straddling a group boundary and stopping
+    mid-page in group 1), through both ``read_sequence_kv_into_buffer`` and the
+    fallback ``read_sequence_kv_to_cpu`` path."""
+
+    harness = _Harness(groups=groups, num_pages=32)
+    if use_into_buffer:
+        harness.views = {
+            gid: _FakeHostViewWithIntoBuffer(num_pages=32)
+            for gid in range(groups)
+        }
+    _slot, _expected, outcome = _commit_seeded_frontier(harness, sequence_id=7)
+    arena = outcome.arena
+
+    ref_chunks = harness.arena_reader.read(arena, layout=harness.layout)
+    ref_bytes = b"".join(bytes(chunk.numpy()) for chunk in ref_chunks)
+
+    # Clear call logs to verify which view method ``read_into`` exercises.
+    for view in harness.views.values():
+        view.calls.clear()
+
+    # Over-sized buffer (with canary suffix) to verify exact slice bounds.
+    buf = torch.full((harness.layout.total_bytes + 17,), 0xAB, dtype=torch.uint8)
+    written = harness.arena_reader.read_into(
+        arena, layout=harness.layout, unit_index=0, destination=buf
+    )
+    assert written == harness.layout.total_bytes
+    assert bytes(buf[:written].numpy()) == ref_bytes
+    assert all(int(b) == 0xAB for b in buf[written:].tolist())
+
+    for view in harness.views.values():
+        ops = [call[0] for call in view.calls]
+        if use_into_buffer:
+            assert "read" not in ops
+            assert "read_into" in ops
+        else:
+            assert "read" in ops
+        # Arena pages stay resident and the pseudo read row is unregistered.
+        assert ops.count("register") == ops.count("unregister")
+
+
+def test_arena_reader_read_into_validates_destination_and_multi_unit_windows():
+    harness = _CrossHarness(write_group=2)
+    harness.seed()
+    arena, _installed = harness.commit_pass()
+    unit_layout = harness.committers[0].unit_layout
+
+    # Swap in into-buffer view backed by the exact same pages.
+    fast_view = _FakeHostViewWithIntoBuffer(num_pages=64)
+    fast_view._pages = harness.views[0]._pages
+    fast_view._resident = harness.views[0]._resident
+    reader = HostKVSnapshotArenaReader(
+        host_views_provider=lambda: {0: fast_view},
+        next_pseudo_sid=harness._next_pseudo_sid,
+    )
+
+    buf = torch.empty(unit_layout.total_bytes, dtype=torch.uint8)
+    for unit_index in range(UNIT_COUNT):
+        ref_chunks = reader.read(
+            arena, layout=unit_layout, unit_index=unit_index
+        )
+        ref_bytes = b"".join(bytes(c.numpy()) for c in ref_chunks)
+        written = reader.read_into(
+            arena, layout=unit_layout, unit_index=unit_index, destination=buf
+        )
+        assert written == unit_layout.total_bytes
+        assert bytes(buf.numpy()) == ref_bytes
+
+    # Short destination buffer is refused by name.
+    short_buf = torch.empty(unit_layout.total_bytes - 1, dtype=torch.uint8)
+    with pytest.raises(TrajectorySnapshotShapeMismatch, match="destination holds"):
+        reader.read_into(arena, layout=unit_layout, unit_index=0, destination=short_buf)
+
+    # Non-contiguous destination is refused by name.
+    strided_buf = torch.empty(unit_layout.total_bytes * 2, dtype=torch.uint8)[::2]
+    with pytest.raises(TrajectorySnapshotShapeMismatch, match="contiguous"):
+        reader.read_into(arena, layout=unit_layout, unit_index=0, destination=strided_buf)

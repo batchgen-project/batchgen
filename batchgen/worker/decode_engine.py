@@ -992,26 +992,33 @@ def dispatch_page_boundary(
     # the full payload gather below as its next collective.
     t_sync = time.perf_counter()
     if world_size > 1:
-        local_decode_set = tuple(sorted(set(decode_uuids)))
-        all_decode_sets = [None] * world_size
         if probe is None:
-            dist.all_gather_object(all_decode_sets, local_decode_set)
+            from batchgen.worker.sync import verify_decode_set_agreement
+
+            verify_decode_set_agreement(
+                dist,
+                torch_device,
+                rank,
+                world_size,
+                decode_uuids,
+            )
         else:
+            local_decode_set = tuple(sorted(set(decode_uuids)))
             completed, all_decode_sets = bounded_all_gather_object(
                 local_decode_set, world_size=world_size, device=torch_device, probe=probe,
             )
             if not completed:
                 raise BoundedCollectiveShutdown("cohort shutdown during boundary UUID gather")
-        all_sets_equal = all(s == local_decode_set for s in all_decode_sets if s is not None)
-        if not all_sets_equal:
-            logging.error(
-                f"Rank {rank}: decode_uuids DESYNC detected at boundary start: "
-                f"rank_sets={all_decode_sets}"
-            )
-            raise RuntimeError(
-                "[SCHED_INVARIANT] decode UUID set diverged before boundary "
-                "pending-load/empty handling"
-            )
+            all_sets_equal = all(s == local_decode_set for s in all_decode_sets if s is not None)
+            if not all_sets_equal:
+                logging.error(
+                    f"Rank {rank}: decode_uuids DESYNC detected at boundary start: "
+                    f"rank_sets={all_decode_sets}"
+                )
+                raise RuntimeError(
+                    "[SCHED_INVARIANT] decode UUID set diverged before boundary "
+                    "pending-load/empty handling"
+                )
     timing.sync_decode_uuids_ms = (time.perf_counter() - t_sync) * 1000
 
     # Integrate previous async load if any
@@ -1030,9 +1037,16 @@ def dispatch_page_boundary(
 
         timing.wait_async_load_ms = (time.perf_counter() - t0) * 1000
 
-        # barrier ensures all ranks finish async load before continuing
+        # CPU Gloo barrier ensures all ranks finish async load before continuing
+        # without touching CUDA stream 0.
         if probe is None:
-            dist.barrier()
+            from batchgen.worker.sync import get_cpu_control_group
+
+            _wa_barrier_group = get_cpu_control_group(world_size, dist_mod=dist)
+            if _wa_barrier_group is not None:
+                dist.barrier(group=_wa_barrier_group)
+            else:
+                dist.barrier()
         elif not bounded_barrier(device=torch_device, probe=probe):
             raise BoundedCollectiveShutdown("cohort shutdown during boundary load barrier")
 
@@ -1094,10 +1108,27 @@ def dispatch_page_boundary(
     sync_decode_moe_rank_counts(batch, reason="page_boundary", **wait_kwargs)
     timing.moe_buffer_update_ms = (time.perf_counter() - t0) * 1000
 
-    # ========== SINGLE FINAL BARRIER ==========
+    # ========== LAUNCH DEFERRED ASYNC LOAD (KV + KDA H2D DMA) ==========
+    # Enqueue after r (rebuild_page_table) and moe (sync_decode_moe_rank_counts)
+    # so tiny stream-0 metadata copies precede large h2d_stream_ transfers in
+    # the GPU copy-engine FIFO; RecordProducerEvent() orders h2d_stream_ after
+    # stream 0 while the CPU Gloo barrier below never syncs either CUDA stream.
+    if (
+        new_async_task is not None
+        and getattr(type(new_async_task), "_is_deferred_async_load", False) is True
+    ):
+        new_async_task = new_async_task.launch()
+
+    # ========== SINGLE FINAL BARRIER (CPU GLOO) ==========
     t0 = time.perf_counter()
     if probe is None:
-        dist.barrier()
+        from batchgen.worker.sync import get_cpu_control_group
+
+        _final_barrier_group = get_cpu_control_group(world_size, dist_mod=dist)
+        if _final_barrier_group is not None:
+            dist.barrier(group=_final_barrier_group)
+        else:
+            dist.barrier()
     elif not bounded_barrier(device=torch_device, probe=probe):
         raise BoundedCollectiveShutdown("cohort shutdown during final boundary barrier")
     timing.barrier_ms = (time.perf_counter() - t0) * 1000
@@ -1195,19 +1226,8 @@ def verify_boundary_page_table(
     batch: list[int],
     gpu_manager: Any,
 ) -> BoundaryFollowUpOutcome:
-    # Post-boundary: verify page table matches batch and fix if needed
-    if batch and gpu_manager and gpu_manager.is_initialized:
-        post_boundary_slot_order = gpu_manager.page_table_slot_order
-        if post_boundary_slot_order is not None:
-            post_boundary_batch_global_ids = local_indices_to_global_seq_ids_for_round(deps, batch)
-
-            if post_boundary_slot_order != post_boundary_batch_global_ids:
-                # Fix: Rebuild page table to match batch
-                gpu_manager.rebuild_page_table(post_boundary_batch_global_ids)
-
-    # Page table is now verified for this batch
-    _page_table_verified_this_batch = True
-    return BoundaryFollowUpOutcome(page_table_verified_this_batch=_page_table_verified_this_batch)
+    # Page table is already verified and rebuilt at the end of dispatch_page_boundary.
+    return BoundaryFollowUpOutcome(page_table_verified_this_batch=True)
 
 
 _BOUNDARY_BREAK = "break"
@@ -1381,13 +1401,19 @@ def decide_after_page_boundary(
                 f"{page_info}"
             )
         else:
-            # Minimal log without timing details
+            # Minimal log with compact boundary duration summary
             logging.info(
                 f"[Decode {cumulative_decode_boundaries}] iter={cumulative_decode_iterations} | "
                 f"STATUS: in_decode={num_in_decode}, onhold={num_onhold}, prefilled={num_prefilled}, "
                 f"host_kv_total={num_host_kv_total}, completed={num_completed_total}/{global_batch_size}, "
                 f"Δ completed={timing.num_completed}, loaded={timing.num_loaded}, onhold={timing.num_onhold}"
-                f"{page_info}"
+                f"{page_info} | boundary_ms={timing.total_ms:.1f} "
+                f"(kv={timing.wait_kv_append_ms:.1f}, g={timing.gather_ms:.1f}, "
+                f"p={timing.process_ms:.1f}, e={timing.extension_ms:.1f}, "
+                f"r={timing.rebuild_ms:.1f}, b={timing.barrier_ms:.1f}, "
+                f"wa={timing.wait_async_load_ms:.1f}, fin={timing.finalize_load_ms:.1f}, "
+                f"la={timing.load_alloc_ms:.1f}, ll={timing.load_launch_ms:.1f}, "
+                f"moe={timing.moe_buffer_update_ms:.1f})"
             )
 
     if not decode_uuids:
@@ -1666,6 +1692,7 @@ def prepare_decode_step_kv_and_profiling(
         aux_layers_with_slots=deps.kv_engine._aux_layers_with_slots,
         decode_phase_context_fn=lambda: deps.phase_ctx,
         ensure_async_dma=lambda: deps.async_dma,
+        owns_host_kv=deps.rank_ctx.owns_host_kv,
     )
     adapter = graph_state.cuda_graph_adapter
     if adapter is not None and deps.spec_settings is None:
@@ -2093,6 +2120,10 @@ def select_and_sync_decode_wave_batch(
 class DecodeWaveConfigOutcome:
     local_decode_indices: List[int]
     config_elapsed_s: float
+    kda_restore_s: float = 0.0
+    kda_bytes: int = 0
+    host_kv_load_s: float = 0.0
+    host_kv_bytes: int = 0
 
 
 def configure_decode_wave_local_rows_and_graphs(
@@ -2121,11 +2152,21 @@ def configure_decode_wave_local_rows_and_graphs(
     deps.seq_table.check_binding_matches_group(
         decode_uuids, "decode entry", rank_ctx=deps.rank_ctx, get_sequence=global_batch.get_sequence
     )
-    kda_lifecycle.restore_wave_decode_states(
+    kda_start = time.perf_counter()
+    restored = kda_lifecycle.restore_wave_decode_states(
         deps.traj_store, deps.seq_table, global_batch, decode_uuids,
         rank_ctx=deps.rank_ctx, kv_state=deps.kv_state, prefix_reuse=deps.prefix_reuse,
         core_engine=deps.core_engine, model_context_length=model_context_length,
         parallel_manager=deps.parallel_manager,
+    )
+    kda_restore_s = time.perf_counter() - kda_start
+    kda_store = getattr(deps.traj_store, "kda_record_store", None)
+    kda_bytes = (
+        len(restored)
+        * (int(kda_store.unit_count) // max(1, int(deps.rank_ctx.decode_group_size)))
+        * int(kda_store.unit_layout.total_bytes)
+        if restored and kda_store is not None
+        else 0
     )
     local_decode_indices = IndexManager.get_local_indices_for_uuids(index_req, decode_uuids)
     global_decode_sequences = debug_sequences_for_decode_uuids(deps, decode_uuids)
@@ -2133,6 +2174,7 @@ def configure_decode_wave_local_rows_and_graphs(
     deps.phase_state_mod.bind_debug(deps.attn_wrapper_base, batchgen_debug=debug_values())
     configure_decode_dispatch_trace_for_round(deps, global_decode_sequences)
 
+    load = {"host_kv_load": 0.0, "host_kv_bytes": 0}
     config_start = time.perf_counter()
     deps.kv_engine.config_decoding_for_batch(
         decode_uuids, local_decode_indices, ctx=deps.phase_ctx,
@@ -2142,6 +2184,7 @@ def configure_decode_wave_local_rows_and_graphs(
         gpu_paged_kv_cache_manager=deps.kv_state.gpu_paged_kv_cache_manager,
         local_to_uuid_map=index_req.local_to_uuid,
         sequences_with_gpu_kv=deps.kv_state.sequences_with_gpu_kv, cb_debug=deps.cb_debug,
+        load_metrics=load,
     )
     deps.rank_sync.sync_decode_moe_rank_counts(
         deps.phase_ctx, local_decode_indices, reason="pre_decode_warmup", decode_state=deps.decode_state
@@ -2166,6 +2209,10 @@ def configure_decode_wave_local_rows_and_graphs(
     return DecodeWaveConfigOutcome(
         local_decode_indices=local_decode_indices,
         config_elapsed_s=config_elapsed_s,
+        kda_restore_s=kda_restore_s,
+        kda_bytes=kda_bytes,
+        host_kv_load_s=float(load["host_kv_load"]),
+        host_kv_bytes=int(load["host_kv_bytes"]),
     )
 
 
@@ -4026,7 +4073,7 @@ def run_decoupled_gpu_decode(
         step_control.deliver(deps.decode_state.cumulative_decode_iterations, _control_sequences, deps.completion_outlet)
         _step_timer.mark("completion")
         if decode_uuids and not getattr(_executor, "retire_before_launch", False):
-            # Overlap the next vote with this step's queued GPU work. Kimi must
+            # Overlap the next vote with this step's queued GPU work. Recurrent/TP decode must
             # retire its readback before snapshotting flags and the TP checksum.
             _next_flags = collect_step_control_flags(deps,
                 step_control, async_dma, gpu_manager, _control_sequences,

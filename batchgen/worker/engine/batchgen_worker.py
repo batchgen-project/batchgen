@@ -40,6 +40,11 @@ MODULE_CONTRACT = {
         "BatchGenWorker._traj",
         "BatchGenWorker._weight_passes",
         "BatchGenWorker._worker_lifecycle_engine",
+        "BatchGenWorker._kda_host_configs",
+        "BatchGenWorker._kv_profile_source",
+        "BatchGenWorker._p2d",
+        "BatchGenWorker._streamed_prefill_sync",
+        "BatchGenWorker.primary_kv_layout",
         "BatchGenWorker.core_engine",
         "BatchGenWorker.enable_prepack",
         "BatchGenWorker.engine_config",
@@ -143,13 +148,17 @@ import math
 import os
 import queue as queue_mod
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Mapping, Optional, Tuple
 
 import torch
 import torch.distributed as dist
 
-from batchgen.config.config import detect_gpu_arch, prefill_token_cap_for_mode
+from batchgen.config.config import (
+    HostPagedKVConfig,
+    detect_gpu_arch,
+    prefill_token_cap_for_mode,
+)
 from batchgen.config.decode_strategy import DecodeStrategy, strategy_for
 from batchgen.config.layer_truncation import require_layer_truncation_applied
 from batchgen.config.max_model_len import resolve_max_model_len
@@ -173,6 +182,7 @@ from batchgen.kv_cache.dual_host_kv_coordinator import DualHostKVCoordinator
 from batchgen.kv_cache.dual_kv_cache_coordinator import DualKVCacheCoordinator
 from batchgen.kv_cache.gpu_paged_kv_manager import GPUPagedKVCacheManager
 from batchgen.kv_cache.host_kv_mananger_config import (
+    KVProfileSource,
     build_host_kv_config,
     build_host_kv_worker_view,
 )
@@ -287,7 +297,11 @@ from batchgen.worker.prefill_engine import (
 from batchgen.worker.prefill_state import PrefillRuntimeState
 from batchgen.worker.prefix_reuse_state import PrefixReuseState
 from batchgen.worker.rank_context import RankContext, node_of_rank
-from batchgen.worker.rank_sync_engine import RankSyncEngine
+from batchgen.worker.rank_sync_engine import (
+    RankSyncEngine,
+    StreamedPrefillSync,
+    require_phase_group,
+)
 from batchgen.worker.rank_sync_engine import (
     sync_sequence_metadata as _sync_sequence_metadata_collective,
 )
@@ -425,6 +439,37 @@ def _assemble_decode_round_deps(**kwargs) -> DecodeRoundDeps:
     return DecodeRoundDeps(**kwargs)
 
 
+class _PhaseSpans:
+    """Rank-local wall times in seconds, with disjoint spans and residual time."""
+
+    def __init__(self, *names):
+        self.start = self.last = time.perf_counter()
+        self.seconds = dict.fromkeys(names, 0.0)
+
+    def mark(self, name):
+        now = time.perf_counter()
+        self.seconds[name] += now - self.last
+        self.last = now
+
+    def report(self, tag, rank, kda_bytes, kv_bytes, **extra):
+        total = self.last - self.start
+        fields = dict(
+            self.seconds,
+            other=total + extra.get("retain_after_end", 0.0) - sum(self.seconds.values()),
+            total=total,
+        )
+        fields.update(extra)
+        logging.info(
+            "[%s] rank=%s %s kda_bytes=%d kv_bytes=%s total_known_bytes=%d",
+            tag,
+            rank,
+            " ".join(f"{key}_s={value:.6f}" for key, value in fields.items()),
+            kda_bytes,
+            "unavailable" if kv_bytes is None else kv_bytes,
+            kda_bytes + (kv_bytes or 0),
+        )
+
+
 # ============ Buffer Pool & Argument Dataclasses ============
 
 
@@ -498,6 +543,7 @@ class InputArguments:
     host_kv_cache_size: Optional[int] = None
     global_host_kv_cache_size_gb: Optional[int] = None
     kv_dtype: str = "bfloat16"
+    primary_kv_layout: Optional[HostPagedKVConfig] = None
     dist_init_addr: Optional[str] = None
     local_rank: int = 0
     rank: int = 0
@@ -514,13 +560,25 @@ class InputArguments:
     decode_eplb_map: Optional[str] = None
     prefill_attention_tp: Optional[int] = None
     prefill_moe_ep: Optional[int] = None
+    prefill_moe_tp: Optional[int] = None
+    # Clause C7: micro-batches of the per-micro-batch token cap one prefill
+    # attention group takes per wave (its compute-token budget is N x the cap).
+    prefill_wave_micro_batches: int = 4
     decode_attention_tp: Optional[int] = None
     decode_moe_ep: Optional[int] = None
+    decode_moe_tp: Optional[int] = None
+    decode_attention_cp: bool = False
+    decode_custom_allreduce: bool = False
+    decode_comm_backend: Optional[str] = None
     enable_prefix_cache: bool = False
     prefix_rank_assignment_mode: str = "packing_v2"
     prefix_rank_cost_profile: str = "on"
     debug_num_layers: Optional[int] = None
+    k3_moe_decode_impl: Optional[str] = None
+    expert_weight_layout: str = "auto"
     gpu_memory_frac: float = 0.9
+    num_kda_slots: Optional[int] = field(default=None, kw_only=True)
+    planned_row_context: Optional[int] = field(default=None, kw_only=True)
 
     def __post_init__(self):
         if self.max_prompt_length is None and self.padding_length is not None:
@@ -605,12 +663,22 @@ class BatchGenWorkerArgs:
     decode_eplb_map: Optional[str] = None
     prefill_attention_tp: Optional[int] = None
     prefill_moe_ep: Optional[int] = None
+    prefill_moe_tp: Optional[int] = None
+    prefill_wave_micro_batches: int = 4
     decode_attention_tp: Optional[int] = None
     decode_moe_ep: Optional[int] = None
+    decode_moe_tp: Optional[int] = None
+    decode_attention_cp: bool = False
+    decode_custom_allreduce: bool = False
+    decode_comm_backend: Optional[str] = None
     prefix_rank_assignment_mode: str = "packing_v2"
     prefix_rank_cost_profile: str = "on"
     debug_state: Optional[dict] = None
     debug_num_layers: Optional[int] = None
+    k3_moe_decode_impl: Optional[str] = None
+    expert_weight_layout: str = "auto"
+    num_kda_slots: Optional[int] = field(default=None, kw_only=True)
+    planned_row_context: Optional[int] = field(default=None, kw_only=True)
 
     enable_cuda_graph: bool = False
     disable_cuda_graphs: bool = False
@@ -669,6 +737,18 @@ class BatchGenWorkerArgs:
     run_id: str = ""
     run_started_at: str = ""
     log_cohort: str = "unknown"
+    primary_kv_layout: Optional[HostPagedKVConfig] = None
+
+    @staticmethod
+    def resolve_primary_kv_layout(
+        model_name: str, kv_dtype: Optional[str]
+    ) -> Optional[HostPagedKVConfig]:
+        """Plan the layout the server and its worker cohort will share."""
+        initializer = get_model_initializer(model_name)
+        resolver = getattr(initializer, "resolve_primary_kv_layout", None)
+        if not callable(resolver):
+            return None
+        return resolver(model_name, kv_dtype)
 
 
 # ============ Worker Composition Root & Orchestrator ============
@@ -695,6 +775,7 @@ class BatchGenWorker:
     _spec_runtime = None
     draft_allocation_bytes = 0
     resident_draft_allocation_bytes = 0
+    primary_kv_layout: Optional[HostPagedKVConfig] = None
 
 
     _QUEUE_MESSAGE_TYPES = ("admit", "debug_state")
@@ -758,12 +839,20 @@ class BatchGenWorker:
         self.local_world_size = args.local_world_size
         self.gpu_arch = args.gpu_arch
         self.kv_dtype = args.kv_dtype
+        self.primary_kv_layout = args.primary_kv_layout
         self.device = args.device
         self.torch_device = torch.device(f"cuda:{args.device}")
         self.host_kv_chunk_size = args.host_kv_chunk_size
         self.enable_host_kv_eviction = host_kv_eviction_enabled(self.host_kv_chunk_size)
         self.model_name = args.model_name
         self.huggingface_ckpt_name = args.model_name
+        self._kv_profile_source = (
+            self.huggingface_ckpt_name
+            if self.primary_kv_layout is None
+            else KVProfileSource(self.huggingface_ckpt_name, self.primary_kv_layout)
+        )
+        self._streamed_prefill_sync = None
+        self._p2d = None
         self.hf_cache_dir = args.hf_cache_dir
         self.cache_dir = args.cache_dir
         self.converted_ckpt_dir = args.converted_ckpt_dir
@@ -772,8 +861,8 @@ class BatchGenWorker:
         self.weight_byte_size = args.weight_byte_size
         self.enable_hugetlbfs = args.enable_hugetlbfs
         self.enable_prepack = args.enable_prepack
-        self.glm5_disable_decode_host_kv_staging = args.glm5_disable_decode_host_kv_staging
-        disable_decode_host_kv_staging = self.glm5_disable_decode_host_kv_staging
+        disable_decode_host_kv_staging = args.glm5_disable_decode_host_kv_staging
+        self.glm5_disable_decode_host_kv_staging = disable_decode_host_kv_staging
         if disable_decode_host_kv_staging:
             logging.warning("Decode host-KV staging DISABLED (diagnostic A/B): decode tokens will NOT be appended to host KV")
         self.host_kv_watermark = args.host_kv_watermark
@@ -896,7 +985,7 @@ class BatchGenWorker:
 
         host_budget_bytes = int(args.global_host_kv_cache_size_gb * (1024**3))
         dual_host = DualHostKVCoordinator.from_budget(
-            model_name=args.model_name, host_kv_cache_size=host_budget_bytes, core_engine_module=core_engine,
+            model_name=self._kv_profile_source, host_kv_cache_size=host_budget_bytes, core_engine_module=core_engine,
             enable_thp=args.fast_init, memfd_creator_pid=args.kv_memfd_pid, memfd_fd=args.kv_memfd_fd,
             aux_memfd_fd=args.kv_aux_memfd_fd, primary_shm_name=args.host_kv_shm_name, aux_shm_name=args.host_kv_aux_shm_name,
         )
@@ -904,12 +993,13 @@ class BatchGenWorker:
             self._kv_state.update_host_kv_views(worker_view=dual_host)
             dual_host.initialize(device_index=self.local_rank, create_region=False)
             prefix_host_config, prefix_aux_config = DualHostKVCoordinator.build_host_configs(
-                args.model_name, host_budget_bytes, args.host_kv_shm_name, args.host_kv_aux_shm_name
+                self._kv_profile_source, host_budget_bytes, args.host_kv_shm_name, args.host_kv_aux_shm_name
             )
         else:
             worker_kv_config = build_host_kv_config(
                 model_name=args.model_name, host_kv_cache_size=host_budget_bytes,
                 shm_name=args.host_kv_shm_name, kv_dtype=args.kv_dtype,
+                primary_kv_layout=self.primary_kv_layout,
             )
             worker_kv_config.enable_thp = args.fast_init
             worker_kv_config.memfd_creator_pid = args.kv_memfd_pid
@@ -919,6 +1009,9 @@ class BatchGenWorker:
             self._kv_state.host_paged_kv_worker_view.initialize(device_index=self.local_rank, create_region=False)
             logging.info(f"Rank {self.rank}: [startup] Host KV init (cudaHostRegister): {time.monotonic() - t0:.2f}s")
             prefix_host_config, prefix_aux_config = worker_kv_config, None
+
+        self._kda_host_configs = (prefix_host_config, prefix_aux_config)
+        self._traj.kda_host_configs = self._kda_host_configs
 
         from batchgen.prefix_reuse.config import host_kv_page_bytes_all_layers
 
@@ -992,7 +1085,8 @@ class BatchGenWorker:
     def _prefill_deployment_config(self) -> PrefillDeploymentConfig:
         return PrefillDeploymentConfig(
             kv_dtype=self.kv_dtype,
-            huggingface_ckpt_name=self.huggingface_ckpt_name, model_name=self.model_name,
+            huggingface_ckpt_name=getattr(self, "_kv_profile_source", self.huggingface_ckpt_name),
+            model_name=self.model_name,
             torch_device=self.torch_device, enable_prefix_cache=self.enable_prefix_cache,
             enable_prepack=self.enable_prepack, enable_host_kv_eviction=self.enable_host_kv_eviction,
             prefix_rank_assignment_mode=self.args.prefix_rank_assignment_mode,
@@ -1041,6 +1135,7 @@ class BatchGenWorker:
             rank=self.rank, world_size=self.world_size, local_rank=self.local_rank,
             local_world_size=self.local_world_size,
             decode_group_size=self._phase_runtime.server_layout.decode.attention.group_size,
+            prefill_group_size=self._phase_runtime.server_layout.prefill.attention.group_size,
         )
         self._sync_prefill_engine_runtime()
         logging.info(f"Engine on device {self.device} initialized/reconfigured.")
@@ -1219,7 +1314,9 @@ class BatchGenWorker:
             packing_mode=self._prefill_engine._prefix_rank_packing_mode,
         )
 
-    def _assign_admitted_sequences_to_ranks(self, uuids: List[str], *, current_wave: bool = False) -> None:
+    def _assign_admitted_sequences_to_ranks(
+        self, uuids: List[str], *, current_wave: bool = False, max_items_per_rank=None
+    ) -> None:
         if current_wave or self._prefill_engine._prefill_prefix_pool_enabled():
             rt_cfg = self._prefix.prefix_cache_runtime_config
             _intake_mod.IntakePolicy.assign_ranks_for_prefix_sharing(
@@ -1231,9 +1328,64 @@ class BatchGenWorker:
                 chunk_tokens=self._server_prefill_token_cap(), rank_ctx=self.rank_ctx,
                 device=self.torch_device, pool=self.global_batch, seq_table=self.seq_table,
                 traj_store=self._traj, prefix_reuse=self._prefix, dist_module=dist,
+                max_items_per_rank=max_items_per_rank,
             )
             return
         _intake_mod.assign_admitted_sequences_to_ranks(uuids, self.global_batch, rank_ctx=self.rank_ctx)
+
+    def _free_queueing_rank_placement(self) -> bool:
+        """Whether a wave's QUEUEING members may take any rank of the node."""
+        ctx = getattr(self, "rank_ctx", None)
+        if ctx is None or self.world_size <= 1:
+            return False
+        return (
+            int(ctx.num_nodes) == 1
+            and int(ctx.prefill_group_size) == 1
+            and int(ctx.decode_group_size) == int(self.world_size)
+            and self._prefill_engine._prefill_prefix_pool_enabled()
+            and self._prefill_engine._prefix_rank_packing_mode(())
+        )
+
+    def _place_free_prefill_wave(self, prefill_uuids: List[str]) -> None:
+        """Pack a free-placement wave's QUEUEING members onto ranks."""
+        from batchgen.worker.prefill import free_placement_rank_caps
+
+        seqs = [self.global_batch.get_sequence(uuid) for uuid in prefill_uuids]
+        seqs = [seq for seq in seqs if seq is not None]
+        pinned = [
+            seq for seq in seqs
+            if seq.status == SequenceStatus.EVICTED
+            or getattr(seq, "evicted_token_ids", None) is not None
+        ]
+        if len(pinned) == len(seqs):
+            return
+        selection = self._prefill_state.admission_selection
+        caps = free_placement_rank_caps(
+            None if selection is None else selection.per_rank_sequence_free,
+            [int(seq.assigned_rank) for seq in pinned],
+        )
+        self._assign_admitted_sequences_to_ranks(
+            prefill_uuids, current_wave=True, max_items_per_rank=caps,
+        )
+
+    def _prefill_group_pool_budgets(self) -> dict:
+        """The allocator plans each pool against its own participants' minima."""
+        ctx = self.rank_ctx
+        limits = [None] * ctx.decode_group_size
+        dist.all_gather_object(
+            limits,
+            (self._prefill_state.pool_page_budget, self._prefill_state.pool_state_slots),
+            group=self._decode_attention_group(),
+        )
+        if any(pages is None or slots is None for pages, slots in limits):
+            raise RuntimeError("missing startup prefill pool capacity in decode group")
+        base = self.rank - self.rank % ctx.decode_group_size
+        width = ctx.prefill_group_size
+        budgets = {}
+        for offset in range(0, ctx.decode_group_size, width):
+            pages, slots = zip(*limits[offset:offset + width])
+            budgets[base + offset] = (min(pages), min(slots))
+        return budgets
 
     def _take_queue_message(self, msg: dict) -> bool:
         if msg.get("type") == "debug_state":
@@ -1267,19 +1419,47 @@ class BatchGenWorker:
         self._phase_runtime.update_phase_state(server_layout=planned)
 
     def _check_requested_group_sizes(self, model: str, layout) -> None:
-        from batchgen.contracts.parallel_declaration import (
-            check_requested_group_sizes,
-        )
+        from batchgen.contracts import parallel_declaration as _pd
 
-        check_requested_group_sizes(
-            model, layout,
-            {
+        check_kv_shard = getattr(_pd, "check_requested_kv_shard", None)
+        if callable(check_kv_shard):
+            check_kv_shard(
+                model, layout, decode_attention_cp=self.args.decode_attention_cp
+            )
+        elif self.args.decode_attention_cp:
+            raise _pd.UnsupportedLayoutError(
+                f"--decode-attention-cp was requested, but {model} has no "
+                "context-parallel KV shard declaration on this runtime"
+            )
+        flags = getattr(_pd, "REQUESTED_GROUP_FLAGS", {})
+        uses_three_tuple = bool(flags) and len(next(iter(flags))) == 3
+        if uses_three_tuple:
+            requested = {
+                ("prefill", "attention", "tp"): self.args.prefill_attention_tp,
+                ("prefill", "moe", "ep"): self.args.prefill_moe_ep,
+                ("prefill", "moe", "tp"): self.args.prefill_moe_tp,
+                ("decode", "attention", "tp"): self.args.decode_attention_tp,
+                ("decode", "moe", "ep"): self.args.decode_moe_ep,
+                ("decode", "moe", "tp"): self.args.decode_moe_tp,
+            }
+        else:
+            if self.args.prefill_moe_tp is not None:
+                raise _pd.UnsupportedLayoutError(
+                    f"--prefill-moe-tp {self.args.prefill_moe_tp} was requested, "
+                    f"but {model} does not declare MoE tensor parallelism"
+                )
+            if self.args.decode_moe_tp is not None:
+                raise _pd.UnsupportedLayoutError(
+                    f"--decode-moe-tp {self.args.decode_moe_tp} was requested, "
+                    f"but {model} does not declare MoE tensor parallelism"
+                )
+            requested = {
                 ("prefill", "attention"): self.args.prefill_attention_tp,
                 ("prefill", "moe"): self.args.prefill_moe_ep,
                 ("decode", "attention"): self.args.decode_attention_tp,
                 ("decode", "moe"): self.args.decode_moe_ep,
-            },
-        )
+            }
+        _pd.check_requested_group_sizes(model, layout, requested)
 
     def _resolve_server_layout(self) -> None:
         from batchgen.contracts.parallel_declaration import (
@@ -1345,7 +1525,8 @@ class BatchGenWorker:
             "shm_name": self.shm_name, "tensor_meta_shm_name": self.tensor_meta_shm_name,
             "engine_config_json_dir": None, "host_kv_cache_size": self._kv_state.host_kv_cache_size,
             "global_host_kv_cache_size_gb": self._kv_state.global_host_kv_cache_size_gb,
-            "kv_dtype": self.kv_dtype, "dist_init_addr": self.dist_init_addr,
+            "kv_dtype": self.kv_dtype, "primary_kv_layout": self.primary_kv_layout,
+            "dist_init_addr": self.dist_init_addr,
             "local_rank": self.local_rank, "rank": self.global_rank, "global_rank": self.global_rank,
             "world_size": self.world_size, "gpu_arch": self.gpu_arch,
             "gpu_memory_frac": self.gpu_memory_frac,
@@ -1358,10 +1539,21 @@ class BatchGenWorker:
             **native_spec_manager_options(self._spec_settings),
             "decode_eplb_mode": self.args.decode_eplb_mode, "decode_eplb_map": self.args.decode_eplb_map,
             "prefill_attention_tp": self.args.prefill_attention_tp, "prefill_moe_ep": self.args.prefill_moe_ep,
+            "prefill_moe_tp": self.args.prefill_moe_tp,
+            "prefill_wave_micro_batches": self.args.prefill_wave_micro_batches,
             "decode_attention_tp": self.args.decode_attention_tp, "decode_moe_ep": self.args.decode_moe_ep,
+            "decode_moe_tp": self.args.decode_moe_tp,
+            "decode_attention_cp": self.args.decode_attention_cp,
+            "decode_custom_allreduce": self.args.decode_custom_allreduce,
+            "decode_comm_backend": self.args.decode_comm_backend,
             "enable_prefix_cache": bool(self.args.enable_prefix_cache),
             "debug_num_layers": getattr(self.args, "debug_num_layers", None),
+            "expert_weight_layout": self.args.expert_weight_layout,
+            "num_kda_slots": self.args.num_kda_slots,
+            "planned_row_context": self.args.planned_row_context,
         }
+        for _opt_field in ("k3_moe_decode_impl",):
+            input_arguments[_opt_field] = getattr(self.args, _opt_field, None)
         logging.info(f"kv_dtype: {input_arguments['kv_dtype']}")
 
         self.initializer = get_model_initializer(self.huggingface_ckpt_name)
@@ -1566,12 +1758,17 @@ class BatchGenWorker:
 
     def _verify_deployment_max_model_len(self, pool_gb: float) -> None:
         decode_ctx = self._decode_phase_context()
+        layout = self._phase_runtime.server_layout
+        decode_attention = getattr(getattr(layout, "decode", None), "attention", None)
+        decode_kv_shard = getattr(decode_attention, "kv_shard", "replicated")
         length = self._kv_capacity_engine._verify_deployment_max_model_len(
             pool_gb, rank=self.rank, local_rank=self.local_rank, world_size=self.world_size,
-            local_world_size=self.local_world_size, huggingface_ckpt_name=self.huggingface_ckpt_name,
+            local_world_size=self.local_world_size,
+            huggingface_ckpt_name=getattr(self, "_kv_profile_source", self.huggingface_ckpt_name),
             kv_dtype=self.kv_dtype,
             model_context_length=self.model_context_length, args=self.args, traj=self._traj,
             decode_attn_tp_size=self._phase_runtime.server_layout.decode.attention.group_size,
+            decode_kv_shard=decode_kv_shard,
             ctx=decode_ctx,
         )
         self.model_context_length = length
@@ -1581,12 +1778,19 @@ class BatchGenWorker:
     def _init_gpu_kv_with_actual_size(self) -> None:
         engine = self._kv_capacity_engine
         self._ensure_spec_runtime()
+        layout = self._phase_runtime.server_layout
+        decode_attention = getattr(getattr(layout, "decode", None), "attention", None)
+        decode_kv_shard = getattr(decode_attention, "kv_shard", "replicated")
+        decode_attn_tp_size = int(getattr(decode_attention, "group_size", 1))
         engine._init_gpu_kv_with_actual_size(
             draft_allocation_bytes=self.draft_allocation_bytes, resident_draft_allocation_bytes=self.resident_draft_allocation_bytes,
             rank=self.rank, local_rank=self.local_rank, torch_device=self.torch_device,
             gpu_memory_frac=self.gpu_memory_frac, phase=self._phase_runtime.phase,
             draft_bytes_per_token=0 if self._spec_runtime is None else self._spec_runtime.draft_pool_bytes_per_token,
-            huggingface_ckpt_name=self.huggingface_ckpt_name, kv_dtype=self.kv_dtype,
+            huggingface_ckpt_name=getattr(self, "_kv_profile_source", self.huggingface_ckpt_name),
+            kv_dtype=self.kv_dtype,
+            decode_kv_shard=decode_kv_shard,
+            decode_attn_tp_size=decode_attn_tp_size,
             _with_cuda_graph_page_table_capacity=self._with_cuda_graph_page_table_capacity,
             _bind_gpu_paged_kv_manager=self._bind_gpu_paged_kv_manager,
             _verify_deployment_max_model_len=self._verify_deployment_max_model_len,
@@ -1643,6 +1847,7 @@ class BatchGenWorker:
                 device_kv_pages=int(gpu_manager.get_stats().num_total_pages),
                 gpu_memory_frac=float(self.gpu_memory_frac),
                 max_pool=int(book.reservation_total_capacity(self.model_context_length)),
+                prefill_wave_tokens=self._prefill_wave_compute_tokens(),
                 num_layers=int(self.model_config.num_hidden_layers),
                 num_layers_full=int(getattr(self.loaded_model_config, "num_hidden_layers_full", self.model_config.num_hidden_layers)),
             ).as_dict()
@@ -1708,6 +1913,11 @@ class BatchGenWorker:
                 rank=self.rank, world_size=self.world_size, local_rank=self.local_rank, torch_device=self.torch_device
             )
             self.parallel_manager.set_comm(self._rank_sync_engine.comm)
+
+        shuffle = getattr(self.parallel_manager, "shuffle_expert_store_if_needed", None)
+        if callable(shuffle):
+            with self._worker_lifecycle_engine._startup_phase(name="expert-store-shuffle"):
+                shuffle(self.shm_name)
 
         startup_prefill_mode = self._server_prefill_moe_mode()
         with self._worker_lifecycle_engine._startup_phase(name="decode-shard-build"):
@@ -1794,11 +2004,12 @@ class BatchGenWorker:
         from batchgen.ops.moe.stream_transport import StreamTransport
 
         StreamTransport.verify_bytes_enabled = _debug_flag_enabled(prefill_debug.get("k3_seam_verify_bytes"))
-        profile_flag = _debug_flag_enabled(prefill_debug.get("k3_prefill_profile"))
+        _profile_key = "k3_prefill_profile"
+        profile_flag = _debug_flag_enabled(prefill_debug.get(_profile_key))
         self._phase_runtime.update_phase_state(
             phase_prefill_debug=prefill_debug,
             phase_prefill_profile=profile_flag,
-            phase_profile_overrides=(("k3_prefill_profile", profile_flag),) if "k3_prefill_profile" in prefill_debug else (),
+            phase_profile_overrides=((_profile_key, profile_flag),) if _profile_key in prefill_debug else (),
         )
         return PhaseKey("prefill", self._server_prefill_moe_mode(), self._phase_runtime.phase_profile_overrides)
 
@@ -1863,9 +2074,16 @@ class BatchGenWorker:
         self._weight_passes.close()
         self.core_engine.stop_h2d_worker()
         self.core_engine.clear_kv_copy_queue()
-        self._cross_transport.uninstall_replica_transport(engine=self.core_engine, rank=self.rank)
-        if live.phase == "prefill" and desired.phase == "decode" and not self._prefill_state.streamed_sp8_h2d_installed:
-            self.core_engine.reset_decoding_buffer()
+        self._cross_transport.uninstall_replica_transport(
+            engine=self.core_engine,
+            rank=self.rank,
+            streamed_sp8_h2d_installed=self._prefill_state.streamed_sp8_h2d_installed,
+        )
+        if live.phase == "prefill" and desired.phase == "decode":
+            if self._prefill_state.streamed_sp8_h2d_installed:
+                self.core_engine.suspend_prefill_buffer()
+            else:
+                self.core_engine.reset_decoding_buffer()
 
     def _transition_phase(self, desired: PhaseKey, *, comm=None, max_num_seq: int | None = None) -> tuple[bool, bool]:
         live = self._phase_runtime.live_phase_key
@@ -1898,7 +2116,12 @@ class BatchGenWorker:
             self.init_nvshmem()
         elif hasattr(manager, "set_comm"):
             manager.set_comm(self._rank_sync_engine.comm)
+        timing = getattr(self, "_p2d", None)
+        if timing is not None and resumed:
+            timing.last = time.perf_counter()
         self.model, weight_copy_task = manager.phase_enter(desired, PhaseEnterContext(comm=comm, max_num_seq=max_num_seq))
+        if timing is not None and resumed:
+            timing.mark("activate_decoding")
         self._prefill_engine.bind_runtime(model=self.model)
         self._cross_transport.set_weight_copy_task(weight_copy_task)
         self._phase_runtime.update_phase_state(live_phase_key=desired)
@@ -1936,7 +2159,12 @@ class BatchGenWorker:
         if not phase_changed:
             return
         if resumed:
+            timing = getattr(self, "_p2d", None)
+            if timing is not None:
+                timing.last = time.perf_counter()
             self._kv_capacity_engine._remap_reused_kv_pool(rank=self.rank)
+            if timing is not None:
+                timing.mark("kv_remap")
         else:
             self._step_observability_engine._log_phase_memory_ledger(
                 self._decode_phase_context(), "after_configure_decoding",
@@ -2013,6 +2241,10 @@ class BatchGenWorker:
         self._transition_phase(prefill_key)
         self.set_phase("prefill")
         self._install_prefill_weight_copy_pipeline(False)
+        if self.enable_prefix_cache:
+            self._prefill_engine._measure_prefill_prefix_kv_budget(
+                attn_group_size=self._phase_runtime.server_layout.prefill.attention.group_size
+            )
 
         decode_key = self._desired_phase_key("decode")
         decode_width = self._max_decode_rank_bsz()
@@ -2020,7 +2252,12 @@ class BatchGenWorker:
             check_decode_width_within_buckets(decode_width, self._decode_graph_bucket_sizes())
         _, resumed = self._transition_phase(decode_key, comm=self._rank_sync_engine.comm, max_num_seq=decode_width)
         if resumed:
+            timing = getattr(self, "_p2d", None)
+            if timing is not None:
+                timing.last = time.perf_counter()
             self._kv_capacity_engine._remap_reused_kv_pool(rank=self.rank)
+            if timing is not None:
+                timing.mark("kv_remap")
         self._assert_phase_switch_clean("prefill_to_decode", reused=resumed)
         self.set_phase("decode")
         self._install_decode_weight_copy_queue()
@@ -2035,6 +2272,10 @@ class BatchGenWorker:
         self._transition_phase(prefill_key)
         self.set_phase("prefill")
         self._install_prefill_weight_copy_pipeline(False)
+        if self.enable_prefix_cache:
+            self._prefill_engine._measure_prefill_prefix_kv_budget(
+                attn_group_size=self._phase_runtime.server_layout.prefill.attention.group_size
+            )
         logging.info("[PERSISTENT_PHASE] rank=%d instances built at startup in %.1fs graphs_captured=%s", self.rank, time.perf_counter() - start, capture)
 
     def _startup_decode_graph_capture(self, next_key: PhaseKey) -> Optional[Callable[[], None]]:
@@ -2142,19 +2383,208 @@ class BatchGenWorker:
         self.max_input_length = 0
         self.generate()
 
+    def _prefill_wave_compute_tokens(self) -> int:
+        """Clause C7: one prefill attention group's compute-token budget per wave."""
+        return int(self.args.prefill_wave_micro_batches) * int(
+            self._server_prefill_token_cap()
+        )
+
+    def _prefill_attention_group(self):
+        """A sampled prefill token is shared only within its producing group."""
+        size = self.rank_ctx.prefill_group_size
+        if size == 1:
+            return None
+        group = getattr(self.parallel_manager, "prefill_attn_tp_group", None)
+        if group is None:
+            group = getattr(self.parallel_manager, "attn_tp_group", None)
+        return require_phase_group(
+            group, size=size, world_size=self.world_size, name="prefill attention",
+        )
+
+    def _decode_attention_group(self):
+        """Use the decode communicator even when prefill has private attention."""
+        size = self.rank_ctx.decode_group_size
+        group = getattr(self.parallel_manager, "decode_attn_tp_group", None)
+        if group is None and size != self.world_size:
+            group = getattr(self.parallel_manager, "attn_tp_group", None)
+        return require_phase_group(
+            group, size=size, world_size=self.world_size, name="decode attention",
+        )
+
+    def _enqueue_kda_prefill_offload(self, sequences) -> Tuple[int, ...]:
+        """Enqueue async KDA D2H offload for a finished prefill micro-batch."""
+        store = self._traj.kda_record_store
+        if store is None or not sequences:
+            return ()
+        items = [
+            (int(seq.global_idx), int(seq.prompt_length))
+            for seq in sequences
+            if seq is not None
+        ]
+        return kda_lifecycle.enqueue_prefill_offload_states(store, items)
+
+    def _drain_kda_prefill_offloads(self) -> None:
+        """Wait on any in-flight async KDA offloads during error unwind."""
+        kda_lifecycle.drain_prefill_offload_states(self._traj.kda_record_store)
+
+    def _sync_prefill_handoff(self, decode_indices, written_kda_records, write_error=None) -> None:
+        """Join disjoint prefill writes before any replica publishes or decodes."""
+        ctx = self.rank_ctx
+        store = self._traj.kda_record_store
+        if not ctx.cross_group_prefill and (
+            not decode_indices or store is None or ctx.decode_group_size == 1
+        ):
+            if write_error is not None:
+                raise write_error
+            return
+        sequences = {
+            seq.global_idx: seq
+            for index in decode_indices
+            for seq in (self.global_batch.get_sequence(self._local_to_uuid_map[index]),)
+        }
+        status = None if write_error is None else (self.rank, repr(write_error))
+
+        def check_writers(statuses):
+            failures = [failure for failure in statuses if failure is not None]
+            if failures:
+                if store is not None:
+                    store.abort_prefill_wave(tuple(sequences))
+                raise RuntimeError(f"KDA prefill writes failed: {failures}") from write_error
+
+        if not ctx.cross_group_prefill:
+            statuses = [None] * ctx.decode_group_size
+            dist.all_gather_object(statuses, status, group=self._decode_attention_group())
+            check_writers(statuses)
+            return
+        leaders = {sid: ctx.prefill_leader(seq) for sid, seq in sequences.items()}
+        book = self._traj.trajectory_book
+        outputs = {}
+        for sid, seq in sequences.items():
+            if leaders[sid] != self.rank:
+                continue
+            slot = self._traj.slot_for(seq.uuid)
+            meta = book.metadata(slot)
+            outputs[sid] = (
+                int(book.last_generated_token(slot).item()),
+                seq.prompt_length, seq.decoded_length, seq.current_context_length,
+                seq.eos_reached, seq._rep_detected, seq._rep_last_token, seq._rep_count,
+                meta.token_length, meta.decoded_length,
+            )
+        written = {
+            sid: store.record_for(sid).token_count for sid in written_kda_records
+        }
+        size = ctx.decode_group_size
+        base = self.rank - self.rank % size
+        gathered = [None] * size
+        dist.all_gather_object(
+            gathered, (outputs, written, status), group=self._decode_attention_group()
+        )
+        check_writers(item[2] for item in gathered)
+        for rank, (tokens, records, _) in enumerate(gathered, start=base):
+            expected = {sid for sid, leader in leaders.items() if leader == rank}
+            if tokens.keys() != expected:
+                raise RuntimeError(f"rank {rank} reported unexpected prefill outputs")
+            if store is not None:
+                writer = rank - rank % ctx.prefill_group_size
+                expected = {sid for sid, leader in leaders.items() if leader == writer}
+                if records.keys() != expected or any(
+                    count != sequences[sid].prompt_length for sid, count in records.items()
+                ):
+                    raise RuntimeError(f"rank {rank} reported inconsistent KDA writes")
+            elif records:
+                raise RuntimeError("KDA writes reported without a KDA record store")
+
+        for sid, seq in sequences.items():
+            tokens, records, _ = gathered[leaders[sid] - base]
+            (token, prompt, decoded, length, eos, repeated, last, count,
+             tail, generated) = tokens[sid]
+            if prompt != seq.prompt_length or length != seq.original_prompt_length + decoded:
+                raise RuntimeError(f"sequence {sid} has inconsistent prefill lengths")
+            seq.mirror_decode_state(decoded, length, seq.gpu_pages_allocated)
+            seq.eos_reached = eos
+            seq._rep_detected = repeated
+            seq._rep_last_token = last
+            seq._rep_count = count
+            slot = self._traj.slot_for(seq.uuid)
+            self._traj.synchronize_metadata(
+                slot, prompt_length=prompt, token_length=tail, decoded_length=generated,
+            )
+            if int(book.last_generated_token(slot).item()) != token:
+                raise RuntimeError(f"sequence {sid} has a divergent shared first token")
+            if store is not None:
+                store.mark_external_written(sid, records[sid])
+
+    def _run_prefill_padding_passes(self, padding_passes: int, streamed) -> None:
+        """Join remaining EP forwards or weight-transport passes with no local rows."""
+        resident_padding = (
+            hasattr(self.parallel_manager, "prefill_uses_resident_ep")
+            and self.parallel_manager.prefill_uses_resident_ep()
+        )
+        replica_padding = (
+            streamed is None and not resident_padding
+            and self._cross_transport.replica_plan_installed
+        )
+        logging.info(
+            f"Rank {self.rank}: joining {padding_passes} "
+            + ("streamed EP prefill passes with no local rows"
+               if streamed is not None else
+               "resident-EP prefill passes with no local rows"
+               if resident_padding else
+               "replica produce-only prefill passes with no local rows"
+               if replica_padding else
+               "streamed-SP8 prefill weight schedules with no local rows")
+        )
+        prefill_group = self._phase_runtime.server_layout.prefill.attention.group_size
+        with self._weight_passes.scope("prefill"):
+            for transport_pass in range(padding_passes):
+                self.feed_watchdog()
+                self._weight_passes.begin(
+                    carry=transport_pass + 1 < padding_passes,
+                    produce_only=replica_padding,
+                )
+                if not replica_padding:
+                    with torch.inference_mode():
+                        if streamed is not None:
+                            streamed.forward(0)
+                        elif resident_padding:
+                            self._rank_sync_engine.sync_prefill_moe_rank_counts(
+                                rank=self.rank, world_size=self.world_size, torch_device=self.torch_device,
+                                parallel_manager=self.parallel_manager, local_token_count=0,
+                                reason="resident_padding_pass",
+                                decode_attn_tp_size=prefill_group,
+                            )
+                            self.parallel_manager.run_resident_ep_collective_only_prefill()
+                        else:
+                            self.parallel_manager.run_streamed_sp8_transport_only_prefill(1)
+                self._weight_passes.end()
+
     def _run_prefill_wave_prepare(self) -> List[str]:
         decode_ctx = self._decode_phase_context()
-        prefill_ctx = PrefillPhaseContext(facts=decode_ctx.facts, sched=decode_ctx.sched, prefix=self._prefix)
+        prefill_group = self._phase_runtime.server_layout.prefill.attention.group_size
+        prefill_ctx = PrefillPhaseContext(
+            facts=decode_ctx.facts,
+            sched=decode_ctx.sched,
+            prefix=self._prefix,
+            wave_compute_tokens=self._prefill_wave_compute_tokens(),
+            prefill_attn_group_size=prefill_group,
+        )
         return self._prefill_engine._prepare_prefill_batch(
             assign_decode_dp_groups=self._assign_decode_dp_groups,
             decode_ctx=decode_ctx, prefill_ctx=prefill_ctx,
-            attn_group_size=self._phase_runtime.server_layout.prefill.attention.group_size,
+            attn_group_size=prefill_group,
+            free_rank_placement=self._free_queueing_rank_placement(),
         )
 
     def _run_prefill_wave_reserve(self, prefill_uuids: List[str]) -> bool:
         decode_ctx = self._decode_phase_context()
-        prefill_ctx = PrefillPhaseContext(facts=decode_ctx.facts, sched=decode_ctx.sched, prefix=self._prefix)
         prefill_group = self._phase_runtime.server_layout.prefill.attention.group_size
+        prefill_ctx = PrefillPhaseContext(
+            facts=decode_ctx.facts,
+            sched=decode_ctx.sched,
+            prefix=self._prefix,
+            wave_compute_tokens=self._prefill_wave_compute_tokens(),
+            prefill_attn_group_size=prefill_group,
+        )
         self._prefill_state.clear_pool_wave()
         try:
             outcome = _prefill_selection_mod.PrefillPolicy.reserve_host_kv(
@@ -2162,7 +2592,8 @@ class BatchGenWorker:
                 prefix_reuse=self._prefix, traj_store=self._traj, kv_engine=self._kv_capacity_engine,
                 decode_ctx=decode_ctx, rank_ctx=self.rank_ctx, core_engine=self.core_engine,
                 parallel_manager=self.parallel_manager, model_context_length=self.model_context_length,
-                debug_values=self._debug_state_values, huggingface_ckpt_name=self.huggingface_ckpt_name,
+                debug_values=self._debug_state_values,
+                huggingface_ckpt_name=getattr(self, "_kv_profile_source", self.huggingface_ckpt_name),
                 pool_enabled=self._prefill_engine._prefill_prefix_pool_enabled,
                 plan_prefill_pool_wave=self._prefill_engine._plan_prefill_pool_wave,
                 token_cap=self._server_prefill_token_cap(), attn_group_size=prefill_group,
@@ -2170,6 +2601,7 @@ class BatchGenWorker:
                 settle_trajectory_restore_plan=self._prefill_engine._settle_trajectory_restore_plan,
                 pool_segment_pages_provider=self._prefill_engine._prefill_pool_segment_host_pages,
                 allocate_pool_host_pages=self._prefill_engine._allocate_prefill_pool_host_pages,
+                prefill_group_pool_budgets=self._prefill_group_pool_budgets,
             )
         except Exception:
             self._prefill_state.clear_pool_wave()
@@ -2181,7 +2613,7 @@ class BatchGenWorker:
 
     def _run_prefill_wave_config(self, prefill_uuids: List[str]) -> None:
         decode_ctx = self._decode_phase_context()
-        prefill_group = self._phase_runtime.server_layout.prefill.attention.group_size
+        decode_group = self._phase_runtime.server_layout.decode.attention.group_size
         query_book = ensure_query_book(self)
         self._prefill_engine.bind_runtime(query_book=query_book)
         self._prefill_engine._config_prefill_for_batch(
@@ -2193,10 +2625,18 @@ class BatchGenWorker:
             persistent_phase_enabled=self._persistent_phase_enabled,
             request_phase_instance_reuse=self._request_phase_instance_reuse,
             transition_phase=self._transition_phase,
-            set_phase=self.set_phase, attn_group_size=prefill_group,
+            set_phase=self.set_phase, attn_group_size=decode_group,
+            owns_prefill_sequence=self.rank_ctx.owns_prefill_sequence,
         )
 
     def _prefill_pass_alignment(self, local_prefill_indices: List[int]) -> Tuple[int, int]:
+        streamed = getattr(self, "_streamed_prefill_sync", None)
+        if streamed is not None:
+            local_passes = self._prefill_engine._prefill_model_pass_count(
+                local_prefill_indices, token_cap=self._server_prefill_token_cap(),
+                attn_group_size=self._phase_runtime.server_layout.prefill.attention.group_size,
+            )
+            return local_passes, streamed.maximum(local_passes)
         method = getattr(self.parallel_manager, "streamed_sp8_requires_global_pass_alignment", None)
         resident = hasattr(self.parallel_manager, "prefill_uses_resident_ep") and self.parallel_manager.prefill_uses_resident_ep()
         if not resident and not self._cross_transport.replica_plan_installed and (method is None or not method()):
@@ -2381,7 +2821,15 @@ class BatchGenWorker:
 
                 pool_wave_start = time.perf_counter() if prefill_uuids and self._prefill_engine._prefill_prefix_pool_enabled() else None
                 reassigned_wave = False
-                if pool_wave_start is not None and self.rank_ctx.num_nodes == 1 and not _prefill_sequence_limits(self.parallel_manager):
+                if prefill_uuids and self._free_queueing_rank_placement():
+                    self._place_free_prefill_wave(prefill_uuids)
+                    reassigned_wave = True
+                elif (
+                    pool_wave_start is not None
+                    and self.rank_ctx.num_nodes == 1
+                    and not _prefill_sequence_limits(self.parallel_manager)
+                    and self.rank_ctx.decode_group_size == 1
+                ):
                     wave_seqs = [self.global_batch.get_sequence(u) for u in prefill_uuids]
                     queueing = [seq.status == SequenceStatus.QUEUEING for seq in wave_seqs]
                     if any(queueing) if self._prefill_engine._prefix_rank_packing_mode(wave_seqs) else all(queueing):
@@ -2422,15 +2870,36 @@ class BatchGenWorker:
 
                     config_start = time.perf_counter()
                     self._run_prefill_wave_config(prefill_uuids)
+                    self._streamed_prefill_sync = StreamedPrefillSync.from_layout(
+                        self._phase_runtime.server_layout,
+                        self.parallel_manager,
+                        device=self.torch_device,
+                        world_size=self.world_size,
+                        replica=self._cross_transport.replica_plan_installed,
+                    )
                     config_prefill_time += time.perf_counter() - config_start
 
                     index_req = IndexLookupRequest(
                         rank=self.rank, local_to_uuid=self._local_to_uuid_map,
                         uuid_to_local=self._uuid_to_local_map, global_batch=self.global_batch,
                     )
-                    local_prefill_indices = IndexManager.get_local_indices_for_uuids(index_req, prefill_uuids)
+                    decode_group_indices = IndexManager.get_local_indices_for_uuids(index_req, prefill_uuids)
+                    local_prefill_indices = decode_group_indices
+                    if self.rank_ctx.cross_group_prefill:
+                        local_prefill_indices = [
+                            index for index in decode_group_indices
+                            if self.rank_ctx.owns_prefill_sequence(
+                                self.global_batch.get_sequence(self._local_to_uuid_map[index])
+                            )
+                        ]
                     local_passes, global_passes = self._prefill_pass_alignment(local_prefill_indices)
                     self._prefill_state.set_global_passes(global_passes)
+                    streamed = self._streamed_prefill_sync
+                    extra_transport_passes = 0
+                    if streamed is not None and streamed.world_transport:
+                        extra_transport_passes = (
+                            streamed.maximum(global_passes, world=True) - global_passes
+                        )
 
                     self._step_observability_engine._log_phase_switch(
                         "prefill", rank=self.rank, persistent_phase=self._persistent_phase_enabled()
@@ -2441,6 +2910,12 @@ class BatchGenWorker:
                         profile_enabled=_debug_flag_enabled((self._debug_state_values or {}).get("glm5_prefill_nsys_profile")),
                     )
 
+                    written_kda_records: Tuple[int, ...] = ()
+                    write_error = None
+                    post = _PhaseSpans(
+                        "kv_offload_wait", "verify", "prefix_commit",
+                        "kda_offload", "padding", "handoff_sync", "kda_retain", "profile_end",
+                    )
                     if local_prefill_indices:
                         memprof = os.environ.get("BATCHGEN_MEM_PROFILE", "0") == "1"
                         memprof_base = 0
@@ -2452,6 +2927,7 @@ class BatchGenWorker:
                             )
                             torch.cuda.reset_peak_memory_stats()
                         prefill_start = time.perf_counter()
+                        _prefill_failed = False
                         try:
                             with torch.inference_mode():
                                 self._traj.restore_frontiers(
@@ -2463,7 +2939,12 @@ class BatchGenWorker:
                                     self.prefill_prepacked(local_prefill_indices)
                                 else:
                                     self.prefill(local_prefill_indices)
+                        except BaseException:
+                            _prefill_failed = True
+                            raise
                         finally:
+                            if _prefill_failed:
+                                self._drain_kda_prefill_offloads()
                             _close_active_prefix_materializations(
                                 prefix_reuse=self._prefix, obs=self._step_observability_engine,
                                 decode_ctx=decode_ctx, torch_device=self.torch_device, rank=self.rank,
@@ -2482,54 +2963,76 @@ class BatchGenWorker:
                                 except Exception as exc:
                                     logging.error(f"[MEMPROF] Rank {self.rank}: dump failed: {exc}")
                                 torch.cuda.memory._record_memory_history(enabled=None)
-                        prefill_time += time.perf_counter() - prefill_start
+                        post.start = post.last = time.perf_counter()
+                        prefill_time += post.start - prefill_start
+                    else:
+                        post.start = post.last = time.perf_counter()
 
-                        offload_start = time.perf_counter()
-                        num_retired = wrapper_phase.retire_pending_prefill_offloads(device=self.torch_device, reason="end of prefill")
-                        self._prefill_engine._require_model_binder()._verify_prefill_pool_offload_bytes()
-                        self._prefill_engine._finish_prefill_pool_wave()
-                        self._prefix.commit_for_prefill(
-                            local_prefill_indices, enable_prefix_cache=self.enable_prefix_cache,
-                            global_batch=self.global_batch, traj_store=self._traj, rank_ctx=self.rank_ctx,
-                            seq_table=self.seq_table, kv_state=self._kv_state, core_engine=self.core_engine,
-                            parallel_manager=self.parallel_manager, debug_values=self._debug_state_values,
-                            obs=self._step_observability_engine, decode_ctx=decode_ctx,
-                        )
-                        kda_lifecycle.offload_wave_prefill_states(
-                            self._traj, self.seq_table, self.global_batch, local_prefill_indices,
-                            rank_ctx=self.rank_ctx, kv_state=self._kv_state, prefix_reuse=self._prefix,
-                            core_engine=self.core_engine, model_context_length=self.model_context_length,
-                            parallel_manager=self.parallel_manager,
-                        )
-                        if num_retired:
-                            logging.info(f"[PREFILL_SYNC] Rank {self.rank}: waited on {num_retired} async KV offload tasks in {time.perf_counter() - offload_start:.2f}s")
-
-                    transport_only_passes = global_passes - local_passes
-                    if transport_only_passes:
-                        resident_padding = hasattr(self.parallel_manager, "prefill_uses_resident_ep") and self.parallel_manager.prefill_uses_resident_ep()
-                        replica_padding = not resident_padding and self._cross_transport.replica_plan_installed
+                    padding_passes = global_passes - local_passes
+                    if padding_passes or extra_transport_passes:
                         transport_start = time.perf_counter()
-                        decode_group = self._phase_runtime.server_layout.decode.attention.group_size
-                        with self._weight_passes.scope("prefill"):
-                            for transport_pass in range(transport_only_passes):
-                                self.feed_watchdog()
-                                self._weight_passes.begin(carry=transport_pass + 1 < transport_only_passes, produce_only=replica_padding)
-                                if not replica_padding:
-                                    with torch.inference_mode():
-                                        if resident_padding:
-                                            self._rank_sync_engine.sync_prefill_moe_rank_counts(
-                                                rank=self.rank, world_size=self.world_size, torch_device=self.torch_device,
-                                                parallel_manager=self.parallel_manager, local_token_count=0,
-                                                reason="resident_padding_pass",
-                                                decode_attn_tp_size=decode_group,
-                                            )
-                                            self.parallel_manager.run_resident_ep_collective_only_prefill()
-                                        else:
-                                            self.parallel_manager.run_streamed_sp8_transport_only_prefill(1)
-                                self._weight_passes.end()
+                        if padding_passes:
+                            self._run_prefill_padding_passes(padding_passes, streamed)
+                        if extra_transport_passes:
+                            self._run_prefill_padding_passes(extra_transport_passes, None)
                         prefill_time += time.perf_counter() - transport_start
+                    post.mark("padding")
+
+                    if local_prefill_indices:
+                        num_retired = wrapper_phase.retire_pending_prefill_offloads(device=self.torch_device, reason="end of prefill")
+                        post.mark("kv_offload_wait")
+                        self._prefill_engine._require_model_binder()._verify_prefill_pool_offload_bytes()
+                        post.mark("verify")
+                        if not self.rank_ctx.cross_group_prefill:
+                            self._prefill_engine._finish_prefill_pool_wave()
+                            self._prefix.commit_for_prefill(
+                                local_prefill_indices, enable_prefix_cache=self.enable_prefix_cache,
+                                global_batch=self.global_batch, traj_store=self._traj, rank_ctx=self.rank_ctx,
+                                seq_table=self.seq_table, kv_state=self._kv_state, core_engine=self.core_engine,
+                                parallel_manager=self.parallel_manager, debug_values=self._debug_state_values,
+                                obs=self._step_observability_engine, decode_ctx=decode_ctx,
+                            )
+                            post.mark("prefix_commit")
+                        try:
+                            written_kda_records = kda_lifecycle.offload_wave_prefill_states(
+                                self._traj, self.seq_table, self.global_batch, local_prefill_indices,
+                                rank_ctx=self.rank_ctx, kv_state=self._kv_state, prefix_reuse=self._prefix,
+                                core_engine=self.core_engine, model_context_length=self.model_context_length,
+                                parallel_manager=self.parallel_manager,
+                            )
+                        except Exception as exc:
+                            write_error = exc
+                        post.mark("kda_offload")
+                        if num_retired:
+                            logging.info(
+                                f"[PREFILL_SYNC] Rank {self.rank}: waited on {num_retired} "
+                                f"async KV offload tasks in {post.seconds['kv_offload_wait']:.2f}s"
+                            )
+
+                    self._sync_prefill_handoff(decode_group_indices, written_kda_records, write_error)
+                    post.mark("handoff_sync")
+                    if self.rank_ctx.cross_group_prefill:
+                        self._traj.retain_written_kda_records()
+                        post.mark("kda_retain")
+                        if self.enable_prefix_cache:
+                            if self._traj.commit_requested(self._debug_state_values):
+                                dist.barrier(group=self._decode_attention_group())
+                                self._traj.release_attachments(
+                                    [self.global_batch.get_sequence(uuid).global_idx for uuid in prefill_uuids],
+                                    rank=self.rank,
+                                )
+                            self._prefill_engine._finish_prefill_pool_wave()
+                            self._prefix.commit_for_prefill(
+                                decode_group_indices, enable_prefix_cache=self.enable_prefix_cache,
+                                global_batch=self.global_batch, traj_store=self._traj, rank_ctx=self.rank_ctx,
+                                seq_table=self.seq_table, kv_state=self._kv_state, core_engine=self.core_engine,
+                                parallel_manager=self.parallel_manager, debug_values=self._debug_state_values,
+                                obs=self._step_observability_engine, decode_ctx=decode_ctx,
+                            )
+                            post.mark("prefix_commit")
 
                     self._step_observability_engine._nsys_prefill_profile_end(decode_ctx, prefill_profile_active)
+                    post.mark("profile_end")
                     self._step_observability_engine._mark_phase_end("prefill")
                     unregister_fp8_weights(model=self.model, loaded_model_config=self.loaded_model_config, model_config=self.model_config)
                     for uuid in prefill_uuids:
@@ -2538,8 +3041,29 @@ class BatchGenWorker:
                     update_batch_status(self.global_batch, self.rank, prefill_uuids, SequenceStatus.PREFILLED, StatusEdge.PREFILL)
                     pool_rank_ready_s = time.perf_counter() - pool_wave_start if pool_wave_start is not None else None
                     dist.barrier()
+                    if written_kda_records:
+                        kda_lifecycle.free_prefill_states(
+                            self._traj.kda_record_store,
+                            self._traj.free_prefill_kda_sequences,
+                            written_kda_records,
+                            rank=self.rank,
+                        )
                     self._traj.finalize_frontiers(rank_ctx=self.rank_ctx)
-                    self._traj.retain_written_kda_records()
+                    if not self.rank_ctx.cross_group_prefill:
+                        retain_start = time.perf_counter()
+                        self._traj.retain_written_kda_records()
+                        post.seconds["kda_retain"] = time.perf_counter() - retain_start
+                    kda_store = self._traj.kda_record_store
+                    post.report(
+                        "PREFILL_POST",
+                        self.rank,
+                        sum(
+                            kda_store.record_for(sid).written_bytes
+                            for sid in written_kda_records
+                        ) if kda_store is not None else 0,
+                        None,
+                        retain_after_end=0.0 if self.rank_ctx.cross_group_prefill else post.seconds["kda_retain"],
+                    )
                     if pool_wave_start is not None:
                         logging.info(
                             "[METRICS] %s",
@@ -2570,11 +3094,19 @@ class BatchGenWorker:
 
             # 2. DECODE PHASE
             while self.global_batch.has_prefilled() or self.global_batch.has_in_decode() or self.global_batch.has_on_hold():
-                prepare_decode_wave_model_and_kv(
-                    rank=self.rank, local_rank=self.local_rank, comm=self._rank_sync_engine.comm,
-                    max_decode_rank_bsz=self._max_decode_rank_bsz, load_decode_model=self._load_decode_model,
-                    init_gpu_kv_with_actual_size=self._init_gpu_kv_with_actual_size,
+                p2d = _PhaseSpans(
+                    "activate_decoding", "kv_remap", "kda_restore",
+                    "host_kv_load", "config_decode",
                 )
+                self._p2d = p2d
+                try:
+                    prepare_decode_wave_model_and_kv(
+                        rank=self.rank, local_rank=self.local_rank, comm=self._rank_sync_engine.comm,
+                        max_decode_rank_bsz=self._max_decode_rank_bsz, load_decode_model=self._load_decode_model,
+                        init_gpu_kv_with_actual_size=self._init_gpu_kv_with_actual_size,
+                    )
+                finally:
+                    self._p2d = None
                 self._phase_runtime.enter_decode_phase(self._build_decode_phase_context(), rank=self.rank)
                 try:
                     decode_ctx = self._decode_phase_context()
@@ -2613,6 +3145,13 @@ class BatchGenWorker:
                     )
                     local_decode_indices = wave_cfg.local_decode_indices
                     config_decode_time += wave_cfg.config_elapsed_s
+                    p2d.seconds["kda_restore"] = wave_cfg.kda_restore_s
+                    p2d.seconds["host_kv_load"] = wave_cfg.host_kv_load_s
+                    p2d.seconds["config_decode"] = max(
+                        0.0, wave_cfg.config_elapsed_s - wave_cfg.host_kv_load_s
+                    )
+                    kda_bytes = wave_cfg.kda_bytes
+                    host_kv_bytes = wave_cfg.host_kv_bytes
                     del wave_cfg
 
                     decode_start = time.perf_counter()
@@ -2625,6 +3164,8 @@ class BatchGenWorker:
                         self._step_observability_engine._log_phase_switch(
                             "decode", rank=self.rank, persistent_phase=self._persistent_phase_enabled()
                         )
+                        p2d.last = time.perf_counter()
+                        p2d.report("P2D_DETAIL", self.rank, kda_bytes, host_kv_bytes)
                         self.decoding_continuous(new_tokens, decode_uuids, local_decode_indices)
                     self._step_observability_engine._mark_phase_end("decode")
                     decoding_time += time.perf_counter() - decode_start
@@ -2684,10 +3225,12 @@ class BatchGenWorker:
     def prefill(self, batch: list[int]):
         """Run padded prefill through ``PrefillEngine``."""
         completion_ctx = self._make_completion_context()
+        streamed = getattr(self, "_streamed_prefill_sync", None)
         result = self._prefill_engine.prefill(
             batch, feed_watchdog=self.feed_watchdog, completion_ctx=completion_ctx,
             attn_group_size=self._phase_runtime.server_layout.prefill.attention.group_size,
             capture_spec_prefill=self._capture_spec_prefill if self._spec_settings is not None else None,
+            **({"streamed_prefill": streamed} if streamed is not None else {}),
         )
         self._commit_spec_prefill_tokens(batch)
         return result
@@ -2696,11 +3239,14 @@ class BatchGenWorker:
         """Run prepacked (or pooled-prefix) prefill through ``PrefillEngine``."""
         completion_ctx, decode_ctx = self._make_completion_context(), self._decode_phase_context()
         prefill_group = self._phase_runtime.server_layout.prefill.attention.group_size
+        streamed = getattr(self, "_streamed_prefill_sync", None)
         result = self._prefill_engine.prefill_prepacked(
             batch, token_cap=self._server_prefill_token_cap(),
             feed_watchdog=self.feed_watchdog, completion_ctx=completion_ctx, decode_ctx=decode_ctx,
             capture_spec_prefill=self._capture_spec_prefill if self._spec_settings is not None else None,
             attn_group_size=prefill_group,
+            enqueue_kda_prefill_offload=self._enqueue_kda_prefill_offload,
+            **({"streamed_prefill": streamed} if streamed is not None else {}),
         )
         self._commit_spec_prefill_tokens(batch)
         return result

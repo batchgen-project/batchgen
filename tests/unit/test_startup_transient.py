@@ -338,6 +338,7 @@ SERVER_CONFIG = {
     "host_kv_gib": 1.0, "host_kv_pages": 8,
     "device_kv_gib": 1.0, "device_kv_pages": 8,
     "gpu_memory_frac": 0.9, "max_pool": 8,
+    "prefill_wave_tokens": 524288,
 }
 
 

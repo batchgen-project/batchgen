@@ -3,9 +3,10 @@
 An executor is one serve group: a single rank under pure DP, or the G ranks
 that prefill a group's sequences in TP-G lockstep. A profile turns the four
 features of ``wave_plan.prefill_plan_work`` into that executor's predicted
-seconds. The coefficients are a measured fit, so a profile is only valid for
-the exact model, machine and group it was fitted on; lookup is therefore
-explicit and returns ``None`` rather than falling back.
+seconds. The coefficients are a measured fit unless ``fitted`` is False (a
+structural prior, see its entry), so a profile is only valid for the exact
+model, machine and group it was built for; lookup is therefore explicit and
+returns ``None`` rather than falling back.
 """
 
 from __future__ import annotations
@@ -13,6 +14,8 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from typing import Optional
+
+from batchgen.config.model_identity import registered_executor_cost_profile_specs
 
 logger = logging.getLogger(__name__)
 _unknown_capabilities_logged: set[tuple[int, int]] = set()
@@ -22,9 +25,11 @@ _unknown_capabilities_logged: set[tuple[int, int]] = set()
 class ExecutorCostProfile:
     model: str
     machine: str  # label only; matching uses the device properties below
-    compute_capability: tuple[int, int]
+    # ``(major, minor)``; a ``None`` minor matches every minor of that major,
+    # for a profile that holds across one architecture family's parts.
+    compute_capability: tuple[int, Optional[int]]
     memory_gib: tuple[float, float]  # inclusive range of total device memory
-    # Ranks per executor: 1 is a pure-DP rank, 8 one K3 serve group. A group's
+    # Ranks per executor: 1 is a pure-DP rank, 8 one linear-attention serve group. A group's
     # seconds change with its TP width, so this always matches exactly.
     group_size: int
     # The world the fit holds for. Set, it matches exactly: an executor whose
@@ -37,6 +42,14 @@ class ExecutorCostProfile:
     per_1e9_attention_pairs: float
     per_100_item_rows: float
     per_chunk: float
+    # False marks a structural prior rather than a measured fit: the terms
+    # and their relative weights follow the executor's cost structure, the
+    # absolute values were not regressed from samples. Provenance only.
+    fitted: bool = True
+
+    def matches_capability(self, capability: tuple[int, int]) -> bool:
+        major, minor = self.compute_capability
+        return capability[0] == major and (minor is None or capability[1] == minor)
 
     def seconds(
         self,
@@ -57,7 +70,7 @@ class ExecutorCostProfile:
 # Empirical GPT-OSS-120B prefill executor fit (sm_90, ~141 GB device,
 # 4-rank world). The pair term
 # encodes full causal attention, so this profile must not be transferred
-# to another model: GLM-5.2 DSA runs a sparse indexer instead and its cost has
+# to another model: sparse-indexer DSA runs a sparse indexer instead and its cost has
 # no full-attention pair term at all.
 PROFILES: tuple[ExecutorCostProfile, ...] = (
     ExecutorCostProfile(
@@ -76,7 +89,7 @@ PROFILES: tuple[ExecutorCostProfile, ...] = (
         per_100_item_rows=0.3697124295421248,
         per_chunk=0.1405919218614613,
     ),
-    # Kimi-Linear-48B-A3B, one 8-rank serve group of a two-node world, fitted
+    # 48B-A3B linear-attention model, one 8-rank serve group of a two-node world, fitted
     # from the dual-node gate ledger run; see internal records for the samples,
     # the residual report and the identifiability analysis.
     #
@@ -111,6 +124,22 @@ PROFILES: tuple[ExecutorCostProfile, ...] = (
         per_chunk=0.0,
     ),
 )
+_BUILTIN_PROFILES = PROFILES
+
+
+def _active_profiles() -> tuple[ExecutorCostProfile, ...]:
+    """Built-in profiles plus any registered by L4 model configs.
+
+    Tests that monkeypatch ``PROFILES`` replace the whole search table cleanly
+    without seeing external registrations.
+    """
+    if PROFILES is not _BUILTIN_PROFILES:
+        return PROFILES
+    extra = tuple(
+        ExecutorCostProfile(**spec)
+        for spec in registered_executor_cost_profile_specs()
+    )
+    return PROFILES + extra
 
 
 def find_executor_cost_profile(
@@ -138,7 +167,8 @@ def find_executor_cost_profile(
     """
 
     capability = tuple(compute_capability)
-    if capability != (9, 0):
+    profiles = _active_profiles()
+    if not any(profile.matches_capability(capability) for profile in profiles):
         if capability not in _unknown_capabilities_logged:
             logger.info(
                 "No executor cost profile for compute capability %d.%d; "
@@ -152,11 +182,11 @@ def find_executor_cost_profile(
     # key is the exact model basename.
     model = (model_name or "").lower().rsplit("/", 1)[-1]
     memory_gib = total_memory_bytes / (1 << 30)
-    for profile in PROFILES:
+    for profile in profiles:
         low, high = profile.memory_gib
         if (
             profile.model.lower() == model
-            and capability == profile.compute_capability
+            and profile.matches_capability(capability)
             and low <= memory_gib <= high
             and group_size == profile.group_size
             and (profile.world_size is None or world_size == profile.world_size)

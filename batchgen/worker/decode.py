@@ -48,6 +48,9 @@ class DecodeCandidate:
     # Leading pages of this row that the group's pool ALREADY maps, because a
     # sequence already decoding shares them. Joining them costs nothing.
     resident_shared_pages: int = 0
+    # True when this candidate is resuming from ON_HOLD (already owns a live
+    # recurrent-state slot and partial decode progress).
+    is_on_hold: bool = False
 
 
 @dataclass(frozen=True)
@@ -81,6 +84,11 @@ class DecodeBatchRequest:
     # Number of IN_DECODE rows already resident in each capacity group.  This
     # count is part of the padded-buffer limit and must include existing rows.
     existing_sequence_counts: Tuple[int, ...] = ()
+    # Live free recurrent-state slots (e.g. KDA state items) per DP/TP capacity
+    # group. Empty means the model keeps no per-sequence recurrent state.
+    # Resuming an ON_HOLD row consumes 0 new slots (it already owns one);
+    # admitting a PREFILLED row consumes 1.
+    free_state_slots: Tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -191,15 +199,19 @@ class DecodeScheduler:
     def select_decode_batch(req: DecodeBatchRequest) -> List[str]:
         """Greedily fill the decode batch using live physical capacity.
 
-        Candidates (PREFILLED + ON_HOLD) are admitted in ``global_idx``
-        order. Pure DP charges ``assigned_rank``; TP decode charges the
-        sequence's replicated ``decode_dp_group``. The candidate enumeration
-        and GPU ``get_stats()`` query stay on the worker.
+        Candidates (ON_HOLD first, then PREFILLED, each ordered by
+        ``global_idx``) are admitted using live physical capacity. Pure DP
+        charges ``assigned_rank``; TP decode charges the sequence's replicated
+        ``decode_dp_group``. The candidate enumeration and GPU ``get_stats()``
+        query stay on the worker.
         """
         if not req.candidates:
             return []
 
-        candidates = sorted(req.candidates, key=lambda c: c.global_idx)
+        candidates = sorted(
+            req.candidates,
+            key=lambda c: (0 if c.is_on_hold else 1, c.global_idx),
+        )
 
         group_size = req.attn_tp_size
         if group_size <= 0 or req.world_size % group_size != 0:
@@ -241,6 +253,16 @@ class DecodeScheduler:
                 f"existing_sequence_counts has {len(req.existing_sequence_counts)} groups; "
                 f"expected {num_capacity_groups}"
             )
+        if req.free_state_slots:
+            if len(req.free_state_slots) != num_capacity_groups:
+                raise ValueError(
+                    f"free_state_slots has {len(req.free_state_slots)} groups; "
+                    f"expected {num_capacity_groups}"
+                )
+            if any(free < 0 for free in req.free_state_slots):
+                raise ValueError(
+                    f"free_state_slots must be non-negative: {req.free_state_slots}"
+                )
 
         # A request larger than a whole replica is impossible.  Surface that as
         # an explicit capacity error instead of silently skipping it.  The
@@ -274,6 +296,10 @@ class DecodeScheduler:
             if req.existing_sequence_counts
             else [0] * num_capacity_groups
         )
+        state_slots_available = (
+            list(req.free_state_slots) if req.free_state_slots else None
+        )
+        state_slots_used = [0] * num_capacity_groups
         cap = req.max_rank_bsz  # <= 0 means unlimited
         decode_batch: List[str] = []
 
@@ -291,6 +317,14 @@ class DecodeScheduler:
             # capacity) — prevents overflow of the pre-reserved padded buffers.
             if cap > 0 and capacity_seq_count[r] >= cap:
                 continue
+            # A PREFILLED row needs a free recurrent-state slot; an ON_HOLD row
+            # already holds one and consumes zero new slots on re-entry.
+            if (
+                state_slots_available is not None
+                and not c.is_on_hold
+                and state_slots_used[r] >= state_slots_available[r]
+            ):
+                continue
 
             ledger = capacity_prefix_ledgers[r]
             req_pages = DecodeScheduler.marginal_req_pages(c, ledger)
@@ -299,6 +333,8 @@ class DecodeScheduler:
                 decode_batch.append(c.uuid)
                 capacity_pages_used[r] += req_pages
                 capacity_seq_count[r] += 1
+                if not c.is_on_hold:
+                    state_slots_used[r] += 1
                 # Charge only on admission: a candidate the greedy skipped
                 # loads nothing, so it must leave no credit behind for the
                 # next row of its prefix.

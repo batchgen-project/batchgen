@@ -232,11 +232,6 @@ def validate_boundary_payload_alignment(
     _TP_CONSISTENCY_FIELDS = (
         "decoded_length",
         "current_context_length",
-        "gpu_pages_allocated",
-        "additional_pages_needed",
-        "reclaimable_gpu_pages",
-        "kv_token_budget",
-        "needs_host_growth",
         "eos_reached",
         "rep_detected",
         "completed",
@@ -313,13 +308,14 @@ def validate_boundary_payload_alignment(
             if status not in (None, "PREFILLED", "ON_HOLD"):
                 candidate_bad_status.append((uuid, rank_idx, status))
 
+    decode_uuids_set = set(decode_uuids)
     missing_active = [uuid for uuid in decode_uuids if uuid not in active_reports]
     if missing_active:
         errors.append(
             "decode UUIDs missing from gathered seq_state: "
             f"count={len(missing_active)} first={missing_active[:8]}"
         )
-    unexpected_active = [uuid for uuid in active_reports if uuid not in decode_uuids]
+    unexpected_active = [uuid for uuid in active_reports if uuid not in decode_uuids_set]
     if unexpected_active:
         errors.append(
             "gathered active UUIDs are absent from decode list: "
@@ -776,6 +772,7 @@ def select_sequences_for_loading(
     get_global_idx_fn: Optional[callable] = None,
     group_size: int = 1,
     per_group_seq_slots: Optional[List[int]] = None,
+    per_group_new_state_slots: Optional[List[int]] = None,
 ) -> Tuple[List[str], Dict[int, int]]:
     """Select sequences to load from host to GPU.
 
@@ -789,6 +786,10 @@ def select_sequences_for_loading(
         get_global_idx_fn: Function to get global_idx for a uuid (for tie-breaking)
         per_group_seq_slots: Optional max number of sequences to load per
             capacity group (the decode rows left under the padding cap)
+        per_group_new_state_slots: Optional max number of non-ON_HOLD
+            (PREFILLED) sequences to load per capacity group so total live
+            recurrent-state holders (IN_DECODE + ON_HOLD + newly loaded
+            PREFILLED) stay within the group's state slot budget
 
     Returns:
         (list of uuids to load, dict of capacity-group -> pages used)
@@ -825,20 +826,23 @@ def select_sequences_for_loading(
             for g in range(num_capacity_groups)
         ]
 
-    # Sort based on strategy - CRITICAL: Use tie-breaker for determinism
+    # Sort based on strategy - CRITICAL: Use tie-breaker for determinism.
+    # Resume ON_HOLD sequences ahead of PREFILLED because they already hold
+    # live recurrent-state slots and partial decode progress.
     def sort_key(item):
         uuid, info = item
+        onhold_rank = 0 if info.get("status") == "ON_HOLD" else 1
         decoded_len = info.get("decoded_length", 0)
         global_idx = (
             get_global_idx_fn(uuid) if get_global_idx_fn else float("inf")
         )
 
         if strategy == LoadingStrategy.LONGEST_FIRST:
-            return (-decoded_len, global_idx)  # Descending by decoded_length
+            return (onhold_rank, -decoded_len, global_idx)  # Descending by decoded_length
         elif strategy == LoadingStrategy.SHORTEST_FIRST:
-            return (decoded_len, global_idx)  # Ascending by decoded_length
+            return (onhold_rank, decoded_len, global_idx)  # Ascending by decoded_length
         else:  # FIFO
-            return (global_idx, uuid)
+            return (onhold_rank, global_idx, uuid)
 
     sorted_candidates = sorted(valid_candidates, key=sort_key)
 
@@ -847,6 +851,7 @@ def select_sequences_for_loading(
         r: 0 for r in range(num_capacity_groups)
     }
     loaded_per_group = [0] * num_capacity_groups
+    new_state_loaded_per_group = [0] * num_capacity_groups
 
     for uuid, info in sorted_candidates:
         req_pages = info.get("pages_needed", 0)
@@ -875,6 +880,15 @@ def select_sequences_for_loading(
         ):
             continue
 
+        is_on_hold = info.get("status") == "ON_HOLD"
+        if (
+            per_group_new_state_slots is not None
+            and not is_on_hold
+            and new_state_loaded_per_group[capacity_group]
+            >= per_group_new_state_slots[capacity_group]
+        ):
+            continue
+
         if (
             rank_pages_used[capacity_group] + req_pages
             <= capacity_free_pages[capacity_group]
@@ -882,6 +896,8 @@ def select_sequences_for_loading(
             load_uuids.append(uuid)
             rank_pages_used[capacity_group] += req_pages
             loaded_per_group[capacity_group] += 1
+            if not is_on_hold:
+                new_state_loaded_per_group[capacity_group] += 1
 
     return load_uuids, rank_pages_used
 

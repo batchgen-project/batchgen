@@ -932,17 +932,6 @@ def test_host_arena_allocator_uses_a_negative_pseudo_sid_and_retains():
 class _FakeTorch:
     uint8 = "uint8"
 
-    def __init__(self):
-        self.empty_calls = []
-
-    def empty(self, shape, dtype=None):
-        self.empty_calls.append((tuple(shape), dtype))
-        nbytes = 1
-        for dim in shape:
-            nbytes *= int(dim)
-        return _FakeTensor(nbytes)
-
-
 class _FakeTensor:
     """The slice of tensor behavior ``_write_blob`` actually uses."""
 
@@ -1023,12 +1012,16 @@ def test_host_arena_allocator_does_not_downgrade_a_real_bug():
         allocator.store(page_count=3, unit_chunks=((),))
 
 
-def test_host_arena_allocator_learns_the_staging_shape_once():
+def test_host_arena_allocator_reuses_the_staging_window_with_zero_padding():
+    torch = pytest.importorskip("torch")
+
     """The arena is read back once per geometry, not on every commit."""
 
     class _View:
         def __init__(self):
             self.read_backs = 0
+            self.writes = []
+            self.staging = None
 
         def register_sequences(self, sids):
             return None
@@ -1044,10 +1037,12 @@ def test_host_arena_allocator_learns_the_staging_shape_once():
 
         def read_sequence_kv_to_cpu(self, sid):
             self.read_backs += 1
-            return (_FakeTensor(2 * HOST_PAGE_BYTES), None)
+            self.staging = torch.full((2 * HOST_PAGE_BYTES,), 255, dtype=torch.uint8)
+            return self.staging, None
 
         def write_sequence_kv_from_cpu(self, sid, k, v):
-            return None
+            assert k is self.staging
+            self.writes.append(bytes(k.tolist()))
 
         def retain_sequence_pages(self, sid, page_ids):
             return list(page_ids)
@@ -1057,19 +1052,21 @@ def test_host_arena_allocator_learns_the_staging_shape_once():
 
     view = _View()
     sids = iter([-21, -22, -23])
-    torch_module = _FakeTorch()
     allocator = HostKVSnapshotArenaAllocator(
         host_views_provider=lambda: {0: view},
         page_tokens=PAGE_TOKENS,
         host_page_bytes_all_layers=HOST_PAGE_BYTES,
         next_pseudo_sid=lambda: next(sids),
-        torch_module=torch_module,
     )
-    for _ in range(3):
-        allocator.store(page_count=2, unit_chunks=((_FakeTensor(64),),))
+    for value, size in enumerate((64, 32, 64), start=1):
+        chunk = torch.full((size,), value, dtype=torch.uint8)
+        allocator.store(page_count=2, unit_chunks=((chunk,),))
 
     assert view.read_backs == 1
-    assert torch_module.empty_calls == [((2 * HOST_PAGE_BYTES,), "uint8")] * 2
+    assert view.writes == [
+        bytes([value]) * size + bytes(2 * HOST_PAGE_BYTES - size)
+        for value, size in enumerate((64, 32, 64), start=1)
+    ]
 
 
 # ---------------------------------------------------------------------------

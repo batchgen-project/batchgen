@@ -43,6 +43,7 @@ MODULE_CONTRACT = {
     ),
     "reads": (
         "ctx.facts",
+        "ctx.prefill_attn_group_size",
         "ctx.prefix",
         "ctx.sched",
         "ctx.sched.pool.get_sequence",
@@ -77,6 +78,7 @@ MODULE_CONTRACT = {
         "selection.candidates[].is_evicted",
         "selection.candidates[].node_id",
         "selection.candidates[].uuid",
+        "ctx.wave_compute_tokens",
         "shared_segments.get",
     ),
     "writes": (),
@@ -154,6 +156,7 @@ def _make_prefill_selection_request(
     model_context_length: Optional[int] = None,
     core_engine: Optional[Any] = None,
     parallel_manager: Optional[Any] = None,
+    free_rank_placement: bool = False,
 ) -> PrefillSelectionRequest:
     """Snapshot the candidate metadata `select_prefill_batch` consumes."""
     resolved_pool = pool if pool is not None else ctx.sched.pool
@@ -202,9 +205,21 @@ def _make_prefill_selection_request(
         )
 
     resolved_prefix.note_wave_credit(bool(shared_segments))
+    # Clause C7: every wave is formed against the planner's budget.
+    wave_budget = int(ctx.wave_compute_tokens)
+    if wave_budget <= 0:
+        raise RuntimeError(
+            "prefill wave formation needs the planner's positive "
+            f"compute-token budget, got {wave_budget}")
     candidates = []
     for uuid in all_candidates:
         seq = resolved_pool.get_sequence(uuid)
+        # The attached cached prefix is restored, not computed (clause C7).
+        prefix_state = resolved_prefix.prefix_sequence_states.get(seq.global_idx)
+        cached_tokens = (
+            int(prefix_state.compute_cached_tokens)
+            if prefix_state is not None else 0
+        )
         seq_node = resolved_rank_ctx.node_of(seq.assigned_rank)
         G = resolved_attn_tp
         if G > 1:
@@ -237,6 +252,16 @@ def _make_prefill_selection_request(
             host_kv_replication_factor=1,
             prefill_order=getattr(seq, "prefill_order", None),
             shared_prefix_segments=shared_segments.get(uuid, ()),
+            # Clause C7: what this candidate's prefill computes (prompt
+            # minus the prefix restored from cache).
+            computed_tokens=max(0, int(seq.prompt_length) - cached_tokens),
+            # The same re-entry test the wave placement pins by
+            # (``_assign_ranks_for_prefix_sharing``): the rank holding the
+            # sequence's Host KV is the one that must prefill it.
+            rank_pinned=(
+                seq.status == SequenceStatus.EVICTED
+                or getattr(seq, "evicted_token_ids", None) is not None
+            ),
         ))
     return PrefillSelectionRequest(
         candidates=tuple(candidates),
@@ -258,9 +283,14 @@ def _make_prefill_selection_request(
             tuple(per_node_host_reclaimable)
             if per_node_host_reclaimable is not None else None
         ),
-        # 方案甲: each admitted sequence also reserves its KDA record pages
+        # Each admitted sequence also reserves its KDA record pages
         # in the combined host budget.
         kda_record_pages=int(kda_record_pages),
+        # Clause C7: every wave is formed against the planner's budget.
+        group_compute_token_budget=wave_budget,
+        prefill_attn_group_size=int(ctx.prefill_attn_group_size),
+        decode_attn_group_size=int(ctx.facts.attn_tp_size),
+        free_rank_placement=bool(free_rank_placement),
     )
 
 
@@ -481,6 +511,7 @@ class PrefillPolicy:
         reserve_kda_records: Optional[Callable[[List[str]], None]] = None,
         rollback_kda_record_reservations: Optional[Callable[[List[int]], None]] = None,
         kda_record_pages_per_sequence: Optional[Callable[[], int]] = None,
+        prefill_group_pool_budgets: Optional[Callable[[], dict]] = None,
     ) -> PrefillReservationOutcome:
         """Atomically reserve Host-KV pages before ``IN_PREFILL`` is published."""
         resolved_rank_ctx = (
@@ -515,6 +546,14 @@ class PrefillPolicy:
             if prefill_state is not None:
                 return prefill_state.pool_wave
             return None
+
+        def _current_pool_waves():
+            if prefill_state is not None:
+                group_waves = getattr(prefill_state, "pool_group_waves", None)
+                if group_waves:
+                    return tuple(group_waves.values())
+            wave = _current_pool_wave()
+            return () if wave is None else (wave,)
 
         def _kda_pages_per_seq() -> int:
             if kda_record_pages_per_sequence is not None:
@@ -580,10 +619,11 @@ class PrefillPolicy:
                 if attach_prefix_cache is not None:
                     attach_prefix_cache(prefill_uuids)
                 else:
-                    def plan_wave(uuids, prefix_states):
-                        return plan_prefill_pool_wave(
-                            uuids, prefix_states, token_cap=token_cap, attn_group_size=attn_group_size,
-                        )
+                    def plan_wave(uuids, prefix_states, *, budget=None):
+                        kwargs = dict(token_cap=token_cap, attn_group_size=attn_group_size)
+                        if budget is not None:
+                            kwargs["budget"] = budget
+                        return plan_prefill_pool_wave(uuids, prefix_states, **kwargs)
 
                     prefix.attach_for_prefill(
                         prefill_uuids,
@@ -602,6 +642,7 @@ class PrefillPolicy:
                         ),
                         replace_prefix_lookup_hits=replace_prefix_lookup_hits,
                         settle_trajectory_restore_plan=settle_trajectory_restore_plan,
+                        prefill_group_pool_budgets=prefill_group_pool_budgets,
                     )
             if build_reservation_plan is not None:
                 reservations, owner_requests = build_reservation_plan(prefill_uuids)
@@ -692,7 +733,7 @@ class PrefillPolicy:
         try:
             if owner_requests:
                 resolved_host_view.register_sequences(global_ids)
-                if _current_pool_wave() is not None and allocate_pool_host_pages is not None:
+                if _current_pool_waves() and allocate_pool_host_pages is not None:
                     allocate_pool_host_pages(
                         _host_views(),
                         {
@@ -778,19 +819,18 @@ class PrefillPolicy:
                         "Rank %s: failed to rollback KDA record reservations",
                         rank,
                     )
-            wave = _current_pool_wave()
-            if wave is not None:
+            for wave in _current_pool_waves():
                 for sid in prefix.drop_wave_refs(
                     wave.global_ids, wave.segment_sids.values()
                 ):
                     try:
                         resolved_host_view.release_sequence_pages([sid])
                     except Exception:
-                        pass
+                        logging.exception("Rank %s: pool rollback failed for sid %s", rank, sid)
                     try:
                         resolved_host_view.unregister_sequences([sid])
                     except Exception:
-                        pass
+                        logging.exception("Rank %s: pool unregister failed for sid %s", rank, sid)
             _release_attachments(wave_global_ids)
             _suspend_credit("rolled_back_after_allocator_failure")
             if prefill_state is not None:

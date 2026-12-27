@@ -172,11 +172,12 @@ def _install_packer(monkeypatch, ranks, recorder):
     """
 
     def pack_wave_ranks(prompts, *, world_size, block_tokens, chunk_tokens,
-                        profile, fixed=()):
+                        profile, fixed=(), max_items_per_rank=None):
         recorder["prompts"] = [list(prompt) for prompt in prompts]
         recorder["fixed"] = list(fixed)
         recorder["block_tokens"] = block_tokens
         recorder["chunk_tokens"] = chunk_tokens
+        recorder["max_items_per_rank"] = max_items_per_rank
         return SimpleNamespace(
             ranks=tuple(ranks), predicted=(0.0,) * world_size, round_used=3
         )
@@ -287,6 +288,7 @@ def test_worker_reassigns_only_single_node_pure_dp_waves(nodes, group_size, expe
     start = source.rindex("\n", 0, source.index("reassigned_wave = False"))
     end = source.index("if prefill_uuids and not self._run_prefill_wave_reserve", start)
     worker = Mock(rank_ctx=RankContext(0, 2 * nodes, 0, 2, group_size))
+    worker._free_queueing_rank_placement.return_value = False
     worker.global_batch.get_sequence.return_value.status = SequenceStatus.QUEUEING
     worker._prefill_engine._prefix_rank_packing_mode.return_value = True
     namespace = dict(self=worker, prefill_uuids=["q0"], pool_wave_start=0.0,
@@ -414,7 +416,7 @@ def test_opt_out_mode_still_uses_the_legacy_assigner(monkeypatch):
     worker_state = _packing_worker(0, seqs, {"q0": 4})
     worker_state.args.prefix_rank_assignment_mode = "global_idx"
     _assignment_method()(worker_state, ["q0", "q1"], current_wave=True)
-    assert len(calls) == 1 and calls[0][0] == [[4, 5, 6], [7, 8]]
+    assert len(calls) == 1 and [[int(t) for t in p] for p in calls[0][0]] == [[4, 5, 6], [7, 8]]
     assert calls[0][1]["initial_loads"] == [0, 0]
     assert recorder == {}  # the packer was never consulted
     assert (seqs["q0"].assigned_rank, seqs["q1"].assigned_rank) == (0, 1)

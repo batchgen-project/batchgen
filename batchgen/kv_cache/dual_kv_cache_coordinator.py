@@ -27,6 +27,7 @@ import logging
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
+import numpy as np
 import torch
 
 from batchgen.kv_cache.gpu_paged_kv_manager import (
@@ -60,8 +61,26 @@ class DualPoolPageKeys:
 	@classmethod
 	def from_rows(cls, primary, auxiliary) -> "DualPoolPageKeys":
 		return cls(
-			primary=tuple(tuple(int(key) for key in row) for row in primary),
-			auxiliary=tuple(tuple(int(key) for key in row) for row in auxiliary),
+			primary=tuple(
+				row
+				if (isinstance(row, tuple) and (not row or type(row[0]) is int))
+				else (
+					tuple(row)
+					if (isinstance(row, list) and (not row or type(row[0]) is int))
+					else tuple(map(int, row))
+				)
+				for row in primary
+			),
+			auxiliary=tuple(
+				row
+				if (isinstance(row, tuple) and (not row or type(row[0]) is int))
+				else (
+					tuple(row)
+					if (isinstance(row, list) and (not row or type(row[0]) is int))
+					else tuple(map(int, row))
+				)
+				for row in auxiliary
+			),
 		)
 
 	def __post_init__(self) -> None:
@@ -106,6 +125,19 @@ class DualKVCacheCoordinator:
 				f"primary={primary.config.page_size_tokens}, "
 				f"aux={auxiliary.config.page_size_tokens}"
 			)
+		# Decode context parallel shards BOTH pools with one ownership: the
+		# tables are addressed by the same (slot, local page) pair, so a pair
+		# where only one pool converts global->local would silently misalign
+		# the indexer cache against the latent cache.
+		if (
+			primary.kv_ownership != auxiliary.kv_ownership
+			or primary.kv_ownership_rank != auxiliary.kv_ownership_rank
+		):
+			raise ValueError(
+				"DSA primary/aux GPU KV ownership mismatch: "
+				f"primary=({primary.kv_ownership}, {primary.kv_ownership_rank}), "
+				f"auxiliary=({auxiliary.kv_ownership}, {auxiliary.kv_ownership_rank})"
+			)
 		# STICKY: has keyed (deduplicated) allocation ever touched either
 		# pool's free stack? Once it has, the two pools' physical page ids are
 		# permanently independent and may never be compared again until both
@@ -116,6 +148,7 @@ class DualKVCacheCoordinator:
 			primary.has_shared_page_keys
 			or auxiliary.has_shared_page_keys
 		)
+		self._page_tables_verified_mirrored = False
 
 	# -- Lifecycle --
 
@@ -139,6 +172,7 @@ class DualKVCacheCoordinator:
 		# point: on an already-initialized manager it warns and returns
 		# without touching allocator state.
 		self._keyed_pages_assigned = False
+		self._page_tables_verified_mirrored = False
 
 	@property
 	def is_initialized(self) -> bool:
@@ -263,6 +297,51 @@ class DualKVCacheCoordinator:
 		self._assert_mirrored_sequence_pages(sequence_id, "extend_pages_for_sequence")
 		return added
 
+	def extend_pages_for_sequences(
+		self,
+		sequence_ids: Sequence[int],
+		new_total_tokens: Sequence[int],
+	) -> List[int]:
+		"""Batched mirrored extension across both primary and auxiliary pools."""
+		if len(sequence_ids) != len(new_total_tokens):
+			raise ValueError(
+				"extend_pages_for_sequences: sequence_ids and new_total_tokens must have equal length"
+			)
+		if not sequence_ids:
+			return []
+		missing_ids: List[int] = []
+		missing_pages: List[int] = []
+		for seq_id, tokens in zip(sequence_ids, new_total_tokens):
+			primary_state = self.primary._sequences.get(seq_id)
+			if primary_state is None:
+				raise KeyError(
+					f"extend_pages_for_sequences: sequence {seq_id} is not allocated"
+				)
+			required = int(self.primary._geometry.required_pages(tokens))
+			missing = max(0, required - int(primary_state.pages.numel()))
+			if missing > 0:
+				missing_ids.append(seq_id)
+				missing_pages.append(missing)
+		if missing_ids:
+			self._preflight_grow(missing_ids, missing_pages, "extend_pages_for_sequences")
+		rollback_allocs: Dict[int, List[int]] = {}
+		try:
+			added_list = self.primary.extend_pages_for_sequences(
+				sequence_ids, new_total_tokens
+			)
+			for seq_id, added in zip(sequence_ids, added_list):
+				if added:
+					state = self.primary._sequences[seq_id]
+					rollback_allocs[seq_id] = state.pages[-added:].tolist()
+			self.auxiliary.extend_pages_for_sequences(sequence_ids, new_total_tokens)
+		except Exception:
+			self._rollback_allocations(self.primary, rollback_allocs)
+			raise
+		self._assert_fast_mirrored_counts("extend_pages_for_sequences")
+		for seq_id in sequence_ids:
+			self._assert_mirrored_sequence_pages(seq_id, "extend_pages_for_sequences")
+		return added_list
+
 	# -- Page allocation with Host page identity (dedup) --
 
 	def _pool_page_keys(self, page_keys_by_sequence, op_name: str):
@@ -367,7 +446,9 @@ class DualKVCacheCoordinator:
 		except Exception:
 			self.primary.free_pages_for_sequences(created)
 			raise
-		self.assert_mirrored_state(op_name, sequence_ids)
+		self._assert_fast_mirrored_counts(op_name)
+		for seq_id in created:
+			self._assert_mirrored_sequence_pages(seq_id, op_name)
 		return allocations
 
 	def get_prefix_gpu_share_stats(self) -> PrefixGPUShareStats:
@@ -380,17 +461,51 @@ class DualKVCacheCoordinator:
 
 		return self.primary.get_prefix_gpu_share_stats()
 
+	def get_load_skip_leading_pages(
+		self, sequence_ids: Sequence[int]
+	) -> torch.Tensor:
+		"""Return mirrored per-sequence leading pages to skip during async H2D load."""
+		primary_skips = self.primary.get_load_skip_leading_pages(sequence_ids)
+		aux_skips = self.auxiliary.get_load_skip_leading_pages(sequence_ids)
+		if not torch.equal(primary_skips, aux_skips):
+			raise RuntimeError(
+				"DualKVCacheCoordinator.get_load_skip_leading_pages: "
+				"primary/auxiliary skip-count mismatch: "
+				f"primary={primary_skips.tolist()}, aux={aux_skips.tolist()}"
+			)
+		return primary_skips
+
+	def clear_load_skip_leading_pages(
+		self, sequence_ids: Sequence[int]
+	) -> None:
+		"""Drop recorded leading-page skip counts on both pools."""
+		self.primary.clear_load_skip_leading_pages(sequence_ids)
+		self.auxiliary.clear_load_skip_leading_pages(sequence_ids)
+
 	# -- Page table --
 
 	def rebuild_page_table(self, sequence_ids: Sequence[int]) -> torch.Tensor:
 		table = self.primary.rebuild_page_table(sequence_ids)
-		self.auxiliary.rebuild_page_table(sequence_ids)
-		self._assert_mirrored_page_tables("rebuild_page_table")
+		if (
+			self._page_ids_must_mirror()
+			and self.primary._gpu_page_table_manager.gpu_table is not None
+			and self.primary.device == self.auxiliary.device
+			and self.primary._gpu_page_table_manager.zero_length_pad_page
+			== self.auxiliary._gpu_page_table_manager.zero_length_pad_page
+		):
+			self.auxiliary._rebuild_page_table_from_mirrored(
+				self.primary, sequence_ids
+			)
+			self._page_tables_verified_mirrored = True
+		else:
+			self.auxiliary.rebuild_page_table(sequence_ids)
+			self._assert_mirrored_page_tables("rebuild_page_table")
 		return table
 
 	def clear_page_table(self) -> None:
 		self.primary.clear_page_table()
 		self.auxiliary.clear_page_table()
+		self._page_tables_verified_mirrored = False
 		self._assert_mirrored_page_tables("clear_page_table")
 
 	# -- Page freeing --
@@ -403,6 +518,7 @@ class DualKVCacheCoordinator:
 		# lockstep again: re-arm strict page-id mirroring, and let the
 		# assertion below run under it.
 		self._keyed_pages_assigned = False
+		self._page_tables_verified_mirrored = False
 		self.assert_mirrored_state("reset_allocations")
 
 	def free_pages_for_sequences(self, sequence_ids: Sequence[int]) -> None:
@@ -410,7 +526,7 @@ class DualKVCacheCoordinator:
 		self._assert_sequences_present(self.auxiliary, sequence_ids, "free_pages_for_sequences")
 		self.primary.free_pages_for_sequences(sequence_ids)
 		self.auxiliary.free_pages_for_sequences(sequence_ids)
-		self.assert_mirrored_state("free_pages_for_sequences")
+		self._assert_fast_mirrored_counts("free_pages_for_sequences")
 
 	def trim_sequence_pages(self, sequence_id: int, count: int) -> None:
 		"""Validate both private tails before returning either to its pool."""
@@ -441,8 +557,25 @@ class DualKVCacheCoordinator:
 		)
 
 	def get_stats(self) -> GPUPagedKVStats:
-		self.assert_mirrored_state("get_stats")
+		self._assert_fast_mirrored_counts("get_stats")
 		return self.primary.get_stats()
+
+	def _assert_fast_mirrored_counts(self, op_name: str) -> None:
+		"""O(1) mirror invariant check for hot-path stats and release calls."""
+		primary_seq_count = len(self.primary._sequences)
+		aux_seq_count = len(self.auxiliary._sequences)
+		if primary_seq_count != aux_seq_count:
+			raise RuntimeError(
+				f"{op_name}: primary/auxiliary sequence-count mismatch: "
+				f"primary={primary_seq_count}, auxiliary={aux_seq_count}"
+			)
+		primary_free = self.primary._free_pages.size
+		aux_free = self.auxiliary._free_pages.size
+		if primary_free != aux_free:
+			raise RuntimeError(
+				f"{op_name}: primary/auxiliary free-page count mismatch: "
+				f"primary={primary_free}, auxiliary={aux_free}"
+			)
 
 	def get_kv_tensors(self) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
 		raise RuntimeError(
@@ -507,6 +640,24 @@ class DualKVCacheCoordinator:
 		return self.primary.config
 
 	@property
+	def geometry(self):
+		"""Global-to-local page geometry shared by both pools."""
+		return self.primary.geometry
+
+	@property
+	def kv_ownership(self):
+		"""The pools' shared decode context-parallel ownership (None = replicated)."""
+		return self.primary.kv_ownership
+
+	@property
+	def kv_ownership_rank(self):
+		return self.primary.kv_ownership_rank
+
+	def owned_host_page_rows(self, host_tables, local_counts):
+		"""Restore filter, per pool identical (one ownership): primary's."""
+		return self.primary.owned_host_page_rows(host_tables, local_counts)
+
+	@property
 	def device(self):
 		return self.primary.device
 
@@ -560,6 +711,31 @@ class DualKVCacheCoordinator:
 			"use explicit primary/auxiliary managers"
 		)
 
+	def get_flat_2d_page_pointers_for_sequences(
+		self,
+		sequence_ids: Sequence[int],
+		skip_leading_pages: Optional[Sequence[int] | torch.Tensor] = None,
+		max_pages_per_sequence: Optional[Sequence[int] | torch.Tensor] = None,
+	):
+		"""Export flat 2D device pointers for both primary and auxiliary pools."""
+		primary_flat = self.primary.get_flat_2d_page_pointers_for_sequences(
+			sequence_ids,
+			skip_leading_pages=skip_leading_pages,
+			max_pages_per_sequence=max_pages_per_sequence,
+		)
+		aux_flat = self.auxiliary.get_flat_2d_page_pointers_for_sequences(
+			sequence_ids,
+			skip_leading_pages=skip_leading_pages,
+			max_pages_per_sequence=max_pages_per_sequence,
+		)
+		if primary_flat[0].tolist() != aux_flat[0].tolist():
+			raise RuntimeError(
+				"DualKVCacheCoordinator.get_flat_2d_page_pointers_for_sequences: "
+				f"primary/auxiliary page-count mismatch: "
+				f"primary={primary_flat[0].tolist()}, aux={aux_flat[0].tolist()}"
+			)
+		return primary_flat, aux_flat
+
 	def _preflight_allocate(
 		self, sequence_ids: Sequence[int], num_tokens: Sequence[int], op_name: str
 	) -> None:
@@ -574,7 +750,12 @@ class DualKVCacheCoordinator:
 			missing_total = 0
 			for seq_id, required in zip(sequence_ids, required_pages):
 				required_int = int(required)
-				if required_int <= 0:
+				# Context parallel: a rank can own ZERO pages of a short
+				# sequence; the row still gets an (empty) mirrored entry.
+				# Replicated geometry never returns 0 for validated tokens.
+				if required_int < 0 or (
+					required_int == 0 and manager.kv_ownership is None
+				):
 					raise ValueError(
 						f"{op_name}: required pages must be positive for seq {seq_id}, "
 						f"got {required_int}"
@@ -661,6 +842,7 @@ class DualKVCacheCoordinator:
 			released = state.pages[-count:].clone()
 			if state.pages.numel() == count:
 				del manager._sequences[seq_id]
+				manager._load_skip_leading_pages.pop(int(seq_id), None)
 			else:
 				state.pages = state.pages[:-count].clone()
 			manager._release_gpu_pages(released)
@@ -781,9 +963,31 @@ class DualKVCacheCoordinator:
 					f"{op_name}: primary/auxiliary page-table presence mismatch"
 				)
 			return
-		if self._page_ids_must_mirror() and not torch.equal(
-			primary_mgr.gpu_table, aux_mgr.gpu_table
-		):
-			raise RuntimeError(
-				f"{op_name}: primary/auxiliary page-table contents mismatch"
+		if self._page_ids_must_mirror():
+			if (
+				self._page_tables_verified_mirrored
+				and primary_mgr.last_rebuild_unchanged
+				and aux_mgr.last_rebuild_unchanged
+			):
+				return
+			primary_cpu = getattr(primary_mgr, "_last_cpu_table", None)
+			aux_cpu = getattr(aux_mgr, "_last_cpu_table", None)
+			use_cpu_mirror = (
+				primary_cpu is not None
+				and aux_cpu is not None
+				and getattr(primary_mgr, "_last_gpu_table_id", None) == id(primary_mgr.gpu_table)
+				and getattr(aux_mgr, "_last_gpu_table_id", None) == id(aux_mgr.gpu_table)
+				and tuple(primary_cpu.shape) == primary_shape
+				and tuple(aux_cpu.shape) == aux_shape
 			)
+			tables_equal = (
+				bool(np.array_equal(primary_cpu.numpy(), aux_cpu.numpy()))
+				if use_cpu_mirror
+				else torch.equal(primary_mgr.gpu_table, aux_mgr.gpu_table)
+			)
+			if not tables_equal:
+				self._page_tables_verified_mirrored = False
+				raise RuntimeError(
+					f"{op_name}: primary/auxiliary page-table contents mismatch"
+				)
+			self._page_tables_verified_mirrored = True

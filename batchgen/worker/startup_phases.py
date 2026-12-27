@@ -70,6 +70,9 @@ PHASE_MODEL_BUILD = "model-build"
 PHASE_EXTENSION_PRELOAD = "extension-preload"
 #: Loading the selected model package's own extensions on top of them.
 PHASE_MODEL_EXTENSION_PRELOAD = "model-extension-preload"
+#: Rewriting the host expert slots into the kernel's shuffled layout, once
+#: per weights-SHM generation, before either phase reads them.
+PHASE_EXPERT_STORE_SHUFFLE = "expert-store-shuffle"
 #: Materializing the resident decode expert shards.
 PHASE_DECODE_SHARD_BUILD = "decode-shard-build"
 #: Configuring the prefill phase and its weight-copy pipeline.
@@ -88,6 +91,7 @@ STARTUP_PHASES: Tuple[str, ...] = (
     PHASE_DECODE_SHARD_BUILD,
     PHASE_PREFILL_CONFIGURE,
     PHASE_PREWARM,
+    PHASE_EXPERT_STORE_SHUFFLE,
 )
 
 _PHASE_INDEX: Dict[str, int] = {
@@ -487,6 +491,7 @@ __all__ = [
     "PHASE_BUDGETS_S",
     "PHASE_COMMUNICATOR_INIT",
     "PHASE_DECODE_SHARD_BUILD",
+    "PHASE_EXPERT_STORE_SHUFFLE",
     "PHASE_EXTENSION_PRELOAD",
     "PHASE_MODEL_BUILD",
     "PHASE_MODEL_EXTENSION_PRELOAD",

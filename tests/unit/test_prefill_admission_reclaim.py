@@ -555,7 +555,14 @@ class FakeWorker:
         ctx = self._decode_ctx()
         return self.prefill_engine._prepare_prefill_batch(
             assign_decode_dp_groups=self._assign_decode_dp_groups,
-            decode_ctx=ctx, prefill_ctx=PrefillPhaseContext(facts=ctx.facts, sched=ctx.sched, prefix=self._prefix),
+            decode_ctx=ctx,
+            prefill_ctx=PrefillPhaseContext(
+                facts=ctx.facts,
+                sched=ctx.sched,
+                prefix=self._prefix,
+                wave_compute_tokens=getattr(self, "_wave_compute_tokens", 10**9),
+                prefill_attn_group_size=getattr(self, "_prefill_attn_group_size", 1),
+            ),
             trajectory_tokens=self._trajectory_tokens,
         )
 

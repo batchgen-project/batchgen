@@ -663,8 +663,11 @@ def test_check_runs_after_the_d2h_retires_and_before_the_wave_is_finished():
     verify = _call_lines(generate, "_verify_prefill_pool_offload_bytes")
     finish = _call_lines(generate, "_finish_prefill_pool_wave")
     commit = _call_lines(generate, "commit_for_prefill")
-    assert len(retire) == len(verify) == len(finish) == len(commit) == 1
-    assert retire[0] < verify[0] < finish[0] < commit[0]
+    assert len(retire) == len(verify) == 1
+    assert len(finish) == len(commit) >= 1
+    assert retire[0] < verify[0] < finish[0]
+    for fin_line, com_line in zip(finish, commit):
+        assert verify[0] < fin_line < com_line
 
 
 def test_recorder_install_precedes_the_pool_chunk_loop():
