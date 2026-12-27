@@ -436,7 +436,12 @@ def _try_set_logger_name(config, name: str) -> bool:
 
 
 def _build_host_config_from_profile(
-	profile, shm_name: str, num_pages: int, model_name: str | KVProfileSource,
+	profile,
+	shm_name: str,
+	num_pages: int,
+	model_name: str | KVProfileSource,
+	*,
+	primary_kv_layout: Any = None,
 ) -> Any:
 	"""Build a bg_lib.HostPagedKVConfig from a _HostKVModelProfile."""
 	from batchgen.kv_cache.host_kv_mananger_config import (
@@ -454,7 +459,7 @@ def _build_host_config_from_profile(
 	config.num_v_heads = profile.num_v_heads
 	config.v_head_dim = profile.v_head_dim
 	config.k_element_size_bytes = _dtype_size_bytes(profile.kv_dtype)
-	_apply_k_dtype(config, profile, model_name)
+	_apply_k_dtype(config, profile, model_name, primary_kv_layout=primary_kv_layout)
 	config.v_element_size_bytes = (
 		0 if profile.num_v_heads == 0 else config.k_element_size_bytes
 	)
@@ -578,12 +583,21 @@ class DualHostKVCoordinator:
 			aux_shm_name = HOST_KV_AUX_SHM_NAME
 		if not primary_shm_name or not aux_shm_name:
 			raise ValueError("Host KV shared-memory names must be non-empty")
+		from batchgen.kv_cache.host_kv_mananger_config import (
+			_extract_primary_kv_layout,
+		)
+
 		primary_profile, aux_profile, num_pages = _compute_dual_page_count(
 			model_name, host_kv_cache_size,
 		)
+		primary_layout = _extract_primary_kv_layout(model_name, None)
 		return (
 			_build_host_config_from_profile(
-				primary_profile, primary_shm_name, num_pages, model_name,
+				primary_profile,
+				primary_shm_name,
+				num_pages,
+				model_name,
+				primary_kv_layout=primary_layout,
 			),
 			_build_host_config_from_profile(
 				aux_profile, aux_shm_name, num_pages, model_name,
