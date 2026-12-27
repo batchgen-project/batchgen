@@ -471,11 +471,10 @@ def plan_norm_rope_write(
             f"k_raw must be [N, {NORM_ROPE_HEAD_DIM}] (the wk output), got "
             f"{tuple(k_raw.shape)}"
         )
-    if not k_raw.is_contiguous():
-        raise ValueError(
-            "k_raw must be contiguous; a re-layout here would allocate inside "
-            "a captured graph"
-        )
+    if k_raw.stride(1) != 1 or k_raw.stride(0) < NORM_ROPE_HEAD_DIM:
+        raise ValueError("k_raw requires unit column stride and nonoverlapping rows")
+    if k_raw.data_ptr() % 16 or (k_raw.stride(0) * k_raw.element_size()) % 16:
+        raise ValueError("k_raw requires a 16-byte aligned base and row stride")
 
     if ln_weight.dtype is not ln_bias.dtype:
         raise ValueError(

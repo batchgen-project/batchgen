@@ -5,14 +5,15 @@ serving-module switch is driven with SimpleNamespace modules; no CUDA or
 extension load is needed (the extension-missing path on CPU is itself one of
 the recorded outcomes).
 """
+import inspect
 import logging
 from types import SimpleNamespace
 
 import pytest
 import torch
 
-from batchgen_kernels.attention.kda_fused_decode import coverage_gap, covered
 from batchgen.models.moonshotai.kimi_linear import serving_modules
+from batchgen_kernels.attention.kda_fused_decode import coverage_gap, covered
 
 HEADS = 3            # smallest supported local head count (TP32)
 HEAD_DIM = 128
@@ -174,6 +175,15 @@ def test_conv_layout_miss_names_the_convs(monkeypatch, caplog):
 
 @pytest.mark.parametrize("outcome,reason,level,text", [
     ("fused", None, logging.INFO, "coverage: PASS"),
+    pytest.param(
+        "flashinfer-auto", None, logging.INFO, "flashinfer-auto",
+        marks=pytest.mark.skipif(
+            "flashinfer-auto" not in inspect.getsource(
+                serving_modules.log_kda_fused_decode_startup_coverage
+            ),
+            reason="requires flashinfer-auto KDA decode outcome in serving_modules",
+        ),
+    ),
     ("fla-non-k3", "no full-rank gate", logging.INFO, "FLA chain"),
     (None, None, logging.WARNING, "not exercised"),
     ("fla-coverage-miss", "beta shape (2, 4) != (2, 3)", logging.WARNING,

@@ -245,6 +245,38 @@ def get_registry():
                 "--threads", "4",
             ] + _GENERIC_GENCODE,
         },
+        "batchgen_kernels.conv1d._C_kda_qkv_conv1d": {
+            "sources": ["src/conv1d/kda_qkv_conv1d.cu"],
+            "nvcc_flags": [
+                "-O3", _CXX_STD, "--expt-relaxed-constexpr",
+                "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
+                "--threads", "4",
+            ] + _GENERIC_GENCODE,
+        },
+        "batchgen_kernels.attention._C_strided_gated_rmsnorm": {
+            "sources": ["src/attention/strided_gated_rmsnorm.cu"],
+            "nvcc_flags": [
+                "-O3", _CXX_STD, "--expt-relaxed-constexpr",
+                "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
+                "--threads", "4",
+            ] + _GENERIC_GENCODE,
+        },
+        "batchgen_kernels.attention._C_attn_res_rmsnorm": {
+            "sources": ["src/attention/attn_res_rmsnorm.cu"],
+            "nvcc_flags": [
+                "-O3", _CXX_STD, "--expt-relaxed-constexpr",
+                "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
+                "--threads", "4",
+            ] + _GENERIC_GENCODE,
+        },
+        "batchgen_kernels.attention._C_attn_res_allreduce_nvlink": {
+            "sources": ["src/attention/attn_res_allreduce_nvlink.cu"],
+            "nvcc_flags": [
+                "-O3", _CXX_STD, "--expt-relaxed-constexpr",
+                "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
+                "--threads", "4",
+            ] + _GENERIC_GENCODE,
+        },
         "batchgen_kernels.moe._C_mxfp4_dequant_cute": {
             "sources": ["src/moe/mxfp4_dequant_cute.cu"],
             "nvcc_flags": [
@@ -378,6 +410,13 @@ def get_registry():
 
         # ── AOT DSA indexer kernels (SM80+, no WGMMA) ──
 
+        "batchgen_kernels.attention._C_dcp_nvlink": {
+            "sources": ["src/attention/dcp_nvlink.cu"],
+            "nvcc_flags": [
+                "-O3", _CXX_STD,
+                "--threads", "4",
+            ] + _GENERIC_GENCODE,
+        },
         "batchgen_kernels.attention._C_dsa_fast_topk": {
             "sources": ["src/attention/dsa_fast_topk.cu"],
             "nvcc_flags": [

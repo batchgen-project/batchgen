@@ -174,6 +174,7 @@ template <typename ParamT, typename PosT, bool kApplyHadamard>
 __global__ __launch_bounds__(kBlockThreads, 16)
 void fused_indexer_k_norm_rope_write_fp8_kernel(
     const __nv_bfloat16* __restrict__ k_raw,       // [N, 128] wk output
+    int64_t k_row_stride,
     const ParamT* __restrict__ ln_weight,          // [128]
     const ParamT* __restrict__ ln_bias,            // [128]
     const float* __restrict__ cos_cache,           // [max_seq, cos_stride]
@@ -209,7 +210,7 @@ void fused_indexer_k_norm_rope_write_fp8_kernel(
     // ---- LayerNorm ------------------------------------------------------
     {
         const Bf16x4 row = reinterpret_cast<const Bf16x4*>(
-            k_raw + static_cast<long long>(token) * kHeadDim)[lane];
+            k_raw + static_cast<int64_t>(token) * k_row_stride)[lane];
         load_norm_params<ParamT>(ln_weight, lane, gamma);
         load_norm_params<ParamT>(ln_bias, lane, beta);
 
@@ -379,8 +380,13 @@ void fused_indexer_k_norm_rope_write_fp8(
     TORCH_CHECK(k_raw.is_cuda(), "k_raw must be a CUDA tensor");
     TORCH_CHECK(k_raw.scalar_type() == torch::kBFloat16,
                 "k_raw must be bfloat16");
-    TORCH_CHECK(k_raw.is_contiguous(), "k_raw must be contiguous");
     TORCH_CHECK(k_raw.dim() == 2, "k_raw must be [N, 128]");
+    TORCH_CHECK(k_raw.stride(1) == 1 && k_raw.stride(0) >= kHeadDim,
+                "k_raw requires unit column stride and nonoverlapping rows");
+    const int64_t k_row_stride = k_raw.stride(0);
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(k_raw.data_ptr()) % 16 == 0 &&
+                    (k_row_stride * k_raw.element_size()) % 16 == 0,
+                "k_raw requires a 16-byte aligned base and row stride");
     TORCH_CHECK(k_raw.size(1) == kHeadDim,
                 "the fused indexer-K norm/rope writer is specialized for a "
                 "head dim of ", kHeadDim, ", got ", k_raw.size(1));
@@ -497,7 +503,7 @@ void fused_indexer_k_norm_rope_write_fp8(
 #define BATCHGEN_LAUNCH_K_NORM_ROPE(ParamT, PosT, HAD)                        \
     fused_indexer_k_norm_rope_write_fp8_kernel<ParamT, PosT, HAD>             \
         <<<num_blocks, kBlockThreads, 0, stream>>>(                           \
-            reinterpret_cast<const __nv_bfloat16*>(k_raw.data_ptr()),         \
+            reinterpret_cast<const __nv_bfloat16*>(k_raw.data_ptr()), k_row_stride, \
             reinterpret_cast<const ParamT*>(ln_weight.data_ptr()),            \
             reinterpret_cast<const ParamT*>(ln_bias.data_ptr()),              \
             cos_cache.data_ptr<float>(), sin_cache.data_ptr<float>(),         \

@@ -24,6 +24,8 @@ H, LORA, ROPE, PAGE = 12, 512, 64, 64
 def _reset(monkeypatch):
     monkeypatch.setattr(sd, "_BACKEND", None)
     monkeypatch.setattr(trtllm_gen_mla, "_FI_WORKSPACES", {})
+    monkeypatch.setattr(trtllm_gen_mla, "_DECODE_QUERY_TILES", {})
+    monkeypatch.setattr(trtllm_gen_mla, "_CAPTURED_QUERY_TILES", set())
     monkeypatch.setattr(sd, "_ANNOUNCED", set())
 
 
@@ -42,7 +44,7 @@ def test_backend_by_capability(monkeypatch, capability, expected):
     assert sd.graph_capturable()
 
 
-@pytest.mark.parametrize("capability", [(8, 0), (11, 0), (12, 1)])
+@pytest.mark.parametrize("capability", [(7, 0), (8, 0)])
 def test_unknown_capability_fails_loud(monkeypatch, capability):
     _capability(monkeypatch, capability)
     with pytest.raises(RuntimeError, match="no sparse MLA attention backend"):
@@ -97,40 +99,21 @@ def _install_flashinfer(monkeypatch, calls):
     mla = types.ModuleType("flashinfer.mla")
 
     def trtllm(**kwargs):
-        calls.append(kwargs)
         q = kwargs["query"]
-        return torch.ones(q.shape[0], q.shape[1], q.shape[2], kwargs["kv_lora_rank"])
+        # Both prefill chunks and repeated decode steps overwrite their tile.
+        calls.append({**kwargs, "query": q.clone(), "query_ptr": q.data_ptr()})
+        # head h of the launch carries its global head id via the query's
+        # first value, so assembly order is checkable.
+        out = q[..., :1].float().expand(*q.shape[:3], kwargs["kv_lora_rank"]).clone()
+        if kwargs.get("return_lse"):
+            return out, q[..., 0].float().reshape(q.shape[0] * q.shape[1], q.shape[2])
+        return out
 
     mla.trtllm_batch_decode_with_kv_cache_mla = trtllm
     pkg = types.ModuleType("flashinfer")
     pkg.mla = mla
     monkeypatch.setitem(sys.modules, "flashinfer", pkg)
     monkeypatch.setitem(sys.modules, "flashinfer.mla", mla)
-
-
-@pytest.mark.parametrize("capability", [(9, 0), (12, 0), (10, 0), (10, 3)])
-@pytest.mark.parametrize("decode", [False, True])
-def test_packed_sparse_mla_keeps_the_physical_cache(monkeypatch, capability, decode):
-    _capability(monkeypatch, capability)
-    pe, latent, _, rows, lengths = _inputs()
-    cache = torch.empty((2, PAGE, 1, 656) if decode else (2 * PAGE, 656), dtype=torch.uint8)
-    lse = torch.zeros(len(pe), H)
-
-    def packed(q_pe, q_latent, kv, indices, valid, scale, *, kv_format):
-        assert kv is cache and kv_format == "fp8_ds_mla"
-        assert q_pe is pe and q_latent is latent and indices is rows and valid is lengths
-        assert scale == 0.125
-        return latent, lse
-
-    monkeypatch.setitem(sys.modules, "batchgen_kernels.triton.sm120_sparse_mla",
-                        types.SimpleNamespace(sm120_sparse_mla_forward=packed))
-    run = sd.sparse_mla_decode if decode else sd.sparse_mla_prefill
-    if capability[0] == 10:
-        with pytest.raises(sd.SparseMlaShapeError, match="fp8_ds_mla"):
-            run(pe, latent, cache, rows, lengths, 0.125)
-    else:
-        out, stats = run(pe, latent, cache, rows, lengths, 0.125, return_lse=True)
-        assert out is latent and stats is lse
 
 
 def test_blackwell_decode_adapts_to_trtllm_gen_sparse(monkeypatch):
@@ -148,8 +131,8 @@ def test_blackwell_decode_adapts_to_trtllm_gen_sparse(monkeypatch):
     assert kw["kv_cache"].shape == (8, PAGE, LORA + ROPE)
     assert kw["kv_cache"].data_ptr() == blocked_k.data_ptr()
     assert kw["block_tables"].shape == (3, 1, 256)
-    assert torch.equal(kw["block_tables"][:, 0], rows)
-    # length-0 padding rows run as length 1 over their -1 slot (no NaN)
+    assert torch.equal(kw["block_tables"][:, 0], rows.masked_fill((lengths == 0)[:, None], 0))
+    # Length-0 rows run as length 1 over resident token 0, never address -1.
     assert kw["seq_lens"].tolist() == [5, 1, 3]
     assert kw["max_seq_len"] == 256 and kw["sparse_mla_top_k"] == 256
     assert kw["bmm1_scale"] == 0.07 and kw["bmm2_scale"] == 1.0
@@ -168,76 +151,61 @@ def test_blackwell_decode_rejects_a_foreign_cache_row(monkeypatch):
                              rows, lengths, 0.07)
 
 
-def _install_flash_mla(monkeypatch, calls):
-    module = types.ModuleType("flash_mla")
-
-    def sparse_fwd(q, kv, indices, sm_scale, d_v=512, attn_sink=None, topk_length=None,
-                   use_legacy=False, return_log2_lse=None):
-        calls.append(dict(q=q, kv=kv, indices=indices, sm_scale=sm_scale, d_v=d_v,
-                          topk_length=topk_length, use_legacy=use_legacy,
-                          return_log2_lse=return_log2_lse))
-        # head h of row t carries t * 128 + h (exact in bf16 for t < 2)
-        t = torch.arange(q.shape[0]).view(-1, 1, 1).float()
-        h = torch.arange(q.shape[1]).view(1, -1, 1).float()
-        return ((t * 128 + h).expand(q.shape[0], q.shape[1], d_v).bfloat16(), None, None)
-
-    module.flash_mla_sparse_fwd = sparse_fwd
-    monkeypatch.setitem(sys.modules, "flash_mla", module)
-
-
-@pytest.mark.parametrize("heads, tile", [(12, 64), (64, 64), (96, 128)])
-def test_blackwell_prefill_pads_heads_to_the_kernel_tile(monkeypatch, heads, tile):
+@pytest.mark.parametrize("kv_rows_count, padded_pages", [(40, 1), (64, 1), (130, 3)])
+def test_blackwell_prefill_runs_trtllm_gen_sparse_over_paged_rows(
+    monkeypatch, kv_rows_count, padded_pages
+):
+    """Blackwell sparse prefill is the trtllm-gen sparse launch, one query
+    row per prefill token, over the flat latent rows viewed as 64-token
+    pages (zero-padded); row ids index the paged view unchanged."""
     _capability(monkeypatch, (10, 3))
     calls = []
-    _install_flash_mla(monkeypatch, calls)
-    monkeypatch.setattr(sd, "_FLASHMLA_PREFILL_ROW_CHUNK", 2)
+    _install_flashinfer(monkeypatch, calls)
+    monkeypatch.setattr(trtllm_gen_mla, "_FI_WORKSPACE_BYTES", 64)
+    monkeypatch.setattr(sd, "_TRTLLM_PREFILL_ROW_CHUNK", 2)
     n, topk = 5, 256
-    q_pe = torch.randn(n, 1, heads, ROPE).bfloat16()
-    q_latent = torch.randn(n, 1, heads, LORA).bfloat16()
-    kv_rows = torch.randn(40, LORA + ROPE).bfloat16()
-    rows = torch.full((n, topk), -1, dtype=torch.int64)
-    lengths = torch.tensor([1, 2, 3, 4, 5], dtype=torch.int32)
+    q_pe = torch.randn(n, 1, H, ROPE).bfloat16()
+    q_latent = torch.randn(n, 1, H, LORA).bfloat16()
+    kv_rows = torch.randn(kv_rows_count, LORA + ROPE).bfloat16()
+    rows = torch.arange(n * topk, dtype=torch.int64).view(n, topk) % kv_rows_count
+    # A causal prefill query always sees at least its own token.
+    lengths = torch.tensor([1, 2, 1, 2, 3], dtype=torch.int32)
     out = sd.sparse_mla_prefill(q_pe, q_latent, kv_rows, rows, lengths, 0.07)
-    assert out.shape == (n, 1, heads, LORA)
-    assert [c["q"].shape[0] for c in calls] == [2, 2, 1]  # row chunks
+    assert out.shape == (n, 1, H, LORA)
+    assert [kw["query"].shape[0] for kw in calls] == [2, 2, 1]  # row chunks
     starts = [0, 2, 4]
-    for start, call in zip(starts, calls):
-        rows_in = call["q"].shape[0]
-        assert call["q"].shape == (rows_in, tile, LORA + ROPE)
-        assert torch.equal(call["q"][:, :heads, :LORA], q_latent[start:start + rows_in, 0])
-        assert torch.equal(call["q"][:, :heads, LORA:], q_pe[start:start + rows_in, 0])
-        assert not call["q"][:, heads:].any()  # zero padding heads
-        assert call["kv"].shape == (40, 1, LORA + ROPE)
-        assert call["kv"].data_ptr() == kv_rows.data_ptr()
-        assert call["indices"].shape == (rows_in, 1, topk)
-        assert call["indices"].dtype == torch.int32
-        assert call["topk_length"].tolist() == lengths[start:start + rows_in].tolist()
-        assert call["use_legacy"] is True and call["return_log2_lse"] is False
-        assert call["sm_scale"] == 0.07 and call["d_v"] == LORA
-    # output row t keeps the kernel's first `heads` heads of chunk row t - start
-    for t in range(n):
-        local = t - max(s for s in starts if s <= t)
-        assert out[t, 0, :, 0].float().tolist() == [local * 128 + h for h in range(heads)]
+    for start, kw in zip(starts, calls):
+        count = kw["query"].shape[0]
+        cache = kw["kv_cache"]
+        assert cache.shape == (padded_pages, 64, LORA + ROPE)
+        flat = cache.reshape(-1, LORA + ROPE)
+        assert torch.equal(flat[:kv_rows_count], kv_rows)
+        assert not flat[kv_rows_count:].any()  # zero page padding
+        assert kw["block_tables"].dtype == torch.int32
+        assert torch.equal(kw["block_tables"][:, 0].long(), rows[start:start + count])
+        assert torch.equal(kw["seq_lens"], lengths[start:start + count])
+        assert kw["sparse_mla_top_k"] == topk and kw["max_seq_len"] == topk
+        assert torch.equal(kw["query"][..., :LORA], q_latent[start:start + count])
+        assert torch.equal(kw["query"][..., LORA:], q_pe[start:start + count])
 
 
-def test_blackwell_prefill_refuses_unsupported_geometry(monkeypatch):
+def test_blackwell_prefill_refuses_a_foreign_row_width(monkeypatch):
     _capability(monkeypatch, (10, 3))
-    _install_flash_mla(monkeypatch, [])
-    kv_rows = torch.randn(40, LORA + ROPE).bfloat16()
-    lengths = torch.ones(2, dtype=torch.int32)
-    with pytest.raises(sd.SparseMlaShapeError, match="at most 128 query heads"):
-        sd.sparse_mla_prefill(torch.zeros(2, 1, 129, ROPE).bfloat16(),
-                              torch.zeros(2, 1, 129, LORA).bfloat16(), kv_rows,
-                              torch.zeros(2, 256, dtype=torch.int32), lengths, 0.1)
-    with pytest.raises(sd.SparseMlaShapeError, match="multiple of 128"):
-        sd.sparse_mla_prefill(torch.zeros(2, 1, H, ROPE).bfloat16(),
-                              torch.zeros(2, 1, H, LORA).bfloat16(), kv_rows,
-                              torch.zeros(2, 100, dtype=torch.int32), lengths, 0.1)
+    _install_flashinfer(monkeypatch, [])
+    q_pe = torch.zeros(2, 1, H, ROPE).bfloat16()
+    q_latent = torch.zeros(2, 1, H, LORA).bfloat16()
     with pytest.raises(sd.SparseMlaShapeError, match="kv_rows must be"):
-        sd.sparse_mla_prefill(torch.zeros(2, 1, H, ROPE).bfloat16(),
-                              torch.zeros(2, 1, H, LORA).bfloat16(),
-                              kv_rows.view(40, 1, -1),
-                              torch.zeros(2, 256, dtype=torch.int32), lengths, 0.1)
+        sd.sparse_mla_prefill(q_pe, q_latent, torch.zeros(40, 1, LORA + ROPE).bfloat16(),
+                              torch.zeros(2, 256, dtype=torch.int32),
+                              torch.ones(2, dtype=torch.int32), 0.1)
+
+
+def test_blackwell_needs_no_flash_mla():
+    """``flash_mla`` is optional on Blackwell (preferred on SM100/SM103a with a
+    once-per-process WARNING fallback to trtllm-gen), so preload contracts keep
+    only ``flashinfer.mla`` as required."""
+    assert "flash_mla" not in sd.SITE_SYMBOLS["blackwell"]
+    assert sd.SITE_CALL_SHAPES["blackwell"] == {}
 
 
 def test_the_dsa_modules_have_no_capability_branch():
@@ -267,3 +235,159 @@ def test_each_phase_is_announced_once(monkeypatch, caplog):
         "[sparse-mla] first sparse decode on backend fa3: rows=3 heads=12 topk=256",
         "[sparse-mla] first sparse prefill on backend fa3: rows=3 heads=12 topk=256",
     ]
+
+
+@pytest.mark.parametrize("heads, chunks", [
+    (12, [(0, 12)]), (64, [(0, 64)]), (96, [(0, 48), (48, 96)]),
+    (100, [(0, 50), (50, 100)]), (128, [(0, 128)]),
+])
+def test_head_chunks_fit_the_kernel(heads, chunks):
+    assert trtllm_gen_mla.head_chunks(heads) == chunks
+
+
+@pytest.mark.parametrize("return_lse", [False, True])
+@pytest.mark.parametrize("heads", [65, 96, 127])
+def test_decode_pads_one_reusable_tile_and_returns_only_live_heads(monkeypatch, heads, return_lse):
+    calls = []
+    _install_flashinfer(monkeypatch, calls)
+    monkeypatch.setattr(trtllm_gen_mla, "_FI_WORKSPACE_BYTES", 64)
+    blocked_k = torch.zeros(4, PAGE, 1, LORA + ROPE, dtype=torch.bfloat16)
+    ids = torch.arange(heads, dtype=torch.bfloat16).view(1, 1, heads, 1)
+    for step, live_lengths in enumerate(([1, 0, 3], [0, 2], [0, 0, 0], [3, 2, 1])):
+        batch = len(live_lengths)
+        query = (ids + step).expand(batch, 1, heads, LORA + ROPE).contiguous()
+        lengths = torch.tensor(live_lengths, dtype=torch.int32)
+        result = trtllm_gen_mla.trtllm_gen_mla_decode(
+            query, blocked_k, torch.zeros(batch, 4, dtype=torch.int32),
+            lengths, kv_lora_rank=LORA, max_seq_len=PAGE * 4,
+            softmax_scale=0.1, sparse_top_k=0, return_lse=return_lse,
+        )
+        assert len(calls) == step + 1
+        launch = calls[-1]
+        assert launch["query_ptr"] == calls[0]["query_ptr"]
+        assert launch["query"].shape == (batch, 1, 128, LORA + ROPE)
+        assert torch.equal(launch["query"][:, :, :heads], query)
+        assert not launch["query"][:, :, heads:].count_nonzero()
+        assert torch.equal(launch["seq_lens"], lengths.clamp(min=1))
+        assert lengths.tolist() == live_lengths
+        out = result[0] if return_lse else result
+        assert out.shape == (batch, 1, heads, LORA)
+        expected = query[..., 0].float()
+        if return_lse:
+            assert launch["return_lse_base"] == "basee"
+            assert out.is_contiguous() and result[1].is_contiguous()
+            empty = (lengths == 0)[:, None, None]
+            assert torch.equal(result[1], expected.masked_fill(empty, -torch.inf))
+            expected = expected.masked_fill(empty, 0)
+        assert torch.equal(out, expected.unsqueeze(-1).expand_as(out))
+
+
+def test_padded_query_capture_uses_warmed_storage_and_preserves_its_address(monkeypatch):
+    import weakref
+
+    query = torch.ones(4, 1, 96, LORA + ROPE, dtype=torch.bfloat16)
+    capturing = False
+    monkeypatch.setattr(torch.Tensor, "is_cuda", True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    with torch.inference_mode():
+        address = trtllm_gen_mla._decode_query(query[:3]).data_ptr()
+    warmed = weakref.ref(next(iter(trtllm_gen_mla._DECODE_QUERY_TILES.values())))
+    capturing = True
+    assert trtllm_gen_mla._decode_query(query[:2]).data_ptr() == address
+    with pytest.raises(trtllm_gen_mla.MlaShapeError, match="before capture"):
+        trtllm_gen_mla._decode_query(query)
+    capturing = False
+    assert trtllm_gen_mla._decode_query(query).data_ptr() != address
+    assert warmed() is not None and warmed().data_ptr() == address
+
+
+@pytest.mark.parametrize("return_lse", [False, True])
+def test_safe_lengths_skip_preparation_only_without_lse(monkeypatch, return_lse):
+    calls = []
+    _install_flashinfer(monkeypatch, calls)
+    monkeypatch.setattr(trtllm_gen_mla, "_FI_WORKSPACE_BYTES", 64)
+    q_pe, q_latent, cache, rows, lengths = _inputs()
+    query = torch.cat([q_latent, q_pe], dim=-1)
+    if not return_lse:
+        rows[1, 0], lengths[1] = 0, 1
+    table = rows.unsqueeze(1)
+    operations = []
+
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class Observe(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            operations.append(str(func))
+            return func(*args, **(kwargs or {}))
+
+    with Observe():
+        result = trtllm_gen_mla.trtllm_gen_mla_decode(
+            query, cache, table, lengths, kv_lora_rank=LORA,
+            max_seq_len=rows.shape[1], softmax_scale=0.07,
+            sparse_top_k=rows.shape[1], return_lse=return_lse,
+            lengths_are_safe=True,
+        )
+    (call,) = calls
+    for operation in ("aten.eq.Scalar", "aten.masked_fill.Scalar", "aten.clamp.default"):
+        assert (operation in operations) is return_lse
+    if return_lse:
+        out, lse = result
+        assert (out[1] == 0).all() and torch.isneginf(lse[1]).all()
+        assert call["seq_lens"].tolist() == [5, 1, 3]
+        assert (call["block_tables"][1] == 0).all()
+    else:
+        assert call["block_tables"] is table and call["seq_lens"] is lengths
+
+
+@pytest.mark.parametrize("invalid", [None, "shape", "dtype", "stride", "device"])
+def test_precomputed_fp8_query_is_validated_and_used_directly(monkeypatch, invalid):
+    _capability(monkeypatch, (10, 0))
+    q_pe, q_latent, cache, rows, lengths = _inputs()
+    cache = cache.to(torch.float8_e4m3fn)
+    query = torch.cat([q_latent, q_pe], dim=-1).to(cache.dtype)
+    if invalid == "shape":
+        query = query[:, :, :-1].contiguous()
+    elif invalid == "dtype":
+        query = query.bfloat16()
+    elif invalid == "stride":
+        query = torch.empty(3, 1, H, 2 * (LORA + ROPE), dtype=cache.dtype)[..., ::2]
+    elif invalid == "device":
+        query = torch.empty(query.shape, dtype=cache.dtype, device="meta")
+    calls = []
+
+    def launch(*args, **kwargs):
+        calls.append((args, kwargs))
+        return q_latent
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("precomputed query must not be concatenated or cast")
+
+    monkeypatch.setattr(trtllm_gen_mla, "trtllm_gen_mla_decode", launch)
+    monkeypatch.setattr(torch, "cat", forbidden)
+    monkeypatch.setattr(torch.Tensor, "to", forbidden)
+    if invalid is not None:
+        error = TypeError if invalid == "dtype" else ValueError
+        with pytest.raises(error, match="precomputed_query"):
+            sd.sparse_mla_decode(
+                q_pe, q_latent, cache, rows, lengths, 0.07,
+                precomputed_query=query, lengths_are_safe=True,
+            )
+        assert calls == []
+    else:
+        result = sd.sparse_mla_decode(
+            q_pe, q_latent, cache, rows, lengths, 0.07,
+            precomputed_query=query, lengths_are_safe=True,
+        )
+        assert result is q_latent
+        (args, kwargs), = calls
+        assert args[0] is query and args[3] is lengths
+        assert args[2].data_ptr() == rows.data_ptr()
+        assert kwargs["lengths_are_safe"] is True
+
+
+def test_fa3_rejects_unsupported_precomputed_inputs(monkeypatch):
+    _capability(monkeypatch, (9, 0))
+    q_pe, q_latent, cache, rows, lengths = _inputs()
+    for kwargs in ({"lengths_are_safe": True}, {"precomputed_query": cache}):
+        with pytest.raises(sd.SparseMlaShapeError, match="require trtllm-gen"):
+            sd.sparse_mla_decode(q_pe, q_latent, cache, rows, lengths, 0.07, **kwargs)
