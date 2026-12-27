@@ -2010,8 +2010,10 @@ class HostPagedKVWorkerView : private LayerMapper {
         }
 
         const std::size_t k_token_bytes = geometry_.KDataTokenBytes();
-        const std::size_t v_token_bytes =
-            geometry_.template VTokenBytes<kHasVCache>();
+        std::size_t v_token_bytes = 0;
+        if constexpr (kHasVCache) {
+            v_token_bytes = geometry_.template VTokenBytes<kHasVCache>();
+        }
         const std::size_t scale_token_bytes = geometry_.ScaleTokenBytes();
         const std::size_t num_entries = entries.size();
         const std::size_t k_layer_bytes = batch * k_token_bytes;
