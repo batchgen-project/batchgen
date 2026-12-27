@@ -41,9 +41,28 @@ inline std::size_t SystemPageSize() {
 
 class ScopedPthreadMutexLock {
    public:
-    explicit ScopedPthreadMutexLock(pthread_mutex_t* mutex) : mutex_(mutex) {
+    explicit ScopedPthreadMutexLock(pthread_mutex_t* mutex,
+                                    bool recover_owner_dead = false)
+        : mutex_(mutex) {
         const int rc = pthread_mutex_lock(mutex_);
         if (rc == EOWNERDEAD) {
+            if (recover_owner_dead) {
+#ifndef __APPLE__
+                const int consistent_rc = pthread_mutex_consistent(mutex_);
+                if (consistent_rc != 0) {
+                    (void)pthread_mutex_unlock(mutex_);
+                    throw std::system_error(
+                        consistent_rc, std::generic_category(),
+                        "pthread_mutex_consistent failed after owner death");
+                }
+#endif
+                return;
+            }
+            // During live serving, do not allow a sibling worker to silently
+            // read half-mutated shared tables. Unlocking without calling
+            // pthread_mutex_consistent marks the mutex ENOTRECOVERABLE for the
+            // failing cohort until cohort-boundary Reset() re-initializes it
+            // in-place via InitProcessSharedRobustMutex.
             const int unlock_rc = pthread_mutex_unlock(mutex_);
             if (unlock_rc != 0) {
                 throw std::system_error(unlock_rc, std::generic_category(),
@@ -52,6 +71,10 @@ class ScopedPthreadMutexLock {
             }
             throw std::runtime_error(
                 "shared-memory mutex owner died; state may be inconsistent");
+        } else if (rc == ENOTRECOVERABLE) {
+            throw std::runtime_error(
+                "shared-memory mutex is unrecoverable after owner death; "
+                "cohort reset required");
         } else if (rc != 0) {
             throw std::system_error(rc, std::generic_category(),
                                     "pthread_mutex_lock failed");

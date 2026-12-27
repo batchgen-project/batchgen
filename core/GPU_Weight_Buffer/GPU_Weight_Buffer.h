@@ -141,6 +141,8 @@ class GPU_Weight_Buffer {
     module_weight_tensor_map peek_slot_views(const std::string& module_type,
                                              int64_t buffer_idx) const;
 
+    void suspend_prefill_buffer();
+    void resume_prefill_buffer();
     void reset_prefill_buffer();
     void reset_decoding_buffer();
     void reset_weight_stream_profile(bool enabled);
@@ -203,6 +205,8 @@ class GPU_Weight_Buffer {
    private:
     void reclaimCompletedReleasesLocked();
     void synchronizePendingReleasesLocked();
+    void requirePrefillMappedLocked() const;
+    bool prefill_suspended_ = false;  // under mutex_, also blocks partial remaps
     // Waits for every pending release and returns its slots to FREE.
     void drainPendingReleasesLocked();
     void throwIfProducerFailedLocked() const;

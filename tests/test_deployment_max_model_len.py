@@ -113,6 +113,19 @@ def test_auto_fit_refuses_a_pool_that_cannot_hold_any_sequence():
     assert info.value.estimated_feasible_length == 0
 
 
+def test_context_parallel_shards_scale_gpu_kv_sequence_capacity():
+    sharded = capacity(available_pages=4498, page_size_tokens=64, shards=8)
+    assert sharded.required_pages(1048576) == 2048
+    assert sharded.feasible_length == 4498 * 8 * 64
+    assert verify_max_model_len(1048576, [sharded]) == 1048576
+    tight = capacity(available_pages=1, page_size_tokens=64, shards=8)
+    assert verify_max_model_len(512, [tight]) == 512
+    with pytest.raises(MaxModelLenCapacityError) as info:
+        verify_max_model_len(513, [tight])
+    assert info.value.required_pages == 2
+    assert info.value.estimated_feasible_length == 512
+
+
 @pytest.mark.parametrize("page_size", [16, 64])
 @pytest.mark.parametrize("prompt,decode", [(1, 1), (8192, 65536)])
 def test_real_page_table_rows_use_length_not_batch_hints(page_size, prompt, decode):

@@ -218,6 +218,21 @@ class SWAHostPagedKVWorkerView {
             std::move(k_device_ptrs), std::move(v_device_ptrs));
     }
 
+    KVAsyncTask AsyncLoadLayerPagedKVToDeviceFlat(
+        std::vector<std::int64_t> sequence_ids,
+        std::vector<std::int64_t> active_page_counts,
+        std::vector<std::int64_t> total_pages_per_seq,
+        torch::Tensor k_device_ptrs_2d,
+        std::optional<torch::Tensor> v_device_ptrs_2d = std::nullopt,
+        std::vector<torch::Tensor> tensors = {},
+        std::optional<torch::Tensor> host_page_offsets = std::nullopt) {
+        return base_view_.AsyncLoadLayerPagedKVToDeviceFlat(
+            std::move(sequence_ids), std::move(active_page_counts),
+            std::move(total_pages_per_seq), std::move(k_device_ptrs_2d),
+            std::move(v_device_ptrs_2d), std::move(tensors),
+            std::move(host_page_offsets));
+    }
+
     KVAsyncTask AsyncOffloadLayerKVToHost(
         std::size_t layer_idx, std::vector<std::int64_t> sequence_ids,
         torch::Tensor k_tensor, std::optional<torch::Tensor> v_tensor,
@@ -340,6 +355,11 @@ class SWAHostPagedKVWorkerView {
     std::pair<torch::Tensor, torch::Tensor> ReadSequenceKVToCPU(
         std::int64_t sequence_id) const {
         return base_view_.ReadSequenceKVToCPU(sequence_id);
+    }
+
+    std::size_t ReadSequenceKVIntoBuffer(std::int64_t sequence_id,
+                                         torch::Tensor& dst_bytes) const {
+        return base_view_.ReadSequenceKVIntoBuffer(sequence_id, dst_bytes);
     }
 
     void WriteSequenceKVFromCPU(

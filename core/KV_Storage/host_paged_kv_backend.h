@@ -94,6 +94,9 @@ struct HostPagedKVConfig {
     std::size_t v_head_dim = 0;
     std::size_t k_element_size_bytes = 0;
     std::size_t v_element_size_bytes = 0;
+    // Typed K regions include the token encoding in the shared layout.
+    // An empty dtype preserves the layout identity of existing raw regions.
+    std::string k_dtype;
     std::size_t sequence_table_capacity = 0;
     std::size_t alignment_bytes = 64;
     // Arrangement of the bytes inside one K page. It changes where a token's
@@ -151,6 +154,22 @@ inline HostPagedKVConfig SanitizeConfig(HostPagedKVConfig config) {
     }
     if (config.k_element_size_bytes == 0) {
         errors.emplace_back("k_element_size_bytes must be > 0");
+    }
+    if (!config.k_dtype.empty()) {
+        const bool packed_fp8 = config.k_dtype == "fp8-packed-656";
+        const std::size_t dtype_bytes = config.k_dtype == "bfloat16" ? 2 :
+            (config.k_dtype == "float8_e4m3fn" || packed_fp8) ? 1 : 0;
+        if (dtype_bytes == 0 || dtype_bytes != config.k_element_size_bytes) {
+            errors.emplace_back("k_dtype does not match k_element_size_bytes: " +
+                                config.k_dtype);
+        }
+        if (config.page_format != HostKVPageFormat::kContiguousAoS) {
+            errors.emplace_back("k_dtype requires contiguous_aos");
+        }
+        if (packed_fp8 && (config.k_head_dim != 656 || config.num_k_heads != 1 ||
+                          config.num_v_heads != 0)) {
+            errors.emplace_back("fp8-packed-656 requires a single 656-byte K record and no V");
+        }
     }
     if (config.page_format == HostKVPageFormat::kPageSplitFp8Scale) {
         // The page-split page is one SoA block per region, so it carries no
@@ -271,6 +290,7 @@ inline std::string ToString(const HostPagedKVConfig& config) {
         << ", num_v_heads=" << config.num_v_heads
         << ", v_head_dim=" << config.v_head_dim
         << ", k_element_size_bytes=" << config.k_element_size_bytes
+        << ", k_dtype='" << config.k_dtype << "'"
         << ", v_element_size_bytes=" << config.v_element_size_bytes
         << ", sequence_table_capacity=" << config.sequence_table_capacity
         << ", alignment_bytes=" << config.alignment_bytes
@@ -323,6 +343,9 @@ inline std::uint64_t HashHostKVConfig(const HostPagedKVConfig& config) {
     // an attacher must agree on it exactly like they agree on the dimensions.
     seed = HashCombine(
         seed, static_cast<std::uint64_t>(sanitized.page_format));
+    for (unsigned char byte : sanitized.k_dtype) {
+        seed = HashCombine(seed, byte);
+    }
     // logical_to_physical_layer is view-level routing. It does not change the
     // physical shared-memory layout, so it is intentionally excluded here.
     // enable_thp is likewise excluded: the creator and an attacher must agree
@@ -353,11 +376,11 @@ class HostPagedKVBackend {
 
     void ReleaseSequences(const std::vector<std::int64_t>& sequence_ids);
 
-    // Release every live sequence by walking only the shared sequence table,
-    // then rebuild the allocator's free state from page ownership so pages
-    // stranded by a killed writer are recovered. Requires that no worker is
-    // attached (the server's cohort reconcile). This intentionally never
-    // writes the host-KV data region.
+    // Count live entries in the shared sequence table without walking
+    // potentially torn page_links, then rebuild the allocator's free state to
+    // reclaim all config.num_pages pages (including prefix-resident pages)
+    // back to fresh allocator state. Requires that no worker is attached (the
+    // server's cohort reconcile). Never writes the host-KV data region.
     void ReleaseAllSequences();
 
     std::vector<std::int32_t> ReleaseSequencePrefixPages(

@@ -430,6 +430,14 @@ py::dict BatchGen::abort_weight_passes() {
     return result;
 }
 
+void BatchGen::suspend_prefill_buffer() {
+    this->gpu_weight_buffer_.suspend_prefill_buffer();
+}
+
+void BatchGen::resume_prefill_buffer() {
+    this->gpu_weight_buffer_.resume_prefill_buffer();
+}
+
 void BatchGen::reset_prefill_buffer() {
     this->gpu_weight_buffer_.reset_prefill_buffer();
 };
@@ -570,6 +578,18 @@ void BatchGen::set_weight_copy_queue(
         weight_copy_tasks) {
     // Installs the buffer's task set and the producer queues together.
     this->h2d_engine_.set_weight_copy_queue(weight_copy_tasks);
+}
+
+void BatchGen::set_module_copy_plan(
+    const std::string& module_type,
+    const std::vector<std::tuple<std::string, std::string, int64_t, int64_t,
+                                 int64_t, int64_t>>& entries) {
+    std::vector<HtoD_Engine::CopyPlanEntry> plan;
+    plan.reserve(entries.size());
+    for (const auto& [dst, src, base, rows, stride, row_len] : entries) {
+        plan.push_back({dst, src, base, rows, stride, row_len});
+    }
+    this->h2d_engine_.set_module_copy_plan(module_type, plan);
 }
 
 void BatchGen::reset_decoding_buffer() {

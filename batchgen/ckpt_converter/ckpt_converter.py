@@ -200,6 +200,53 @@ class ckpt_converter:
 			logging.info(f"[ckpt_converter] Marlin GPU repack: {count} projections replaced in-place")
 		return ckpt
 
+	def _apply_native_expert_layout(self, ckpt):
+		"""Native expert layout: transpose w2 (down-proj) MXFP4 couples in place.
+
+		w1/w3 are row-contiguous along the TP slice dim (N); w2's slice dim is
+		its GEMM-K axis (the packed column axis), so native stores w2 packed as
+		[k_in//2, n_out] and scale as [k_in//32, n_out]. The sidecar
+		(expert_weight_layout.sidecar) records this orientation.
+		"""
+		import re
+		k3_w2 = re.compile(
+			r'(.+\.block_sparse_moe\.experts\.\d+\.w2)\.weight_packed$')
+		count = 0
+		for name in list(ckpt.keys()):
+			m = k3_w2.match(name)
+			if not m:
+				continue
+			scale_name = m.group(1) + ".weight_scale"
+			packed = ckpt[name]
+			scale = ckpt[scale_name]
+			if packed.dtype != torch.uint8 or scale.dtype != torch.uint8:
+				raise ValueError(
+					f"{name}: native expert layout expects MXFP4 uint8 "
+					f"packed+scale, got {packed.dtype}/{scale.dtype}")
+			ckpt[name] = packed.t().contiguous()
+			ckpt[scale_name] = scale.t().contiguous()
+			count += 1
+		if count:
+			logging.debug(f"[ckpt_converter] transposed {count} w2 couples (native layout)")
+		return ckpt
+
+	@staticmethod
+	def _write_expert_layout_sidecar(converted_dir, layout):
+		"""Record expert weight layout in the converted directory atomically."""
+		if layout not in ("native", "marlin"):
+			raise ValueError(f"unknown expert weight layout {layout!r}")
+		payload = {
+			"layout": layout,
+			"w2_transposed": layout == "native",
+			"version": 1,
+		}
+		path = os.path.join(converted_dir, "expert_weight_layout.sidecar")
+		tmp = path + ".tmp"
+		with open(tmp, "w", encoding="utf-8") as f:
+			json.dump(payload, f, indent=1)
+		os.replace(tmp, path)
+		return path
+
 	@staticmethod
 	def _require_served_tensor_names(missing_names):
 		if missing_names:
@@ -265,8 +312,8 @@ class ckpt_converter:
 		return tensors, state_dict
 
 	def convert(
-		self, ckpt_path, output_dir, marlin=False, repack_device=None, *,
-		served_tensor_names=None, logical_records=None,
+		self, ckpt_path, output_dir, marlin=False, repack_device=None,
+		expert_layout=None, *, served_tensor_names=None, logical_records=None,
 	):
 		"""Convert one shard, optionally requiring and writing only the requested names.
 
@@ -275,8 +322,15 @@ class ckpt_converter:
 		once, ordered by descending element size and then by name. View offsets are
 		relative to the source's contiguous bytes and views inherit its dtype.
 		"""
-		if logical_records is not None and marlin:
-			raise ValueError("Logical records require byte-preserving conversion without Marlin repack")
+		if expert_layout not in (None, "native", "marlin"):
+			raise ValueError(
+				f"expert_layout must be None/'native'/'marlin', got {expert_layout!r}")
+		if marlin and expert_layout == "native":
+			raise ValueError(
+				"marlin=True contradicts expert_layout='native'; the caller "
+				"must pass one consistent layout")
+		if logical_records is not None and (marlin or expert_layout == "native"):
+			raise ValueError("Logical records require byte-preserving conversion without repack or layout transpose")
 
 		# Check if the file dir exists
 		if not os.path.exists(ckpt_path):
@@ -321,6 +375,8 @@ class ckpt_converter:
 				with self._repack_lock(device):
 					with torch.cuda.device(device):
 						ckpt = self._apply_marlin_repack(ckpt, device)
+		elif expert_layout == "native":
+			ckpt = self._apply_native_expert_layout(ckpt)
 
 		out_file_name = os.path.join(output_dir, os.path.basename(ckpt_path).replace(".safetensors", ".bin")).replace(".pt", ".bin")
 		out_metadata_name = os.path.join(output_dir, os.path.basename(ckpt_path).replace(".safetensors", ".json").replace(".pt", ".json"))	
@@ -497,7 +553,7 @@ class ckpt_converter:
 
 	def convert_model_directory(
 		self, input_dir, output_dir=None, force=False, marlin=False, max_workers=None,
-		partition_index=0, partition_count=1, *, served_tensor_names=None,
+		partition_index=0, partition_count=1, expert_layout=None, *, served_tensor_names=None,
 	):
 		"""
 		Convert all checkpoint files in a directory to BatchGen format.
@@ -625,13 +681,20 @@ class ckpt_converter:
 		logging.info(f"Converting {len(file_list)} shards with {workers} worker thread(s)")
 		if workers == 1:
 			for file_path in file_list:
-				self.convert(file_path, output_dir, marlin=marlin, served_tensor_names=shard_allowlists.get(file_path))
+				self.convert(
+					file_path, output_dir, marlin=marlin,
+					expert_layout=expert_layout,
+					served_tensor_names=shard_allowlists.get(file_path),
+				)
 				if progress is not None:
 					progress.update(1)
 		else:
 			with ThreadPoolExecutor(max_workers=workers) as pool:
 				futures = [
-					pool.submit(self.convert, fp, output_dir, marlin, served_tensor_names=shard_allowlists.get(fp))
+					pool.submit(
+						self.convert, fp, output_dir, marlin, None, expert_layout,
+						served_tensor_names=shard_allowlists.get(fp),
+					)
 					for fp in file_list
 				]
 				for fut in as_completed(futures):
@@ -641,8 +704,12 @@ class ckpt_converter:
 		if progress is not None:
 			progress.close()
 
+		if expert_layout is not None:
+			self._write_expert_layout_sidecar(output_dir, expert_layout)
+
 		logging.info(f"Conversion complete. Output directory: {output_dir}"
-		             f"{' (with Marlin repack)' if marlin else ''}")
+		             f"{' (with Marlin repack)' if marlin else ''}"
+		             f"{f' (expert layout: {expert_layout})' if expert_layout else ''}")
 		return output_dir
 
 	

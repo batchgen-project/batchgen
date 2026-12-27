@@ -13,7 +13,7 @@ unlisted ``Kimi-K3.2`` must not resolve to ``Kimi-K3``).
 from __future__ import annotations
 
 import re
-from typing import Dict, Iterator, Mapping, Optional, TypeVar
+from typing import Any, Dict, Iterator, List, Mapping, Optional, Tuple, TypeVar
 
 V = TypeVar("V")
 
@@ -91,4 +91,51 @@ def lookup(index: Mapping[str, V], model_name: str) -> Optional[V]:
     return None
 
 
-__all__ = ["build_index", "candidate_keys", "lookup", "strip_variant"]
+_EXECUTOR_COST_PROFILE_SPECS: List[Dict[str, Any]] = []
+
+
+def register_executor_cost_profile_spec(spec: Mapping[str, Any]) -> None:
+    """Register a model-contributed executor cost profile spec (L4 -> X -> L3).
+
+    Model configs register their prefill executor cost profile dicts here at
+    import time so model identifiers stay in the model layer while the prefix
+    packer consumes them without importing models. Deduplicated by identity
+    key so repeated imports stay idempotent.
+    """
+    entry = dict(spec)
+    key = (
+        str(entry.get("model", "")).lower(),
+        entry.get("machine"),
+        entry.get("group_size"),
+        entry.get("world_size"),
+        entry.get("compute_capability"),
+        entry.get("memory_gib"),
+    )
+    for idx, existing in enumerate(_EXECUTOR_COST_PROFILE_SPECS):
+        existing_key = (
+            str(existing.get("model", "")).lower(),
+            existing.get("machine"),
+            existing.get("group_size"),
+            existing.get("world_size"),
+            existing.get("compute_capability"),
+            existing.get("memory_gib"),
+        )
+        if existing_key == key:
+            _EXECUTOR_COST_PROFILE_SPECS[idx] = entry
+            return
+    _EXECUTOR_COST_PROFILE_SPECS.append(entry)
+
+
+def registered_executor_cost_profile_specs() -> Tuple[Dict[str, Any], ...]:
+    """Snapshot of registered model-contributed executor cost profile specs."""
+    return tuple(dict(spec) for spec in _EXECUTOR_COST_PROFILE_SPECS)
+
+
+__all__ = [
+    "build_index",
+    "candidate_keys",
+    "lookup",
+    "register_executor_cost_profile_spec",
+    "registered_executor_cost_profile_specs",
+    "strip_variant",
+]

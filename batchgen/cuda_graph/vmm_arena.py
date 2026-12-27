@@ -36,6 +36,12 @@ def _check(result):
 	return result[1] if len(result) == 2 else result[1:]
 
 
+def _chunk_sizes(nbytes: int, chunk_bytes: int) -> tuple[int, ...]:
+	"""Whole chunks, then one tail chunk for any remainder."""
+	whole, tail = divmod(int(nbytes), int(chunk_bytes))
+	return (int(chunk_bytes),) * whole + ((tail,) if tail else ())
+
+
 class _DeviceBytes:
 	"""Minimal ``__cuda_array_interface__`` producer for a raw byte range."""
 
@@ -49,7 +55,14 @@ class _DeviceBytes:
 
 
 class VmmArena:
-	"""One reserved virtual range on one device, mapped in fixed-size chunks."""
+	"""One reserved virtual range on one device, mapped in chunks.
+
+	The range is ``nbytes`` rounded up to the allocation granularity only.
+	Every chunk is ``chunk_bytes`` (rounded to the granularity) except a
+	shorter tail chunk that covers the remainder, so a larger chunk size cuts
+	the number of driver create/map/release calls without rounding the arena
+	up to a whole chunk of unused HBM.
+	"""
 
 	def __init__(
 		self,
@@ -72,7 +85,8 @@ class VmmArena:
 		)))
 		self._prop = prop
 		self._chunk_bytes = _round_up(int(chunk_bytes), granularity)
-		self.nbytes = _round_up(int(nbytes), self._chunk_bytes)
+		self.nbytes = _round_up(int(nbytes), granularity)
+		self._chunk_sizes = _chunk_sizes(self.nbytes, self._chunk_bytes)
 		self._base = int(_check(cu.cuMemAddressReserve(self.nbytes, self._chunk_bytes, 0, 0)))
 		access = cu.CUmemAccessDesc()
 		access.location.type = cu.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
@@ -80,6 +94,7 @@ class VmmArena:
 		access.flags = cu.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
 		self._access = access
 		self._handles = []
+		self._mapped_bytes = 0
 		self._carved_bytes = 0
 
 	@property
@@ -88,15 +103,38 @@ class VmmArena:
 
 	def map(self) -> None:
 		"""Back the whole range with fresh physical memory."""
+		if not self._base:
+			raise RuntimeError("VmmArena.map: closed")
 		from cuda.bindings import driver as cu
 
 		if self._handles:
 			raise RuntimeError("VmmArena.map: already mapped")
-		for offset in range(0, self.nbytes, self._chunk_bytes):
-			handle = _check(cu.cuMemCreate(self._chunk_bytes, self._prop, 0))
-			self._handles.append(handle)
-			_check(cu.cuMemMap(self._base + offset, self._chunk_bytes, 0, handle, 0))
-		_check(cu.cuMemSetAccess(self._base, self.nbytes, [self._access], 1))
+		try:
+			for size in self._chunk_sizes:
+				handle = _check(cu.cuMemCreate(size, self._prop, 0))
+				try:
+					_check(cu.cuMemMap(self._base + self._mapped_bytes, size, 0, handle, 0))
+				except Exception:
+					_check(cu.cuMemRelease(handle))
+					raise
+				self._handles.append(handle)
+				self._mapped_bytes += size
+			_check(cu.cuMemSetAccess(self._base, self.nbytes, [self._access], 1))
+		except Exception:
+			if self.is_mapped:
+				self.unmap()
+			raise
+
+	def close(self) -> None:
+		"""Release physical pages and the reservation after all users stop."""
+		if not self._base:
+			return
+		from cuda.bindings import driver as cu
+
+		if self.is_mapped:
+			self.unmap()
+		_check(cu.cuMemAddressFree(self._base, self.nbytes))
+		self._base = self._carved_bytes = 0
 
 	def unmap(self) -> None:
 		"""Release the physical memory; the virtual range stays reserved."""
@@ -104,13 +142,17 @@ class VmmArena:
 
 		if not self._handles:
 			raise RuntimeError("VmmArena.unmap: not mapped")
-		_check(cu.cuMemUnmap(self._base, self.nbytes))
+		# Only the mapped prefix: a failed map() rolls back through here.
+		_check(cu.cuMemUnmap(self._base, self._mapped_bytes))
 		for handle in self._handles:
 			_check(cu.cuMemRelease(handle))
 		self._handles = []
+		self._mapped_bytes = 0
 
 	def carve(self, shape: Sequence[int], dtype: torch.dtype) -> torch.Tensor:
 		"""Return a tensor view at the next free offset; views never move."""
+		if not self._base:
+			raise RuntimeError("VmmArena.carve: closed")
 		if not self._handles:
 			raise RuntimeError("VmmArena.carve: map() the arena first")
 		element_size = torch.empty((), dtype=dtype).element_size()
