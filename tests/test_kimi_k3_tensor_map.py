@@ -511,6 +511,43 @@ def test_routed_expert_slot_is_six_uint8_tensors(cfg):
     assert all(d is torch.uint8 for d in tensor_dtypes["routed_expert"].values())
 
 
+def test_tp8_routed_expert_slot_is_one_eighth_of_every_checkpoint_expert(cfg):
+    """The TP streamed-prefill slot is read from the checkpoint config.
+
+    Per slot: this rank's 1/8 of one expert (F=3072 -> n=384) as the four
+    fused-kernel operands; per layer: one slot per checkpoint expert (896).
+    Bytes per slot are exactly 1/8 of the checkpoint expert's six tensors.
+    """
+    shapes, dtypes, slots = tm.k3_routed_expert_tp_slot(cfg, 8)
+    assert shapes == {
+        "gemm1.packed": [768, 1792],
+        "gemm1.scale": [768 * 112],
+        "gemm2.packed": [3584, 192],
+        "gemm2.scale": [3584 * 12],
+    }
+    assert set(dtypes) == set(shapes)
+    assert all(d is torch.uint8 for d in dtypes.values())
+    assert slots == cfg.n_routed_experts == 896
+
+    def nbytes(table):
+        total = 0
+        for shape in table.values():
+            count = 1
+            for dim in shape:
+                count *= dim
+            total += count
+        return total
+
+    ep_shapes = tm.k3_module_shapes(cfg)[0]["routed_expert"]
+    assert nbytes(ep_shapes) == 17_547_264
+    assert 8 * nbytes(shapes) == nbytes(ep_shapes)
+
+
+def test_tp_routed_expert_slot_refuses_a_split_off_scale_groups(cfg):
+    with pytest.raises(mxfp4_layout.K3QuantContractError):
+        tm.k3_routed_expert_tp_slot(cfg, 7)
+
+
 # --------------------------------------------------------------------------- #
 #  Reconciliation against the released checkpoint                              #
 # --------------------------------------------------------------------------- #

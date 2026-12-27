@@ -23,6 +23,13 @@ import triton
 import triton.language as tl
 
 
+def attn_res_score_weight(proj, norm) -> torch.Tensor:
+    cached = getattr(norm, "_attn_res_score_weight_fp32", None)
+    if cached is None:
+        return (norm.weight.float() * proj.weight.squeeze(0).float()).contiguous()
+    return cached
+
+
 _BLOCK_H = 1024
 _MAX_ROWS = 16
 
@@ -179,28 +186,13 @@ def supports_attn_residual_triton(
     )
 
 
-def score_weight(proj, norm) -> torch.Tensor:
-    """Fold the current fp32 ``norm.weight * proj.weight`` vector.
-
-    Do not retain this across forwards.  K3 installs skeleton tensors through
-    the parameter server during startup, and a folded tensor computed before
-    the final parameter contents are visible can remain permanently stale even
-    though the source Parameters are correct by admission time.  Re-folding
-    7,168 elements is negligible beside scanning every token and guarantees
-    that the fused path observes the same weights as the eager oracle.
-    """
-    return (
-        norm.weight.float() * proj.weight.squeeze(0).float()
-    ).contiguous()
-
-
 def mix_attn_residual_triton(
     prefix_sum: torch.Tensor,
     block_residual: torch.Tensor,
     proj,
     norm,
 ) -> torch.Tensor:
-    """Return the pre-norm K3 depth mixture for a supported CUDA input."""
+    """Return the pre-norm K3 depth mixture using phase-entry coefficients."""
     if not supports_attn_residual_triton(prefix_sum, block_residual):
         raise ValueError("unsupported Kimi-K3 attention-residual Triton shape")
 
@@ -208,7 +200,7 @@ def mix_attn_residual_triton(
     if num_tokens == 0:
         return prefix_sum
     num_bank_rows = block_residual.shape[1]
-    coefficients = score_weight(proj, norm)
+    coefficients = attn_res_score_weight(proj, norm)
 
     scores = torch.empty(
         (num_tokens, _MAX_ROWS),
@@ -249,3 +241,338 @@ def mix_attn_residual_triton(
     )
 
     return output
+
+
+@triton.jit
+def _attn_res_rmsnorm_kernel(
+    prefix_ptr,
+    add_src_ptr,
+    idx_ptr,
+    valid_ptr,
+    prefix_out_ptr,
+    bank_ptr,
+    cw_ptr,
+    ln_w_ptr,
+    out_ptr,
+    res_eps,
+    ln_eps,
+    stride_prefix_token,
+    stride_add_src_token,
+    stride_prefix_out_token,
+    stride_bank_token,
+    stride_bank_row,
+    stride_out_token,
+    NUM_BANK_ROWS: tl.constexpr,
+    H: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    MAX_ROWS: tl.constexpr,
+    ADD_MODE: tl.constexpr,
+    WRITE_PREFIX_OUT: tl.constexpr,
+):
+    """Single-CTA fused [optional residual add] + Block-Attention-Residual + RMSNorm.
+
+    ADD_MODE:
+      0 — read ``prefix_ptr[token]`` directly (no residual add).
+      1 — fuse ``prefix_ptr[token] + add_src_ptr[token]`` in BF16/input dtype.
+      2 — fuse ``prefix_ptr[token] + (add_src_ptr[idx[token]] if valid[token] else 0)``.
+
+    When ``WRITE_PREFIX_OUT`` is True (used for ADD_MODE 1/2), stores the
+    updated prefix row to ``prefix_out_ptr[token]`` in the same memory pass
+    (either a contiguous residual buffer or a boundary column of ``bank``),
+    eliminating both the separate add/add_gathered_rows_masked launch and its
+    HBM round-trip.
+    """
+    token = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_H)
+    mask = cols < H
+    cw = tl.load(cw_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+
+    row_offsets = tl.arange(0, MAX_ROWS)
+    scores = tl.full([MAX_ROWS], float("-inf"), dtype=tl.float32)
+
+    for r in tl.static_range(0, NUM_BANK_ROWS):
+        v = tl.load(
+            bank_ptr + token * stride_bank_token + r * stride_bank_row + cols,
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        sumsq = tl.sum(v * v, axis=0)
+        rrms = 1.0 / tl.sqrt(sumsq / H + res_eps)
+        dotv = tl.sum((v * rrms) * cw, axis=0)
+        dotv = tl.where(rrms == 0.0, 0.0, dotv)
+        scores = tl.where(row_offsets == r, dotv, scores)
+
+    if ADD_MODE == 0:
+        vp = tl.load(
+            prefix_ptr + token * stride_prefix_token + cols,
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+    elif ADD_MODE == 1:
+        r_val = tl.load(
+            prefix_ptr + token * stride_prefix_token + cols,
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        x_val = tl.load(
+            add_src_ptr + token * stride_add_src_token + cols,
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        vp_rounded = (r_val + x_val).to(out_ptr.dtype.element_ty)
+        if WRITE_PREFIX_OUT:
+            tl.store(
+                prefix_out_ptr + token * stride_prefix_out_token + cols,
+                vp_rounded,
+                mask=mask,
+            )
+        vp = vp_rounded.to(tl.float32)
+    else:
+        r_val = tl.load(
+            prefix_ptr + token * stride_prefix_token + cols,
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        valid = tl.load(valid_ptr + token).to(tl.int32)
+        src_row = tl.load(idx_ptr + token).to(tl.int64)
+        x_val = tl.load(
+            add_src_ptr + src_row * stride_add_src_token + cols,
+            mask=mask & (valid != 0),
+            other=0.0,
+        ).to(tl.float32)
+        vp_rounded = (r_val + x_val).to(out_ptr.dtype.element_ty)
+        if WRITE_PREFIX_OUT:
+            tl.store(
+                prefix_out_ptr + token * stride_prefix_out_token + cols,
+                vp_rounded,
+                mask=mask,
+            )
+        vp = vp_rounded.to(tl.float32)
+
+    sumsq = tl.sum(vp * vp, axis=0)
+    rrms = 1.0 / tl.sqrt(sumsq / H + res_eps)
+    dotv = tl.sum((vp * rrms) * cw, axis=0)
+    dotv = tl.where(rrms == 0.0, 0.0, dotv)
+    scores = tl.where(row_offsets == NUM_BANK_ROWS, dotv, scores)
+
+    valid_rows = row_offsets <= NUM_BANK_ROWS
+    score_max = tl.max(scores, axis=0)
+    score_exp = tl.where(valid_rows, tl.exp(scores - score_max), 0.0)
+    probs = score_exp / tl.sum(score_exp, axis=0)
+
+    p_last = tl.sum(tl.where(row_offsets == NUM_BANK_ROWS, probs, 0.0), axis=0)
+    acc = p_last * vp
+    for r in tl.static_range(0, NUM_BANK_ROWS):
+        v = tl.load(
+            bank_ptr + token * stride_bank_token + r * stride_bank_row + cols,
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
+        p = tl.sum(tl.where(row_offsets == r, probs, 0.0), axis=0)
+        acc += p * v
+
+    # Match the unfused path's bf16 boundary between depth-mix and RMSNorm.
+    acc_rounded = acc.to(out_ptr.dtype.element_ty).to(tl.float32)
+    ss = tl.sum(acc_rounded * acc_rounded, axis=0)
+    inv = 1.0 / tl.sqrt(ss / H + ln_eps)
+    ln_w = tl.load(ln_w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    y = acc_rounded * inv * ln_w
+    tl.store(
+        out_ptr + token * stride_out_token + cols,
+        y.to(out_ptr.dtype.element_ty),
+        mask=mask,
+    )
+
+
+def mix_attn_residual_rmsnorm_triton(
+    prefix_sum: torch.Tensor,
+    block_residual: torch.Tensor,
+    proj,
+    res_norm,
+    ln_weight: torch.Tensor,
+    ln_eps: float,
+) -> torch.Tensor:
+    """Fused K3 depth mixer + RMSNorm in a single Triton launch."""
+    if not supports_attn_residual_triton(prefix_sum, block_residual):
+        raise ValueError("unsupported Kimi-K3 attention-residual Triton shape")
+
+    num_tokens, hidden = prefix_sum.shape
+    output = torch.empty_like(prefix_sum)
+    if num_tokens == 0:
+        return output
+    num_bank_rows = int(block_residual.shape[1])
+    coefficients = attn_res_score_weight(proj, res_norm)
+    _attn_res_rmsnorm_kernel[(num_tokens,)](
+        prefix_sum,
+        prefix_sum,
+        prefix_sum,
+        prefix_sum,
+        prefix_sum,
+        block_residual,
+        coefficients,
+        ln_weight,
+        output,
+        float(res_norm.variance_epsilon),
+        float(ln_eps),
+        prefix_sum.stride(0),
+        prefix_sum.stride(0),
+        prefix_sum.stride(0),
+        block_residual.stride(0),
+        block_residual.stride(1),
+        output.stride(0),
+        NUM_BANK_ROWS=num_bank_rows,
+        H=hidden,
+        BLOCK_H=8192,
+        MAX_ROWS=_MAX_ROWS,
+        ADD_MODE=0,
+        WRITE_PREFIX_OUT=False,
+        num_warps=8,
+    )
+    return output
+
+
+def mix_attn_residual_rmsnorm_add_triton(
+    prefix_sum: torch.Tensor,
+    add_src: torch.Tensor,
+    block_residual: torch.Tensor,
+    proj,
+    res_norm,
+    ln_weight: torch.Tensor,
+    ln_eps: float,
+    *,
+    prefix_out: torch.Tensor | None = None,
+    write_prefix_out: bool = True,
+):
+    """Fused ``(prefix_sum + add_src)`` + K3 depth mixer + RMSNorm in one launch."""
+    if (
+        not supports_attn_residual_triton(prefix_sum, block_residual)
+        or add_src.shape != prefix_sum.shape
+        or add_src.dtype != prefix_sum.dtype
+        or add_src.device != prefix_sum.device
+        or add_src.stride(1) != 1
+    ):
+        raise ValueError("unsupported Kimi-K3 attention-residual fused-add Triton shape")
+
+    num_tokens, hidden = prefix_sum.shape
+    output = torch.empty_like(prefix_sum)
+    if write_prefix_out:
+        if prefix_out is None:
+            prefix_out = torch.empty_like(prefix_sum)
+        elif (
+            prefix_out.shape != prefix_sum.shape
+            or prefix_out.dtype != prefix_sum.dtype
+            or prefix_out.device != prefix_sum.device
+            or prefix_out.stride(1) != 1
+        ):
+            raise ValueError("unsupported Kimi-K3 prefix_out Triton shape")
+    if num_tokens == 0:
+        return output, prefix_out
+    num_bank_rows = int(block_residual.shape[1])
+    coefficients = attn_res_score_weight(proj, res_norm)
+    out_prefix_arg = prefix_out if write_prefix_out else prefix_sum
+    _attn_res_rmsnorm_kernel[(num_tokens,)](
+        prefix_sum,
+        add_src,
+        prefix_sum,
+        prefix_sum,
+        out_prefix_arg,
+        block_residual,
+        coefficients,
+        ln_weight,
+        output,
+        float(res_norm.variance_epsilon),
+        float(ln_eps),
+        prefix_sum.stride(0),
+        add_src.stride(0),
+        out_prefix_arg.stride(0),
+        block_residual.stride(0),
+        block_residual.stride(1),
+        output.stride(0),
+        NUM_BANK_ROWS=num_bank_rows,
+        H=hidden,
+        BLOCK_H=8192,
+        MAX_ROWS=_MAX_ROWS,
+        ADD_MODE=1,
+        WRITE_PREFIX_OUT=bool(write_prefix_out),
+        num_warps=8,
+    )
+    return output, prefix_out
+
+
+def mix_attn_residual_rmsnorm_gathered_add_triton(
+    prefix_sum: torch.Tensor,
+    add_src: torch.Tensor,
+    idx: torch.Tensor,
+    valid: torch.Tensor,
+    block_residual: torch.Tensor,
+    proj,
+    res_norm,
+    ln_weight: torch.Tensor,
+    ln_eps: float,
+    *,
+    prefix_out: torch.Tensor | None = None,
+    write_prefix_out: bool = True,
+):
+    """Fused ``add_gathered_rows_masked`` + K3 depth mixer + RMSNorm in one launch."""
+    if (
+        not supports_attn_residual_triton(prefix_sum, block_residual)
+        or add_src.ndim != 2
+        or add_src.shape[1] != prefix_sum.shape[1]
+        or add_src.dtype != prefix_sum.dtype
+        or add_src.device != prefix_sum.device
+        or add_src.stride(1) != 1
+        or idx.ndim != 1
+        or idx.shape[0] != prefix_sum.shape[0]
+        or valid.ndim != 1
+        or valid.shape[0] != prefix_sum.shape[0]
+        or idx.device != prefix_sum.device
+        or valid.device != prefix_sum.device
+    ):
+        raise ValueError(
+            "unsupported Kimi-K3 attention-residual fused-gathered-add Triton shape"
+        )
+
+    num_tokens, hidden = prefix_sum.shape
+    output = torch.empty_like(prefix_sum)
+    if write_prefix_out:
+        if prefix_out is None:
+            prefix_out = torch.empty_like(prefix_sum)
+        elif (
+            prefix_out.shape != prefix_sum.shape
+            or prefix_out.dtype != prefix_sum.dtype
+            or prefix_out.device != prefix_sum.device
+            or prefix_out.stride(1) != 1
+        ):
+            raise ValueError("unsupported Kimi-K3 prefix_out Triton shape")
+    if num_tokens == 0:
+        return output, prefix_out
+    num_bank_rows = int(block_residual.shape[1])
+    coefficients = attn_res_score_weight(proj, res_norm)
+    out_prefix_arg = prefix_out if write_prefix_out else prefix_sum
+    _attn_res_rmsnorm_kernel[(num_tokens,)](
+        prefix_sum,
+        add_src,
+        idx,
+        valid,
+        out_prefix_arg,
+        block_residual,
+        coefficients,
+        ln_weight,
+        output,
+        float(res_norm.variance_epsilon),
+        float(ln_eps),
+        prefix_sum.stride(0),
+        add_src.stride(0),
+        out_prefix_arg.stride(0),
+        block_residual.stride(0),
+        block_residual.stride(1),
+        output.stride(0),
+        NUM_BANK_ROWS=num_bank_rows,
+        H=hidden,
+        BLOCK_H=8192,
+        MAX_ROWS=_MAX_ROWS,
+        ADD_MODE=2,
+        WRITE_PREFIX_OUT=bool(write_prefix_out),
+        num_warps=8,
+    )
+    return output, prefix_out

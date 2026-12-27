@@ -1,3 +1,4 @@
+from batchgen.config.config import HostPagedKVConfig
 from batchgen.models.hy import FLASH_MODEL_NAMES
 from batchgen.models.model_identifiers import is_deepseek_v41_flash
 
@@ -19,6 +20,26 @@ def _is_kimi_k25_backend_model(model_name: str) -> bool:
 	model_lower = model_name.strip().lower()
 	return any(pattern in model_lower for pattern in KIMI_K25_BACKEND_NAME_PATTERNS)
 
+def _primary_kv_initializer(model_name: str):
+	if "kimi-linear" in model_name or "kimi-k3" in model_name:
+		from batchgen.models.moonshotai.kimi_linear.kimi_initializer import (
+			KimiLinearInitializer,
+		)
+		return KimiLinearInitializer
+	return None
+
+
+def resolve_primary_kv_layout(
+	model_name: str, kv_dtype: str | None
+) -> HostPagedKVConfig | None:
+	"""Resolve a registered primary KV layout before allocating the host region."""
+	model_lower = model_name.lower()
+	initializer = _primary_kv_initializer(model_lower)
+	if initializer is None:
+		return None
+	return initializer.resolve_primary_kv_layout(model_name, kv_dtype)
+
+
 def get_initializer(model_name:str):
 	model_lower = model_name.lower()
 	if is_deepseek_v41_flash(model_name):
@@ -31,11 +52,8 @@ def get_initializer(model_name:str):
 			MiniMaxM25Initializer,
 		)
 		return MiniMaxM25Initializer
-	elif "kimi-linear" in model_lower or "kimi-k3" in model_lower:
-		from batchgen.models.moonshotai.kimi_linear.kimi_initializer import (
-			KimiLinearInitializer,
-		)
-		return KimiLinearInitializer
+	elif (initializer := _primary_kv_initializer(model_lower)) is not None:
+		return initializer
 	elif _is_kimi_k25_backend_model(model_name):
 		from batchgen.models.moonshotai.kimi_k25.kimi_initializer import (
 			KimiK25Initializer,

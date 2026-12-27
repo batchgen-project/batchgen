@@ -86,7 +86,7 @@ def _build(monkeypatch, *, tp_size=4, tp_rank=1, world=8, bucket=8, latent=128,
     pool = K3MoEGraphBufferPool(
         world_size=world, tp_size=tp_size, num_local_experts=num_local,
         intermediate_size=intermediate, latent_size=latent, hidden_size=hidden,
-        top_k=16, expert_buckets=[bucket], device=torch.device("cpu"),
+        top_k=16, expert_buckets=[bucket], device=torch.device("cpu"), decode_impl="marlin",
         deepep_group=_FakeGroup(world),
     )
     pool.setup()
@@ -143,7 +143,7 @@ def _build(monkeypatch, *, tp_size=4, tp_rank=1, world=8, bucket=8, latent=128,
         shard=shard,
         down_proj=lambda x: latent_slice_value.clone(),
         norm=None,
-        up_proj=lambda x: x[:, :hidden].clone(),
+        up_proj=lambda x: x[:, :hidden // tp_size].clone(),
         latent_tp_size=tp_size,
         layer_idx=7,
     )
@@ -165,7 +165,9 @@ def _build(monkeypatch, *, tp_size=4, tp_rank=1, world=8, bucket=8, latent=128,
     def fake_gather(out, src, group=None):
         # every rank holds the same values, so the gather is a broadcast copy:
         # the slice gather lands [tp, tp*lt, cols], the up_proj gather [tp*lt, k]
-        if out.dim() == 3:
+        if src.shape == (tp_size * lt, hidden // tp_size):
+            out.view(tp_size, tp_size * lt, hidden // tp_size).copy_(src.unsqueeze(0))
+        elif out.dim() == 3:
             assert out.shape == (tp_size, tp_size * lt, cols) and src.shape == (tp_size * lt, cols)
             out.copy_(src.unsqueeze(0).expand(tp_size, tp_size * lt, cols))
         else:
@@ -230,12 +232,14 @@ def test_deepep_branch_assembles_own_rows_and_combines(monkeypatch):
     expected = (expected_send.float() * (0.25 + 0.5)).to(torch.bfloat16)
     expected[-1] = 0
     assert torch.equal(bufs.ll_combined, expected)
-    assert torch.equal(out["moe_output"][lt:2 * lt], expected[:, :16])
+    assert torch.equal(out["moe_output"][lt:2 * lt], expected[:, :4].repeat(1, 4))
 
 
 def test_planner_gate_requires_sharded_latent(monkeypatch):
     try:
-        from batchgen.models.moonshotai.kimi_linear.planner import k3_deepep_low_latency
+        from batchgen.models.moonshotai.kimi_linear.planner import (
+            k3_deepep_low_latency,
+        )
     except Exception as exc:  # noqa: BLE001 - planner needs the JIT core_engine
         pytest.skip(f"planner import unavailable here: {exc}")
     # default (--enable-deepep absent) = NCCL, even when the DeepEP build is present
@@ -262,7 +266,7 @@ def test_smaller_bucket_views_stay_contiguous(monkeypatch):
     pool = K3MoEGraphBufferPool(
         world_size=8, tp_size=4, num_local_experts=2, intermediate_size=64,
         latent_size=128, hidden_size=16, top_k=16, expert_buckets=[4, 8, 16],
-        device=torch.device("cpu"), deepep_group=_FakeGroup(8),
+        device=torch.device("cpu"), decode_impl="marlin", deepep_group=_FakeGroup(8),
     )
     pool.setup()
     for bucket in (4, 8, 16):
@@ -280,7 +284,7 @@ def test_exchange_is_process_lifetime(monkeypatch):
     group = _FakeGroup(8)
     kw = dict(world_size=8, tp_size=4, num_local_experts=2, intermediate_size=64,
               latent_size=128, hidden_size=16, top_k=16, expert_buckets=[8],
-              device=torch.device("cpu"), deepep_group=group)
+              device=torch.device("cpu"), decode_impl="marlin", deepep_group=group)
     a = K3MoEGraphBufferPool(**kw); a.setup(); a.release()
     b = K3MoEGraphBufferPool(**kw); b.setup()
     assert b.deepep is a.deepep   # rebuilt pool reuses the exchange, no re-init
@@ -295,7 +299,7 @@ def test_pool_rejects_stride_mismatch(monkeypatch):
     pool = K3MoEGraphBufferPool(
         world_size=3, tp_size=4, num_local_experts=2, intermediate_size=64,
         latent_size=128, hidden_size=16, top_k=16, expert_buckets=[8],
-        device=torch.device("cpu"), deepep_group=_FakeGroup(3),
+        device=torch.device("cpu"), decode_impl="marlin", deepep_group=_FakeGroup(3),
     )
     with pytest.raises(ValueError, match="expert stride"):
         pool.setup()

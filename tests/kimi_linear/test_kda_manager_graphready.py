@@ -17,7 +17,7 @@ Checks:
   3. unified zero-on-alloc (F4): a recycled slot is zeroed across every
      layer's conv+recurrent pool on FRESH alloc; an idempotent re-alloc of
      a live sequence does NOT wipe its state.
-  4. conv contract: the per-layer conv view is a contiguous
+  4. conv contract: the per-layer conv view is a slot-strided
      (slots, dim, W-1) 3-D tensor and causal_conv1d_update consumes it
      directly — the in-place state roll lands in the manager's memory
      (no copy).
@@ -160,9 +160,9 @@ def main():
     # ── check 4: conv view consumed by causal_conv1d_update without copy ────
     st = pools[LAYER_IDS[1]]
     view = st.conv_q
-    ok = (view.is_contiguous() and view.dim() == 3
+    ok = (view.stride() == (3 * DIM * (W - 1), W - 1, 1) and view.dim() == 3
           and view.shape == (SLOTS, DIM, W - 1))
-    report("conv view is contiguous (slots, dim, W-1)", ok,
+    report("conv view has the combined pool slot stride", ok,
            f"shape={tuple(view.shape)}")
 
     seq_c = next(seq_ids)

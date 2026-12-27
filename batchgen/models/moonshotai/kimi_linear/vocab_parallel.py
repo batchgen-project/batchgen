@@ -39,7 +39,11 @@ class VocabParallelEmbedding(nn.Module):
         local = torch.where(mask, local, torch.zeros_like(local))
         out = F.embedding(local, self.weight)
         out = out * mask.unsqueeze(-1).to(out.dtype)
-        dist.all_reduce(out, group=self.tp_group)
+        reduce = getattr(self, "_decode_tp_all_reduce", None)
+        if reduce is None:
+            dist.all_reduce(out, group=self.tp_group)
+        else:
+            out = reduce(out)
         return out
 
 
@@ -57,9 +61,39 @@ class VocabParallelLMHead(nn.Module):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         import torch.distributed as dist
-        local = F.linear(hidden_states, self.weight).contiguous()   # [..., V/G]
+
+        if (
+            hidden_states.is_cuda
+            and hidden_states.dtype == torch.bfloat16
+            and self.weight.dtype == torch.bfloat16
+        ):
+            from batchgen.ops.gemm.small_m_bf16 import small_m_bf16_linear
+
+            lead = tuple(hidden_states.shape[:-1])
+            flat = hidden_states.reshape(-1, hidden_states.shape[-1]).contiguous()
+            local = small_m_bf16_linear(flat, self.weight).view(*lead, self.weight.shape[0])
+        else:
+            local = F.linear(hidden_states, self.weight).contiguous()   # [..., V/G]
         gathered = local.new_empty((self.tp_size,) + tuple(local.shape))
-        dist.all_gather_into_tensor(gathered, local, group=self.tp_group)
+        ag_fp32 = getattr(self, "_decode_tp_all_gather_fp32", None)
+        local_bytes = local.numel() * local.element_size()
+        if (
+            ag_fp32 is not None
+            and local.is_cuda
+            and local.dtype == torch.bfloat16
+            and local.is_contiguous()
+            and local_bytes > 0
+            and local_bytes <= 24 * 1024 * 1024
+            and (local_bytes % 16) == 0
+            and (local.shape[-1] % 2) == 0
+        ):
+            rows = local.numel() // local.shape[-1]
+            ag_fp32(
+                local.view(torch.float32).view(rows, local.shape[-1] // 2),
+                gathered.view(torch.float32).view(self.tp_size * rows, local.shape[-1] // 2),
+            )
+        else:
+            dist.all_gather_into_tensor(gathered, local, group=self.tp_group)
         return assemble_gathered_logits(gathered, self.vocab_size)
 
 
@@ -67,6 +101,27 @@ def assemble_gathered_logits(gathered: torch.Tensor, vocab_size: int) -> torch.T
     """[G, ..., V/G] (rank-major all_gather) -> [..., V] with rank c's slice at
     columns [c*V/G, (c+1)*V/G)."""
     lead = tuple(gathered.shape[1:-1])
+    if (
+        gathered.is_cuda
+        and gathered.dtype == torch.bfloat16
+        and gathered.is_contiguous()
+        and gathered.dim() >= 3
+        and (gathered.shape[-1] & 7) == 0
+        and (gathered.data_ptr() & 15) == 0
+    ):
+        from batchgen.ops.moe.routing import (
+            assemble_gathered_logits_bf16_cuda,
+            has_assemble_gathered_logits_bf16,
+        )
+
+        if has_assemble_gathered_logits_bf16():
+            rows = 1
+            for d in lead:
+                rows *= int(d)
+            out = assemble_gathered_logits_bf16_cuda(
+                gathered.view(gathered.shape[0], rows, gathered.shape[-1])
+            )
+            return out.view(*lead, vocab_size)
     perm = list(range(1, gathered.dim() - 1)) + [0, gathered.dim() - 1]
     return gathered.permute(*perm).reshape(*lead, vocab_size)
 

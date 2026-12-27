@@ -462,6 +462,14 @@ def test_probe_dsa_arm_installs_long_rows_and_synthetic_aux(monkeypatch):
             aux_page_size=aux.config.page_size_tokens,
             primary_page_size=primary.config.page_size_tokens,
             slot_map=dict(aux._gpu_page_table_manager.seq_id_to_slot),
+            # The decode writers take their targets from the manager; the
+            # synthetic store holds every row, so the targets are the inputs.
+            targets=[
+                tuple(t.tolist() for t in surface.decode_write_targets(
+                    torch.tensor([5, 9], dtype=torch.int32),
+                    torch.tensor([0, 1], dtype=torch.int32)))
+                for surface in (primary, aux)
+            ],
             cur_batch=list(AttnWrapperBase.current_phase_state().cur_batch),
             cache_seqlens=AttnWrapperBase.current_phase_state().cache_seqlens.clone(),
             max_seqlen=AttnWrapperBase.current_phase_state().max_seqlen,
@@ -482,6 +490,7 @@ def test_probe_dsa_arm_installs_long_rows_and_synthetic_aux(monkeypatch):
     assert seen["aux_dtype"] is torch.uint8
     assert seen["aux_v"] is None
     assert seen["aux_page_size"] == PAGE_SIZE
+    assert seen["targets"] == [([5, 9], [0, 1])] * 2
     assert seen["primary_page_size"] == PAGE_SIZE
 
     # Every row is minimally LONG (index_topk + 1), so the sparse selection

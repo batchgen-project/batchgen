@@ -14,6 +14,18 @@ import torch
 
 _TRITON_IMPORT_ERROR = None
 _FALLBACK_WARNED = False
+_CUDA_FALLBACK_WARNED = False
+
+
+def _warn_situ_cuda_fallback_once() -> None:
+    global _CUDA_FALLBACK_WARNED
+    if _CUDA_FALLBACK_WARNED:
+        return
+    _CUDA_FALLBACK_WARNED = True
+    logging.getLogger(__name__).warning(
+        "[K3] AOT batchgen_kernels.common._C_situ_and_mul unavailable on CUDA; "
+        "using Triton _situ_mul_kernel"
+    )
 
 try:  # pragma: no cover - environment dependent
     import triton
@@ -79,16 +91,57 @@ def situ_triton_available() -> bool:
     return _TRITON_OK
 
 
-def situ_and_mul_triton(x: torch.Tensor, beta: float, linear_beta) -> torch.Tensor:
-    """``x[..., :d]`` = gate, ``x[..., d:]`` = up -> ``[..., d]`` in x.dtype."""
+def situ_and_mul_triton(
+    x: torch.Tensor,
+    beta: float,
+    linear_beta,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """``x[..., :d]`` = gate, ``x[..., d:]`` = up -> ``[..., d]``.
+
+    Accepts strided 2-D slices (``stride(1) == 1``) without copying and writes
+    into ``out`` (which may have a narrower dtype such as BF16 when ``x`` is
+    FP32) in a single pass.
+    """
     d = x.shape[-1] // 2
-    x2 = x.reshape(-1, 2 * d)
-    if not x2.is_contiguous():
-        x2 = x2.contiguous()
+    if x.ndim == 2 and x.stride(1) == 1:
+        x2 = x
+    else:
+        x2 = x.reshape(-1, 2 * d)
+        if not x2.is_contiguous():
+            x2 = x2.contiguous()
     rows = x2.shape[0]
-    y = torch.empty((rows, d), dtype=x.dtype, device=x.device)
+    if out is None:
+        y = torch.empty((rows, d), dtype=x.dtype, device=x.device)
+        ret_shape = (*x.shape[:-1], d)
+    else:
+        y = out.reshape(-1, d)
+        if y.shape != (rows, d) or y.device != x.device or y.stride(1) != 1:
+            raise ValueError(
+                f"situ_and_mul_triton out shape/device/stride mismatch: "
+                f"got {tuple(y.shape)} on {y.device} stride={y.stride()}, "
+                f"expected ({rows}, {d}) on {x.device}"
+            )
+        ret_shape = out.shape
     if rows == 0:
-        return y.reshape(*x.shape[:-1], d)
+        return y.reshape(ret_shape)
+
+    # Prefer the AOT vectorized CUDA C++ kernel on CUDA (no silent fallback).
+    try:
+        from batchgen_kernels.common.situ_and_mul import (
+            situ_and_mul_cuda,
+            supports_situ_and_mul_cuda,
+        )
+    except ImportError:
+        supports_situ_and_mul_cuda = None
+        situ_and_mul_cuda = None
+    if supports_situ_and_mul_cuda is not None and supports_situ_and_mul_cuda(x2, out=y):
+        situ_and_mul_cuda(x2, beta, linear_beta, out=y)
+        return y.reshape(ret_shape)
+    if torch.cuda.is_available() and x2.is_cuda:
+        _warn_situ_cuda_fallback_once()
+
     block = 1024
     grid = (rows, triton.cdiv(d, block))
     has_lb = linear_beta is not None
@@ -98,4 +151,4 @@ def situ_and_mul_triton(x: torch.Tensor, beta: float, linear_beta) -> torch.Tens
         float(beta), 1.0 / float(beta), lb, 1.0 / lb,
         HAS_LINEAR_BETA=has_lb, BLOCK=block, num_warps=4,
     )
-    return y.reshape(*x.shape[:-1], d)
+    return y.reshape(ret_shape)

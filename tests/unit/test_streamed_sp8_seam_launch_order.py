@@ -18,6 +18,7 @@ class _Broadcaster:
 
 def _seam_buffer(log):
     buf = StreamedSP8LayerBuffer.__new__(StreamedSP8LayerBuffer)
+    buf._held_slots = None
     buf.cross_group = None
     buf._acquires_from_host = False
     buf._status_stream = None

@@ -202,13 +202,18 @@ PINS = {
                 "forward",
                 "prepare_prefill_output",
                 "release_prefill_output",
+                "set_decode_dispatch_comm",
                 "set_latent_tp",
                 "set_num_tokens_per_rank",
                 "set_rank_token_counts",
             ],
             "methods": {
+                "set_decode_dispatch_comm": {
+                    "params": ["self", "dispatch_comm"],
+                    "returns": None,
+                },
                 "set_latent_tp": {
-                    "params": ["self", "tp_size", "tp_rank", "tp_group"],
+                    "params": ["self", "tp_size", "tp_rank", "combine_comm"],
                     "returns": None,
                 },
                 "set_num_tokens_per_rank": {
@@ -430,9 +435,15 @@ PINS = {
                 "allow_full_overwrite",
                 "begin_prefetch_next",
                 "close",
+                "ensure_overlap_streams",
+                "ensure_shared_stream",
+                "get_meta_unpack_slots",
+                "get_overlap_slots",
+                "get_pack_send_slots",
                 "load",
                 "order_tp_collective_after_cross_launch",
                 "participate_empty_prefill_pass",
+                "release",
             ],
             "methods": {
                 "begin_prefetch_next": {
@@ -455,11 +466,35 @@ PINS = {
                     "params": ["self"],
                     "returns": None,
                 },
+                "ensure_overlap_streams": {
+                    "params": ["self", "device"],
+                    "returns": None,
+                },
+                "ensure_shared_stream": {
+                    "params": ["self", "device"],
+                    "returns": None,
+                },
+                "get_meta_unpack_slots": {
+                    "params": ["self", "count", "tp", "latent", "k", "device"],
+                    "returns": None,
+                },
+                "get_overlap_slots": {
+                    "params": ["self", "count", "tp", "input_specs", "latent", "dtype", "device", "use_nvls_rs"],
+                    "returns": None,
+                },
+                "get_pack_send_slots": {
+                    "params": ["self", "count", "latent", "k", "device"],
+                    "returns": None,
+                },
                 "load": {
                     "params": ["self", "layer_idx"],
                     "returns": None,
                 },
                 "participate_empty_prefill_pass": {
+                    "params": ["self"],
+                    "returns": None,
+                },
+                "release": {
                     "params": ["self"],
                     "returns": None,
                 },
@@ -522,7 +557,7 @@ PINS = {
                     "returns": "dict",
                 },
                 "forward": {
-                    "params": ["self", "x", "gate", "num_rows"],
+                    "params": ["self", "x", "gate", "num_rows", "local_rows_pad", "shared"],
                     "returns": "torch.Tensor",
                 },
             },

@@ -11,6 +11,10 @@
 
 """Kimi-Linear specific planner for BatchGen configuration."""
 
+from math import floor
+
+import torch
+
 from batchgen.hardware.machine_family import (
     DeviceFacts,
     MachineFamily,
@@ -18,11 +22,20 @@ from batchgen.hardware.machine_family import (
 )
 from batchgen.models.moonshotai.kimi_linear.machine_profile import (
     K3_PROFILE_ATTENTION_GROUP_SIZE,
+    K3_GEOMETRY,
+    streamed_prefill_workspace_bytes,
     KL48_PREFIX_POOL_WORKSPACE_BYTES,
     K3EngineProfile,
+    dcp_query_weight_bytes,
     k3_engine_profile,
+    solve_kda_user_slots,
 )
 from batchgen.planner.base_planner import BasePlanner
+
+from .kv_layout import (
+    primary_kv_layout,
+    resolve_primary_kv_dtype,
+)
 
 
 # Plan values of the machine-independent topologies (attention TP group size
@@ -44,7 +57,8 @@ _K3_PREFIX_SEGMENT_STATE_SLOTS = 16
 # TP8 group to 32 (ceil(24/8)=3 vs ceil(32/8)=4 rows/rank once the grouped MoE
 # joins capture); 320 halves the padding between 256 and a cap above it.
 _DECODE_GRAPH_BUCKET_CANDIDATES = (
-    1, 2, 4, 8, 16, 24, 32, 64, 96, 128, 160, 192, 256, 320,
+    1, 2, 4, 8, 16, 24, 32, 64, 96, 128, 160, 192, 256, 320, 360,
+    400, 432, 464, 480, 512,
 )
 
 
@@ -70,26 +84,18 @@ RETIRED_ATTENTION_GROUP_ENV = "BATCHGEN_KIMI_ATTENTION_GROUP_SIZE"
 
 
 def requested_attention_group_size(*, prefill_tp, decode_tp, environ) -> int:
-    """The attention group size the launch asked for (1 when it asked for none).
-
-    The family runs ONE attention group for both phases, so the two per-phase
-    flags must agree and either one alone sets both. The environment variable
-    that used to carry the size is retired and refused by name: a launcher
-    that still exports it must not start a server with another layout than
-    the one it asked for.
-    """
+    """Resolve decode TP. Only DP prefill with TP8 decode may differ."""
     if RETIRED_ATTENTION_GROUP_ENV in environ:
         raise ValueError(
             f"{RETIRED_ATTENTION_GROUP_ENV} is retired; pass "
             "--decode-attention-tp N and unset the variable"
         )
     if prefill_tp is not None and decode_tp is not None and (
-        int(prefill_tp) != int(decode_tp)
+        int(prefill_tp) != int(decode_tp) and (int(prefill_tp), int(decode_tp)) != (1, 8)
     ):
         raise ValueError(
             f"--prefill-attention-tp {prefill_tp} and --decode-attention-tp "
-            f"{decode_tp} differ: Kimi-Linear runs one attention group for both "
-            "phases; a layout with a different group per phase is not implemented"
+            f"{decode_tp} differ: only DP prefill with TP8 decode is implemented"
         )
     requested = decode_tp if decode_tp is not None else prefill_tp
     size = 1 if requested is None else int(requested)
@@ -98,7 +104,18 @@ def requested_attention_group_size(*, prefill_tp, decode_tp, environ) -> int:
     return size
 
 
-PREFILL_MOE_MODES = ("streamed", "resident_ep", "streamed_sp8")
+PREFILL_MOE_MODES = ("streamed", "resident_ep", "streamed_sp8", "streamed_tp")
+
+
+def dcp_replicate_q_proj(model_type, decode_attention) -> bool:
+    """Whether the resolved decode layout needs all DSA query heads on this rank."""
+    from batchgen.contracts.parallel_declaration import KV_CONTEXT_PARALLEL
+
+    return (
+        model_type == "kimi_k31"
+        and decode_attention.kv_shard == KV_CONTEXT_PARALLEL
+        and decode_attention.group_size == K3_PROFILE_ATTENTION_GROUP_SIZE
+    )
 
 
 def plans_latent_tp_sharding(*, is_k3: bool, module_batching_config, attention_group_size: int) -> bool:
@@ -120,11 +137,11 @@ def validated_prefill_moe_mode(
     value = str(mode or "streamed").strip().lower()
     if value not in PREFILL_MOE_MODES:
         raise ValueError(
-            "prefill MoE mode must be 'streamed', 'resident_ep' or "
-            "'streamed_sp8', "
+            "prefill MoE mode must be 'streamed', 'resident_ep', "
+            "'streamed_sp8' or 'streamed_tp', "
             f"got {mode!r}"
         )
-    if value in {"resident_ep", "streamed_sp8"} and not is_k3:
+    if value in {"resident_ep", "streamed_sp8", "streamed_tp"} and not is_k3:
         raise ValueError(
             f"{value} prefill is implemented only for Kimi-K3"
         )
@@ -135,6 +152,13 @@ def validated_prefill_moe_mode(
             "prefill MoE mode 'streamed' needs unsharded LatentMoE "
             "projections; with TP-sharded projections use 'streamed_sp8' "
             "or 'resident_ep'"
+        )
+    if distributed_weight_sharded and value == "streamed_tp":
+        # Every rank streams a window of EVERY expert: there is no per-rank
+        # ingress shard for the distributed store to serve.
+        raise ValueError(
+            "a tensor-parallel streamed prefill MoE reads every expert on "
+            "every rank and is not wired for distributed K3 host weights"
         )
     if (
         distributed_weight_sharded
@@ -173,7 +197,8 @@ def refuse_retired_prefill_moe_mode(requested) -> None:
 def server_prefill_moe_mode(
     *, requested, is_k3: bool, latent_tp_planned: bool,
     distributed_weight_sharded: bool, stream_all_modules: bool,
-    attention_group_size: int, requested_ep=None,
+    attention_group_size: int, requested_ep=None, requested_tp=None,
+    prefill_attention_group_size: int | None = None,
 ) -> str:
     """The prefill MoE execution path, fixed for the server's lifetime.
 
@@ -192,6 +217,19 @@ def server_prefill_moe_mode(
     cannot run is refused before any model is built.
     """
     refuse_retired_prefill_moe_mode(requested)
+    if prefill_attention_group_size == 1 and attention_group_size == 8:
+        if (not is_k3 or stream_all_modules or requested_tp is not None
+                or requested not in (None, "streamed") or requested_ep not in (None, 8)):
+            raise ValueError("DP prefill with TP8 decode requires K3 resident attention and ep8:streamed")
+        return "streamed_sp8"
+    if requested_tp is not None:
+        return _streamed_tp_prefill_mode(
+            requested=requested, requested_ep=requested_ep,
+            requested_tp=requested_tp, is_k3=is_k3,
+            distributed_weight_sharded=distributed_weight_sharded,
+            stream_all_modules=stream_all_modules,
+            attention_group_size=attention_group_size,
+        )
     mode = "streamed" if requested is None else str(requested).strip().lower()
     if mode not in LAUNCH_PREFILL_MOE_MODES:
         raise ValueError(
@@ -251,9 +289,109 @@ def server_prefill_moe_mode(
     return "streamed_sp8"
 
 
+def server_decode_moe_mode(*, default: str, requested_tp, world_size: int) -> str:
+    """The server's decode MoE mode: the planner default, or the
+    tensor-parallel MoE when ``--decode-moe-tp`` asks for it.
+
+    The tensor-parallel decode MoE is implemented over the whole world only
+    (every rank holds every routed expert at a 1/world slice of the
+    intermediate dimension), so any other width is refused by name here,
+    before a layout exists. ``--decode-moe-ep`` needs nothing from the
+    planner: the worker checks it against the resolved slot.
+    """
+    if requested_tp is None:
+        return default
+    if int(requested_tp) != int(world_size):
+        raise ValueError(
+            f"--decode-moe-tp {requested_tp}: the tensor-parallel decode MoE "
+            f"is implemented over the whole world ({world_size} ranks) only"
+        )
+    return "resident_tp"
+
+
+def _streamed_tp_prefill_mode(
+    *, requested, requested_ep, requested_tp, is_k3: bool,
+    distributed_weight_sharded: bool, stream_all_modules: bool,
+    attention_group_size: int,
+) -> str:
+    """``--prefill-moe-tp``: every rank of the attention group streams a
+    1/group window of every routed expert (the store's in-order windows, copied
+    by the engine's copy plan) and the layer ends in the group reduce_scatter.
+    Implemented for K3's resident TP8 attention only; anything else is refused
+    by name before a layout exists."""
+    if requested_ep is not None:
+        raise ValueError(
+            f"--prefill-moe-ep {requested_ep} and --prefill-moe-tp "
+            f"{requested_tp} ask for two schemes of the prefill MoE; request one"
+        )
+    mode = "streamed" if requested is None else str(requested).strip().lower()
+    if mode not in LAUNCH_PREFILL_MOE_MODES:
+        raise ValueError(f"invalid --prefill-moe-mode {mode!r}")
+    group = int(requested_tp)
+    if group != STREAMED_EXPERT_GROUP_SIZE:
+        raise ValueError(
+            f"--prefill-moe-tp {group}: the tensor-parallel streamed prefill "
+            f"MoE runs over the {STREAMED_EXPERT_GROUP_SIZE}-rank attention "
+            "group only"
+        )
+    if not is_k3:
+        raise ValueError(
+            "a tensor-parallel streamed prefill MoE is implemented only for "
+            "Kimi-K3"
+        )
+    if stream_all_modules or int(attention_group_size) != STREAMED_EXPERT_GROUP_SIZE:
+        raise ValueError(
+            f"--prefill-moe-tp {group} needs K3's resident TP8 attention "
+            "layout (attention_group_size == 8, stream_all_modules off)"
+        )
+    if distributed_weight_sharded:
+        raise ValueError(
+            "a tensor-parallel streamed prefill MoE reads every expert on "
+            "every rank and is not wired for distributed K3 host weights"
+        )
+    return "resident_tp" if mode == "resident_ep" else "streamed_tp"
+
+
+# The family's MoE modes, as the one table both directions read: the layout
+# builder below turns a mode into a ModuleParallelism, and
+# ``decode_moe_mode_of_layout`` turns the resolved slot back into its mode name
+# for the manager. One table, so the two can never disagree (K5: the layout is
+# the only carrier of a scheme or width, and the mode name is a view of it).
+MOE_MODE_SLOTS = {
+    "streamed": ("dp", "streamed", None),
+    "streamed_sp8": ("ep", "streamed", STREAMED_EXPERT_GROUP_SIZE),
+    "streamed_tp": ("tp", "streamed", STREAMED_EXPERT_GROUP_SIZE),
+    "resident_ep": ("ep", "resident", "world"),
+    "resident_tp": ("tp", "resident", "world"),
+}
+
+
+def decode_moe_mode_of_layout(server_layout) -> str:
+    """The decode MoE mode name of a resolved layout.
+
+    The manager asks the LAYOUT what it runs, never a separate config string:
+    a second carrier of the scheme is what K5 forbids. An unmapped slot raises
+    instead of defaulting, so a new scheme cannot reach the manager unnamed.
+    """
+    moe = server_layout.decode.moe
+    world = server_layout.decode.world_size
+    for mode, (scheme, residency, group) in MOE_MODE_SLOTS.items():
+        if moe.scheme != scheme or moe.residency != residency:
+            continue
+        expected = world if group == "world" else group
+        if expected is None or moe.group_size == expected:
+            return mode
+    raise ValueError(
+        "the resolved decode MoE slot "
+        f"{moe.render()} over {world} ranks has no mode name in "
+        f"{sorted(MOE_MODE_SLOTS)}"
+    )
+
+
 def kimi_linear_layout(
     *, world_size: int, attention_group_size: int, stream_all_modules: bool,
     prefill_moe_mode: str, decode_moe_mode: str,
+    decode_context_parallel: bool = False, prefill_attention_group_size: int | None = None,
 ):
     """The family's layout for the given facts.
 
@@ -262,12 +400,14 @@ def kimi_linear_layout(
     all modules are streamed. MoE: ``streamed`` runs every expert replicated
     per rank with the weights streamed from host; ``streamed_sp8`` partitions
     the routed experts over an expert group of ``STREAMED_EXPERT_GROUP_SIZE``
-    ranks, streamed (the manager runs it only where that group is also the
-    attention group);
-    ``resident_ep`` partitions them over the world with the shard resident.
-    An unknown mode fails by name.
+    ranks, streamed independently of the attention group;
+    ``resident_ep`` partitions them over the world with the shard resident;
+    ``resident_tp`` keeps every expert on every rank at a 1/world slice of the
+    intermediate dimension, resident. An unknown mode fails by name.
     """
     from batchgen.contracts.parallel_declaration import (
+        KV_CONTEXT_PARALLEL,
+        KV_REPLICATED,
         ModuleParallelism,
         PHASE_DECODE,
         PHASE_PREFILL,
@@ -286,6 +426,17 @@ def kimi_linear_layout(
     scheme = SCHEME_TP if G > 1 else SCHEME_DP
     group = G if G > 1 else 1
 
+    prefill_group = group if prefill_attention_group_size is None else prefill_attention_group_size
+    if prefill_group != group and not (
+        (prefill_group, group, world_size) == (1, 8, 8)
+        and not stream_all_modules and prefill_moe_mode == "streamed_sp8"
+        and decode_moe_mode in ("resident_ep", "resident_tp")
+    ):
+        raise ParallelDeclarationError(
+            f"unsupported Kimi prefill/decode attention {prefill_group}/{group} "
+            f"with {prefill_moe_mode} on {world_size} ranks"
+        )
+
     def moe(mode: str, phase: str) -> ModuleParallelism:
         if mode == "streamed":
             return ModuleParallelism(SCHEME_DP, RESIDENCY_STREAMED)
@@ -297,9 +448,26 @@ def kimi_linear_layout(
                 SCHEME_EP, RESIDENCY_STREAMED,
                 group_size=STREAMED_EXPERT_GROUP_SIZE,
             )
+        if mode == "streamed_tp":
+            # Same group, every expert streamed at a 1/group intermediate
+            # slice instead of whole experts of a 1/group partition.
+            return ModuleParallelism(
+                SCHEME_TP, RESIDENCY_STREAMED,
+                group_size=STREAMED_EXPERT_GROUP_SIZE,
+            )
         if mode == "resident_ep":
             return ModuleParallelism(
                 SCHEME_EP, RESIDENCY_RESIDENT, group_size=world_size
+            )
+        if mode == "resident_tp":
+            # Tensor-parallel MoE: every rank holds EVERY expert at a
+            # 1/world slice of the intermediate dimension. Rows are gathered
+            # and the partial sums reduce-scattered exactly as on the EP path;
+            # only the shard differs. The scheme is the layout's, which is
+            # what the implementation reads (K5: the layout is the only
+            # carrier of a scheme or a width).
+            return ModuleParallelism(
+                SCHEME_TP, RESIDENCY_RESIDENT, group_size=world_size
             )
         raise ParallelDeclarationError(f"undeclarable {phase} MoE mode {mode!r}")
 
@@ -307,16 +475,25 @@ def kimi_linear_layout(
         prefill=PhaseLayout(
             PHASE_PREFILL,
             ModuleParallelism(
-                scheme,
+                SCHEME_TP if prefill_group > 1 else SCHEME_DP,
                 RESIDENCY_STREAMED if stream_all_modules else RESIDENCY_RESIDENT,
-                group_size=group,
+                group_size=prefill_group,
             ),
             moe(prefill_moe_mode, "prefill"),
             world_size,
         ),
         decode=PhaseLayout(
             PHASE_DECODE,
-            ModuleParallelism(scheme, RESIDENCY_RESIDENT, group_size=group),
+            # Decode context parallel shards the decode KV over the attention
+            # group (design v1 section 2); the vocabulary refuses it on a
+            # one-rank group by name.
+            ModuleParallelism(
+                scheme, RESIDENCY_RESIDENT, group_size=group,
+                kv_shard=(
+                    KV_CONTEXT_PARALLEL if decode_context_parallel
+                    else KV_REPLICATED
+                ),
+            ),
             moe(decode_moe_mode, "decode"),
             world_size,
         ),
@@ -332,6 +509,7 @@ def prefill_moe_path(prefill_moe) -> str:
         RESIDENCY_STREAMED,
         SCHEME_DP,
         SCHEME_EP,
+        SCHEME_TP,
     )
 
     key = (prefill_moe.scheme, prefill_moe.residency)
@@ -339,7 +517,9 @@ def prefill_moe_path(prefill_moe) -> str:
         return "streamed"
     if key == (SCHEME_EP, RESIDENCY_STREAMED):
         return "streamed_sp8"
-    if key == (SCHEME_EP, RESIDENCY_RESIDENT):
+    if key == (SCHEME_TP, RESIDENCY_STREAMED):
+        return "streamed_tp"
+    if key in ((SCHEME_EP, RESIDENCY_RESIDENT), (SCHEME_TP, RESIDENCY_RESIDENT)):
         return "resident_ep"
     raise ParallelDeclarationError(
         f"Kimi-Linear has no prefill MoE path for {prefill_moe.render()}"
@@ -347,7 +527,8 @@ def prefill_moe_path(prefill_moe) -> str:
 
 
 def kimi_linear_server_layout(
-    engine_config, world_size: int, *, is_k3: bool, attention_group_size: int
+    engine_config, world_size: int, *, is_k3: bool, attention_group_size: int,
+    prefill_attention_group_size: int | None = None,
 ):
     """The server layout, resolved from the launch's attention group size and
     the planned config before the model manager is built. The layout is the
@@ -364,6 +545,7 @@ def kimi_linear_server_layout(
     return kimi_linear_layout(
         world_size=world_size,
         attention_group_size=G,
+        prefill_attention_group_size=prefill_attention_group_size,
         stream_all_modules=stream_all,
         prefill_moe_mode=server_prefill_moe_mode(
             requested=getattr(basic, "prefill_moe_mode", None),
@@ -372,19 +554,202 @@ def kimi_linear_server_layout(
             distributed_weight_sharded=distributed,
             stream_all_modules=stream_all,
             attention_group_size=G,
+            prefill_attention_group_size=prefill_attention_group_size,
             requested_ep=getattr(basic, "prefill_moe_ep", None),
+            requested_tp=getattr(basic, "prefill_moe_tp", None),
         ),
-        decode_moe_mode=getattr(engine_config.EP_Config, "decode_moe_mode", "resident_ep"),
+        decode_moe_mode=server_decode_moe_mode(
+            default=getattr(engine_config.EP_Config, "decode_moe_mode", "resident_ep"),
+            requested_tp=getattr(basic, "decode_moe_tp", None),
+            world_size=world_size,
+        ),
+        decode_context_parallel=bool(getattr(basic, "decode_attention_cp", False)),
     )
+
+
+def check_decode_moe_layout_runnable(server_layout, *, is_k3: bool, decode_impl: str):
+    """Refuse, by name, a resolved decode MoE slot this build cannot run.
+
+    Keyed on the LAYOUT, not on a launch flag (K5): the tensor-parallel decode
+    MoE needs the native FP4 implementation, because the marlin stage-1 kernel
+    requires its N dimension to be a multiple of 256 and the 1/world
+    intermediate slice is not; and it is wired for the K3 branch only.
+    """
+    from batchgen.ops.moe.fused_moe_mxfp4_flashinfer import (
+        assert_fused_decode_supported,
+        is_shuffled_native_fp4_impl,
+    )
+
+    shuffled = is_shuffled_native_fp4_impl(decode_impl)
+    p = server_layout.prefill
+    if (p.moe.scheme, p.moe.residency) == ("tp", "resident"):
+        if not is_k3 or not shuffled or p.world_size != STREAMED_EXPERT_GROUP_SIZE:
+            raise ValueError("resident TP8 prefill requires K3 native FP4 on eight ranks")
+    if shuffled:
+        assert_fused_decode_supported(
+            decode_impl=decode_impl,
+            compact_dispatch=prefill_moe_path(server_layout.prefill.moe) == "resident_ep",
+        )
+    if decode_moe_mode_of_layout(server_layout) != "resident_tp":
+        return
+    if not is_k3:
+        raise ValueError(
+            "a tensor-parallel decode MoE is wired for the K3 branch only; "
+            "this plan is not K3"
+        )
+    if not shuffled:
+        raise ValueError(
+            "a tensor-parallel decode MoE requires the native FP4 decode "
+            f"implementation; this launch resolved {decode_impl!r} (the marlin "
+            "stage-1 kernel needs its N dimension to be a multiple of 256, and "
+            "the 1/world intermediate slice is not)"
+        )
+
+
+# Minimum baseline DP8 prefill KDA slots: 47 sequence rows and 16 prefix
+# segments, plus the allocator's null row. The planner solves the exact K3
+# HBM-funded slot count above this floor in ``_resolve_dp8_prefill``.
+K31_DP8_KDA_SLOTS = 63
+_GIB = 1 << 30
+_K31_INDEXER_BYTES = 2 * (4096 * 1536 + (128 + 32) * K3_GEOMETRY.hidden_size + 2 * 128)
+
+
+def k31_dp8_kda_slot_bytes() -> int:
+    """Exact per-rank HBM bytes of one DP8 (96-head) KDA state slot."""
+    return 8 * K3_GEOMETRY.kda_null_slot_bytes + 8
+
+
+def k31_dp8_prefix_pool_reserve_bytes(
+    chunk_tokens: int,
+    *,
+    page_tokens: int = 64,
+) -> int:
+    """Exact per-rank HBM reserve for the K3.1 DP8 in-wave prefix pool.
+
+    ``PrefillEngine`` caps the pooled chunk at
+    ``((total_pages - len(prompts)) // 2) * page_tokens`` so half the pool
+    holds the active chunk's private tails and half holds pooled shared
+    segments. Preserving ``2 * (chunk_tokens // page_tokens)`` K3.1 BF16
+    MLA+indexer pool pages prevents extra DP8 KDA slots from shrinking the
+    prefix pool below one full prefill chunk and disabling 64K prefix sharing.
+    """
+    chunk = int(chunk_tokens)
+    page = int(page_tokens)
+    if chunk < 0:
+        raise ValueError(f"chunk_tokens must be non-negative, got {chunk_tokens!r}")
+    if page <= 0:
+        raise ValueError(f"page_tokens must be positive, got {page_tokens!r}")
+    if chunk == 0:
+        return 0
+    # 24 MLA layers x page_tokens x (576 KV latent+RoPE + 128 DSA indexer) x 2B BF16
+    pool_page_bytes = K3_GEOMETRY.mla_layers * page * (576 + 128) * 2
+    chunk_pages = (chunk + page - 1) // page
+    return 2 * chunk_pages * pool_page_bytes
+
+
+def k31_dp8_prefill_weight_bytes() -> int:
+    """Full prefill slabs. Fused KDA projections alias their individual views."""
+    h = K3_GEOMETRY.hidden_size
+    width = 96 * 128
+    kda = 2 * (5 * width * h + 128 * h + width * 128 + 96 * h)
+    kda += 4 * (3 * width * 4 + 128 + width + 128)
+    mla = 2 * ((1536 + 576) * h + 1536 + 512 + 96 * 192 * 1536
+               + 2 * width * 512 + 2 * width * h)
+    shared_and_latent = 2 * h * (3 * 6144 + 2 * 3584)
+    # The skeleton loader TP-shards the first dense MLP too.
+    vocab_and_dense = 2 * h * (2 * 163840 + 3 * 33792)
+    return 69 * kda + 24 * (mla + _K31_INDEXER_BYTES) + 92 * shared_and_latent + vocab_and_dense
+
+
+def k31_dp8_prefill_bytes(
+    decode_slots: int,
+    workspace: int,
+    budget,
+    *,
+    dp8_kda_slots: int = K31_DP8_KDA_SLOTS,
+) -> int:
+    """Per-rank peak plan based on the measured decode base with EP unmapped."""
+    g = K3_GEOMETRY
+    slots = int(dp8_kda_slots)
+    if slots < 1:
+        raise ValueError(f"dp8_kda_slots must be positive, got {dp8_kda_slots!r}")
+    pinned = round((budget.non_slot_base_gib + budget.graph_reserve_gib) * _GIB)
+    pinned -= g.resident_shard_bytes(8)
+    # The B300 single-node profile measured dense K3 before DSA.
+    pinned += g.mla_layers * _K31_INDEXER_BYTES
+    pinned += decode_slots * g.kda_indexed_slot_bytes + g.kda_null_slot_bytes
+    state = (slots + 1) * 8 * g.kda_null_slot_bytes + 8 * slots
+    # Two engine layers plus SP8 local and compute shards.
+    return (pinned + k31_dp8_prefill_weight_bytes() + state
+            + 4 * g.stream_bytes_per_layer() + workspace)
+
+
+def solve_k31_dp8_kda_slots(
+    decode_slots: int,
+    workspace: int,
+    budget,
+    *,
+    extra_reserved_bytes: int = 0,
+    prefix_pool_reserve_bytes: int = 0,
+    min_slots: int = K31_DP8_KDA_SLOTS,
+) -> int:
+    """Exact K3-funded DP8 prefill KDA slots from remaining prefill HBM headroom.
+
+    Runs after decode ``decode_slots``, prefill forward ``workspace`` (including
+    the wide MoE overlap ring), and any persistent transport reserve are
+    settled, so raising DP8 prefill sequence capacity never reduces decode
+    ``device_kv_pages`` or prefill activation headroom.
+
+    ``prefix_pool_reserve_bytes`` is held back from expansion above
+    ``min_slots`` so extra DP8 KDA slots never cannibalize the in-wave prefix
+    pool's HBM budget.
+    """
+    base_slots = int(min_slots)
+    reserved = int(extra_reserved_bytes)
+    pool_reserve = int(prefix_pool_reserve_bytes)
+    if base_slots < 1:
+        raise ValueError(f"min_slots must be positive, got {min_slots!r}")
+    if reserved < 0:
+        raise ValueError(f"extra_reserved_bytes must be non-negative, got {extra_reserved_bytes!r}")
+    if pool_reserve < 0:
+        raise ValueError(
+            f"prefix_pool_reserve_bytes must be non-negative, got {prefix_pool_reserve_bytes!r}"
+        )
+    available = int(budget.budget_gib * _GIB)
+    baseline = (
+        k31_dp8_prefill_bytes(
+            decode_slots, workspace, budget, dp8_kda_slots=base_slots
+        )
+        + reserved
+    )
+    if baseline > available:
+        raise ValueError(
+            f"DP8 prefill baseline ({base_slots} slots) requires {baseline} bytes, "
+            f"budget is {available}"
+        )
+    headroom = available - baseline - pool_reserve
+    extra = max(0, headroom // k31_dp8_kda_slot_bytes())
+    return base_slots + extra
+
+
+def dp8_moe_overlap_ring_bytes(chunk_rows: int) -> int:
+    """Exact device bytes of the persistent MoE combined overlap ring in DP8.
+
+    With 2-slot double-buffered (FP32 + BF16) combined buffers at ``chunk_rows``
+    node rows (latent width 3584): ``2 * chunk_rows * 3584 * (4 + 2)``, which
+    equals ``3 * chunk_rows * 3584 * 4``.
+    """
+    return 3 * int(chunk_rows) * 3584 * 4
 
 
 def kimi_prefix_pool_workspace_bytes(
     *, machine_family: MachineFamily | None, attention_group_size: int,
-    is_k3: bool, world_size: int,
+    is_k3: bool, world_size: int, prefill_attention_group_size: int | None = None,
+    grouped_chunk_rows: int | None = None,
 ) -> int:
     """Return the forward's reserve under the in-wave prefill prefix pool.
 
-    0 leaves the pool off; only attention-TP8 layouts run the pool. K3 takes
+    0 leaves the pool off. Decode TP8 supports both TP8 and DP8 prefill. K3 takes
     its profile row's reserve; the 48B takes its per-family reserve. K3
     prefix reuse has no cross-wave materialization path, so it runs on the
     pool or not at all.
@@ -396,7 +761,48 @@ def kimi_prefix_pool_workspace_bytes(
         return 0
     family = _require_family(machine_family)
     if is_k3:
-        return k3_engine_profile(family, world_size).prefix_pool_workspace_bytes
+        profile = k3_engine_profile(family, world_size)
+        if prefill_attention_group_size == 1:
+            if world_size != 8 or family != MachineFamily.B300:
+                raise ValueError("DP8 prefill with TP8 decode requires eight B300 GPUs")
+            # Worker reads free HBM AFTER allocating phase weights and states.
+            # Reserve local-row scratch plus the larger of the extra 96-vs-12
+            # head DP8 DSA or KDA segment buffers, plus the 3-slot FP32 MoE
+            # overlap ring sized to ``prefill_grouped_chunk_rows``.
+            from batchgen.ops.attention.mla.sparse_dispatch import _TRTLLM_PREFILL_ROW_CHUNK
+            from batchgen.ops.attention.mla.trtllm_gen_mla import head_chunks
+            from batchgen.models.moonshotai.kimi_linear.serving_modules import (
+                KDA_PREFILL_SEGMENT_TOKENS,
+            )
+
+            rows = profile.prefill_micro_batch_token_cap // world_size
+            extra_heads = 96 - 12
+            latent = rows * extra_heads * (512 * 2 + 64)
+            # At the final cat, the joined query, its last contiguous
+            # head slice and both split and joined outputs coexist. TP8
+            # needs only its joined query and one output per launch.
+            start, end = head_chunks(96)[-1]
+            launch = min(rows, _TRTLLM_PREFILL_ROW_CHUNK)
+            split = launch * ((extra_heads + end - start) * 576 + (192 - 12) * 512)
+            dsa_extra = (latent + split) * 2
+            # Full-width DP8 KDA prefill segment (96 vs 12 heads, head_dim=128):
+            # qkv (3) + conv q/k/v (3) + g_fp32 (2) + z (1) + o (1) +
+            # FLA chunk_kda intermediates (w, u, chunk_h, v_new, A, scratch = 8)
+            # = 18 BF16 tensor-equivalents per extra head.
+            kda_seg_rows = min(rows, KDA_PREFILL_SEGMENT_TOKENS)
+            kda_extra = kda_seg_rows * extra_heads * 128 * 18 * 2
+            # Persistent MoE combined overlap ring in StreamedSP8MXFP4MoELayer._overlap_fused.
+            chunk_rows = (
+                profile.prefill_grouped_chunk_rows
+                if grouped_chunk_rows is None else int(grouped_chunk_rows)
+            )
+            moe_overlap_ring = dp8_moe_overlap_ring_bytes(chunk_rows)
+            return (
+                streamed_prefill_workspace_bytes(rows)
+                + max(dsa_extra, kda_extra)
+                + moe_overlap_ring
+            )
+        return profile.prefix_pool_workspace_bytes
     return KL48_PREFIX_POOL_WORKSPACE_BYTES[family]
 
 
@@ -429,15 +835,21 @@ class KimiLinearPlanner(BasePlanner):
                  attention_group_size: int = 1,
                  device_facts: DeviceFacts | None = None,
                  enable_deepep: bool = False,
-                 decode_graph_capturable: bool = True):
+                 k3_moe_decode_impl: str | None = None,
+                 decode_graph_capturable: bool = True,
+                 num_kda_slots: int | None = None,
+                 planned_row_context: int | None = None,
+                 gpu_memory_frac: float | None = None,
+                 prefill_attention_group_size: int | None = None,
+                 replicated_query_bytes: int = dcp_query_weight_bytes()):
         """``is_k3`` selects the K3 (2.8T, 93L/896E) branch of the plan.
 
         Passed by ``KimiLinearInitializer`` from its own ``is_k3`` (which is
         derived from the checkpoint's ``config.json``, not from the model
         name). Default False keeps the validated 48B plan byte-identical.
 
-        ``stream_all_modules`` defaults to ``is_k3``: OFF for the 48B, ON for
-        K3, which cannot fit attn/kda/shared resident. Passing it True with
+        ``stream_all_modules`` defaults on only for single-shard K3 attention.
+        Head-parallel attention keeps dense modules resident. Passing True with
         ``is_k3=False`` is the PREFILL_PLAN M3 rehearsal — force the 48B to
         stream all four rings and check its logits are unchanged, on a model
         whose right answer is already known.
@@ -457,8 +869,48 @@ class KimiLinearPlanner(BasePlanner):
         super().__init__()
         self.is_k3 = is_k3
         self.attention_group_size = int(attention_group_size)
+        self.prefill_attention_group_size = prefill_attention_group_size
+        self.num_kda_slots = num_kda_slots
+        self.planned_row_context = planned_row_context
+        self.gpu_memory_frac = gpu_memory_frac
+        self.replicated_query_bytes = replicated_query_bytes
+        for flag, value in (("--num-kda-slots", num_kda_slots),
+                            ("--planned-row-context", planned_row_context)):
+            if value is not None and (
+                not is_k3 or self.attention_group_size != K3_PROFILE_ATTENTION_GROUP_SIZE
+                or not isinstance(value, int) or isinstance(value, bool) or value < 1
+            ):
+                raise ValueError(f"{flag} requires Kimi-K3 attention TP8 and a positive integer")
         # Kimi-K3 decode MoE exchange (server --enable-deepep): False=NCCL, True=DeepEP
         self.enable_deepep = bool(enable_deepep)
+        # Kimi-K3 decode-MoE implementation (--k3-moe-decode-impl): a
+        # named selection between versioned alternatives; non-default
+        # values are only meaningful on the K3 branch.
+        from .k3.mxfp4_layout import device_facts_are_blackwell, resolve_moe_decode_impl
+        from batchgen.ops.moe.fused_moe_mxfp4_flashinfer import (
+            assert_fused_decode_supported,
+            is_shuffled_native_fp4_impl,
+            normalize_moe_decode_impl,
+        )
+
+        self.k3_moe_decode_impl = normalize_moe_decode_impl(
+            resolve_moe_decode_impl(k3_moe_decode_impl, device_facts)
+        )
+        if is_k3 and device_facts_are_blackwell(device_facts) and self.k3_moe_decode_impl == "marlin":
+            raise ValueError("Blackwell requires native MXFP4")
+        if is_shuffled_native_fp4_impl(self.k3_moe_decode_impl):
+            if not is_k3:
+                raise ValueError(
+                    "--k3-moe-decode-impl selects the Kimi-K3 decode MoE "
+                    f"implementation; got {self.k3_moe_decode_impl!r} on a non-K3 plan"
+                )
+            assert_fused_decode_supported(
+                decode_impl=self.k3_moe_decode_impl, deepep=self.enable_deepep,
+            )
+        # Kimi-K3 decode-MoE parallel layout (--decode-moe-tp). TP
+        # slices every expert's intermediate dim across the world; the marlin
+        # S1 kernel requires prob_n % 256 == 0, which the TP slice violates
+        # (3072/8 = 384), so TP requires a shuffled native FP4 implementation.
         # Whether every MLA decode kernel the model runs on this device can be
         # captured: paged_decode.graph_capturable, and for K3.1 also
         # sparse_dispatch.graph_capturable (the initializer passes the live
@@ -507,6 +959,76 @@ class KimiLinearPlanner(BasePlanner):
             _require_family(self.machine_family), self.world_size
         )
 
+    def _sequence_slots(self, profile: K3EngineProfile) -> int:
+        """Plan against this launch's decode KV layout and binding rank."""
+        if profile.kda_slots_basis == "kv-solve":
+            capacity = self._kv_solved_slots(profile)
+        else:
+            if self.planned_row_context is not None:
+                raise ValueError("--planned-row-context needs a KV-solved machine profile")
+            capacity = profile.kda_user_slots
+            attention = self.config.Basic_Config.server_layout.decode.attention
+            if dcp_replicate_q_proj(self.model_type, attention):
+                capacity = min(capacity, self._kv_solved_slots(profile))
+        if self.num_kda_slots is not None:
+            if self.num_kda_slots > capacity:
+                raise ValueError(f"--num-kda-slots {self.num_kda_slots} exceeds capacity {capacity}")
+            return self.num_kda_slots
+        slots = capacity // self.attention_group_size * self.attention_group_size
+        if slots < 1:
+            raise ValueError(f"decode capacity {capacity} cannot fund one attention group")
+        return slots
+
+    def _launch_budget(self, profile: K3EngineProfile):
+        basic = self.config.Basic_Config
+        attention = basic.server_layout.decode.attention
+        return profile.decode_budget.for_launch(
+            total_bytes=self.device_facts.total_memory_bytes,
+            memory_fraction=self.gpu_memory_frac,
+            transport=basic.decode_comm_backend,
+            resident_query_bytes=(self.replicated_query_bytes
+                                  if dcp_replicate_q_proj(self.model_type, attention) else 0),
+        )
+
+    def _kv_solved_slots(self, profile: K3EngineProfile) -> int:
+        from batchgen.ops.attention.mla.context_parallel import KVOwnership, binding_page_demand
+        from batchgen.contracts.parallel_declaration import KV_CONTEXT_PARALLEL
+
+        basic = self.config.Basic_Config
+        attention = basic.server_layout.decode.attention
+        primary = self.config.Host_Paged_KV_Config
+        page_size = primary.page_size
+        ownership = (KVOwnership(attention.group_size, page_size)
+                     if attention.kv_shard == KV_CONTEXT_PARALLEL else None)
+        budget = self._launch_budget(profile)
+        context = self.planned_row_context or budget.full_length_tokens
+        pages = (context + page_size - 1) // page_size
+        local_pages = binding_page_demand(pages, page_size, ownership)
+        bytes_per_layer = primary.bytes_per_token
+        if self.model_type == "kimi_k31":
+            from .dsa_runtime import SERVED_INDEX_HEAD_DIM
+            from .k3.tensor_map import K31_INDEX_K_SCALE_BYTES
+
+            bytes_per_layer += SERVED_INDEX_HEAD_DIM + K31_INDEX_K_SCALE_BYTES
+
+        return floor(solve_kda_user_slots(
+            budget,
+            extra_physical_slots=1 + self.config.GPU_Buffer_Config.kda_prefix_segment_slots,
+            kv_bytes_per_token=primary.num_layers * bytes_per_layer,
+            local_context_tokens=local_pages * page_size,
+        ))
+
+    def _set_default_configs(self):
+        super()._set_default_configs()
+        basic = self.config.Basic_Config
+        basic.kv_dtype = resolve_primary_kv_dtype(basic.kv_dtype)
+        basic.kv_dtype_torch = getattr(torch, basic.kv_dtype)
+        # Size the actual target's KV pages even when planning off device.
+        self.config.Host_Paged_KV_Config = primary_kv_layout(
+            basic.kv_dtype, is_k3=self.is_k3,
+            sm_major=self.device_facts.compute_capability[0] if self.device_facts else None,
+        )
+
     def _adjust_config_for_model(self):
         """Kimi-Linear specific config adjustments."""
         # Machine-dependent knobs come from the K3 profile row of this
@@ -514,6 +1036,13 @@ class KimiLinearPlanner(BasePlanner):
         # plans machine-independent values.
         k3_profile = self._k3_profile()
         batching = self.config.Module_Batching_Config
+        # The decode-MoE IMPLEMENTATION choice travels in the config; the
+        # decode-MoE SCHEME does not - it is read back from the resolved
+        # PhaseLayout (decode_moe_mode_of_layout), so there is only one
+        # carrier of it (K5).
+        batching.k3_moe_decode_impl = self.k3_moe_decode_impl
+        batching.mixed_comm_persistent_across_prefill = False
+        self.config.GPU_Buffer_Config.dp8_prefill_kda_slots = None
 
         # In-wave prefill prefix pool reserve; 0 leaves the pool off.
         batching.prefill_prefix_pool_workspace_bytes = (
@@ -566,16 +1095,12 @@ class KimiLinearPlanner(BasePlanner):
                 _KIMI_DEFAULT_PREFILL_GROUPED_CHUNK_ROWS
             )
 
-        # BF16 KV (no kv quantization). Canonical spelling is "bfloat16":
-        # base_planner's kv_element_size check and the engine dtype map
-        # (core/utils.cpp) both match on "bfloat16", never "bf16".
-        self.config.Basic_Config.kv_dtype = "bfloat16"
-
         # F6: _compute_batch_configs() ran before this method with generic
         # expert-residency math; this model needs its own buffer sizing.
         # Override all three results here — this method runs last, so the
         # values stick:
-        # (a) Decode expert staging buffers: normalize to the prefill ring (8).
+        # (a) Decode expert staging buffers: 8 slots (the decode ring; the
+        #     prefill ring is planned separately, two layers deep).
         #     The memory-based split left 7-9 buffers. Kept non-zero under
         #     resident-EP decode (which streams nothing — the worker only
         #     starts the decode H2D streamer when the PSM returns a non-empty
@@ -634,11 +1159,194 @@ class KimiLinearPlanner(BasePlanner):
         self.config.Basic_Config.stream_all_modules = self.stream_all_modules
 
         if self.is_k3:
-            self._adjust_config_for_k3(k3_profile)
-        if self.stream_all_modules:
-            self._configure_streamed_rings()
+            batching.k3_shard_latent_projections = bool(k3_profile and k3_profile.shard_latent_projections)
+            batching.k3_shard_vocab_parallel = bool(k3_profile and k3_profile.shard_vocab_parallel)
+        self.config.Basic_Config.server_layout = kimi_linear_server_layout(
+            self.config, self.world_size, is_k3=self.is_k3,
+            attention_group_size=self.attention_group_size,
+        )
+        dp8_workspace = self._dp8_prefill_workspace(k3_profile)
+        if self.is_k3:
+            self._adjust_config_for_k3(k3_profile, dp8_workspace)
+        # The prefill weight rings are planned by the base planner after this
+        # method returns (_plan_prefill_rings over
+        # _prefill_streamed_modules_per_layer), for EVERY layout: the rings
+        # used to be sized only under stream_all_modules, which left K3's
+        # resident-TP8 ``ep8:streamed`` prefill on the base default of 8
+        # routed slots and drained the expert ingress every eight experts.
 
-    def _adjust_config_for_k3(self, profile: K3EngineProfile | None):
+    def _dp8_prefill_workspace(self, profile) -> int | None:
+        """Return the candidate DP8 workspace only for a supported layout."""
+        requested = self.prefill_attention_group_size
+        if requested == self.attention_group_size:
+            return None
+        if (profile is None or self.model_type != "kimi_k31"
+                or self.machine_family != MachineFamily.B300 or self.world_size != 8
+                or self.device_facts.total_memory_bytes < 250 * _GIB
+                or self.stream_all_modules or self._prefill_moe_layout() != ("streamed_sp8", 8)):
+            if requested is not None:
+                raise ValueError("DP8 prefill requires Kimi-K3.1 TP8 decode and streamed EP8 on B300")
+            return None
+        if requested not in (None, 1):
+            raise ValueError(f"unsupported prefill attention TP {requested} with TP8 decode")
+        return kimi_prefix_pool_workspace_bytes(
+            machine_family=self.machine_family, attention_group_size=8,
+            prefill_attention_group_size=1, is_k3=True, world_size=8,
+        )
+
+    def _resolve_dp8_prefill(self, profile, workspace: int, users: int) -> int:
+        """Intersect the decode page/state limit with DP8's pinned state limit."""
+        basic = self.config.Basic_Config
+        budget = self._launch_budget(profile)
+        available = int(budget.budget_gib * _GIB)
+        reserved = 1 + self.config.GPU_Buffer_Config.kda_prefix_segment_slots
+        dcp = dcp_replicate_q_proj(self.model_type, basic.server_layout.decode.attention)
+        if dcp and self.num_kda_slots is None:
+            # Decode state stays resident during prefill. Only the indexed
+            # user rows vary; the null row, scratch, segments and DP8 pools
+            # are already included in this fixed charge.
+            fixed = k31_dp8_prefill_bytes(reserved, workspace, budget)
+            capacity = (available - fixed) // K3_GEOMETRY.kda_indexed_slot_bytes
+            group = self.attention_group_size
+            if capacity < group:
+                raise ValueError("DP8 prefill cannot fund one decode attention group")
+            users = min(users, capacity // group * group)
+        required = k31_dp8_prefill_bytes(users + reserved, workspace, budget)
+        if required > available:
+            if self.prefill_attention_group_size == 1 or dcp:
+                raise ValueError(f"DP8 prefill requires {required} bytes, budget is {available}")
+            return users
+        basic.server_layout = kimi_linear_server_layout(
+            self.config, self.world_size, is_k3=True,
+            attention_group_size=8, prefill_attention_group_size=1,
+        )
+        batching = self.config.Module_Batching_Config
+        batching.prefill_micro_batch_token_cap = profile.prefill_micro_batch_token_cap // 8
+        # Double the DP8 MoE stripe width from 65,536 -> 131,072 node rows
+        # (16,384 local rows x 8 ranks, 4 stripes/layer) whenever the exact HBM
+        # budget fits the wider overlap ring without cutting decode slots.
+        wide_chunk_rows = 2 * profile.prefill_grouped_chunk_rows
+        extra_ring = (
+            dp8_moe_overlap_ring_bytes(wide_chunk_rows)
+            - dp8_moe_overlap_ring_bytes(profile.prefill_grouped_chunk_rows)
+        )
+        if k31_dp8_prefill_bytes(users + reserved, workspace + extra_ring, budget) <= available:
+            batching.k3_prefill_grouped_chunk_rows = wide_chunk_rows
+            batching.prefill_prefix_pool_workspace_bytes = workspace + extra_ring
+        else:
+            batching.k3_prefill_grouped_chunk_rows = profile.prefill_grouped_chunk_rows
+            batching.prefill_prefix_pool_workspace_bytes = workspace
+        # Keep mixed_comm VMM workspaces mapped across prefill whenever the
+        # exact K3 prefill budget has headroom for the transport + optional
+        # CAKE/fusion workspaces, avoiding 5x VMM/IPC teardown+restore per switch.
+        final_workspace = batching.prefill_prefix_pool_workspace_bytes
+        transport_bytes = round(budget.transport_gib * _GIB)
+        batching.mixed_comm_persistent_across_prefill = bool(
+            basic.decode_comm_backend == "mixed_comm"
+            and k31_dp8_prefill_bytes(users + reserved, final_workspace, budget)
+            + transport_bytes
+            <= available
+        )
+        # Fund as many DP8 prefill KDA slots as the remaining K3 prefill budget
+        # allows, strictly after decode slots, wide MoE stripes, persistent
+        # transport, and the in-wave prefix pool reserve are settled (C1, C5, C7, K3).
+        extra_reserved = (
+            transport_bytes if batching.mixed_comm_persistent_across_prefill else 0
+        )
+        prefix_pool_reserve = (
+            k31_dp8_prefix_pool_reserve_bytes(batching.prefill_micro_batch_token_cap)
+            if final_workspace > 0
+            else 0
+        )
+        self.config.GPU_Buffer_Config.dp8_prefill_kda_slots = solve_k31_dp8_kda_slots(
+            users + reserved,
+            final_workspace,
+            budget,
+            extra_reserved_bytes=extra_reserved,
+            prefix_pool_reserve_bytes=prefix_pool_reserve,
+            min_slots=K31_DP8_KDA_SLOTS,
+        )
+        return users
+
+    def _prefill_moe_layout(self):
+        """(prefill MoE path, expert group size) of the planned layout."""
+        moe = self.config.Basic_Config.server_layout.prefill.moe
+        return prefill_moe_path(moe), int(moe.group_size or 1)
+
+    def _prefill_streamed_modules_per_layer(self) -> dict:
+        """Instances of each module type this GPU streams per prefill layer.
+
+        Attention (one MLA ``attn`` or one KDA ``kda_attn`` per layer) and the
+        shared expert stream only under ``stream_all_modules``; otherwise they
+        are resident and their rings get zero slots (the PSM's copy task never
+        lists them). Every type keeps its key: GPU_Weight_Buffer::Init
+        iterates this map, and a streamed type without a key would have no
+        slot at all.
+
+        Routed experts follow the planned prefill MoE slot:
+          * ``streamed`` (dp): every rank streams all experts of a layer;
+          * ``streamed_sp8`` (ep over the group): this rank's partition,
+            e.g. 896 / 8 = 112 experts per GPU per layer on K3 TP8;
+          * ``streamed_tp``: this rank's 1/group slice of every expert, one
+            slot per expert;
+          * ``resident_ep``: nothing streams.
+        """
+        dense = 1 if self.stream_all_modules else 0
+        path, group = self._prefill_moe_layout()
+        if path in ("streamed", "streamed_tp"):
+            routed = self.NUM_EXPERTS
+        elif path == "streamed_sp8":
+            if self.NUM_EXPERTS % group:
+                raise ValueError(
+                    f"{self.NUM_EXPERTS} routed experts do not split over the "
+                    f"{group}-rank streamed expert group"
+                )
+            routed = self.NUM_EXPERTS // group
+        elif path == "resident_ep":
+            routed = 0
+        else:  # prefill_moe_path raises for an unknown slot; keep it loud
+            raise ValueError(f"no prefill ring plan for MoE path {path!r}")
+        return {
+            "attn": dense,
+            "kda_attn": dense,
+            "shared_expert": dense,
+            "routed_expert": routed,
+        }
+
+    def _prefill_ring_hbm_accounting(self, streamed_per_layer):
+        """Upper bound on ring bytes after mandatory prefill reservations.
+
+        The measured prefill_non_expert_gib includes an old ring and is
+        rounded. Subtracting it again could falsely prove a deficit. Count
+        only disjoint, byte-sized reservations. Other allocations can reduce
+        the actual free memory, so fitting this bound is no guarantee of fit.
+        """
+        profile = self._k3_profile()
+        if profile is None or self.stream_all_modules:
+            return None
+        path, group = self._prefill_moe_layout()
+        if not streamed_per_layer["routed_expert"]:
+            return None
+
+        slot = K3_GEOMETRY.routed_expert_bytes
+        if path == "streamed_tp":
+            if slot % group:
+                raise ValueError(f"{slot} B expert cannot split over {group} ranks")
+            slot //= group
+        # SP8 holds local and compute shards in addition to the engine ring.
+        shards = 0
+        if path in ("streamed_sp8", "streamed_tp"):
+            shards = 2 * streamed_per_layer["routed_expert"] * slot
+        fraction = self.gpu_memory_frac
+        if fraction is None:
+            fraction = profile.decode_budget.gpu_memory_frac
+        if not 0 < fraction <= 1:
+            raise ValueError("GPU memory fraction must be in (0, 1]")
+        budget = int(self.device_facts.total_memory_bytes * fraction)
+        workspace = self.config.Module_Batching_Config.prefill_prefix_pool_workspace_bytes
+        return {"routed_expert": slot}, budget - workspace - shards
+
+    def _adjust_config_for_k3(self, profile: K3EngineProfile | None, dp8_workspace: int | None):
         """K3 (93 layers, 896 experts, MXFP4) overrides. Runs last.
 
         The 48B keeps attn/kda_attn/shared_expert resident. K3 cannot: at
@@ -661,18 +1369,13 @@ class KimiLinearPlanner(BasePlanner):
         # padding/warmup. The graph reserves that item before readiness, so
         # admission still sees exactly the user capacity instead of silently
         # losing one sequence.
-        if profile is not None:
-            shard_latent = profile.shard_latent_projections
-            shard_vocab = profile.shard_vocab_parallel
-            sequence_slots = profile.kda_user_slots
-        else:
-            shard_latent = False
-            shard_vocab = False
-            sequence_slots = _K3_NON_TP8_KDA_USER_SLOTS
-        self.config.Module_Batching_Config.k3_shard_latent_projections = shard_latent
-        self.config.Module_Batching_Config.k3_shard_vocab_parallel = shard_vocab
+        sequence_slots = (self._sequence_slots(profile) if profile is not None
+                          else _K3_NON_TP8_KDA_USER_SLOTS)
+        if dp8_workspace is not None:
+            sequence_slots = self._resolve_dp8_prefill(profile, dp8_workspace, sequence_slots)
         self.config.Module_Batching_Config.k3_deepep_ll = k3_deepep_low_latency(
-            sharded_latent=shard_latent, enable_deepep=self.enable_deepep,
+            sharded_latent=self.config.Module_Batching_Config.k3_shard_latent_projections,
+            enable_deepep=self.enable_deepep,
         )
         self.config.GPU_Buffer_Config.kda_state_slots = (
             sequence_slots + 1
@@ -685,9 +1388,7 @@ class KimiLinearPlanner(BasePlanner):
         self.config.Module_Batching_Config.MoE_decoding_micro_batch_size = (
             sequence_slots
         )
-        # The cap itself must be a bucket: at 96 slots the candidate tuple
-        # tops out at 64, so a full 96-row decode batch had no bucket and the
-        # graph path fell back to eager for the whole run.
+        # Always capture the admission cap, including caps between candidates.
         self.config.Basic_Config.decode_graph_buckets = sorted({
             bucket
             for bucket in _DECODE_GRAPH_BUCKET_CANDIDATES
@@ -705,39 +1406,6 @@ class KimiLinearPlanner(BasePlanner):
         # kernel (paged_decode.graph_capturable: Hopper today).
         if profile is not None and self.decode_graph_capturable:
             self.config.Basic_Config.decode_graph_mode = "graph"
-
-    def _configure_streamed_rings(self):
-        """Ring depths for the four streamed module types.
-
-        Sizes below are K3's (k3_module_shapes); the 48B's modules are ~13x
-        smaller, so these depths are cheaper still on the M3 rehearsal.
-        """
-        # Ring depths. Cost = depth x per-instance module size:
-        #   attn           442.88 MiB x 2 =   885.8 MiB
-        #   kda_attn       846.67 MiB x 2 =  1653.3 MiB
-        #   shared_expert  252.00 MiB x 2 =   504.0 MiB
-        #   routed_expert   16.73 MiB x112 = 1873.9 MiB
-        #                                  = 4.80 GiB total
-        # Depth 2 for the three big types is the MINIMUM that overlaps at all:
-        # one slot being consumed while the producer fills the next. Each layer
-        # requests exactly one attn OR one kda_attn and one shared_expert, so a
-        # third slot buys prefetch cushion at 0.83 GiB per slot on the KDA ring
-        # — the worst HBM-per-benefit trade of the four. Depth 112 on the routed
-        # experts is one TP8 shard of a K3 layer (896/8): streamed-SP8 acquires
-        # the whole shard before the node-local weight all-gather. The legacy
-        # streamed path also tolerates the deeper producer lead.
-        #
-        # kda_attn has no entry in base_planner's default map
-        # (base_planner.py:90-94), and GPU_Weight_Buffer::Init() iterates that
-        # map (GPU_Weight_Buffer.cpp:95-125) — an absent key means zero slots,
-        # acquireEmptyBuffer returns nullopt forever and the consumer dies on
-        # the stall throw. Declaring the whole map here fixes that model-side.
-        self.config.GPU_Buffer_Config.num_prefill_module_buffer = {
-            "attn": 2,
-            "kda_attn": 2,
-            "shared_expert": 2,
-            "routed_expert": 112,
-        }
 
     def get_module_shapes(self) -> dict:
         """Return Kimi-Linear specific tensor shapes."""

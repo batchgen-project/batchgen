@@ -5,298 +5,278 @@
 #  licensed under the apache license, version 2.0 (the "license");              #
 # ---------------------------------------------------------------------------- #
 
-"""Token-major causal depthwise conv1d for the Kimi-K3 KDA prefill.
+"""Token-major depthwise Q/K/V convolution for packed Kimi KDA prefill.
 
-The production ``causal_conv1d_fwd`` kernel is channel-major: for a packed
-prefill it sweeps each (sequence, channel) with one CTA and transposes the
-result back into the token-major buffer. At exact 64K (524,288 x 1,536 bf16
-per rank) that costs 20--26 ms per conv against a 0.8 ms read+write floor,
-three times per KDA layer. This kernel reads the token-major ``[T, C]``
-activations directly: one program per (token block, channel block), a
-``width-1`` token halo, and the same fp32 tap order, bias,
-``x / (1 + exp(-x))`` SiLU and bf16 rounding as the CUDA kernel, so the
-results are bit-identical (pinned by
-``tests/gpu/test_kimi_k3_kda_conv_triton.py``).
-
-Semantics mirrored from ``batchgen_kernels/src/conv1d/causal_conv1d.cu``:
-
-* sequence ``s`` covers rows ``[cu[s], cu[s+1])``; taps before ``cu[s]`` read
-  ``conv_states[slot]`` when ``has_initial_state[s]`` else zeros;
-* after the sweep ``conv_states[slot, :, k]`` holds raw input row
-  ``end - 3 + k`` of the sequence;
-* a sequence whose slot is ``pad_slot_id`` is left untouched.
-
-Imported lazily by :mod:`serving_modules` for supported CUDA inputs only.
+Each program rolls a three-row halo through one channel block in registers.
+The three inputs can be views into the projection slab, with independent
+base pointers and the slab's row stride. Outputs are dense. Tap order, FP32
+FMA, SiLU division and BF16 rounding match the width-four CUDA convolution.
 """
+
+import logging
 
 import torch
 import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-
 _WIDTH = 4
 _BLOCK_T = 64
-_BLOCK_C = 64
+_BLOCK_C = 256
+_CUDA_FALLBACK_WARNED = False
 
 
-@triton.jit
-def _kda_conv_kernel(
-    x_ptr,
-    out_ptr,
-    w_ptr,
-    b_ptr,
-    cu_ptr,
-    slot_ptr,
-    init_ptr,
-    state_ptr,
-    seq_of_block_ptr,
-    base_of_block_ptr,
-    stride_x_t,
-    stride_out_t,
-    stride_state_slot,
-    stride_state_c,
-    stride_state_l,
-    C,
-    pad_slot_id,
-    HAS_INIT: tl.constexpr,
-    BLOCK_T: tl.constexpr,
-    BLOCK_C: tl.constexpr,
-):
-    """One (token block, channel block) tile of the causal width-4 conv."""
-    tb = tl.program_id(0)
-    cb = tl.program_id(1)
-    seq = tl.load(seq_of_block_ptr + tb)
-    base = tl.load(base_of_block_ptr + tb)
-    start = tl.load(cu_ptr + seq)
-    end = tl.load(cu_ptr + seq + 1)
-    slot = tl.load(slot_ptr + seq)
-    rows = base + tl.arange(0, BLOCK_T)
-    cols = cb * BLOCK_C + tl.arange(0, BLOCK_C)
-    row_ok = rows < end
-    col_ok = cols < C
-    mask = row_ok[:, None] & col_ok[None, :]
-    if slot == pad_slot_id:
-        # Padding sequence: the CUDA kernel skips it, so the buffer keeps the
-        # raw input rows.
-        raw = tl.load(
-            x_ptr + rows[:, None] * stride_x_t + cols[None, :],
-            mask=mask, other=0.0,
-        )
-        tl.store(out_ptr + rows[:, None] * stride_out_t + cols[None, :], raw, mask=mask)
+def _warn_kda_conv_cuda_fallback_once() -> None:
+    global _CUDA_FALLBACK_WARNED
+    if _CUDA_FALLBACK_WARNED:
         return
-
-    if HAS_INIT:
-        has_init = tl.load(init_ptr + seq)
-    else:
-        has_init = 0
-
-    w0 = tl.load(w_ptr + cols * 4 + 0, mask=col_ok, other=0.0).to(tl.float32)
-    w1 = tl.load(w_ptr + cols * 4 + 1, mask=col_ok, other=0.0).to(tl.float32)
-    w2 = tl.load(w_ptr + cols * 4 + 2, mask=col_ok, other=0.0).to(tl.float32)
-    w3 = tl.load(w_ptr + cols * 4 + 3, mask=col_ok, other=0.0).to(tl.float32)
-    bias = tl.load(b_ptr + cols, mask=col_ok, other=0.0).to(tl.float32)
-
-    # tap k reads row (t - (3 - k)); rows before ``start`` come from the
-    # initial state (row start-3+j -> state index j) or are zero.
-    acc = tl.zeros([BLOCK_T, BLOCK_C], tl.float32) + bias[None, :]
-    for k in tl.static_range(0, 4):
-        src = rows - (3 - k)
-        in_seq = (src >= start) & row_ok
-        xv = tl.load(
-            x_ptr + src[:, None] * stride_x_t + cols[None, :],
-            mask=in_seq[:, None] & col_ok[None, :],
-            other=0.0,
-        ).to(tl.float32)
-        if HAS_INIT:
-            before = (src < start) & row_ok
-            sidx = src - (start - 3)
-            sv = tl.load(
-                state_ptr
-                + slot * stride_state_slot
-                + cols[None, :] * stride_state_c
-                + sidx[:, None] * stride_state_l,
-                mask=before[:, None] & col_ok[None, :] & (has_init != 0),
-                other=0.0,
-            ).to(tl.float32)
-            xv = tl.where(before[:, None], sv, xv)
-        if k == 0:
-            wk = w0
-        elif k == 1:
-            wk = w1
-        elif k == 2:
-            wk = w2
-        else:
-            wk = w3
-        acc = tl.math.fma(wk[None, :], xv, acc)
-
-    y = tl.math.div_rn(acc, 1.0 + libdevice.exp(-acc))
-    tl.store(
-        out_ptr + rows[:, None] * stride_out_t + cols[None, :],
-        y.to(out_ptr.dtype.element_ty),
-        mask=mask,
+    _CUDA_FALLBACK_WARNED = True
+    logging.getLogger(__name__).warning(
+        "[K3] AOT batchgen_kernels.conv1d._C_kda_qkv_conv1d unavailable on CUDA; "
+        "using Triton _kda_qkv_conv_kernel"
     )
 
 
-@triton.jit
-def _kda_conv_state_kernel(
-    x_ptr,
-    cu_ptr,
-    slot_ptr,
-    init_ptr,
-    state_ptr,
-    stride_x_t,
-    stride_state_slot,
-    stride_state_c,
-    stride_state_l,
-    C,
-    pad_slot_id,
+@triton.jit(do_not_specialize=("cu_ptr", "slot_ptr", "init_ptr", "N"))
+def _kda_qkv_conv_kernel(
+    q, k, v,
+    q_out, k_out, v_out,
+    qw, kw, vw,
+    qb, kb, vb,
+    sq, sk, sv,
+    cu_ptr, slot_ptr, init_ptr,
+    N, stride_x_t, stride_state_slot, stride_state_c, stride_state_l,
+    C, pad_slot_id,
     HAS_INIT: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
+    BLOCK_T: tl.constexpr,
     BLOCK_C: tl.constexpr,
 ):
-    """Write the last three raw input rows of each sequence to its slot.
-
-    A sequence shorter than three tokens keeps the tail of its initial state
-    (the CUDA kernel's halo), so index ``k`` of the new state is old index
-    ``k + len`` when that position precedes the sequence.
-    """
-    seq = tl.program_id(0)
+    tb = tl.program_id(0)
     cb = tl.program_id(1)
-    start = tl.load(cu_ptr + seq)
-    end = tl.load(cu_ptr + seq + 1)
-    slot = tl.load(slot_ptr + seq)
-    if slot == pad_slot_id:
+    branch = tl.program_id(2)
+
+    # Sequence s owns blocks starting at floor(cu[s] / BLOCK_T) + s.
+    # The extra block per boundary covers both partial tiles. Find the
+    # owner on device, without a CPU readback or a per-layer plan tensor.
+    seq = tl.full((), 0, tl.int32)
+    hi = N
+    while seq + 1 < hi:
+        mid = (seq + hi) // 2
+        first = tl.load(cu_ptr + mid) // BLOCK_T + mid
+        seq = tl.where(first <= tb, mid, seq)
+        hi = tl.where(first <= tb, hi, mid)
+    # The strided slab can exceed signed 32-bit element offsets.
+    start = tl.load(cu_ptr + seq).to(tl.int64)
+    end = tl.load(cu_ptr + seq + 1).to(tl.int64)
+    base = start + (tb - seq - start // BLOCK_T) * BLOCK_T
+    if base >= end:
         return
-    if HAS_INIT:
-        has_init = tl.load(init_ptr + seq)
+
+    if branch == 0:
+        x, out, w, b, state = q, q_out, qw, qb, sq
+    elif branch == 1:
+        x, out, w, b, state = k, k_out, kw, kb, sk
     else:
-        has_init = 0
+        x, out, w, b, state = v, v_out, vw, vb, sv
+
+    slot = tl.load(slot_ptr + seq).to(tl.int64)
     cols = cb * BLOCK_C + tl.arange(0, BLOCK_C)
-    col_ok = cols < C
-    state_base = state_ptr + slot * stride_state_slot + cols * stride_state_c
-    for k in tl.static_range(0, 3):
-        src = end - 3 + k
-        in_seq = src >= start
-        v = tl.load(x_ptr + src * stride_x_t + cols, mask=col_ok & in_seq, other=0.0)
+    mask = cols < C
+    count = tl.minimum(end - base, BLOCK_T).to(tl.int32)
+    if slot == pad_slot_id:
+        # Padding retains the raw projection and never touches the pool.
+        for i in tl.range(0, count, loop_unroll_factor=4):
+            raw = tl.load(x + (base + i) * stride_x_t + cols, mask=mask, other=0.0)
+            tl.store(out + (base + i) * C + cols, raw, mask=mask)
+        return
+
+    w0 = tl.load(w + cols * 4, mask=mask, other=0.0).to(tl.float32)
+    w1 = tl.load(w + cols * 4 + 1, mask=mask, other=0.0).to(tl.float32)
+    w2 = tl.load(w + cols * 4 + 2, mask=mask, other=0.0).to(tl.float32)
+    w3 = tl.load(w + cols * 4 + 3, mask=mask, other=0.0).to(tl.float32)
+    if HAS_BIAS:
+        bias = tl.load(b + cols, mask=mask, other=0.0).to(tl.float32)
+    else:
+        bias = tl.zeros((BLOCK_C,), tl.float32)
+
+    history = state + slot * stride_state_slot + cols * stride_state_c
+    if base == start:
         if HAS_INIT:
-            # old index for a pre-sequence position: src - (start - 3) > k,
-            # so it is read before this loop overwrites it.
-            sidx = src - (start - 3)
-            sv = tl.load(
-                state_base + sidx * stride_state_l,
-                mask=col_ok & (in_seq == 0) & (has_init != 0),
-                other=0.0,
-            )
-            v = tl.where(in_seq, v, sv)
-        tl.store(state_base + k * stride_state_l, v, mask=col_ok)
+            resume = tl.load(init_ptr + seq) != 0
+            x0 = tl.load(history, mask=mask & resume, other=0.0).to(tl.float32)
+            x1 = tl.load(history + stride_state_l, mask=mask & resume, other=0.0).to(tl.float32)
+            x2 = tl.load(history + 2 * stride_state_l, mask=mask & resume, other=0.0).to(tl.float32)
+        else:
+            x0 = tl.zeros((BLOCK_C,), tl.float32)
+            x1 = tl.zeros((BLOCK_C,), tl.float32)
+            x2 = tl.zeros((BLOCK_C,), tl.float32)
+    else:
+        halo = x + (base - 3) * stride_x_t + cols
+        x0 = tl.load(halo, mask=mask, other=0.0).to(tl.float32)
+        x1 = tl.load(halo + stride_x_t, mask=mask, other=0.0).to(tl.float32)
+        x2 = tl.load(halo + 2 * stride_x_t, mask=mask, other=0.0).to(tl.float32)
+
+    for i in tl.range(0, count, loop_unroll_factor=8):
+        x3 = tl.load(x + (base + i) * stride_x_t + cols, mask=mask, other=0.0).to(tl.float32)
+        acc = tl.math.fma(w0, x0, bias)
+        acc = tl.math.fma(w1, x1, acc)
+        acc = tl.math.fma(w2, x2, acc)
+        acc = tl.math.fma(w3, x3, acc)
+        y = tl.math.div_rn(acc, 1.0 + libdevice.exp(-acc))
+        tl.store(out + (base + i) * C + cols, y.to(out.dtype.element_ty), mask=mask)
+        x0, x1, x2 = x1, x2, x3
+
+    # Only the first tile may access the slot. A write by the last tile
+    # could race the first tile's initial-state read. For a single tile the
+    # registers already contain the exact tail, including any initial rows
+    # retained by a sequence shorter than three. The first tile has no
+    # preceding input halo, so use up to three input loads for the tail.
+    # With just one or two rows beyond this tile, roll those alone.
+    if base == start:
+        tail_rows = tl.minimum(end - base - count, 3).to(tl.int32)
+        for j in tl.range(0, tail_rows, loop_unroll_factor=3):
+            tail = x + (end - tail_rows + j) * stride_x_t + cols
+            x3 = tl.load(tail, mask=mask, other=0.0).to(tl.float32)
+            x0, x1, x2 = x1, x2, x3
+        tl.store(history, x0, mask=mask)
+        tl.store(history + stride_state_l, x1, mask=mask)
+        tl.store(history + 2 * stride_state_l, x2, mask=mask)
 
 
 def _weight_2d(weight):
-    """``(dim, W)`` view of a ``(dim, W)`` or depthwise ``(dim, 1, W)`` weight."""
+    """View a depthwise Conv1d weight as one vector of taps per channel."""
     if weight.ndim == 3 and weight.shape[1] == 1:
-        return weight.reshape(weight.shape[0], weight.shape[2])
+        return weight.squeeze(1)
     return weight
 
 
 def supports_kda_conv_triton(x, weight, conv_states) -> bool:
-    """Return whether the production K3 conv shape can use the Triton path."""
+    """Whether a projection, its filter and its state fit the KDA kernel."""
     weight = _weight_2d(weight)
     return (
         x.is_cuda
         and x.ndim == 2
         and x.dtype == torch.bfloat16
         and x.stride(1) == 1
-        and weight.ndim == 2
-        and weight.shape[1] == _WIDTH
-        and weight.shape[0] == x.shape[1]
+        and weight.shape == (x.shape[1], _WIDTH)
+        and weight.dtype == x.dtype
+        and weight.device == x.device
         and conv_states is not None
         and conv_states.ndim == 3
-        and conv_states.shape[1] == x.shape[1]
-        and conv_states.shape[2] == _WIDTH - 1
+        and conv_states.shape[1:] == (x.shape[1], _WIDTH - 1)
         and conv_states.dtype == x.dtype
+        and conv_states.device == x.device
     )
 
 
-def _block_plan(cu_list, block_t):
-    """Per token block: owning sequence and the block's first row."""
-    seq_of_block = []
-    base_of_block = []
-    for s in range(len(cu_list) - 1):
-        start, end = cu_list[s], cu_list[s + 1]
-        for b in range(start, end, block_t):
-            seq_of_block.append(s)
-            base_of_block.append(b)
-    return seq_of_block, base_of_block
+def _launch_conv(inputs, conv_weights, states, cu_seqlens, cache_indices,
+                 has_initial_state, pad_slot_id):
+    x = inputs[0]
+    total, channels = x.shape
+    if any(t is None or t.dtype not in (torch.int32, torch.int64)
+           for t in (cu_seqlens, cache_indices)):
+        raise ValueError("KDA convolution requires integer sequence bounds and slot IDs")
+    if has_initial_state is not None and has_initial_state.dtype != torch.bool:
+        raise ValueError("KDA initial-state flags must be boolean")
+    nseq = cu_seqlens.numel() - 1
+    if nseq < 1 and total:
+        raise ValueError("KDA convolution needs sequence bounds for all tokens")
+    for metadata, size in ((cu_seqlens, nseq + 1), (cache_indices, nseq),
+                           (has_initial_state, nseq)):
+        if metadata is not None and (
+            metadata.shape != (size,) or metadata.device != x.device
+            or not metadata.is_contiguous()
+        ):
+            raise ValueError("KDA convolution needs packed per-sequence metadata")
+    weights, biases = zip(*conv_weights)
+    has_bias = biases[0] is not None
+    for src, weight, bias, pool in zip(inputs, weights, biases, states):
+        if (not supports_kda_conv_triton(src, weight, pool)
+                or src.shape != x.shape or src.stride() != x.stride()
+                or src.device != x.device or pool.stride() != states[0].stride()
+                or pool.shape != states[0].shape):
+            raise ValueError("incompatible KDA convolution inputs, weights or state pools")
+        if (bias is not None) != has_bias or (has_bias and (
+            bias.shape != (channels,) or bias.device != x.device
+            or bias.dtype != x.dtype or not bias.is_contiguous()
+        )):
+            raise ValueError("KDA convolution biases must all be absent or dense BF16 vectors")
+
+    branches = len(inputs)
+    # Single contiguous slab allocation keeps all branches 32-byte aligned and
+    # removes 2 of 3 allocator round-trips per KDA layer.
+    out_slab = x.new_empty((branches, total, channels))
+    outputs = tuple(out_slab[i] for i in range(branches))
+    if not total:
+        return outputs
+    weights = tuple(_weight_2d(w).contiguous() for w in weights)
+
+    if x.is_cuda:
+        from batchgen_kernels.conv1d.kda_qkv_conv1d import (
+            kda_qkv_conv1d_cuda,
+            supports_kda_qkv_conv1d_cuda,
+        )
+        if supports_kda_qkv_conv1d_cuda(inputs, weights, states):
+            return kda_qkv_conv1d_cuda(
+                inputs,
+                outputs,
+                weights,
+                biases,
+                states,
+                cu_seqlens,
+                cache_indices,
+                has_initial_state,
+                pad_slot_id=pad_slot_id,
+            )
+        _warn_kda_conv_cuda_fallback_once()
+
+    # Unused arguments alias live pointers, requiring no dummy allocations.
+    if not has_bias:
+        biases = weights
+    if branches == 1:
+        inputs, outputs, weights, biases, states = (
+            group * 3 for group in (inputs, outputs, weights, biases, states)
+        )
+    grid = (triton.cdiv(total, _BLOCK_T) + nseq - 1,
+            triton.cdiv(channels, _BLOCK_C), branches)
+    init = has_initial_state if has_initial_state is not None else cache_indices
+    _kda_qkv_conv_kernel[grid](
+        *inputs, *outputs, *weights, *biases, *states,
+        cu_seqlens, cache_indices, init,
+        nseq, x.stride(0), *states[0].stride(), channels, pad_slot_id,
+        HAS_INIT=has_initial_state is not None, HAS_BIAS=has_bias,
+        BLOCK_T=_BLOCK_T, BLOCK_C=_BLOCK_C, num_warps=4,
+    )
+    return outputs[:branches]
 
 
-# One-entry cache keyed on the microbatch's cu_seqlens object (the worker
-# builds it once per microbatch and every layer receives the same tensor).
-_PLAN_CACHE = {}
+def kda_qkv_conv1d_triton(q, k, v, conv_weights, conv_states, cu_seqlens,
+                         cache_indices, has_initial_state, pad_slot_id=-1):
+    """Convolve three [T, C] views and update their [slots, C, 3] pools.
 
-
-def _cached_block_plan(cu_seqlens, block_t):
-    entry = _PLAN_CACHE.get("entry")
-    if (
-        entry is not None
-        and entry["cu_seqlens"] is cu_seqlens
-        and entry["block_t"] == block_t
-    ):
-        return entry["seq_of_block"], entry["base_of_block"]
-    seq_of_block, base_of_block = _block_plan(cu_seqlens.tolist(), block_t)
-    dev = cu_seqlens.device
-    seq_t = torch.tensor(seq_of_block, dtype=torch.int32, device=dev)
-    base_t = torch.tensor(base_of_block, dtype=torch.int32, device=dev)
-    _PLAN_CACHE["entry"] = {
-        "cu_seqlens": cu_seqlens,
-        "block_t": block_t,
-        "seq_of_block": seq_t,
-        "base_of_block": base_t,
-    }
-    return seq_t, base_t
+    The views of the fused projection start at columns 0, C and 2*C. Each
+    filter is a (weight, optional bias) pair. The launch reads the three
+    views directly and returns independent dense Q, K and V tensors.
+    """
+    if len(conv_weights) != 3 or len(conv_states) != 3:
+        raise ValueError("KDA QKV convolution requires three filters and three state pools")
+    return _launch_conv(
+        (q, k, v), conv_weights, conv_states, cu_seqlens, cache_indices,
+        has_initial_state, pad_slot_id,
+    )
 
 
 def kda_causal_conv1d_triton(
     x, weight, bias, conv_states, cu_seqlens, cache_indices,
-    has_initial_state, pad_slot_id=-1,
+    has_initial_state, pad_slot_id=-1, *, inplace=True,
 ):
-    """Token-major causal conv with SiLU; returns the result in ``x``'s storage.
-
-    Matches ``causal_conv1d_fwd(..., silu_activation=True, overwrite_x=True)``
-    bit for bit and updates ``conv_states`` in place.
-    """
-    if not supports_kda_conv_triton(x, weight, conv_states):
-        raise ValueError("unsupported Kimi-K3 KDA conv shape for the Triton path")
-    T, C = x.shape
-    if T == 0:
-        return x
-    seq_t, base_t = _cached_block_plan(cu_seqlens, _BLOCK_T)
-    out = torch.empty_like(x)
-    w = _weight_2d(weight).contiguous()
-    b = (
-        bias
-        if bias is not None
-        else torch.zeros(C, dtype=weight.dtype, device=x.device)
+    """Single-branch convolution, optionally replacing the raw input."""
+    (out,) = _launch_conv(
+        (x,), ((weight, bias),), (conv_states,), cu_seqlens, cache_indices,
+        has_initial_state, pad_slot_id,
     )
-    has_init = has_initial_state is not None
-    init = has_initial_state.to(torch.int32) if has_init else cache_indices
-    grid = (int(seq_t.numel()), triton.cdiv(C, _BLOCK_C))
-    _kda_conv_kernel[grid](
-        x, out, w, b, cu_seqlens, cache_indices, init, conv_states,
-        seq_t, base_t,
-        x.stride(0), out.stride(0),
-        conv_states.stride(0), conv_states.stride(1), conv_states.stride(2),
-        C, pad_slot_id,
-        HAS_INIT=has_init, BLOCK_T=_BLOCK_T, BLOCK_C=_BLOCK_C,
-        num_warps=4,
-    )
-    # Final state = last three RAW input rows, read before x is overwritten.
-    nseq = int(cu_seqlens.numel()) - 1
-    _kda_conv_state_kernel[(nseq, triton.cdiv(C, _BLOCK_C))](
-        x, cu_seqlens, cache_indices, init, conv_states,
-        x.stride(0),
-        conv_states.stride(0), conv_states.stride(1), conv_states.stride(2),
-        C, pad_slot_id,
-        HAS_INIT=has_init, BLOCK_C=_BLOCK_C,
-    )
+    if not inplace:
+        return out
     x.copy_(out)
     return x

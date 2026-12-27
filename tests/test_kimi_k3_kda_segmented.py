@@ -219,13 +219,15 @@ def _inputs(seed, cu, dtype=torch.float32):
     )
 
 
-def _sweep(inp, segment_tokens, pool_seed=0):
+def _sweep(inp, segment_tokens, pool_seed=0, recurrent_layout="kv"):
     """One full KDA sweep; returns (output, pool after the sweep)."""
     gen = torch.Generator().manual_seed(pool_seed)
     pool = torch.randn(8, H, D, D, generator=gen, dtype=torch.float32)
+    if recurrent_layout == "vk":
+        pool = pool.transpose(-1, -2).contiguous()
     o = SM._kda_chunk_segments(
         _cpu_chunk_kda, inp["q"], inp["k"], inp["v"], inp["f"], inp["beta"],
-        inp["cu_seqlens"], inp["slot_ids"], pool, inp["kwargs"], segment_tokens)
+        inp["cu_seqlens"], inp["slot_ids"], pool, inp["kwargs"], segment_tokens, recurrent_layout)
     return o, pool
 
 
@@ -485,3 +487,16 @@ def test_segment_plan_is_cached_per_cu_seqlens_object():
     fresh = SM._kda_cached_segment_plan(cu.clone(), seg)
     assert fresh is not first
     assert [p[:4] for p in fresh] == [p[:4] for p in first]
+
+@pytest.mark.parametrize("segment_tokens", [None, 64])
+def test_vk_pool_matches_reference_at_every_chunk_boundary(segment_tokens):
+    inp = _inputs(49, [0, 101, 171])
+    expected, kv = _sweep(inp, segment_tokens)
+    actual, vk = _sweep(inp, segment_tokens, recurrent_layout="vk")
+    assert torch.equal(actual, expected)
+    assert torch.equal(vk.transpose(-1, -2), kv)
+
+
+def test_invalid_prefill_layout_is_rejected():
+    with pytest.raises(ValueError, match="recurrent_layout"):
+        _sweep(_inputs(49, [0, 1]), None, recurrent_layout="unknown")

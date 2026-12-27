@@ -119,10 +119,14 @@ def _config():
     return KimiLinearConfig.from_hf_dict({"model_type": "kimi_k31", "text_config": text})
 
 
-def _module(seed=7):
+def _module(seed=7, *, packed_primary=False):
     from batchgen.models.moonshotai.kimi_linear.model import KimiMLAAttention
 
-    attn = KimiMLAAttention(_config(), 1).eval()
+    config = _config()
+    if packed_primary:
+        config.kv_lora_rank = 512
+        config.qk_rope_head_dim = 64
+    attn = KimiMLAAttention(config, 1).eval()
     g = torch.Generator().manual_seed(seed)
     with torch.no_grad():
         for name, p in sorted(attn.named_parameters()):
@@ -348,7 +352,8 @@ def test_the_scorer_receives_the_stored_keys_and_the_models_gates(seams):
 #  Wrapper: dense below index_topk, sparse above, keys written either way     #
 # --------------------------------------------------------------------------- #
 
-def _run_wrapper(monkeypatch, module, lengths):
+def _run_wrapper(monkeypatch, module, lengths, kv_dtype="bf16"):
+    from batchgen.models.moonshotai.kimi_linear.kv_layout import primary_kv_layout
     from batchgen.models.moonshotai.kimi_linear.wrappers import KimiLinearAttnWrapper
 
     hidden, cu = _packed(lengths)
@@ -372,14 +377,21 @@ def _run_wrapper(monkeypatch, module, lengths):
         trace.append("dense")
         return mla_prefill_nope_prepacked(module, *args, **kwargs)
 
+    def offload(kv, _):
+        trace.append(("latent", kv.shape[0]))
+        if kv_dtype == "fp8_e4m3":
+            assert kv.shape == (hidden.shape[0], 656)
+            assert kv.dtype == torch.uint8
+
     monkeypatch.setattr(sp, "dsa_sparse_prefill", sparse)
     monkeypatch.setattr(module, "mla_prefill_nope_prepacked", dense, raising=False)
     wrapper = SimpleNamespace(
         module=module, layer_idx=1,
+        engine_config=SimpleNamespace(Host_Paged_KV_Config=primary_kv_layout(kv_dtype, is_k3=True)),
         _prefill_needs_selection=KimiLinearAttnWrapper._prefill_needs_selection,
         _pool_sparse_rows=lambda: (None, None, None),
         _pool_prefill_kwargs=lambda: {},
-        _offload_prepacked_kv=lambda kv, cu_: trace.append(("latent", kv.shape[0])),
+        _offload_prepacked_kv=offload,
         _write_prefill_index_keys=lambda keys, cu_: trace.append(("index", keys.clone())),
     )
     with torch.no_grad():
@@ -406,3 +418,11 @@ def test_the_wrapper_takes_the_sparse_prefill_past_index_topk(seams, monkeypatch
     # the keys the sparse prefill scored are the keys written for decode
     assert torch.equal(seams.calls[0]["index_keys"], trace[2][1].to(torch.bfloat16))
     assert out.shape == (1, hidden.shape[0], HIDDEN)
+
+
+@pytest.mark.parametrize("length", [INDEX_TOPK, INDEX_TOPK + 1])
+def test_prefill_hands_packed_primary_records_to_host_offload(seams, monkeypatch, length):
+    module = _module(packed_primary=True)
+    _, trace, hidden = _run_wrapper(monkeypatch, module, [length, 4], "fp8_e4m3")
+    assert trace[1] == ("latent", hidden.shape[0])
+    assert trace[2][0] == "index"

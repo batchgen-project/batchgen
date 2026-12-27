@@ -75,7 +75,13 @@ def _build_initializer(config, model_id):
     )
     from batchgen.config.layer_truncation import apply_layer_truncation
 
+    from batchgen.models.moonshotai.kimi_linear.kv_layout import (
+        FP8_PRIMARY_KV_DTYPE, resolve_primary_kv_dtype,
+    )
+
     namespace = {
+        "FP8_PRIMARY_KV_DTYPE": FP8_PRIMARY_KV_DTYPE,
+        "resolve_primary_kv_dtype": resolve_primary_kv_dtype,
         "apply_layer_truncation": apply_layer_truncation,
         "load_config": lambda _name: config,
         "KimiLinearConfig": KimiLinearConfig,

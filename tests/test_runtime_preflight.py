@@ -41,7 +41,12 @@ def test_blackwell_kimi_contracts_remain_selected(model_type, capability):
     contract = preflight._contract_for_capability(model_type, capability)
     assert contract is preflight._BLACKWELL_KIMI_CONTRACTS[model_type]
     assert contract.modules == ("flash_mla", "flashinfer", "libucx")
-    assert contract.extensions == preflight._SM103A_EXTENSIONS
+    expected_ext = (
+        preflight._SM103A_EXTENSIONS + ("batchgen_kernels.attention._C_dcp_nvlink",)
+        if model_type == "kimi_k31"
+        else preflight._SM103A_EXTENSIONS
+    )
+    assert contract.extensions == expected_ext
     assert contract.require_deepgemm == preflight._CONTRACTS[model_type].require_deepgemm
 
 
@@ -408,7 +413,7 @@ def test_kimi_identifiers_resolve_to_their_own_contract(model, expected):
 def test_the_k31_contract_is_the_k3_contract_plus_the_dsa_indexer():
     k3, k31 = preflight._CONTRACTS["kimi_k3"], preflight._CONTRACTS["kimi_k31"]
     assert k31.modules == k3.modules
-    assert k31.extensions == k3.extensions + preflight._DSA_PAGE_SPLIT_INDEXER_EXTENSIONS
+    assert k31.extensions == k3.extensions + preflight._K31_DSA_EXTENSIONS
     assert k31.require_deepgemm and not k3.require_deepgemm
 
 

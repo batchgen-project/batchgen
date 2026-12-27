@@ -38,6 +38,9 @@ def test_h200_tp8_sizes_k3_for_a_cap_sized_pass_and_keeps_the_48b_reserve():
     assert _reserve(MachineFamily.H200, is_k3=True, world=16) == k3
     assert _reserve(MachineFamily.H200, is_k3=True, world=32) == k3
     assert 65 * GIB < k3 < 66 * GIB
+    k3_b300 = streamed_prefill_workspace_bytes(524_288)
+    assert _reserve(MachineFamily.B300, is_k3=True, world=8) == k3_b300
+    assert _reserve(MachineFamily.B300, is_k3=True, world=16) == k3_b300
     assert _reserve(MachineFamily.H200, is_k3=False) == 40 * GIB
 
 

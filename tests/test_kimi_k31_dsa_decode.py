@@ -61,15 +61,17 @@ sys.path.insert(0, str(ROOT))
 from tests.kimi_k31_dsa_refs import (  # noqa: E402
     PML,
     QUANT,
-    install_sparse_attention_ref,
     head_gates_ref,
     install_fla_shim,
+    install_sparse_attention_ref,
 )
 
 install_fla_shim()
 
 from batchgen.models.moonshotai.kimi_linear import (  # noqa: E402
     dsa_decode,
+)
+from batchgen.models.moonshotai.kimi_linear import (
     dsa_index_rotation as rot,
 )
 from batchgen.models.moonshotai.kimi_linear.config import KimiLinearConfig  # noqa: E402
@@ -146,7 +148,7 @@ class FusedWriterRef:
 
 
 def paged_scorer_ref(*, q, aux_blocked_k, block_table, head_gates, cache_seqlens,
-                     topk, max_seqlen, index_head_dim, page_size):
+                     topk, max_seqlen, index_head_dim, page_size, return_scores=False):
     q8 = PML.quantize_q_e4m3_reference(q).float()[:, 0]          # [B, H, D]
     logits = torch.zeros(q.shape[0], int(max_seqlen))
     for b in range(q.shape[0]):
@@ -156,27 +158,48 @@ def paged_scorer_ref(*, q, aux_blocked_k, block_table, head_gates, cache_seqlens
         k = k_fp8.float() * scales[:, None]
         per_head = torch.relu(q8[b] @ k.T)                          # [H, L]
         logits[b, :length] = (head_gates[b][:, None] * per_head).sum(0)
-    return PML.topk_from_logits_reference(logits, cache_seqlens.to(torch.int32), topk)
+    indices = PML.topk_from_logits_reference(logits, cache_seqlens.to(torch.int32), topk)
+    if not return_scores:
+        return indices
+    scores = torch.empty(indices.shape, dtype=torch.float32)
+    PML.gather_topk_scores(logits, cache_seqlens.to(torch.int32), indices, scores)
+    return indices, scores
 
 
 def transform_ref(page_table, cache_seqlens, long_topk, physical, lengths, *, page_size,
-                  primary_slot_indices=None, num_valid_tokens=None):
-    """``_transform_selected_positions_kernel``'s arithmetic, line for line."""
+                  primary_slot_indices=None, num_valid_tokens=None,
+                  selection_seqlens=None, selected_counts=None,
+                  clamp_long_indices=False, safe_empty=False):
+    """``_transform_selected_positions_kernel`` (r3)'s arithmetic, line for line."""
     batch, index_topk = long_topk.shape
+    if selection_seqlens is None:
+        selection_seqlens = cache_seqlens
     for row in range(batch):
         slot = row if primary_slot_indices is None else int(primary_slot_indices[row])
         seqlen = int(cache_seqlens[row])
+        selects_topk = int(selection_seqlens[row]) > index_topk
         selected = min(seqlen, index_topk)
+        if selected_counts is not None and selects_topk:
+            selected = min(int(selected_counts[row]), index_topk)
         if num_valid_tokens is not None and row >= int(num_valid_tokens.reshape(())):
             selected = 0
         lengths[row] = selected
+        cap = max(seqlen - 1, 0)
         for off in range(index_topk):
-            logical = int(long_topk[row, off]) if seqlen > index_topk else off
+            if selects_topk:
+                logical = int(long_topk[row, off])
+                if clamp_long_indices:
+                    logical = min(logical, cap)
+            else:
+                logical = off
             ok = off < selected and 0 <= logical < seqlen
             if ok:
                 page = int(page_table[slot, logical // page_size])
                 ok = page >= 0
             physical[row, off] = page * page_size + logical % page_size if ok else -1
+        if safe_empty and selected == 0:
+            lengths[row] = 1
+            physical[row, 0] = 0
     return physical, lengths
 
 
@@ -255,9 +278,11 @@ def _config():
 
 
 def _module(seed=7):
+    from batchgen.ops.attention.mla.kv_shard import ReplicatedKV
     from batchgen.models.moonshotai.kimi_linear.model import KimiMLAAttention
 
     attn = KimiMLAAttention(_config(), 1).eval()
+    attn.kv_shard = ReplicatedKV()  # the strategy manager sets it from the layout
     g = torch.Generator().manual_seed(seed)
     with torch.no_grad():
         for name, p in sorted(attn.named_parameters()):
@@ -289,6 +314,10 @@ class FakePagedKV:
 
     def get_layer_kv_cache(self, layer_idx):
         return self.blocked, None
+
+    def decode_write_targets(self, positions, slot_indices):
+        # Replicated KV: every rank writes every token where it is.
+        return positions, slot_indices
 
     def update_layer_decode_new_token(self, *, k_tensor, v_tensor, sequence_lengths,
                                       layer_idx, batch_slice=None, slot_indices=None):
@@ -642,7 +671,9 @@ def _bind_decode(monkeypatch, primary, aux, seq_ids, lengths, *, primary_cb, aux
 
 
 def test_wrapper_appends_both_host_regions(writer, monkeypatch):
-    from batchgen.models.moonshotai.kimi_linear.wrappers import KimiLinearAttnWrapper
+    from batchgen.models.moonshotai.kimi_linear.wrappers import (
+        KimiLinearAttnWrapper,
+    )
 
     lengths = [3, 21]
     primary, aux, seq_ids = _caches(lengths)
@@ -671,7 +702,9 @@ def test_wrapper_appends_nothing_when_no_callback_is_bound(writer, monkeypatch):
     and the DSA step still runs (writing its index key to the aux GPU region)
     without raising — the aux callback is required only when the latent one
     is bound."""
-    from batchgen.models.moonshotai.kimi_linear.wrappers import KimiLinearAttnWrapper
+    from batchgen.models.moonshotai.kimi_linear.wrappers import (
+        KimiLinearAttnWrapper,
+    )
 
     lengths = [3, 21]
     primary, aux, seq_ids = _caches(lengths)
@@ -685,7 +718,9 @@ def test_wrapper_appends_nothing_when_no_callback_is_bound(writer, monkeypatch):
 
 
 def test_wrapper_refuses_to_append_the_latent_alone(writer, monkeypatch):
-    from batchgen.models.moonshotai.kimi_linear.wrappers import KimiLinearAttnWrapper
+    from batchgen.models.moonshotai.kimi_linear.wrappers import (
+        KimiLinearAttnWrapper,
+    )
 
     lengths = [3]
     primary, aux, seq_ids = _caches(lengths)
@@ -694,3 +729,101 @@ def test_wrapper_refuses_to_append_the_latent_alone(writer, monkeypatch):
     with torch.no_grad(), pytest.raises(RuntimeError, match="no auxiliary one"):
         KimiLinearAttnWrapper._forward_decode_dsa(
             SimpleNamespace(module=_module(), layer_idx=1), torch.randn(1, 1, 64))
+
+
+@pytest.mark.parametrize("layout", ["dense", "strided", "column", "base", "row", "dense_offset"])
+def test_index_writer_preserves_aligned_views_and_static_outputs(monkeypatch, layout):
+    from types import SimpleNamespace
+
+    rows = 1 if layout == "dense_offset" else 5
+    storage = torch.arange(rows * 264, dtype=torch.float32).reshape(rows, 264).bfloat16()
+    raw = {
+        "dense": storage[:, :128].contiguous(),
+        "strided": storage[:, 8:136],
+        "column": storage[:, :256:2],
+        "base": storage[:, 1:129],
+        "row": storage.reshape(-1)[:rows * 129].view(rows, 129)[:, :128],
+        "dense_offset": storage[:, 1:129],
+    }[layout]
+    expected = raw.clone()
+    norm = torch.nn.LayerNorm(128, dtype=torch.bfloat16)
+    module = SimpleNamespace(indexer=SimpleNamespace(index_head_dim=128, k_norm=norm))
+    seen = {}
+    monkeypatch.setattr(dsa_decode, "_fused_index_k_writer", lambda: lambda **kw: seen.update(kw))
+    monkeypatch.setattr(dsa_decode, "decode_writer_rotation_args", lambda b, d: {
+        "cos_cache": torch.ones(1, 32), "sin_cache": torch.zeros(1, 32),
+        "positions": torch.zeros(b, dtype=torch.int64), "apply_hadamard": False,
+    })
+    keys = torch.empty(rows, 1, 1, 128, dtype=torch.float8_e4m3fn)
+    scales = torch.empty(rows)
+    out = dsa_decode.write_index_keys_into(
+        module, torch.zeros(rows, 16, dtype=torch.bfloat16),
+        aux_blocked_k=torch.empty(1, 16, 1, 132, dtype=torch.float8_e4m3fn),
+        aux_page_table=torch.zeros(1, 1, dtype=torch.int32),
+        slot_indices=torch.zeros(rows, dtype=torch.int32),
+        token_indices=torch.arange(rows, dtype=torch.int32),
+        page_size=16, k_raw=raw, k_fp8_out=keys, scales_out=scales,
+    )
+    actual = seen["k_raw"]
+    assert (actual is raw) == (layout in ("dense", "strided"))
+    assert actual.data_ptr() % 16 == 0 and actual.stride(0) * actual.element_size() % 16 == 0
+    assert actual.stride(1) == 1
+    torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+    assert seen["k_fp8_out"] is keys and seen["scales_out"] is scales
+    assert out[0] is keys and out[1] is scales
+
+
+@pytest.mark.parametrize("needs_scores,needs_lse,dtype,width,prepared", [
+    (False, False, torch.float8_e4m3fn, 2048, True),
+    (True, False, torch.float8_e4m3fn, 2048, True),
+    (False, True, torch.float8_e4m3fn, 2048, True),
+    (False, False, torch.bfloat16, 2048, True),
+    (False, False, torch.uint8, 2048, True),
+    (False, False, torch.float8_e4m3fn, 1024, True),
+    (False, False, torch.float8_e4m3fn, 2048, False),
+])
+def test_graph_fused_physical_selection_dispatch(needs_scores, needs_lse, dtype, width, prepared):
+    """Execute the graph's production scorer dispatch with recording seams."""
+    import ast
+    from unittest.mock import Mock
+
+    path = Path(dsa_decode.__file__)
+    tree = ast.parse(path.read_text())
+    function = next(node for node in tree.body
+                    if isinstance(node, ast.FunctionDef) and node.name == "dsa_decode_graph_safe")
+    def assigns(node, name):
+        return isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == name for target in node.targets
+        )
+    begin = next(i for i, node in enumerate(function.body) if assigns(node, "fuse_physical"))
+    end = next(i for i, node in enumerate(function.body) if assigns(node, "clamp_in_transform"))
+    score, ordinary = Mock(), Mock()
+    table = torch.tensor([[3, 1], [4, -1]], dtype=torch.int32)
+    namespace = dict(
+        torch=torch, kv=SimpleNamespace(needs_scores=needs_scores, needs_lse=needs_lse),
+        blocked_k=torch.empty(0, dtype=dtype), width=width,
+        mqa_prologue=(None, torch.tensor([[2049], [0]], dtype=torch.int32), None, None) if prepared else None,
+        precomputed_physical=None, precomputed_lengths=None,
+        bsz=2, device=torch.device("cpu"), page_table=table,
+        page_size_tokens=64, aux_page_size=32, q_idx=None, aux_blocked_k=None,
+        gates=None, kv_step=SimpleNamespace(local_seqlens=torch.tensor([2049, 0], dtype=torch.int32)),
+        q_fp8_buf=None, local_max=4096, indexer=SimpleNamespace(index_head_dim=128),
+        num_valid_tokens=torch.tensor([1], dtype=torch.int32), q_prequantized=False,
+        _paged_scorer_prepared_out=lambda: score, _paged_scorer_out=lambda: ordinary,
+        aux_page_table=table, slot_indices=torch.arange(2),
+    )
+    exec(compile(ast.Module(body=function.body[begin:end], type_ignores=[]), str(path), "exec"), namespace)
+    fused = not needs_scores and not needs_lse and dtype == torch.float8_e4m3fn and width == 2048 and prepared
+    kwargs = (score if prepared else ordinary).call_args.kwargs
+    assert namespace["fuse_physical"] is fused
+    assert ("physical_token_ids" in kwargs) is fused
+    if fused:
+        assert kwargs["primary_page_table"] is table
+        assert kwargs["physical_token_ids"] is namespace["precomputed_physical"]
+        assert kwargs["selected_lengths"] is namespace["precomputed_lengths"]
+        assert kwargs["primary_page_size"] == 64 and kwargs["page_size"] == 32
+        assert kwargs["clamp_long_indices"] is True and kwargs["safe_empty"] is True
+    else:
+        assert namespace["precomputed_physical"] is None
+    if needs_scores:
+        assert kwargs["top_k_scores"] is namespace["scores"]
