@@ -2010,8 +2010,10 @@ class HostPagedKVWorkerView : private LayerMapper {
         }
 
         const std::size_t k_token_bytes = geometry_.KDataTokenBytes();
-        const std::size_t v_token_bytes =
-            geometry_.template VTokenBytes<kHasVCache>();
+        std::size_t v_token_bytes = 0;
+        if constexpr (kHasVCache) {
+            v_token_bytes = geometry_.template VTokenBytes<kHasVCache>();
+        }
         const std::size_t scale_token_bytes = geometry_.ScaleTokenBytes();
         const std::size_t num_entries = entries.size();
         const std::size_t k_layer_bytes = batch * k_token_bytes;
@@ -2416,7 +2418,8 @@ class HostPagedKVWorkerView : private LayerMapper {
         const std::size_t capacity = fields * chunks.size();
         // Lease 4 * capacity int64s from the pinned pointer pool to hold
         // src_host, dst_host, and per-descriptor copy_sizes (3 * capacity).
-        auto pointer_lease = AcquirePinnedPointerSlots(2, capacity);
+        std::shared_ptr<worker_detail::PinnedPointerSlotLease> pointer_lease =
+            AcquirePinnedPointerSlots(2, capacity);
         auto* slots = pointer_lease->slot->tensor.data_ptr<std::int64_t>();
         auto** src_host = reinterpret_cast<uint8_t**>(slots);
         auto** dst_host = src_host + capacity;
