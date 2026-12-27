@@ -219,7 +219,7 @@ def gate_sigmoid_topk_cuda(
 
 
 # Largest expert count the one-warp-per-row gate holds in registers.
-GATE_SIGMOID_TOPK_WARP_MAX_EXPERTS = 256
+GATE_SIGMOID_TOPK_WARP_MAX_EXPERTS = 1024
 
 
 def gate_sigmoid_topk_warp_cuda(
@@ -301,6 +301,288 @@ def gate_sigmoid_topk_warp_cuda(
         topk_indices, topk_weights, **opts,
     )
     return result[0], result[1]
+
+
+def has_gate_sigmoid_topk_mxfp8_bf16() -> bool:
+    """Return True if the compiled routing extension provides BF16+MXFP8 fused routing."""
+    if not torch.cuda.is_available():
+        return False
+    try:
+        return hasattr(_get_ext(), "gate_sigmoid_topk_mxfp8_bf16")
+    except (ImportError, RuntimeError):
+        return False
+
+
+def gate_sigmoid_topk_mxfp8_bf16_cuda(
+    router_logits_bf16,
+    e_score_correction,
+    *,
+    k=16,
+    routed_scaling_factor=1.0,
+    topk_indices=None,
+    topk_weights=None,
+    num_valid_tokens=None,
+    latent_q_out,
+    latent_sf_out,
+    latent_offset,
+    latent_gathered_bf16=None,
+):
+    """Fused BF16 sigmoid top-k routing + vectorized MXFP8 latent quantization (PDL).
+
+    Reads ``router_logits_bf16`` [N, E] BF16, writes exact top-k routing into
+    ``topk_indices`` / ``topk_weights``, and quantizes either the inline suffix
+    columns ``[latent_offset, latent_offset + L)`` or rank-major TP-gathered
+    ``latent_gathered_bf16`` ``[tp, N, cols]`` into non-swizzled MXFP8
+    (``latent_q_out`` float8_e4m3fn, ``latent_sf_out`` uint8 UE8M0).
+    """
+    ext = _get_ext()
+    if not hasattr(ext, "gate_sigmoid_topk_mxfp8_bf16"):
+        raise RuntimeError(
+            "the loaded batchgen_kernels.moe._C_routing has no gate_sigmoid_topk_mxfp8_bf16; "
+            "rebuild batchgen_kernels"
+        )
+    N = router_logits_bf16.shape[0]
+    device = router_logits_bf16.device
+    if e_score_correction.dtype != torch.float32:
+        e_score_correction = e_score_correction.float()
+    if topk_indices is None:
+        topk_indices = torch.empty(N, k, dtype=torch.int32, device=device)
+    if topk_weights is None:
+        topk_weights = torch.empty(N, k, dtype=torch.float32, device=device)
+    result = ext.gate_sigmoid_topk_mxfp8_bf16(
+        router_logits_bf16,
+        e_score_correction,
+        int(k),
+        float(routed_scaling_factor),
+        topk_indices,
+        topk_weights,
+        num_valid_tokens,
+        latent_q_out,
+        latent_sf_out,
+        int(latent_offset),
+        latent_gathered_bf16,
+    )
+    return result[0], result[1]
+
+
+def has_fast_moe_decode_ops() -> bool:
+    """Return True if the compiled routing extension exposes the decoupled bitonic router,
+    multi-CTA gathered MXFP8 quantizer, PDL RMSNorm-slice, and PDL SiTU kernels."""
+    if not torch.cuda.is_available():
+        return False
+    try:
+        ext = _get_ext()
+        return (
+            hasattr(ext, "gate_sigmoid_topk_bf16_bitonic")
+            and hasattr(ext, "mxfp8_quant_gathered_bf16")
+            and hasattr(ext, "rmsnorm_slice_pdl")
+            and hasattr(ext, "situ_and_mul_pdl")
+        )
+    except (ImportError, RuntimeError):
+        return False
+
+
+def gate_sigmoid_topk_bf16_bitonic_cuda(
+    router_logits_bf16,
+    e_score_correction,
+    *,
+    k=16,
+    routed_scaling_factor=1.0,
+    topk_indices=None,
+    topk_weights=None,
+    num_valid_tokens=None,
+):
+    ext = _get_ext()
+    N = router_logits_bf16.shape[0]
+    device = router_logits_bf16.device
+    if e_score_correction.dtype != torch.float32:
+        e_score_correction = e_score_correction.float()
+    if topk_indices is None:
+        topk_indices = torch.empty(N, k, dtype=torch.int32, device=device)
+    if topk_weights is None:
+        topk_weights = torch.empty(N, k, dtype=torch.float32, device=device)
+    result = ext.gate_sigmoid_topk_bf16_bitonic(
+        router_logits_bf16,
+        e_score_correction,
+        int(k),
+        float(routed_scaling_factor),
+        topk_indices,
+        topk_weights,
+        num_valid_tokens,
+    )
+    return result[0], result[1]
+
+
+def mxfp8_quant_gathered_bf16_cuda(
+    latent_gathered_bf16,
+    *,
+    num_valid_tokens=None,
+    latent_q_out,
+    latent_sf_out,
+):
+    _get_ext().mxfp8_quant_gathered_bf16(
+        latent_gathered_bf16,
+        num_valid_tokens,
+        latent_q_out,
+        latent_sf_out,
+    )
+
+
+def fused_rmsnorm_up_proj_add_cuda(
+    routed_full,
+    norm_weight,
+    up_weight,
+    shared_out,
+    out,
+    *,
+    eps: float,
+    lo: int,
+):
+    _get_ext().fused_rmsnorm_up_proj_add(
+        routed_full,
+        norm_weight,
+        up_weight,
+        shared_out,
+        out,
+        float(eps),
+        int(lo),
+    )
+
+
+def rmsnorm_slice_pdl_cuda(
+    x,
+    weight,
+    out,
+    *,
+    eps: float,
+    lo: int,
+):
+    _get_ext().rmsnorm_slice_pdl(
+        x,
+        weight,
+        out,
+        float(eps),
+        int(lo),
+    )
+
+
+def situ_and_mul_pdl_cuda(
+    x,
+    beta: float,
+    linear_beta,
+    *,
+    out,
+):
+    has_lb = linear_beta is not None
+    _get_ext().situ_and_mul_pdl(
+        x,
+        out,
+        float(beta),
+        bool(has_lb),
+        float(linear_beta) if has_lb else 1.0,
+    )
+    return out
+
+
+def fused_sigmoid_mul_pdl_cuda(x, gate, out=None):
+    if out is None:
+        out = torch.empty_like(x)
+    _get_ext().fused_sigmoid_mul_pdl(x, gate, out)
+    return out
+
+
+def has_fused_sigmoid_mul_pdl() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    try:
+        return hasattr(_get_ext(), "fused_sigmoid_mul_pdl")
+    except (ImportError, RuntimeError):
+        return False
+
+
+def has_extract_strided_bf16_pdl() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    try:
+        return hasattr(_get_ext(), "extract_strided_bf16_pdl")
+    except (ImportError, RuntimeError):
+        return False
+
+
+def extract_strided_bf16_pdl_cuda(src, dst, col_offset: int):
+    _get_ext().extract_strided_bf16_pdl(src, dst, int(col_offset))
+
+
+_sampling_div_argmax_warned = False
+
+
+def sampling_div_argmax_cuda(probs, q):
+    """Return the exact FP32 quotient argmax, preserving the first NaN or tie."""
+    return _get_ext().sampling_div_argmax_cuda(probs, q)
+
+
+def has_sampling_div_argmax() -> bool:
+    global _sampling_div_argmax_warned
+    if not torch.cuda.is_available():
+        return False
+    # Extension load failures are errors; an older loaded extension may lack the op.
+    available = hasattr(_get_ext(), "sampling_div_argmax_cuda")
+    if not available and not _sampling_div_argmax_warned:
+        logger.warning("Routing extension lacks sampling_div_argmax_cuda; using PyTorch division and argmax")
+        _sampling_div_argmax_warned = True
+    return available
+
+
+def sampling_validate_and_mask_cuda(probs):
+    return _get_ext().sampling_validate_and_mask(probs)
+
+
+def has_sampling_validate_and_mask() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    try:
+        return hasattr(_get_ext(), "sampling_validate_and_mask")
+    except (ImportError, RuntimeError):
+        return False
+
+
+def sampling_splitv_softmax_validate_cuda(logits, temps):
+    return _get_ext().sampling_splitv_softmax_validate(logits, temps)
+
+
+def has_sampling_splitv_softmax_validate() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    try:
+        return hasattr(_get_ext(), "sampling_splitv_softmax_validate")
+    except (ImportError, RuntimeError):
+        return False
+
+
+def sampling_splitv_softmax_draw_cuda(logits, temps, q):
+    return _get_ext().sampling_splitv_softmax_draw(logits, temps, q)
+
+
+def has_sampling_splitv_softmax_draw() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    try:
+        return hasattr(_get_ext(), "sampling_splitv_softmax_draw")
+    except (ImportError, RuntimeError):
+        return False
+
+
+def assemble_gathered_logits_bf16_cuda(gathered):
+    return _get_ext().assemble_gathered_logits_bf16(gathered)
+
+
+def has_assemble_gathered_logits_bf16() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    try:
+        return hasattr(_get_ext(), "assemble_gathered_logits_bf16")
+    except (ImportError, RuntimeError):
+        return False
 
 
 def router_bias_cast_cuda(logits, bias, output):
