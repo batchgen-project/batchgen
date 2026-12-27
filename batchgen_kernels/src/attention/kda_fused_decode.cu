@@ -417,18 +417,26 @@ __global__ __launch_bounds__(kThreads, 2) void kda_fused_decode_kernel(
 
 // Version 2: the [K,V] state tile stays in registers.  Lanes span V (one
 // float4 of values each, so a warp reads one 512-byte key row) and warp w owns
-// key rows w, w + 8, ..., w + 120.  Every state load is issued before the
+// key rows starting at w with stride kV2Warps.  Every state load is issued before the
 // convolution math, so a CTA keeps its whole 64 KiB tile in flight instead of
 // staging four 16 KiB chunks through shared memory one at a time.  The two
 // reductions over K (k.h before the update, q.h after it) go through a small
 // shared [warps, V] scratch.  Same math as version 1; only the fp32 summation
 // order over K differs.
-constexpr int kV2RowsPerWarp = kHeadDim / kWarps;
+template <typename T>
+__device__ __forceinline__ const T* pdl_acquire_ptr(const T* ptr) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    // Bind pointers produced by the preceding PDL kernel to the post-wait SSA
+    // stream so ptxas cannot hoist global loads above griddepcontrol.wait.
+    asm volatile("" : "+l"(ptr) :: "memory");
+#endif
+    return ptr;
+}
 
-template <bool kUseLowerBound>
-__global__ __launch_bounds__(kThreads, 2) void kda_fused_decode_v2_kernel(
+template <bool kUseLowerBound, int kV2Warps>
+__global__ __launch_bounds__(kV2Warps * 32) void kda_fused_decode_v2_kernel(
     const __nv_bfloat16* __restrict__ mixed_qkv,
-    const __nv_bfloat16* __restrict__ forget_gate,
+    const __nv_bfloat16* forget_gate,
     const __nv_bfloat16* __restrict__ beta,
     __nv_bfloat16* __restrict__ conv_q,
     __nv_bfloat16* __restrict__ conv_k,
@@ -461,6 +469,10 @@ __global__ __launch_bounds__(kThreads, 2) void kda_fused_decode_v2_kernel(
     int64_t weight_tap_stride,
     int64_t state_slot_stride,
     int64_t onorm_gate_stride) {
+    constexpr int kV2Threads = kV2Warps * 32;
+    constexpr int kV2RowsPerWarp = kHeadDim / kV2Warps;
+    static_assert(kV2Threads >= kHeadDim && kHeadDim % kV2Warps == 0);
+
     const int token = blockIdx.x;
     const int head = blockIdx.y;
     const int tid = threadIdx.x;
@@ -480,20 +492,28 @@ __global__ __launch_bounds__(kThreads, 2) void kda_fused_decode_v2_kernel(
     // Read and written as float4, so the alignment must not depend on the
     // declaration order.
     __shared__ __align__(16) float update[kHeadDim];
-    __shared__ __align__(16) float partial[kWarps][kHeadDim];
-    __shared__ float reduce[kWarps];
+    __shared__ __align__(16) float partial[kV2Warps][kHeadDim];
+    __shared__ float reduce[kV2Warps];
+    __shared__ float reduce_k[kV2Warps];
     __shared__ float beta_value;
 
     if (slot < 0) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
         if (tid < kHeadDim) {
             output[token * segment + channel_base + tid] =
                 float_to_bf16(0.0f);
         }
+        __syncthreads();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
         return;
     }
 
-    // Issue the whole tile's loads first; nothing below depends on them until
-    // the decay step.
+    // Issue the whole tile's loads first BEFORE waiting on preceding GEMM
+    // (f_b_proj); nothing below depends on them until the decay step.
     const int value_base = lane * 4;
     float* tile = state + static_cast<int64_t>(slot) * state_slot_stride
                 + static_cast<int64_t>(head) * kHeadDim * kHeadDim
@@ -501,9 +521,17 @@ __global__ __launch_bounds__(kThreads, 2) void kda_fused_decode_v2_kernel(
     float4 h[kV2RowsPerWarp];
 #pragma unroll
     for (int i = 0; i < kV2RowsPerWarp; ++i) {
-        const int key = warp + i * kWarps;
+        const int key = warp + i * kV2Warps;
         h[i] = *reinterpret_cast<const float4*>(tile + key * kHeadDim);
     }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+    // Only forget_gate is produced by the immediately preceding PDL kernel
+    // (f_b_proj); pin it after ACQBULK while keeping earlier-kernel inputs
+    // (__restrict__) eligible for read-only caching.
+    forget_gate = pdl_acquire_ptr(forget_gate);
 
     const int64_t mixed_base = static_cast<int64_t>(token) * mixed_stride;
     const int64_t forget_base = static_cast<int64_t>(token) * forget_stride;
@@ -584,13 +612,24 @@ __global__ __launch_bounds__(kThreads, 2) void kda_fused_decode_v2_kernel(
         beta_value = 1.0f / (1.0f + __expf(-raw_beta));
     }
 
-    const float q_sq = tid < kHeadDim ? q[tid] * q[tid] : 0.0f;
-    const float k_sq = tid < kHeadDim ? k[tid] * k[tid] : 0.0f;
-    const float q_norm = rsqrtf(block_sum(q_sq, reduce) + 1.0e-6f);
-    const float k_norm = rsqrtf(block_sum(k_sq, reduce) + 1.0e-6f);
+    // Fused 1-barrier reduction for both q_sq and k_sq (1 barrier vs 6).
+    const float q_sq = warp_sum(tid < kHeadDim ? q[tid] * q[tid] : 0.0f);
+    const float k_sq = warp_sum(tid < kHeadDim ? k[tid] * k[tid] : 0.0f);
+    if (lane == 0) {
+        reduce[warp] = q_sq;
+        reduce_k[warp] = k_sq;
+    }
+    __syncthreads();
     if (tid < kHeadDim) {
-        q[tid] *= q_norm * scale;
-        k[tid] *= k_norm;
+        float tq = 0.0f;
+        float tk = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            tq += reduce[w];
+            tk += reduce_k[w];
+        }
+        q[tid] *= rsqrtf(tq + 1.0e-6f) * scale;
+        k[tid] *= rsqrtf(tk + 1.0e-6f);
     }
     __syncthreads();
 
@@ -598,7 +637,7 @@ __global__ __launch_bounds__(kThreads, 2) void kda_fused_decode_v2_kernel(
     float4 dot_k = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
     for (int i = 0; i < kV2RowsPerWarp; ++i) {
-        const int key = warp + i * kWarps;
+        const int key = warp + i * kV2Warps;
         const float d = decay[key];
         const float kk = k[key];
         h[i].x *= d;
@@ -615,7 +654,7 @@ __global__ __launch_bounds__(kThreads, 2) void kda_fused_decode_v2_kernel(
     if (tid < kHeadDim) {
         float total = 0.0f;
 #pragma unroll
-        for (int w = 0; w < kWarps; ++w) {
+        for (int w = 0; w < kV2Warps; ++w) {
             total += partial[w][tid];
         }
         update[tid] = (value[tid] - total) * beta_value;
@@ -627,7 +666,7 @@ __global__ __launch_bounds__(kThreads, 2) void kda_fused_decode_v2_kernel(
     float4 dot_q = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 #pragma unroll
     for (int i = 0; i < kV2RowsPerWarp; ++i) {
-        const int key = warp + i * kWarps;
+        const int key = warp + i * kV2Warps;
         const float kk = k[key];
         const float qq = q[key];
         h[i].x += kk * u.x;
@@ -645,13 +684,22 @@ __global__ __launch_bounds__(kThreads, 2) void kda_fused_decode_v2_kernel(
     float out = 0.0f;
     if (tid < kHeadDim) {
 #pragma unroll
-        for (int w = 0; w < kWarps; ++w) {
+        for (int w = 0; w < kV2Warps; ++w) {
             out += partial[w][tid];
         }
     }
 
-    const float sumsq = block_sum(tid < kHeadDim ? out * out : 0.0f, reduce);
+    const float osq = warp_sum(tid < kHeadDim ? out * out : 0.0f);
+    if (lane == 0) {
+        reduce[warp] = osq;
+    }
+    __syncthreads();
     if (tid < kHeadDim) {
+        float sumsq = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            sumsq += reduce[w];
+        }
         const float norm = rsqrtf(sumsq / static_cast<float>(kHeadDim)
                                   + onorm_eps);
         const float gate = 1.0f / (1.0f + __expf(-bf16_to_float(
@@ -660,6 +708,12 @@ __global__ __launch_bounds__(kThreads, 2) void kda_fused_decode_v2_kernel(
         const float y = out * norm * onorm_weight[tid] * gate;
         output[token * segment + channel_base + tid] = float_to_bf16(y);
     }
+    if constexpr (kV2Warps > 4) {
+        __syncthreads();
+    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
 }
 
 template <bool kUseLowerBound>
@@ -690,40 +744,69 @@ void launch_kda_fused_decode(
     const int batch = static_cast<int>(mixed_qkv.size(0));
     const int heads = static_cast<int>(state.size(1));
     const int segment = heads * kHeadDim;
-    // Version 1 stages two [32 values, K] state chunks in dynamic shared
-    // memory; version 2 keeps the tile in registers and needs none.
-    const size_t shared_bytes = version == 1
-        ? static_cast<size_t>(2) * kStateChunkElements * sizeof(float)
-        : 0;
-    const auto kernel = version == 1
-        ? kda_fused_decode_kernel<kUseLowerBound>
-        : kda_fused_decode_v2_kernel<kUseLowerBound>;
     auto stream = at::cuda::getCurrentCUDAStream(mixed_qkv.device().index());
 
     const float* bq = bias_q.has_value() ? bias_q->data_ptr<float>() : nullptr;
     const float* bk = bias_k.has_value() ? bias_k->data_ptr<float>() : nullptr;
     const float* bv = bias_v.has_value() ? bias_v->data_ptr<float>() : nullptr;
 
-    kernel<<<
-        dim3(batch, heads), dim3(kThreads), shared_bytes, stream.stream()>>>(
-        reinterpret_cast<const __nv_bfloat16*>(mixed_qkv.data_ptr()),
-        reinterpret_cast<const __nv_bfloat16*>(forget_gate.data_ptr()),
-        reinterpret_cast<const __nv_bfloat16*>(beta.data_ptr()),
-        reinterpret_cast<__nv_bfloat16*>(conv_q.data_ptr()),
-        reinterpret_cast<__nv_bfloat16*>(conv_k.data_ptr()),
-        reinterpret_cast<__nv_bfloat16*>(conv_v.data_ptr()),
-        weight_q.data_ptr<float>(), weight_k.data_ptr<float>(),
-        weight_v.data_ptr<float>(), bq, bk, bv,
-        a_log.data_ptr<float>(), dt_bias.data_ptr<float>(),
-        reinterpret_cast<const __nv_bfloat16*>(onorm_gate.data_ptr()),
-        onorm_weight.data_ptr<float>(), state.data_ptr<float>(),
-        state_indices.data_ptr<int32_t>(),
-        reinterpret_cast<__nv_bfloat16*>(output.data_ptr()),
-        batch, heads, scale, onorm_eps, lower_bound,
-        mixed_qkv.stride(0), forget_gate.stride(0), beta.stride(0),
-        conv_q.stride(0), conv_q.stride(1), conv_q.stride(2),
-        weight_q.stride(0), weight_q.stride(1), state.stride(0),
-        onorm_gate.stride(0));
+    if (version == 2) {
+        const int warps = batch >= 8 ? 4 : 8;
+        const auto kernel = warps == 4 ? kda_fused_decode_v2_kernel<kUseLowerBound, 4>
+                                       : kda_fused_decode_v2_kernel<kUseLowerBound, 8>;
+        cudaLaunchConfig_t cfg = {};
+        cfg.gridDim = dim3(batch, heads);
+        cfg.blockDim = dim3(warps * 32);
+        cfg.dynamicSmemBytes = 0;
+        cfg.stream = stream.stream();
+        cudaLaunchAttribute attr[1];
+        attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr[0].val.programmaticStreamSerializationAllowed = 1;
+        cfg.attrs = attr;
+        cfg.numAttrs = 1;
+        C10_CUDA_CHECK(cudaLaunchKernelEx(
+            &cfg, kernel,
+            reinterpret_cast<const __nv_bfloat16*>(mixed_qkv.data_ptr()),
+            reinterpret_cast<const __nv_bfloat16*>(forget_gate.data_ptr()),
+            reinterpret_cast<const __nv_bfloat16*>(beta.data_ptr()),
+            reinterpret_cast<__nv_bfloat16*>(conv_q.data_ptr()),
+            reinterpret_cast<__nv_bfloat16*>(conv_k.data_ptr()),
+            reinterpret_cast<__nv_bfloat16*>(conv_v.data_ptr()),
+            weight_q.data_ptr<float>(), weight_k.data_ptr<float>(),
+            weight_v.data_ptr<float>(), bq, bk, bv,
+            a_log.data_ptr<float>(), dt_bias.data_ptr<float>(),
+            reinterpret_cast<const __nv_bfloat16*>(onorm_gate.data_ptr()),
+            onorm_weight.data_ptr<float>(), state.data_ptr<float>(),
+            state_indices.data_ptr<int32_t>(),
+            reinterpret_cast<__nv_bfloat16*>(output.data_ptr()),
+            batch, heads, scale, onorm_eps, lower_bound,
+            mixed_qkv.stride(0), forget_gate.stride(0), beta.stride(0),
+            conv_q.stride(0), conv_q.stride(1), conv_q.stride(2),
+            weight_q.stride(0), weight_q.stride(1), state.stride(0),
+            onorm_gate.stride(0)));
+    } else {
+        constexpr size_t shared_bytes = 2 * kStateChunkElements * sizeof(float);
+        kda_fused_decode_kernel<kUseLowerBound><<<
+            dim3(batch, heads), dim3(kThreads), shared_bytes, stream.stream()>>>(
+            reinterpret_cast<const __nv_bfloat16*>(mixed_qkv.data_ptr()),
+            reinterpret_cast<const __nv_bfloat16*>(forget_gate.data_ptr()),
+            reinterpret_cast<const __nv_bfloat16*>(beta.data_ptr()),
+            reinterpret_cast<__nv_bfloat16*>(conv_q.data_ptr()),
+            reinterpret_cast<__nv_bfloat16*>(conv_k.data_ptr()),
+            reinterpret_cast<__nv_bfloat16*>(conv_v.data_ptr()),
+            weight_q.data_ptr<float>(), weight_k.data_ptr<float>(),
+            weight_v.data_ptr<float>(), bq, bk, bv,
+            a_log.data_ptr<float>(), dt_bias.data_ptr<float>(),
+            reinterpret_cast<const __nv_bfloat16*>(onorm_gate.data_ptr()),
+            onorm_weight.data_ptr<float>(), state.data_ptr<float>(),
+            state_indices.data_ptr<int32_t>(),
+            reinterpret_cast<__nv_bfloat16*>(output.data_ptr()),
+            batch, heads, scale, onorm_eps, lower_bound,
+            mixed_qkv.stride(0), forget_gate.stride(0), beta.stride(0),
+            conv_q.stride(0), conv_q.stride(1), conv_q.stride(2),
+            weight_q.stride(0), weight_q.stride(1), state.stride(0),
+            onorm_gate.stride(0));
+    }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

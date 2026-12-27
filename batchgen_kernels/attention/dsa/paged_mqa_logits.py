@@ -64,6 +64,7 @@ __all__ = [
     "PagedMqaLogitsPlan",
     "align_context_len",
     "check_logits_layout",
+    "gather_topk_scores",
     "guard_deep_gemm_context_lens",
     "paged_mqa_live_block_columns",
     "paged_mqa_stage_align_pages",
@@ -559,3 +560,88 @@ def topk_from_logits_reference(
         picked = torch.topk(row, topk, dim=-1, sorted=True).indices
         out[b] = picked.to(torch.int32)
     return out
+
+
+def gather_topk_scores(
+    logits: torch.Tensor,
+    lengths: torch.Tensor,
+    top_k_indices: torch.Tensor,
+    scores_out: torch.Tensor,
+    num_valid_tokens: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """The scores of an already-made selection: ``logits[b, idx]`` per slot.
+
+    The logits ARE the scores every top-k ranked, so reading them back at the
+    selected indices is exact by construction -- no kernel recomputes or
+    re-orders anything, and the selection the indices describe is untouched.
+
+    An output slot is LIVE iff its index names a real selected key of a live
+    row: ``0 <= idx < lengths[row]`` and, when ``num_valid_tokens`` is given,
+    ``row < num_valid_tokens``. Every other slot gets ``-inf``:
+
+    * the ``-1`` padding a short row carries (``topk_from_logits_reference``
+      and the CUDA ``fast_topk_2048_out`` write it);
+    * the repair tail the Triton top-k leaves past a short row's length (its
+      indices are ``>= length`` by construction, see
+      ``_topk_from_scores_kernel``);
+    * every slot of a graph-padding row.
+
+    ``-inf`` is therefore reserved as the "names no key" marker -- the exact
+    contract the distributed context-parallel selection
+    (``batchgen.attention.mla.dcp_select``) consumes. A genuine logit can
+    never be ``-inf``: it is a finite sum of gated ReLU terms.
+
+    Pure tensor ops on static shapes, no host synchronization: runs inside a
+    captured decode graph (K8). ``top_k_indices`` is read, never written.
+    """
+
+    if logits.dim() != 2:
+        raise ValueError(f"logits must be [batch, N], got {tuple(logits.shape)}")
+    if logits.dtype != torch.float32:
+        raise TypeError(f"logits must be float32, got {logits.dtype}")
+    batch, width = (int(x) for x in logits.shape)
+    if tuple(lengths.shape) != (batch,):
+        raise ValueError(
+            f"lengths must have shape {(batch,)}, got {tuple(lengths.shape)}"
+        )
+    if lengths.dtype.is_floating_point or lengths.dtype == torch.bool:
+        raise TypeError(f"lengths must be an integer tensor, got {lengths.dtype}")
+    if top_k_indices.dim() != 2 or int(top_k_indices.shape[0]) != batch:
+        raise ValueError(
+            f"top_k_indices must be [batch, topk] with batch {batch}, got "
+            f"{tuple(top_k_indices.shape)}"
+        )
+    if top_k_indices.dtype not in (torch.int32, torch.int64):
+        raise TypeError(
+            f"top_k_indices must be int32 or int64, got {top_k_indices.dtype}"
+        )
+    if tuple(scores_out.shape) != tuple(top_k_indices.shape):
+        raise ValueError(
+            f"scores_out must have shape {tuple(top_k_indices.shape)}, got "
+            f"{tuple(scores_out.shape)}"
+        )
+    if scores_out.dtype != torch.float32:
+        raise TypeError(f"scores_out must be float32, got {scores_out.dtype}")
+    if num_valid_tokens is not None:
+        if num_valid_tokens.dtype != torch.int32:
+            raise TypeError(
+                f"num_valid_tokens must be int32, got {num_valid_tokens.dtype}"
+            )
+        if num_valid_tokens.numel() != 1:
+            raise ValueError(
+                "num_valid_tokens must contain one element, got "
+                f"{tuple(num_valid_tokens.shape)}"
+            )
+
+    idx = top_k_indices.to(torch.long)
+    live = (idx >= 0) & (idx < lengths.to(torch.long).view(batch, 1))
+    if num_valid_tokens is not None:
+        rows = torch.arange(batch, device=logits.device).view(batch, 1)
+        live = live & (rows < num_valid_tokens.to(torch.long))
+    # Dead slots may carry any index (garbage repair tails included); the
+    # clamp keeps the gather in bounds and ``live`` discards what it reads.
+    gathered = logits.gather(1, idx.clamp(min=0, max=width - 1))
+    scores_out.copy_(
+        torch.where(live, gathered, gathered.new_full((), float("-inf")))
+    )
+    return scores_out
