@@ -1,12 +1,15 @@
-"""ReleaseAllSequences heals the host-KV allocator after a killed writer.
+"""ReleaseAllSequences heals the host-KV allocator on cohort reconcile.
 
 A writer SIGKILLed between the free-stack commit and the sequence-metadata
 update (or, on release, between unlinking pages and pushing them back) leaves
-pages that are neither free nor reachable from any sequence chain. The restart
-reconcile calls ReleaseAllSequences once every worker has exited, and that
-call rebuilds the free state from page ownership. Invariant under test: after
-ReleaseAllSequences the allocator state is identical to a fresh region plus
-the prefix-resident set.
+pages that are neither free nor reachable from any sequence chain, and may
+leave torn or cyclic page_links. Likewise, a worker cohort exiting orphans
+worker-local prefix-cache attachments pointing at prefix-resident pages.
+The restart reconcile resets the prefix-cache coordinator and then calls
+ReleaseAllSequences once every worker has exited, rebuilding the free state
+without walking page_links and without touching data_base. Invariant under
+test: after ReleaseAllSequences the allocator state is identical to a fresh
+region (all NUM_PAGES pages free, including previously prefix-resident pages).
 
 The native tests need the compiled extension on Linux. They reproduce each
 kill window by writing the region's metadata directly through the memfd, the
@@ -53,20 +56,33 @@ def test_rebuild_runs_under_both_locks_at_the_end_of_release_all():
     body = source.split(
         "void HostPagedKVBackend::SharedState::ReleaseAllSequences()", 1
     )[1].split("\n}\n", 1)[0]
-    release_loop = body.index("ReleaseSequence(sequence_id)")
+    assert "ReleaseSequence(sequence_id)" not in body
     allocation = body.index("ScopedMutexLock allocation_lock(&header->allocation_mutex)")
     sequence = body.index("ScopedMutexLock sequence_lock(&header->sequence_mutex)")
+    table_scan = body.index("sequence_table[i].sequence_id")
     rebuild = body.index("RebuildFreeStateLocked();")
-    assert release_loop < allocation < sequence < rebuild
+    assert allocation < sequence < table_scan < rebuild
     rebuild_body = source.split(
         "void HostPagedKVBackend::SharedState::RebuildFreeStateLocked()", 1
     )[1].split("\n}\n", 1)[0]
-    assert "kPrefixResidentSequenceId" in rebuild_body
+    assert "kPrefixResidentSequenceId" not in rebuild_body
     assert "memset" not in rebuild_body
     assert (
         "after ReleaseAllSequences the allocator state is identical to a\n"
-        "// fresh region plus the prefix-resident set" in source
+        "// fresh region (all config.num_pages pages free" in source
     )
+
+
+def test_acquire_pages_pops_ascending_from_free_stack():
+    source = BACKEND.read_text()
+    acquire_body = source.split(
+        "HostPagedKVBackend::SharedState::AcquirePages(", 1
+    )[1].split("\n}\n", 1)[0]
+    assert "free_stack[top - 1 - i]" in acquire_body
+    batch_body = source.split(
+        "HostPagedKVBackend::SharedState::AcquirePagesForSequences(", 1
+    )[1].split("\n}\n", 1)[0]
+    assert "free_stack[old_top - 1 - offset++]" in batch_body
 
 
 def _core_engine():
@@ -273,7 +289,8 @@ def test_pages_stranded_inside_a_release_are_recovered(regions):
 
 
 @native
-def test_prefix_resident_pages_survive_the_rebuild(regions):
+def test_release_all_reclaims_prefix_resident_and_stranded_pages(regions):
+    expected = _fresh_state(regions)
     manager, region = regions()
     taken = region.stack()[-2:]
     resident, stranded = taken[-1], taken[0]
@@ -285,14 +302,47 @@ def test_prefix_resident_pages_survive_the_rebuild(regions):
 
     manager.release_all_sequences()
 
-    stack = region.stack()
-    assert region.top == NUM_PAGES - 1
-    assert resident not in stack
-    assert stranded in stack
-    assert sorted(stack) == sorted(set(range(NUM_PAGES)) - {resident})
-    assert region.owner(resident) == RESIDENT
+    assert region.allocator_state() == expected
+    assert region.top == NUM_PAGES
+    assert region.owner(resident) == EMPTY
     assert region.link(resident) == -1
-    assert manager.get_stats().num_free_pages == NUM_PAGES - 1
+    stats = manager.get_audited_stats()
+    assert stats.num_free_pages == NUM_PAGES
+    assert stats.num_used_pages == 0
+    assert stats.audit.live_sequence_pages == 0
+    assert stats.audit.prefix_resident_pages == 0
+    assert stats.audit.page_identity_delta == 0
+
+
+@native
+def test_release_all_survives_cyclic_page_links(regions):
+    """A writer SIGKILLed mid-link-mutation leaving a cycle must not hang or
+    crash ReleaseAllSequences."""
+    expected = _fresh_state(regions)
+    manager, region = regions()
+    pages = list(manager.allocate_pages(1, 3 * PAGE_TOKENS))
+    assert len(pages) == 3
+    region.set_link(pages[0], pages[1])
+    region.set_link(pages[1], pages[0])
+
+    manager.release_all_sequences()
+
+    assert region.allocator_state() == expected
+    stats = manager.get_audited_stats()
+    assert stats.num_free_pages == NUM_PAGES
+    assert stats.audit.page_identity_delta == 0
+
+
+@native
+def test_acquire_pages_returns_ascending_ids_and_preserves_order_after_free(regions):
+    manager, _ = regions()
+    first = list(manager.allocate_pages(1, 4 * PAGE_TOKENS))
+    second = list(manager.allocate_pages(2, 3 * PAGE_TOKENS))
+    assert first == [0, 1, 2, 3]
+    assert second == [4, 5, 6]
+    manager.free_sequence(1)
+    reacquired = list(manager.allocate_pages(3, 4 * PAGE_TOKENS))
+    assert reacquired == [0, 1, 2, 3]
 
 
 @native

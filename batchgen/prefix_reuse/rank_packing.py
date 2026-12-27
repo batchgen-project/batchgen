@@ -15,6 +15,11 @@ score alike -- three equal prefix families have no target that keeps "every
 family halved" -- while the targets refine one heavy unit inside an otherwise
 light wave. Every distinct partition is placed and the cheapest span wins.
 
+An optional per-rank item cap (``max_items_per_rank``) bounds how many prompts
+each rank receives, for a persistent per-sequence resource such as a recurrent
+state slot. Placement then skips a full rank and cuts a unit that fits nowhere
+into prefix-order chunks, so every round stays feasible.
+
 The wave's prefix tree is built once; every later step works on segment ids and
 per-prompt segment paths, so no prompt token is hashed again.
 
@@ -36,7 +41,8 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Callable, Mapping, Optional, Sequence
+from numbers import Integral
+from typing import Callable, Mapping, Optional, Sequence, Union
 
 from batchgen.prefix_reuse.executor_cost import ExecutorCostProfile
 from batchgen.prefix_reuse.wave_plan import _Tree, _build_tree
@@ -464,33 +470,83 @@ def _place(
     profile: Optional[ExecutorCostProfile],
     chunk_tokens: int,
     info: _SegInfo,
+    n_items: int,
+    max_items_per_rank: Optional[Sequence[int]] = None,
+    part: Optional[Callable[[list[int]], _Unit]] = None,
+    prefix_order: Optional[Callable[[int], tuple]] = None,
 ) -> tuple[float, list[int], tuple[float, ...]]:
     """Place units heaviest first on the rank minimising the resulting score.
 
     Each rank scores the union of the members it holds, so placing a unit only
-    charges it for the segments that rank does not already have.
+    charges it for the segments that rank does not already have. Equal scores
+    go to the rank holding fewer items, then the lower rank.
+
+    ``max_items_per_rank`` caps the items a rank may receive. A rank is a
+    candidate for a unit only while ``items + len(unit) <= cap``. A unit no
+    rank has room for -- a prefix family larger than a cap, or one that the
+    earlier units fragmented the free room against -- is cut in prefix order
+    (``prefix_order``) into chunks, each as large as the roomiest rank allows,
+    and every chunk is placed like a unit of its own (``part`` builds it).
+    The caller guarantees the caps sum to at least ``n_items``, so a chunk
+    always finds room.
+
+    Returns the busiest rank's score, one rank per item and every rank's score.
     """
 
     order = sorted(range(len(units)), key=lambda u: (-units[u][2], units[u][0][0]))
     state = [_RankState(info, rank) for rank in range(world_size)]
-    where = [0] * len(units)
-    for u in order:
-        segs = units[u][1]
-        best: Optional[tuple[float, int]] = None
+    items = [0] * world_size
+    ranks = [-1] * n_items
+
+    def best_rank(segs: _UnitSegs, need: int) -> Optional[int]:
+        best: Optional[tuple[float, int, int]] = None
         for rank in range(world_size):
+            if (
+                max_items_per_rank is not None
+                and items[rank] + need > max_items_per_rank[rank]
+            ):
+                continue
             trial = base[rank] + _feature_score(
                 profile, state[rank].trial(segs), chunk_tokens
             )
-            if best is None or (trial, rank) < best:
-                best = (trial, rank)
-        assert best is not None
-        state[best[1]].add(segs)
-        where[u] = best[1]
+            key = (trial, items[rank], rank)
+            if best is None or key < best:
+                best = key
+        return None if best is None else best[2]
+
+    def put(rank: int, members: list[int], segs: _UnitSegs) -> None:
+        state[rank].add(segs)
+        items[rank] += len(members)
+        for index in members:
+            ranks[index] = rank
+
+    for u in order:
+        members, segs, _ = units[u]
+        rank = best_rank(segs, len(members))
+        if rank is not None:
+            put(rank, members, segs)
+            continue
+        # Only a cap can refuse every rank.
+        assert max_items_per_rank is not None
+        assert part is not None and prefix_order is not None
+        rest = sorted(members, key=prefix_order)
+        while rest:
+            room = max(
+                max_items_per_rank[r] - items[r] for r in range(world_size)
+            )
+            if room <= 0:
+                raise AssertionError("rank caps exhausted before every item was placed")
+            chunk = rest[:room]
+            rest = rest[room:]
+            made = part(sorted(chunk))
+            rank = best_rank(made[1], len(chunk))
+            assert rank is not None  # the roomiest rank always fits
+            put(rank, made[0], made[1])
     predicted = tuple(
         base[rank] + _feature_score(profile, state[rank].features(), chunk_tokens)
         for rank in range(world_size)
     )
-    return max(predicted), where, predicted
+    return max(predicted), ranks, predicted
 
 
 def pack_wave_ranks(
@@ -502,6 +558,7 @@ def pack_wave_ranks(
     profile: Optional[ExecutorCostProfile],
     fixed: Sequence[tuple[int, float]] = (),
     resident: Sequence[Mapping[int, int]] = (),
+    max_items_per_rank: Optional[Union[int, Sequence[int]]] = None,
 ) -> RankPacking:
     """Balance one wave's predicted per-rank prefill executor time.
 
@@ -519,6 +576,14 @@ def pack_wave_ranks(
     the unsplit wave and the single costliest prompt. It seeds score targets;
     residency keeps those targets but uses fixed load as the stopping bound.
 
+    ``max_items_per_rank`` bounds how many of ``prompts`` a rank receives:
+    one int for every rank, or one value per rank. It counts only the prompts
+    packed here; load in ``fixed`` is the caller's to subtract. A persistent
+    per-sequence resource (a recurrent-state slot) is the use: the packer
+    never hands a rank more prompts than it has slots for, and a prefix family
+    larger than a rank's room is split across ranks in prefix-order chunks.
+    The caps must sum to at least ``len(prompts)``.
+
     Features assume every shared segment is pooled, as an unlimited prefix pool
     would allow. A rank whose pool is too small for that raises its own
     threshold and recomputes more, which this model does not predict.
@@ -528,6 +593,26 @@ def pack_wave_ranks(
         raise ValueError("world_size, block_tokens and chunk_tokens must be positive")
     if resident and len(resident) != len(prompts):
         raise ValueError("resident must have one mapping per prompt")
+    caps: Optional[tuple[int, ...]] = None
+    if max_items_per_rank is not None:
+        if isinstance(max_items_per_rank, bool):
+            raise TypeError("max_items_per_rank must be an int or sequence of ints, not bool")
+        if isinstance(max_items_per_rank, Integral):
+            caps = (int(max_items_per_rank),) * world_size
+        else:
+            caps = tuple(int(value) for value in max_items_per_rank)
+            if len(caps) != world_size:
+                raise ValueError(
+                    f"max_items_per_rank has {len(caps)} values for "
+                    f"world_size={world_size}"
+                )
+        if any(value < 0 for value in caps):
+            raise ValueError("max_items_per_rank values must be >= 0")
+        if sum(caps) < len(prompts):
+            raise ValueError(
+                f"max_items_per_rank {list(caps)} cannot hold "
+                f"{len(prompts)} prompts"
+            )
     base = [0.0] * world_size
     for rank, load in fixed:
         base[rank] += float(load)
@@ -603,6 +688,11 @@ def pack_wave_ranks(
                 parts = [[i for i in members if i not in rest], ended]
             return [(sorted(part), depth + 1) for part in parts]
 
+    def prefix_order(index: int) -> tuple:
+        # Paths run root to leaf, so sorting them keeps every group of prompts
+        # sharing a segment contiguous, a prompt ending there first.
+        return (tuple(tree.paths[index]), index)
+
     root = list(range(len(prompts)))
     whole = unit(root)
     lower = max(whole[2] / world_size, max(unit([i])[2] for i in root))
@@ -630,14 +720,11 @@ def pack_wave_ranks(
             levels_exhausted = level is not None
             continue  # this round produced no new split
         seen.add(shape)
-        span, where, predicted = _place(
-            units, world_size, base, profile, chunk_tokens, info
+        span, ranks, predicted = _place(
+            units, world_size, base, profile, chunk_tokens, info,
+            len(prompts), caps, unit, prefix_order,
         )
         if best is None or span < best[0]:
-            ranks = [0] * len(prompts)
-            for position, (members, _, _) in enumerate(units):
-                for i in members:
-                    ranks[i] = where[position]
             best = (span, index, tuple(ranks), predicted)
         if span <= stopping_lower * (1.0 + 1e-9):
             break  # a rank at the lower bound cannot be improved on

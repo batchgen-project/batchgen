@@ -10,7 +10,7 @@ BatchGen includes three watchdog mechanisms and a health endpoint for detecting 
 |-----------|------|----------|---------|
 | General watchdog | `--watchdog-timeout` | Per-step/micro-batch progress (prefill + decode) | Disabled |
 | Decode watchdog | `--decode-step-timeout` | Individual decode iterations in the hot loop | Disabled |
-| Startup watchdog | `--startup-timeout` | Time from process launch to server ready | Disabled |
+| Startup watchdog | `--startup-timeout` | Time from process launch to server ready | 3600 s |
 
 - **General/decode watchdog**: On timeout, the watchdog sends `SIGQUIT` to the parent process, triggering graceful shutdown. The `/health` endpoint returns `503 Unhealthy` if the server is still reachable during shutdown.
 - **Startup watchdog**: On timeout, the process exits immediately with code 1 and error logs. Since `/health` isn't serving yet during startup (uvicorn blocks on worker initialization), the caller detects failure via the process exit code.
@@ -37,7 +37,7 @@ The timer runs as a daemon thread in the main process, started before `uvicorn.r
 
 The caller (shell, systemd, K8s) detects failure via the non-zero exit code.
 
-**Recommended value**: 1800s (30 min) for large models like DeepSeek-R1 on H20. Normal startup takes ~5-16 minutes depending on model size and storage speed. Set higher for cold starts with model download.
+**Default**: 3600 s (1 h). Startup duration depends on model size and storage speed; set a larger value for a cold start that downloads or builds additional artifacts.
 
 ### `--watchdog-timeout <seconds>`
 
@@ -126,8 +126,7 @@ Recommended flags for production / spot instance deployments:
 python -m batchgen.launch_http_server \
     --model deepseek-ai/DeepSeek-R1 \
     --watchdog-timeout 600 \
-    --decode-step-timeout 300 \
-    --startup-timeout 1800
+    --decode-step-timeout 300
 ```
 
 ---

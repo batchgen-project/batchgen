@@ -167,6 +167,16 @@ def _validate_distributed_weight_source(args: "ServerArgs") -> None:
     )
 
 
+#: Launch-to-ready bound every server gets unless the launch names another
+#:.
+DEFAULT_STARTUP_TIMEOUT_S = 3600.0
+#: Clause C7: one prefill attention
+#: group's wave compute-token budget is N x the per-micro-batch token
+#: cap, N in [2, 8], default 4 (approved default; calibration pending).
+DEFAULT_PREFILL_WAVE_MICRO_BATCHES = 4
+PREFILL_WAVE_MICRO_BATCHES_RANGE = (2, 8)
+
+
 @dataclass
 class ServerArgs:
     """Server configuration."""
@@ -208,14 +218,49 @@ class ServerArgs:
     # value the model does not resolve to is refused at start-up by name.
     prefill_attention_tp: Optional[int] = None
     prefill_moe_ep: Optional[int] = None
+    prefill_moe_tp: Optional[int] = None
+    # Clause C7: per-micro-batch token caps one prefill attention group takes
+    # per wave; its compute-token budget is this times the cap. Range [2, 8].
+    prefill_wave_micro_batches: int = DEFAULT_PREFILL_WAVE_MICRO_BATCHES
     decode_attention_tp: Optional[int] = None
     decode_moe_ep: Optional[int] = None
+    decode_moe_tp: Optional[int] = None
+    # Decode context parallel: the decode attention group stores each KV token
+    # on one of its ranks (kv_shard "context_parallel"); refused by name by a
+    # model that does not implement it.
+    decode_attention_cp: bool = False
+    # Decode TP-sum transport (vLLM CustomAllreduce). None = planner default:
+    # ON for eligible linear-attention models on a single node at world size 8,
+    # OFF elsewhere.
+    # --decode-custom-allreduce / --no-decode-custom-allreduce force a value;
+    # validate_server_args resolves None to a concrete bool.
+    decode_custom_allreduce: Optional[bool] = None
+    # Decode collective backend: None = derived from decode_custom_allreduce
+    # ("custom_ar" if True else "nccl"); explicit choice among
+    # {"nccl", "custom_ar", "mixed_comm"}.
+    decode_comm_backend: Optional[str] = None
     # How a pool-served prefill wave assigns its sequences to ranks, and
     # whether the packer scores its targets by predicted seconds. Both shape
     # the workload of the whole server, so they are launch parameters and a
     # run under either value is an ordinary (official) run.
     prefix_rank_assignment_mode: str = "packing_v2"
     prefix_rank_cost_profile: str = "on"
+    # Decode-MoE implementation selection between versioned
+    # alternatives: grouped-marlin resident (default) or the fused
+    # flashinfer trtllm-gen SiTU path (explicit opt-in).
+    k3_moe_decode_impl: str | None = None
+    # Attention-TP8: explicit per-node user KDA sequence slots,
+    # overriding the planner's derivation (None = derive). The planner
+    # validates it against the decode HBM account and fails at launch when it
+    # does not fit; the bucket table and the [REFILL-PLAN] launch marker key
+    # off the effective value.
+    num_kda_slots: Optional[int] = None
+    expert_weight_layout: str = "auto"
+    # Attention-TP8: planned prompt + decode tokens per row, the
+    # context the KDA sequence slots are solved at (a launch decision: the
+    # pool and bucket table are sized once per lifetime). None uses the
+    # profile's declared context.
+    planned_row_context: Optional[int] = None
     enable_hugetlbfs: bool = False
     fast_init: bool = False
     dist_init_addr: str = "localhost:12355"
@@ -307,7 +352,10 @@ class ServerArgs:
     # Decode step watchdog
     decode_step_timeout: Optional[float] = None  # Max seconds per decode step (None = disabled)
     # Startup timeout
-    startup_timeout: Optional[float] = None  # Max seconds from launch to server ready (None = disabled)
+    # Max seconds from launch to server ready; past it the server exits with
+    # code 1 instead of hanging. 3600 s by default: a slow start is reported by the startup phase
+    # watchdog per phase, a stuck one ends here.
+    startup_timeout: Optional[float] = DEFAULT_STARTUP_TIMEOUT_S
     # Multiplies every per-phase startup budget the startup phase watchdog
     # enforces (batchgen.worker.startup_phases). One knob rather than one per
     # phase: the budgets are already generous and only their SCALE is
@@ -417,14 +465,21 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Path to pre-converted checkpoint directory (skips conversion step)",
     )
     parser.add_argument(
+        "--num-kda-slots", type=int, help="User KDA state slots per node at attention TP8."
+    )
+    parser.add_argument(
+        "--planned-row-context", type=int,
+        help="Prompt plus decode tokens per row when sizing the KDA and KV pools.",
+    )
+    parser.add_argument(
         "--enable-deepep",
         action="store_true",
         help=(
             "Enable the DeepEP low-latency EP exchange for the decode graph "
             "(default: off = NCCL all_gather + reduce_scatter). Requires the DeepEP "
             "build; fails fast at startup if it is unavailable (no silent NCCL "
-            "fallback). Generic across EP models; on Kimi-K3 it also needs H200 TP8 "
-            "and the K3 DeepEP build."
+            "fallback). Generic across EP models; on supported multi-GPU TP8 "
+            "layouts it also requires the matching DeepEP build."
         ),
     )
     parser.add_argument(
@@ -459,6 +514,19 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--prefill-wave-micro-batches",
+        type=int,
+        default=DEFAULT_PREFILL_WAVE_MICRO_BATCHES,
+        help=(
+            "Per-micro-batch token caps one prefill attention group takes per wave: "
+            "a wave is formed against a compute-token budget of N x the cap "
+            "(computed tokens: cached prefixes count zero, a prefix shared in "
+            f"the wave counts once). Default {DEFAULT_PREFILL_WAVE_MICRO_BATCHES}, "
+            f"range [{PREFILL_WAVE_MICRO_BATCHES_RANGE[0]}, "
+            f"{PREFILL_WAVE_MICRO_BATCHES_RANGE[1]}]."
+        ),
+    )
+    parser.add_argument(
         "--prefill-moe-ep",
         type=int,
         default=None,
@@ -466,6 +534,18 @@ def _build_parser() -> argparse.ArgumentParser:
             "Ranks one prefill expert partition (expert parallel) spans. Default: the model's layout for "
             "this machine. The server refuses, by name, a value the model "
             "does not resolve to."
+        ),
+    )
+    parser.add_argument(
+        "--prefill-moe-tp",
+        type=int,
+        default=None,
+        help=(
+            "Ranks one prefill MoE tensor-parallel group spans: every rank "
+            "streams every routed expert at a 1/group slice of the expert "
+            "intermediate dimension. Mutually exclusive with --prefill-moe-ep. "
+            "Default: the model's layout for this machine. The server refuses, "
+            "by name, a value the model does not resolve to."
         ),
     )
     parser.add_argument(
@@ -486,6 +566,54 @@ def _build_parser() -> argparse.ArgumentParser:
             "Ranks one decode expert partition (expert parallel) spans. Default: the model's layout for "
             "this machine. The server refuses, by name, a value the model "
             "does not resolve to."
+        ),
+    )
+    parser.add_argument(
+        "--decode-attention-cp",
+        action="store_true",
+        help=(
+            "Decode context parallel: the decode attention group keeps every "
+            "sequence on all its ranks but stores each KV token on exactly one "
+            "of them, and the ranks merge their partial attention by "
+            "log-sum-exp. Needs a tensor-parallel decode attention group. The "
+            "server refuses it by name for a model that does not implement it."
+        ),
+    )
+    parser.add_argument(
+        "--decode-custom-allreduce",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Use vLLM CustomAllreduce for eligible linear-attention decode TP "
+            "sums on a single node with TP8. Larger payloads use NCCL. "
+            "Default (no flag): ON exactly for that layout, OFF elsewhere; "
+            "--no-decode-custom-allreduce forces the NCCL transport."
+        ),
+    )
+    parser.add_argument(
+        "--decode-comm-backend",
+        choices=("nccl", "custom_ar", "mixed_comm"),
+        default=None,
+        help=(
+            "Explicit decode collective transport for single-node TP8: "
+            "nccl, custom_ar (vLLM CustomAllreduce), or mixed_comm "
+            "(FlashInfer mixed_comm VMM/multicast for bf16 AR + fp32 combine "
+            "AR + packed fp32 MoE dispatch AG). Default: derived from "
+            "--decode-custom-allreduce."
+        ),
+    )
+    parser.add_argument(
+        "--decode-moe-tp",
+        type=int,
+        default=None,
+        help=(
+            "Ranks one decode MoE tensor-parallel group spans: every rank "
+            "holds every routed expert at a 1/group slice of the expert "
+            "intermediate dimension; tokens are gathered and combined exactly as "
+            "in --decode-moe-ep, only the shard differs. "
+            "Mutually exclusive with --decode-moe-ep. Default: the model's "
+            "layout for this machine. The server refuses, by name, a value "
+            "the model does not resolve to."
         ),
     )
     parser.add_argument(
@@ -620,6 +748,26 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Host KV cache size (GB)",
     )
     parser.add_argument(
+        "--expert-weight-layout",
+        type=str,
+        choices=["auto", "native", "marlin"],
+        default="auto",
+        help="Stored weight layout for the quantized (MXFP4) experts: auto "
+        "(default) derives from the experts' serving kernel backends — "
+        "marlin only where a marlin kernel backend consumes it (Hopper), "
+        "checkpoint-native packing on Blackwell; native/marlin override "
+        "explicitly",
+    )
+    parser.add_argument(
+        "--k3-moe-decode-impl",
+        type=str,
+        choices=["marlin", "flashinfer_trtllm", "bg_sm100"],
+        default=None,
+        help="Resident decode MoE implementation: grouped marlin, FlashInfer "
+        "trtllm-gen or BatchGen SM100/SM103. Unset resolves by machine "
+        "family: native trtllm-gen on Blackwell, marlin on Hopper",
+    )
+    parser.add_argument(
         "--enable-prefix-cache",
         action="store_true",
         default=False,
@@ -697,8 +845,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--startup-timeout",
         type=float,
-        default=None,
-        help="Maximum seconds from process launch to server ready (/health returns 200). If exceeded, server exits. Default: disabled. Recommended: 1800.",
+        default=DEFAULT_STARTUP_TIMEOUT_S,
+        help="Maximum seconds from process launch to server ready (/health returns 200). If exceeded, the server exits with code 1. Default: 3600.",
     )
     parser.add_argument(
         "--startup-phase-timeout-scale",
@@ -832,7 +980,7 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         dest="enable_cuda_graph",
         default=False,
-        help="Enable CUDA graph capture for supported models. For GLM-5-FP8/GLM-5.1-FP8 this enables the whole-model decode graph by default.",
+        help="Enable CUDA graph capture for supported models (enables whole-model decode graphs where supported).",
     )
     cuda_graph_group.add_argument(
         "--disable-cuda-graphs",
@@ -844,7 +992,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--glm5-disable-decode-host-kv-staging",
         action="store_true",
         default=False,
-        help="DIAGNOSTIC: capture GLM-5 whole-model decode graphs without the "
+        help="DIAGNOSTIC: capture whole-model decode graphs without the "
         "per-layer host-KV staging copies. Decode tokens are never appended to "
         "host KV, so migration/recovery of decode tails is broken; benchmark "
         "A/B use only.",
@@ -863,13 +1011,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "--cuda-graph-max-bucket-size",
         type=int,
         default=128,
-        help="Maximum batch size per rank for CUDA graph capture (default: 128). For GLM whole-model graph, this defines the top bucket; larger decode batches use eager fallback.",
+        help="Maximum batch size per rank for CUDA graph capture (default: 128). For whole-model graphs, this defines the top bucket; larger decode batches use eager fallback.",
     )
     parser.add_argument(
         "--cuda-graph-num-buckets",
         type=int,
         default=16,
-        help="Maximum number of CUDA graph bucket sizes (default: 16). For GLM, use 7 with max bucket 64 for [1,2,4,8,16,32,64].",
+        help="Maximum number of CUDA graph bucket sizes (default: 16; e.g. 7 with max bucket 64 for [1,2,4,8,16,32,64]).",
     )
     parser.add_argument(
         "--persistent-phase-instances",
@@ -877,7 +1025,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=False,
         help="Build the prefill and decode model instances once and keep them, with their "
         "decode CUDA graphs, across phase switches; a switch only releases or refills the "
-        "decode routed experts (GLM-5 only).",
+        "decode routed experts.",
     )
     parser.add_argument(
         "--detokenization-include-special-tokens",
@@ -970,10 +1118,84 @@ def cluster_fail_fast_enabled(args: ServerArgs) -> bool:
     return bool(args.cluster_fail_fast)
 
 
+def _supports_linear_decode_overrides(model_name: Optional[str]) -> bool:
+    caps = get_model_launch_capabilities(model_name)
+    return bool(
+        caps.supports_distributed_weight_store
+        and "linear.store_builder" in caps.multi_node_default_distributed_message
+    )
+
+
+def resolved_decode_custom_allreduce(args: ServerArgs) -> bool:
+    """``--decode-custom-allreduce`` as given, or its planner default.
+
+    The vLLM CustomAllreduce decode TP-sum transport is ON for eligible
+    linear-attention models on a single node at world size 8 and OFF
+    elsewhere. An explicit flag value wins (a forced ON on another layout
+    is refused by name below).
+    """
+    if args.decode_custom_allreduce is not None:
+        return bool(args.decode_custom_allreduce)
+    return bool(
+        args.nnodes == 1 and args.world_size == 8 and _supports_linear_decode_overrides(args.model)
+    )
+
+
+def resolved_decode_comm_backend(args: ServerArgs) -> str:
+    """Resolve the concrete decode collective backend name."""
+    explicit = args.decode_comm_backend
+    if explicit is not None:
+        if explicit not in ("nccl", "custom_ar", "mixed_comm"):
+            raise ValueError(
+                f"Unknown --decode-comm-backend {explicit!r}; expected one of "
+                "('nccl', 'custom_ar', 'mixed_comm')"
+            )
+        if args.decode_custom_allreduce is True and explicit != "custom_ar":
+            raise ValueError(
+                f"--decode-comm-backend={explicit} contradicts "
+                "--decode-custom-allreduce"
+            )
+        if args.decode_custom_allreduce is False and explicit == "custom_ar":
+            raise ValueError(
+                "--decode-comm-backend=custom_ar contradicts "
+                "--no-decode-custom-allreduce"
+            )
+        return explicit
+    return "custom_ar" if resolved_decode_custom_allreduce(args) else "nccl"
+
+
 def validate_server_args(args: ServerArgs) -> None:
     """Validate parsed arguments."""
     _validate_timeout_numbers(args)
     reject_legacy_decode_options(args)
+    flag = None
+    for name, value in (("--num-kda-slots", args.num_kda_slots),
+                        ("--planned-row-context", args.planned_row_context)):
+        if value is not None:
+            if value < 1:
+                raise ValueError(f"{name} must be a positive integer")
+            flag = name
+    backend = resolved_decode_comm_backend(args)
+    args.decode_comm_backend = backend
+    args.decode_custom_allreduce = backend == "custom_ar"
+    if backend in ("custom_ar", "mixed_comm"):
+        flag = (
+            "--decode-comm-backend=mixed_comm"
+            if backend == "mixed_comm"
+            else "--decode-custom-allreduce"
+        )
+        if args.nnodes != 1 or args.world_size != 8:
+            raise RuntimeError(
+                f"{flag} requires a single node with world size 8"
+            )
+    if flag is not None and not _supports_linear_decode_overrides(args.model):
+        raise RuntimeError(f"{flag} requires a supported linear-attention model")
+
+    lo, hi = PREFILL_WAVE_MICRO_BATCHES_RANGE
+    if not lo <= int(args.prefill_wave_micro_batches) <= hi:
+        raise ValueError(
+            f"--prefill-wave-micro-batches {args.prefill_wave_micro_batches} is "
+            f"outside the calibrated range [{lo}, {hi}]")
     # Checked first: naming both weight sources is a contradiction whatever
     # else is wrong with the launch.
     if args.distributed_weight_config is not None and args.replicated_weights:
@@ -1120,6 +1342,10 @@ def validate_server_args(args: ServerArgs) -> None:
                 "collectives. Use the default streamed prefill with the "
                 "prefix cache, or drop --enable-prefix-cache."
             )
+        if args.decode_attention_cp:
+            # Prefill and Host-KV prefix reuse runs per DP rank over global
+            # Host page ids and stays active under decode context parallel.
+            pass
     if args.cuda_graph_max_bucket_size <= 0 or args.cuda_graph_num_buckets <= 0:
         raise ValueError("--cuda-graph-max-bucket-size and --cuda-graph-num-buckets must be positive")
     validate_shared_runtime_capability(args)
@@ -1312,10 +1538,20 @@ def prepare_server_args(argv: Optional[list[str]] = None) -> ServerArgs:
         prefill_moe_mode=parsed.prefill_moe_mode,
         decode_eplb_mode=parsed.decode_eplb_mode,
         decode_eplb_map=parsed.decode_eplb_map,
+        k3_moe_decode_impl=parsed.k3_moe_decode_impl,
+        num_kda_slots=parsed.num_kda_slots,
+        planned_row_context=parsed.planned_row_context,
+        expert_weight_layout=parsed.expert_weight_layout,
         prefill_attention_tp=parsed.prefill_attention_tp,
         prefill_moe_ep=parsed.prefill_moe_ep,
+        prefill_moe_tp=parsed.prefill_moe_tp,
+        prefill_wave_micro_batches=parsed.prefill_wave_micro_batches,
         decode_attention_tp=parsed.decode_attention_tp,
         decode_moe_ep=parsed.decode_moe_ep,
+        decode_moe_tp=parsed.decode_moe_tp,
+        decode_attention_cp=parsed.decode_attention_cp,
+        decode_custom_allreduce=parsed.decode_custom_allreduce,
+        decode_comm_backend=parsed.decode_comm_backend,
         prefix_rank_assignment_mode=parsed.prefix_rank_assignment_mode,
         prefix_rank_cost_profile=parsed.prefix_rank_cost_profile,
         debug_num_layers=parsed.debug_num_layers,

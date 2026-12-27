@@ -37,7 +37,9 @@ MODULE_CONTRACT = {
         "batchgen.kv_cache.host_kv_mananger_config",
         "batchgen.sequence.lifespan",
         "batchgen.runtime.native_loader",
+        "batchgen.contracts.parallel_declaration",
         "batchgen.contracts.phase_lifecycle",
+        "batchgen.ops.attention.mla.context_parallel",
         "batchgen.prefix_reuse.eviction",
         "batchgen.worker.state.query_book",
         "batchgen.worker.state.query_slots",
@@ -58,6 +60,7 @@ MODULE_CONTRACT = {
         "batchgen.worker.prefill",
         "batchgen.worker.prefix_reuse_state",
         "batchgen.worker.rank_context",
+        "batchgen.worker.sync",
     ),
     "reads": (
         "async_dma.clear_pending_kv_appends",
@@ -71,6 +74,7 @@ MODULE_CONTRACT = {
         "async_dma.take_deferred_wait_errors",
         "batch_sequences[].current_context_length",
         "batch_sequences[].global_idx",
+        "counts.sum",
         "ctx.chunk_sizer",
         "ctx.core_engine",
         "ctx.core_engine.host_paged_kv_worker_view.allocate_pages_for_sequences",
@@ -91,6 +95,7 @@ MODULE_CONTRACT = {
         "ctx.gpu_kv.capacity_snapshot",
         "ctx.gpu_kv.count_new_shared_pages",
         "ctx.gpu_kv.extend_pages_for_sequence",
+        "ctx.gpu_kv.extend_pages_for_sequences",
         "ctx.gpu_kv.free_page_count_fast",
         "ctx.gpu_kv.free_pages_for_sequences",
         "ctx.gpu_kv.get_stats",
@@ -100,6 +105,7 @@ MODULE_CONTRACT = {
         "ctx.host_view",
         "ctx.host_view.allocate_pages_for_sequences",
         "ctx.host_view.async_load_layer_paged_kv_to_device_dual",
+        "ctx.host_view.async_load_owned_kv_pages_to_device_dual",
         "ctx.host_view.auxiliary",
         "ctx.host_view.auxiliary.read_sequence_kv_to_cpu",
         "ctx.host_view.auxiliary.write_sequence_kv_from_cpu",
@@ -110,6 +116,8 @@ MODULE_CONTRACT = {
         "ctx.host_view.read_sequence_kv_to_cpu",
         "ctx.host_view.register_sequences",
         "ctx.host_view.release_sequence_pages",
+        "ctx.host_view.require_auxiliary",
+        "ctx.host_view.supports_flat_2d_load",
         "ctx.host_view.views_by_group",
         "ctx.host_view.write_sequence_kv_from_cpu",
         "ctx.host_view_aux",
@@ -172,21 +180,28 @@ MODULE_CONTRACT = {
         "global_candidate_info.keys",
         "gpu_manager.auxiliary",
         "gpu_manager.clear_page_table",
+        "gpu_manager.get_load_skip_leading_pages",
         "gpu_manager.is_initialized",
+        "gpu_manager.owned_host_page_rows",
         "gpu_manager.primary",
         "gpu_manager.rebuild_page_table",
         "gpu_paged_kv_cache_manager.is_initialized",
+        "host_worker_view.build_page_table",
         "k_tensor.dim",
         "k_tensor.unsqueeze",
+        "kv_config.page_size_tokens",
         "kv_worker_view.async_append_decode_kv_to_host",
         "live_phase_key.phase",
         "manager.allocate_pages_for_sequences",
         "manager.allocate_pages_for_sequences_with_page_keys",
         "manager.auxiliary",
         "manager.export_active_sequence_page_counts",
+        "manager.get_flat_2d_page_pointers_for_sequences",
+        "manager.get_load_skip_leading_pages",
         "manager.get_padded_3d_page_pointers",
         "manager.get_prefix_gpu_share_stats",
         "manager.primary",
+        "max_pages_per_sequence.tolist",
         "parallel_manager.admit",
         "pending_async_task.done",
         "pending_async_task.result",
@@ -194,14 +209,23 @@ MODULE_CONTRACT = {
         "phase_state.bind_kv_append",
         "phase_state.bind_step",
         "pages_by_uuid.items",
-        "pages_by_uuid.values",
+        "pointers.aux_host_page_ids",
+        "pointers.aux_host_page_offsets",
         "pointers.aux_k_ptrs",
         "pointers.aux_page_counts",
+        "pointers.aux_total_pages_per_seq",
         "pointers.aux_v_ptrs",
+        "pointers.primary_host_page_ids",
+        "pointers.primary_host_page_offsets",
         "pointers.primary_k_ptrs",
         "pointers.primary_page_counts",
+        "pointers.primary_total_pages_per_seq",
         "pointers.primary_v_ptrs",
         "pointers.sequence_tensor",
+        "pool._layout",
+        "pool._layout.k_page_bytes",
+        "pool._layout.v_page_bytes",
+        "pool.config",
         "pool.get_sequences_by_status",
         "pool.has_evicted",
         "pool.has_queueing",
@@ -231,6 +255,7 @@ MODULE_CONTRACT = {
     "writes": (
         "core_engine.gpu_paged_kv_manager",
         "core_engine.gpu_paged_kv_manager_aux",
+        "metrics[]",
     ),
     "writes_via_local": (),
     "mutates": (),
@@ -336,6 +361,56 @@ from batchgen.worker.state.query_slots import (
     release_query_book_slot,
 )
 
+try:
+    from batchgen.ops.attention.mla.context_parallel import (
+        KVOwnership,
+        local_page_delta,
+        pages_on_rank,
+    )
+except ModuleNotFoundError:
+    class KVOwnership:  # pragma: no cover - requires context_parallel module
+        def __init__(self, group_size: int, interleave: int):
+            raise ModuleNotFoundError(
+                "context-parallel KV requires batchgen.ops.attention.mla.context_parallel"
+            )
+
+    def pages_on_rank(num_pages, page_size, ownership, rank):
+        if ownership is not None:
+            raise ModuleNotFoundError(
+                "context-parallel KV requires batchgen.ops.attention.mla.context_parallel"
+            )
+        return int(num_pages)
+
+    def local_page_delta(before_pages, after_pages, page_size, ownership, rank):
+        if ownership is not None:
+            raise ModuleNotFoundError(
+                "context-parallel KV requires batchgen.ops.attention.mla.context_parallel"
+            )
+        return int(after_pages) - int(before_pages)
+
+try:
+    from batchgen.contracts.parallel_declaration import (
+        KV_CONTEXT_PARALLEL,
+        KV_REPLICATED,
+    )
+except ImportError:
+    KV_REPLICATED = "replicated"
+    KV_CONTEXT_PARALLEL = "context_parallel"
+
+from batchgen.kv_cache.dual_host_kv_coordinator import (
+    NoOpAsyncKVTask,
+    invoke_flat_paged_kv_load,
+)
+
+_KV_PREFLIGHT_GLOO_CACHE: Dict[Tuple[int, int], object] = {}
+
+
+def _get_kv_preflight_gloo_group(world_size: int):
+    """Return the shared persistent CPU Gloo group for boundary control-plane collectives."""
+    from batchgen.worker.sync import get_cpu_control_group
+
+    return get_cpu_control_group(world_size, dist_mod=dist)
+
 if TYPE_CHECKING:
     from batchgen.kv_cache.dual_host_kv_coordinator import DualAsyncKVTask
     from batchgen.kv_cache.dual_kv_cache_coordinator import (
@@ -418,6 +493,62 @@ class _DualKVLoadPointers:
     aux_k_ptrs: torch.Tensor
     aux_v_ptrs: Optional[torch.Tensor]
     aux_page_counts: torch.Tensor
+    primary_host_page_ids: Optional[torch.Tensor] = None
+    aux_host_page_ids: Optional[torch.Tensor] = None
+    primary_total_pages_per_seq: Optional[torch.Tensor] = None
+    aux_total_pages_per_seq: Optional[torch.Tensor] = None
+    primary_host_page_offsets: Optional[torch.Tensor] = None
+    aux_host_page_offsets: Optional[torch.Tensor] = None
+
+
+_PENDING_KDA_RESTORE_BY_STORE: Dict[int, object] = {}
+
+
+def _abort_pending_kda_restore_for_store(kda_store) -> None:
+    handle = _PENDING_KDA_RESTORE_BY_STORE.pop(id(kda_store), None)
+    if handle is None:
+        return
+    from batchgen.worker import kda_lifecycle
+
+    abort_fn = getattr(kda_lifecycle, "abort_restore_decode_states", None)
+    if callable(abort_fn):
+        abort_fn(handle)
+
+
+def abort_pending_kda_restores() -> None:
+    """Abort and clear every tracked pending async KDA decode restore."""
+    if not _PENDING_KDA_RESTORE_BY_STORE:
+        return
+    handles = list(_PENDING_KDA_RESTORE_BY_STORE.values())
+    _PENDING_KDA_RESTORE_BY_STORE.clear()
+    from batchgen.worker import kda_lifecycle
+
+    abort_fn = getattr(kda_lifecycle, "abort_restore_decode_states", None)
+    if not callable(abort_fn):
+        return
+    for handle in handles:
+        abort_fn(handle)
+
+
+def _owned_host_page_id_tensor(
+    gpu_manager, host_worker_view, global_ids: List[int], local_counts: List[int]
+) -> torch.Tensor:
+    """One pool's owned host page ids as the 2-D tensor the page-id load takes."""
+    host_tables = host_worker_view.build_page_table(list(global_ids))
+    rows = gpu_manager.owned_host_page_rows(host_tables, local_counts)
+    width = max((len(row) for row in rows), default=0)
+    tensor = torch.zeros(len(rows), max(width, 1), dtype=torch.int64)
+    for i, row in enumerate(rows):
+        if row:
+            tensor[i, : len(row)] = torch.tensor(row, dtype=torch.int64)
+    return tensor
+
+
+def _loaded_page_bytes(pool, counts):
+    layout = pool._layout
+    return int(counts.sum()) * pool.config.num_layers * (
+        layout.k_page_bytes + layout.v_page_bytes
+    )
 
 
 class KVCapacityEngine:
@@ -552,6 +683,8 @@ class KVCapacityEngine:
         _with_cuda_graph_page_table_capacity: Callable,
         _bind_gpu_paged_kv_manager: Callable[[object], None],
         draft_bytes_per_token: int = 0,
+        decode_kv_shard: str = "replicated",
+        decode_attn_tp_size: int = 1,
     ) -> GPUPagedKVCacheManager:
         """
         Initialize GPU KV manager with pre-determined fixed size.
@@ -593,6 +726,19 @@ class KVCapacityEngine:
                     gpu_memory_frac=gpu_memory_frac,
                 )
                 state.update_gpu_pool_state(cache_size_gb=gpu_kv_cache_size_gb)
+
+        def _kv_ownership_for(kv_config):
+            if decode_kv_shard != KV_CONTEXT_PARALLEL:
+                if decode_kv_shard != KV_REPLICATED:
+                    raise ValueError(
+                        f"unknown decode kv_shard {decode_kv_shard!r}"
+                    )
+                return None, None
+            group = int(decode_attn_tp_size)
+            ownership = KVOwnership(
+                group_size=group, interleave=int(kv_config.page_size_tokens)
+            )
+            return ownership, int(rank) % group
 
         if is_dsa_model(huggingface_ckpt_name):
             # Split memory budget between primary MLA cache and auxiliary indexer cache.
@@ -653,16 +799,21 @@ class KVCapacityEngine:
             aux_config = _with_cuda_graph_page_table_capacity(aux_config)
 
             fixed_addresses = self._kv_fixed_address_pool_available(local_rank=local_rank)
+            ownership, ownership_rank = _kv_ownership_for(primary_config)
             primary = GPUPagedKVCacheManager(
                 config=primary_config,
                 device=local_rank,
                 fixed_address_pool=fixed_addresses,
+                kv_ownership=ownership,
+                kv_ownership_rank=ownership_rank,
             )
             primary.initialize()
             auxiliary = GPUPagedKVCacheManager(
                 config=aux_config,
                 device=local_rank,
                 fixed_address_pool=fixed_addresses,
+                kv_ownership=ownership,
+                kv_ownership_rank=ownership_rank,
             )
             auxiliary.initialize()
             manager = DualKVCacheCoordinator(primary, auxiliary)
@@ -693,10 +844,13 @@ class KVCapacityEngine:
                     (target_page_bytes + draft_bytes_per_token * config.page_size_tokens))
             config = _with_cuda_graph_page_table_capacity(config)
 
+            ownership, ownership_rank = _kv_ownership_for(config)
             manager = GPUPagedKVCacheManager(
                 config=config,
                 device=local_rank,
                 fixed_address_pool=self._kv_fixed_address_pool_available(local_rank=local_rank),
+                kv_ownership=ownership,
+                kv_ownership_rank=ownership_rank,
             )
             manager.initialize()
             _bind_gpu_paged_kv_manager(manager)
@@ -820,6 +974,8 @@ class KVCapacityEngine:
         draft_bytes_per_token: int = 0,
         draft_allocation_bytes: int = 0,
         resident_draft_allocation_bytes: int = 0,
+        decode_kv_shard: str = "replicated",
+        decode_attn_tp_size: int = 1,
     ) -> None:
         """
         Calculate actual GPU KV size AFTER model loading and initialize the manager.
@@ -894,6 +1050,7 @@ class KVCapacityEngine:
             # remaining fraction is reserved for graph and eager allocations; it
             # is not counted as KV capacity. Every later entry uses the cache.
             torch.cuda.synchronize(torch_device)
+            gc.collect()
             torch.cuda.empty_cache()
 
             free_mem_bytes, total_mem_bytes = torch.cuda.mem_get_info(local_rank)
@@ -920,6 +1077,8 @@ class KVCapacityEngine:
             gpu_memory_frac=gpu_memory_frac,
             _with_cuda_graph_page_table_capacity=_with_cuda_graph_page_table_capacity,
             _bind_gpu_paged_kv_manager=_bind_gpu_paged_kv_manager,
+            decode_kv_shard=decode_kv_shard,
+            decode_attn_tp_size=decode_attn_tp_size,
         )
         if state.gpu_kv_cached_pool_gb is not None:
             state.update_gpu_pool_state(cache_size_gb=gpu_kv_cache_size_gb)
@@ -1056,6 +1215,9 @@ class KVCapacityEngine:
             DualKVCacheCoordinator,
         )
 
+        _abort_kda = globals().get("abort_pending_kda_restores")
+        if callable(_abort_kda):
+            _abort_kda()
         state = self._require_kv_state()
         manager = state.gpu_paged_kv_cache_manager
         if isinstance(manager, DualKVCacheCoordinator):
@@ -1118,6 +1280,9 @@ class KVCapacityEngine:
         from the decode phase, sizes it. A pool that existed and is gone is a
         lifecycle bug and still fails here.
         """
+        _abort_kda = globals().get("abort_pending_kda_restores")
+        if callable(_abort_kda):
+            _abort_kda()
         state = self._require_kv_state()
         manager = state.gpu_paged_kv_cache_manager
         if manager is None:
@@ -1137,7 +1302,7 @@ class KVCapacityEngine:
         start = time.perf_counter()
         if torch.cuda.is_available():
             # VMM needs driver memory, including segments cached during prefill.
-            torch.cuda.synchronize()
+            torch.cuda.synchronize(manager.device)
             torch.cuda.empty_cache()
         manager.initialize()
         stats = manager.get_stats()
@@ -1157,6 +1322,9 @@ class KVCapacityEngine:
         replay would read someone else's memory, so an unsupported pool fails
         the switch instead of silently taking the old destroy/recreate path.
         """
+        _abort_kda = globals().get("abort_pending_kda_restores")
+        if callable(_abort_kda):
+            _abort_kda()
         state = self._require_kv_state()
         manager = state.gpu_paged_kv_cache_manager
         if manager is None:
@@ -1181,6 +1349,9 @@ class KVCapacityEngine:
         which ``_init_gpu_kv_with_actual_size()`` performs right after this
         check, before admission or capture can read it.
         """
+        _abort_kda = globals().get("abort_pending_kda_restores")
+        if callable(_abort_kda):
+            _abort_kda()
         state = self._require_kv_state()
         manager = state.gpu_paged_kv_cache_manager
         if manager is None and not state.gpu_kv_pool_created:
@@ -1208,6 +1379,9 @@ class KVCapacityEngine:
         exists to avoid: the prefill phase would run with the whole decode KV
         pool charged against it.
         """
+        _abort_kda = globals().get("abort_pending_kda_restores")
+        if callable(_abort_kda):
+            _abort_kda()
         state = self._require_kv_state()
         manager = state.gpu_paged_kv_cache_manager
         if manager is None:
@@ -1344,6 +1518,25 @@ class KVCapacityEngine:
                 report_free = -1
                 report_total = -1
                 report_reclaimable = -1
+
+        if num_nodes == 1 and ctx.facts.local_rank == 0:
+            if report_node == -2:
+                raise RuntimeError(
+                    "[SCHED_INVARIANT] host-KV stats snapshot failed on one or more ranks"
+                )
+            if report_node >= 0:
+                return [{
+                    'node_id': report_node,
+                    'num_free_pages': report_free,
+                    'num_total_pages': report_total,
+                    'num_reclaimable_pages': report_reclaimable,
+                }]
+            return [{
+                'node_id': 0,
+                'num_free_pages': 0,
+                'num_total_pages': 0,
+                'num_reclaimable_pages': 0,
+            }]
 
         if probe is not None and str(ctx.facts.device).startswith("cuda"):
             if not drain_cuda_stream_bounded(ctx.facts.device, probe=probe):
@@ -1529,7 +1722,12 @@ class KVCapacityEngine:
         install_host_page_tables(host_views, entry)
 
     def _release_host_kv_pages_for_batch(
-        self, ctx, uuids: List[str], *, remaining_decode_uuids: List[str]
+        self,
+        ctx,
+        uuids: List[str],
+        *,
+        remaining_decode_uuids: List[str],
+        rebuild_page_table: bool = True,
     ) -> None:
         """Release host KV pages for completed sequences owned by this rank.
 
@@ -1654,7 +1852,7 @@ class KVCapacityEngine:
         # GPU page table is PER-RANK (GPU KV is replicated across the group's G
         # ranks under Option 1), so EVERY rank that held these sequences rebuilds
         # its own remaining page table -- keyed on my_uuids, not the leader subset.
-        if my_uuids:
+        if locals().get("rebuild_page_table", True) and my_uuids:
             manager = ctx.gpu_kv
             if manager is not None and manager.is_initialized:
                 remaining_global_ids = []
@@ -2254,14 +2452,6 @@ class KVCapacityEngine:
                     "Rank %s: host-KV boundary growth snapshot failed", ctx.facts.rank
                 )
 
-        if probe is not None and str(ctx.facts.device).startswith("cuda"):
-            if not drain_cuda_stream_bounded(ctx.facts.device, probe=probe):
-                raise BoundedCollectiveShutdown("cohort shutdown before boundary KV staging")
-        report = torch.tensor(
-            [node_id, local_need, local_free, local_total, snapshot_error],
-            dtype=torch.int64,
-            device=ctx.facts.device,
-        )
         if ctx.facts.world_size == 1:
             if snapshot_error:
                 return False
@@ -2270,12 +2460,34 @@ class KVCapacityEngine:
             raise RuntimeError(
                 "distributed process group is required for host-KV growth preflight"
             )
-        gathered = [torch.zeros_like(report) for _ in range(ctx.facts.world_size)]
-        if probe is None:
-            dist.all_gather(gathered, report)
+        _gloo_fn = globals().get("_get_kv_preflight_gloo_group")
+        gloo_group = (
+            _gloo_fn(ctx.facts.world_size)
+            if probe is None and _gloo_fn is not None
+            else None
+        )
+        if gloo_group is not None:
+            report = torch.tensor(
+                [node_id, local_need, local_free, local_total, snapshot_error],
+                dtype=torch.int64,
+            )
+            gathered = [torch.zeros_like(report) for _ in range(ctx.facts.world_size)]
+            dist.all_gather(gathered, report, group=gloo_group)
         else:
-            if not bounded_all_gather(gathered, report, probe=probe):
-                raise BoundedCollectiveShutdown("cohort shutdown during boundary KV collective")
+            if probe is not None and str(ctx.facts.device).startswith("cuda"):
+                if not drain_cuda_stream_bounded(ctx.facts.device, probe=probe):
+                    raise BoundedCollectiveShutdown("cohort shutdown before boundary KV staging")
+            report = torch.tensor(
+                [node_id, local_need, local_free, local_total, snapshot_error],
+                dtype=torch.int64,
+                device=ctx.facts.device,
+            )
+            gathered = [torch.zeros_like(report) for _ in range(ctx.facts.world_size)]
+            if probe is None:
+                dist.all_gather(gathered, report)
+            else:
+                if not bounded_all_gather(gathered, report, probe=probe):
+                    raise BoundedCollectiveShutdown("cohort shutdown during boundary KV collective")
 
         verdict = verdict_node_capacity(
             [
@@ -2291,17 +2503,23 @@ class KVCapacityEngine:
             want_rows=False,
         )
 
-        if probe is not None and str(ctx.facts.device).startswith("cuda"):
-            if not drain_cuda_stream_bounded(ctx.facts.device, probe=probe):
-                raise BoundedCollectiveShutdown("cohort shutdown before boundary KV staging")
-        decision = torch.tensor(
-            [1 if verdict.ok else 0], dtype=torch.int32, device=ctx.facts.device
-        )
-        if probe is None:
-            dist.all_reduce(decision, op=dist.ReduceOp.MIN)
+        if gloo_group is not None:
+            decision = torch.tensor(
+                [1 if verdict.ok else 0], dtype=torch.int32
+            )
+            dist.all_reduce(decision, op=dist.ReduceOp.MIN, group=gloo_group)
         else:
-            if not bounded_all_reduce(decision, op=dist.ReduceOp.MIN, probe=probe):
-                raise BoundedCollectiveShutdown("cohort shutdown during boundary KV collective")
+            if probe is not None and str(ctx.facts.device).startswith("cuda"):
+                if not drain_cuda_stream_bounded(ctx.facts.device, probe=probe):
+                    raise BoundedCollectiveShutdown("cohort shutdown before boundary KV staging")
+            decision = torch.tensor(
+                [1 if verdict.ok else 0], dtype=torch.int32, device=ctx.facts.device
+            )
+            if probe is None:
+                dist.all_reduce(decision, op=dist.ReduceOp.MIN)
+            else:
+                if not bounded_all_reduce(decision, op=dist.ReduceOp.MIN, probe=probe):
+                    raise BoundedCollectiveShutdown("cohort shutdown during boundary KV collective")
         return bool(int(decision.item()))
 
     # ---- GPU KV page allocation and release --------------------------------
@@ -2332,17 +2550,27 @@ class KVCapacityEngine:
             raise RuntimeError(
                 "distributed process group is required for GPU-KV allocation preflight"
             )
-        if probe is not None and str(ctx.facts.device).startswith("cuda"):
-            if not drain_cuda_stream_bounded(ctx.facts.device, probe=probe):
-                raise BoundedCollectiveShutdown("cohort shutdown before boundary KV staging")
-        can_allocate = torch.tensor(
-            [local_can_allocate], dtype=torch.int32, device=ctx.facts.device
+        _gloo_fn = globals().get("_get_kv_preflight_gloo_group")
+        gloo_group = (
+            _gloo_fn(ctx.facts.world_size)
+            if probe is None and _gloo_fn is not None
+            else None
         )
-        if probe is None:
-            dist.all_reduce(can_allocate, op=dist.ReduceOp.MIN)
+        if gloo_group is not None:
+            can_allocate = torch.tensor([local_can_allocate], dtype=torch.int32)
+            dist.all_reduce(can_allocate, op=dist.ReduceOp.MIN, group=gloo_group)
         else:
-            if not bounded_all_reduce(can_allocate, op=dist.ReduceOp.MIN, probe=probe):
-                raise BoundedCollectiveShutdown("cohort shutdown during boundary KV collective")
+            if probe is not None and str(ctx.facts.device).startswith("cuda"):
+                if not drain_cuda_stream_bounded(ctx.facts.device, probe=probe):
+                    raise BoundedCollectiveShutdown("cohort shutdown before boundary KV staging")
+            can_allocate = torch.tensor(
+                [local_can_allocate], dtype=torch.int32, device=ctx.facts.device
+            )
+            if probe is None:
+                dist.all_reduce(can_allocate, op=dist.ReduceOp.MIN)
+            else:
+                if not bounded_all_reduce(can_allocate, op=dist.ReduceOp.MIN, probe=probe):
+                    raise BoundedCollectiveShutdown("cohort shutdown during boundary KV collective")
         verdict = int(can_allocate.item())
         if verdict < 0:
             reason = invariant_error or "a peer reported an invalid GPU KV allocation"
@@ -2354,6 +2582,7 @@ class KVCapacityEngine:
         local_sequence_ids: List[int],
         load_from_host: bool = True,
         collective_preflight: bool = False,
+        load_metrics=None,
     ) -> bool:
         """
         Allocate exact initial/resume GPU KV pages for the next decode write.
@@ -2389,7 +2618,9 @@ class KVCapacityEngine:
 
         pages_per_seq = []
         total_pages = 0
-    
+        ownership = getattr(manager, "kv_ownership", None)
+        ownership_rank = getattr(manager, "kv_ownership_rank", None) or 0
+
         # DIAGNOSTIC: Log allocation details for KV corruption investigation (debug-only / opt-in)
         alloc_details = []
         for local_idx in local_sequence_ids:
@@ -2400,7 +2631,9 @@ class KVCapacityEngine:
                 crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
             )
             pages_per_seq.append(pages * ctx.facts.page_size)  # tokens for API
-            total_pages += pages
+            total_pages += pages_on_rank(
+                pages, ctx.facts.page_size, ownership, ownership_rank
+            )
         
             # Track details for resuming sequences (decoded_length > 0)
             if seq.decoded_length > 0:
@@ -2486,7 +2719,8 @@ class KVCapacityEngine:
         manager.rebuild_page_table(global_ids)
 
         if load_from_host:
-            self._load_host_kv_to_gpu(ctx, manager, global_ids)
+            options = {} if load_metrics is None else {"metrics": load_metrics}
+            self._load_host_kv_to_gpu(ctx, manager, global_ids, **options)
     
         # Track in set
         for local_idx in local_sequence_ids:
@@ -2545,7 +2779,18 @@ class KVCapacityEngine:
             )
             grants.append((seq, total, pages, unused + pages - mandatory))
 
-        total_additional = sum(pages_by_uuid.values())
+        ownership = getattr(manager, "kv_ownership", None)
+        ownership_rank = getattr(manager, "kv_ownership_rank", None) or 0
+        total_additional = sum(
+            local_page_delta(
+                seq.gpu_pages_allocated,
+                total,
+                ctx.facts.page_size,
+                ownership,
+                ownership_rank,
+            )
+            for seq, total, _, _ in grants
+        )
         free_pages = manager.free_page_count_fast()
         if total_additional > free_pages:
             logging.warning(
@@ -2553,20 +2798,57 @@ class KVCapacityEngine:
                 f"need {total_additional}, have {free_pages}"
             )
             return False
-    
-        for seq, total, pages, lookahead in grants:
+
+        if len(grants) > 1 and hasattr(manager, "extend_pages_for_sequences"):
             try:
-                added = manager.extend_pages_for_sequence(
-                    seq.global_idx, total * ctx.facts.page_size
+                added_list = manager.extend_pages_for_sequences(
+                    [seq.global_idx for seq, _, _, _ in grants],
+                    [total * ctx.facts.page_size for _, total, _, _ in grants],
                 )
             except RuntimeError:
-                # The caller coordinates ON_HOLD after an allocator refusal.
                 logging.exception("Rank %s: GPU allocator rejected extension", ctx.facts.rank)
                 return False
-            if added != pages:
-                raise RuntimeError(f"GPU allocator added {added} pages, expected {pages}")
-            seq.grant_gpu_pages(total, initial=False)
-            seq.record_gpu_lookahead(lookahead)
+            for (seq, total, pages, lookahead), added in zip(grants, added_list):
+                expected = (
+                    local_page_delta(
+                        seq.gpu_pages_allocated,
+                        total,
+                        ctx.facts.page_size,
+                        ownership,
+                        ownership_rank,
+                    )
+                    if ownership is not None
+                    else pages
+                )
+                if added != expected:
+                    raise RuntimeError(f"GPU allocator added {added} pages, expected {expected}")
+                seq.grant_gpu_pages(total, initial=False)
+                seq.record_gpu_lookahead(lookahead)
+        else:
+            for seq, total, pages, lookahead in grants:
+                try:
+                    added = manager.extend_pages_for_sequence(
+                        seq.global_idx, total * ctx.facts.page_size
+                    )
+                except RuntimeError:
+                    # The caller coordinates ON_HOLD after an allocator refusal.
+                    logging.exception("Rank %s: GPU allocator rejected extension", ctx.facts.rank)
+                    return False
+                expected = (
+                    local_page_delta(
+                        seq.gpu_pages_allocated,
+                        total,
+                        ctx.facts.page_size,
+                        ownership,
+                        ownership_rank,
+                    )
+                    if ownership is not None
+                    else pages
+                )
+                if added != expected:
+                    raise RuntimeError(f"GPU allocator added {added} pages, expected {expected}")
+                seq.grant_gpu_pages(total, initial=False)
+                seq.record_gpu_lookahead(lookahead)
 
         return True
 
@@ -2588,6 +2870,8 @@ class KVCapacityEngine:
         primary/auxiliary on the GPU side.
         """
         if manager is None or not ctx.facts.enable_prefix_cache:
+            return None
+        if getattr(manager, "kv_ownership", None) is not None:
             return None
 
         from batchgen.kv_cache.dual_host_kv_coordinator import (
@@ -2685,7 +2969,12 @@ class KVCapacityEngine:
                     f"reservation: sequence={sequence_id}, "
                     f"host_pages={len(host_pages)}, required={required}"
                 )
-            page_keys.append([int(page) for page in host_pages[:required]])
+            if isinstance(host_pages, list) and (
+                not host_pages or type(host_pages[0]) is int
+            ):
+                page_keys.append(host_pages[:required])
+            else:
+                page_keys.append(list(map(int, host_pages[:required])))
         self._assert_private_writable_page_keys(
             ctx, pool_name, pool_manager, global_sequence_ids, page_keys, page_size
         )
@@ -2725,25 +3014,53 @@ class KVCapacityEngine:
             write_heads.append(
                 int(sequence.current_context_length) // int(page_size)
             )
-        rows_per_key: Dict[int, int] = {}
-        for row in page_keys:
-            for key in row:
-                rows_per_key[int(key)] = rows_per_key.get(int(key), 0) + 1
+        from itertools import islice
+
+        writable_keys: set[int] = set()
+        dup_writable_keys: set[int] = set()
         for sequence_id, row, write_head in zip(
             global_sequence_ids, page_keys, write_heads
         ):
-            for index in range(max(0, write_head), len(row)):
-                key = int(row[index])
-                if (
-                    rows_per_key[key] > 1
-                    or pool_manager.is_shared_page_key_mapped(key)
-                ):
+            start = max(0, write_head)
+            for index in range(start, len(row)):
+                key = row[index]
+                if pool_manager.is_shared_page_key_mapped(key):
                     raise RuntimeError(
                         f"{pool_name} GPU pool: sequence {sequence_id} would "
                         f"share writable logical page {index} (write head "
                         f"{write_head}); only a committed prefix page may be "
                         "shared"
                     )
+                if key in writable_keys:
+                    dup_writable_keys.add(key)
+                else:
+                    writable_keys.add(key)
+
+        if not writable_keys:
+            return
+
+        colliding_keys = set(dup_writable_keys)
+        for row, write_head in zip(page_keys, write_heads):
+            prefix_len = max(0, write_head)
+            if prefix_len > 0 and not writable_keys.isdisjoint(
+                islice(row, prefix_len)
+            ):
+                for key in islice(row, prefix_len):
+                    if key in writable_keys:
+                        colliding_keys.add(key)
+
+        if colliding_keys:
+            for sequence_id, row, write_head in zip(
+                global_sequence_ids, page_keys, write_heads
+            ):
+                for index in range(max(0, write_head), len(row)):
+                    if row[index] in colliding_keys:
+                        raise RuntimeError(
+                            f"{pool_name} GPU pool: sequence {sequence_id} would "
+                            f"share writable logical page {index} (write head "
+                            f"{write_head}); only a committed prefix page may be "
+                            "shared"
+                        )
 
     def _allocate_gpu_pages_with_host_identity(
         self, ctx,
@@ -2886,6 +3203,7 @@ class KVCapacityEngine:
         sequences_with_gpu_kv: Any,
         cb_debug: bool,
         ctx: DecodePhaseContext,
+        load_metrics=None,
     ) -> None:
         """Configure decoding for a batch: repair context lengths, validate, allocate GPU KV."""
         from batchgen.contracts.phase_lifecycle import AdmitContext
@@ -3006,6 +3324,7 @@ class KVCapacityEngine:
             local_decode_indices,
             load_from_host=True,
             collective_preflight=True,
+            **({"load_metrics": load_metrics} if load_metrics is not None else {}),
         )
         if alloc_ok:
             for local_idx in local_decode_indices:
@@ -3047,39 +3366,67 @@ class KVCapacityEngine:
         aux_layers_with_slots: Callable[[], Any],
         decode_phase_context_fn: Callable[[], DecodePhaseContext],
         ensure_async_dma: Callable[[], DecodeRoundAsyncChannel],
+        owns_host_kv: Optional[Callable[[Any], bool]] = None,
     ) -> None:
         """Install per-step primary and auxiliary decode host-KV append callbacks.
 
         Binds the five-field deferred-KV channel directly on ``self._kv_state``.
+        Under replicated decode groups (G > 1), only the single host-KV owner
+        slices and writes its owned rows so followers never issue duplicate
+        writes to the same host cache lines.
         """
         state = self._require_kv_state()
-        current_batch = list(batch)
-
-        if kv_worker_view is not None:
-            # ``batch_sequences`` was resolved from this same ``batch``
-            # above and neither the batch nor the local->uuid map moves
-            # inside a step, so re-resolving every row through
-            # _local_to_uuid_map + get_sequence here was pure
-            # duplication.
-            _kv_seq_ids = []
-            _kv_seq_lengths = []
-            for seq in batch_sequences:
-                _kv_seq_ids.append(seq.global_idx)
-                _kv_seq_lengths.append(seq.current_context_length - 1)
-            deferred_entries: List[Any] = []
-            deferred_entries_aux: List[Any] = []
-            state.update_deferred_kv_channel(
-                batch=(_kv_seq_ids, _kv_seq_lengths),
-                entries=deferred_entries,
-                entries_aux=deferred_entries_aux,
-                worker_view=kv_worker_view,
-                worker_view_aux=aux_view,
-            )
+        if owns_host_kv is None:
+            _owned_row_indices = list(range(len(batch_sequences)))
         else:
-            deferred_entries = state.deferred_kv_entries
-            deferred_entries_aux = state.deferred_kv_entries_aux
+            _owned_row_indices = [
+                idx for idx, seq in enumerate(batch_sequences) if owns_host_kv(seq)
+            ]
 
-        if sync_kv and kv_worker_view is not None:
+        if kv_worker_view is None or not _owned_row_indices:
+            state.update_deferred_kv_channel(
+                batch=None,
+                entries=[],
+                entries_aux=[],
+                worker_view=None,
+                worker_view_aux=None,
+            )
+            phase_state.bind_kv_append(attn_wrapper, kv_append_callback=None)
+            phase_state.bind_kv_append(
+                attn_wrapper_base,
+                kv_append_callback=None,
+                kv_append_callback_aux=None,
+            )
+            return
+
+        _owned_all_rows = len(_owned_row_indices) == len(batch_sequences)
+        current_batch = (
+            list(batch)
+            if _owned_all_rows
+            else [batch[idx] for idx in _owned_row_indices]
+        )
+        _kv_seq_ids = []
+        _kv_seq_lengths = []
+        for idx in _owned_row_indices:
+            seq = batch_sequences[idx]
+            _kv_seq_ids.append(seq.global_idx)
+            _kv_seq_lengths.append(seq.current_context_length - 1)
+        deferred_entries: List[Any] = []
+        deferred_entries_aux: List[Any] = []
+        state.update_deferred_kv_channel(
+            batch=(_kv_seq_ids, _kv_seq_lengths),
+            entries=deferred_entries,
+            entries_aux=deferred_entries_aux,
+            worker_view=kv_worker_view,
+            worker_view_aux=aux_view,
+        )
+
+        def _slice_owned(tensor: Optional[torch.Tensor]) -> Optional[torch.Tensor]:
+            if tensor is None or _owned_all_rows:
+                return tensor
+            return tensor[_owned_row_indices].contiguous()
+
+        if sync_kv:
             # SYNC MODE: Immediately write each layer's KV to host (no deferral)
             _sync_kv_seq_ids = _kv_seq_ids
             _sync_kv_seq_lengths = _kv_seq_lengths
@@ -3090,6 +3437,8 @@ class KVCapacityEngine:
                 k_tensor: torch.Tensor,
                 v_tensor: torch.Tensor = None,
             ):
+                k_tensor = _slice_owned(k_tensor)
+                v_tensor = _slice_owned(v_tensor)
                 if k_tensor.dim() == 3:
                     k_tensor = k_tensor.unsqueeze(2)
                 if v_tensor is not None and v_tensor.dim() == 3:
@@ -3110,7 +3459,9 @@ class KVCapacityEngine:
                 k_tensor: torch.Tensor,
                 v_tensor: torch.Tensor = None,
             ):
-                deferred_entries.append((layer_idx, k_tensor, v_tensor))
+                deferred_entries.append(
+                    (layer_idx, _slice_owned(k_tensor), _slice_owned(v_tensor))
+                )
 
         phase_state.bind_kv_append(
             attn_wrapper, kv_append_callback=kv_append_callback
@@ -3121,10 +3472,6 @@ class KVCapacityEngine:
         )
 
         # DSA: auxiliary KV append callback for indexer host cache.
-        # In deferred mode (BATCHGEN_SYNC_KV=0, the default) layers push
-        # to deferred_kv_entries_aux; _flush_deferred_kv_to_host launches
-        # primary and aux appends together and the per-step
-        # [KV_APPEND_DRAIN] after the token readback completes both.
         if aux_view is not None:
             valid_layers = aux_layers_with_slots()
             if sync_kv:
@@ -3151,9 +3498,9 @@ class KVCapacityEngine:
                         async_dma,
                         layer_idx,
                         current_batch,
-                        k_tensor,
-                        v_tensor,
-                        scale_tensor,
+                        _slice_owned(k_tensor),
+                        _slice_owned(v_tensor),
+                        _slice_owned(scale_tensor),
                         _aux_layers_with_slots=_aux_layers_value,
                         _wait_pending_kv_append_tasks=_wait_aux_pending,
                     )
@@ -3167,7 +3514,12 @@ class KVCapacityEngine:
                     if valid_layers is not None and layer_idx not in valid_layers:
                         return
                     deferred_entries_aux.append(
-                        (layer_idx, k_tensor, v_tensor, scale_tensor)
+                        (
+                            layer_idx,
+                            _slice_owned(k_tensor),
+                            _slice_owned(v_tensor),
+                            _slice_owned(scale_tensor),
+                        )
                     )
             phase_state.bind_kv_append(
                 attn_wrapper_base, kv_append_callback_aux=kv_append_callback_aux
@@ -3549,14 +3901,45 @@ class KVCapacityEngine:
         local_errors.clear()
         if sync_distributed_errors and ctx.facts.world_size > 1:
             wait_errors = async_dma.deferred_kv_append_wait_errors
-            error_payload = {
-                "rank": ctx.facts.rank,
-                "errors": wait_errors,
-            } if wait_errors else None
-            all_errors = [None] * ctx.facts.world_size
             if cohort_shutdown_probe is None:
-                dist.all_gather_object(all_errors, error_payload)
+                _gloo = _get_kv_preflight_gloo_group(ctx.facts.world_size)
+                _err_dev = getattr(ctx.facts, "device", None)
+                if _gloo is not None and callable(getattr(dist, "all_reduce", None)):
+                    _err_flag = torch.tensor(
+                        [1 if wait_errors else 0], dtype=torch.int32
+                    )
+                    dist.all_reduce(_err_flag, group=_gloo)
+                    _has_any_err = int(_err_flag.item()) != 0
+                elif (
+                    callable(getattr(dist, "all_reduce", None))
+                    and callable(getattr(dist, "is_initialized", None))
+                    and dist.is_initialized()
+                    and getattr(_err_dev, "type", None) == "cuda"
+                ):
+                    _err_flag = torch.tensor(
+                        [1 if wait_errors else 0], dtype=torch.int32, device=_err_dev
+                    )
+                    dist.all_reduce(_err_flag)
+                    _has_any_err = int(_err_flag.item()) != 0
+                else:
+                    _has_any_err = True
+                if _has_any_err:
+                    error_payload = {
+                        "rank": ctx.facts.rank,
+                        "errors": wait_errors,
+                    } if wait_errors else None
+                    all_errors = [None] * ctx.facts.world_size
+                    if _gloo is not None:
+                        dist.all_gather_object(all_errors, error_payload, group=_gloo)
+                    else:
+                        dist.all_gather_object(all_errors, error_payload)
+                else:
+                    all_errors = [None] * ctx.facts.world_size
             else:
+                error_payload = {
+                    "rank": ctx.facts.rank,
+                    "errors": wait_errors,
+                } if wait_errors else None
                 completed, all_errors = bounded_all_gather_object(
                     error_payload, world_size=ctx.facts.world_size,
                     device=ctx.facts.device, probe=cohort_shutdown_probe,
@@ -3582,12 +3965,40 @@ class KVCapacityEngine:
 
     # ---- Host-to-GPU KV load -----------------------------------------------
 
+    def _resolve_populated_load_max_pages(
+        self,
+        ctx,
+        gpu_manager,
+        global_sequence_ids: Sequence[int],
+    ) -> Optional[List[int]]:
+        """Exact populated local GPU page count per sequence for Host->GPU load."""
+        sched = getattr(ctx, "sched", None)
+        pool = getattr(sched, "pool", None)
+        if pool is None or not hasattr(pool, "get_sequence_by_global_idx"):
+            return None
+        geometry = getattr(gpu_manager, "geometry", None)
+        if geometry is None:
+            return None
+        max_pages: List[int] = []
+        for gid in global_sequence_ids:
+            seq = pool.get_sequence_by_global_idx(int(gid))
+            if seq is None:
+                return None
+            ctx_len = int(seq.current_context_length)
+            if ctx_len <= 0:
+                max_pages.append(0)
+            else:
+                max_pages.append(int(geometry.required_pages(ctx_len)))
+        return max_pages
+
     def _prepare_dual_kv_load_pointers(
         self, ctx,
         gpu_manager: DualKVCacheCoordinator,
         new_global_ids: List[int],
         existing_global_ids: Optional[List[int]] = None,
+        max_pages_per_sequence: Optional[Sequence[int] | torch.Tensor] = None,
     ) -> _DualKVLoadPointers:
+        from batchgen.kv_cache.dual_host_kv_coordinator import DualHostKVCoordinator
         from batchgen.kv_cache.dual_kv_cache_coordinator import (
             DualKVCacheCoordinator,
         )
@@ -3598,41 +4009,126 @@ class KVCapacityEngine:
             raise ValueError("_prepare_dual_kv_load_pointers requires non-empty sequence ids")
 
         sequence_tensor = torch.tensor(new_global_ids, dtype=torch.int64, device="cpu")
-        try:
-            gpu_manager.rebuild_page_table(new_global_ids)
-
-            primary_order = list(gpu_manager.primary._gpu_page_table_manager.slot_to_seq_id)
-            aux_order = list(gpu_manager.auxiliary._gpu_page_table_manager.slot_to_seq_id)
-            if primary_order != new_global_ids or aux_order != new_global_ids:
-                raise RuntimeError(
-                    f"DSA dual load page-table order mismatch: requested={new_global_ids[:10]} "
-                    f"primary={primary_order[:10]} aux={aux_order[:10]}"
-                )
-
-            primary_k, primary_v = gpu_manager.primary.get_padded_3d_page_pointers()
-            primary_counts = gpu_manager.primary.export_active_sequence_page_counts()
-            aux_k, aux_v = gpu_manager.auxiliary.get_padded_3d_page_pointers()
-            aux_counts = gpu_manager.auxiliary.export_active_sequence_page_counts()
-            if primary_counts.tolist() != aux_counts.tolist():
-                raise RuntimeError(
-                    f"DSA dual load page-count mismatch: "
-                    f"primary={primary_counts.tolist()} aux={aux_counts.tolist()}"
-                )
-
-            return _DualKVLoadPointers(
-                sequence_tensor=sequence_tensor,
-                primary_k_ptrs=primary_k,
-                primary_v_ptrs=primary_v,
-                primary_page_counts=primary_counts,
-                aux_k_ptrs=aux_k,
-                aux_v_ptrs=aux_v,
-                aux_page_counts=aux_counts,
+        host_view = ctx.host_view
+        use_flat_2d = (
+            getattr(gpu_manager, "kv_ownership", None) is None
+            and isinstance(host_view, DualHostKVCoordinator)
+            and host_view.supports_flat_2d_load()
+        )
+        primary_total = None
+        aux_total = None
+        skip_offsets = None
+        if hasattr(gpu_manager, "get_load_skip_leading_pages"):
+            candidate_skips = gpu_manager.get_load_skip_leading_pages(new_global_ids)
+            if any(int(v) > 0 for v in candidate_skips.tolist()):
+                skip_offsets = candidate_skips
+        if max_pages_per_sequence is None:
+            max_pages_per_sequence = self._resolve_populated_load_max_pages(
+                ctx, gpu_manager, new_global_ids
             )
-        finally:
-            if existing_global_ids:
-                gpu_manager.rebuild_page_table(existing_global_ids)
-            else:
-                gpu_manager.clear_page_table()
+        if use_flat_2d:
+            (
+                primary_counts,
+                primary_total,
+                primary_k,
+                primary_v,
+            ) = gpu_manager.primary.get_flat_2d_page_pointers_for_sequences(
+                new_global_ids,
+                skip_leading_pages=skip_offsets,
+                max_pages_per_sequence=max_pages_per_sequence,
+            )
+            (
+                aux_counts,
+                aux_total,
+                aux_k,
+                aux_v,
+            ) = gpu_manager.auxiliary.get_flat_2d_page_pointers_for_sequences(
+                new_global_ids,
+                skip_leading_pages=skip_offsets,
+                max_pages_per_sequence=max_pages_per_sequence,
+            )
+        else:
+            if skip_offsets is not None:
+                raise RuntimeError(
+                    "_prepare_dual_kv_load_pointers: skipping already-resident "
+                    "shared prefix pages during async H2D load requires flat "
+                    "2D host-KV load support on both views"
+                )
+            primary_k, primary_v = (
+                gpu_manager.primary.get_padded_3d_page_pointers_for_sequences(
+                    new_global_ids
+                )
+            )
+            primary_counts = gpu_manager.primary.export_sequence_page_counts(
+                new_global_ids
+            )
+            aux_k, aux_v = (
+                gpu_manager.auxiliary.get_padded_3d_page_pointers_for_sequences(
+                    new_global_ids
+                )
+            )
+            aux_counts = gpu_manager.auxiliary.export_sequence_page_counts(
+                new_global_ids
+            )
+            if max_pages_per_sequence is not None:
+                max_list = (
+                    [int(v) for v in max_pages_per_sequence.tolist()]
+                    if isinstance(max_pages_per_sequence, torch.Tensor)
+                    else [int(v) for v in max_pages_per_sequence]
+                )
+                if len(max_list) != len(new_global_ids):
+                    raise ValueError(
+                        "_prepare_dual_kv_load_pointers: max_pages_per_sequence "
+                        f"length ({len(max_list)}) must match sequence_ids length "
+                        f"({len(new_global_ids)})"
+                    )
+                if any(v < 0 for v in max_list):
+                    raise ValueError(
+                        "_prepare_dual_kv_load_pointers: max_pages_per_sequence "
+                        "entries must be non-negative"
+                    )
+                cap_tensor = torch.tensor(max_list, dtype=torch.int32, device="cpu")
+                primary_counts = torch.minimum(primary_counts, cap_tensor)
+                aux_counts = torch.minimum(aux_counts, cap_tensor)
+        if primary_counts.tolist() != aux_counts.tolist():
+            raise RuntimeError(
+                f"DSA dual load page-count mismatch: "
+                f"primary={primary_counts.tolist()} aux={aux_counts.tolist()}"
+            )
+
+        primary_host_ids = aux_host_ids = None
+        if getattr(gpu_manager, "kv_ownership", None) is not None:
+            if not isinstance(host_view, DualHostKVCoordinator):
+                raise RuntimeError(
+                    "context-parallel dual KV restore requires "
+                    "DualHostKVCoordinator"
+                )
+            counts = [int(c) for c in primary_counts.tolist()]
+            aux_view = host_view.require_auxiliary(
+                "_prepare_dual_kv_load_pointers"
+            )
+            primary_host_ids = _owned_host_page_id_tensor(
+                gpu_manager.primary, host_view.primary, new_global_ids, counts
+            )
+            aux_host_ids = _owned_host_page_id_tensor(
+                gpu_manager.auxiliary, aux_view, new_global_ids, counts
+            )
+
+        return _DualKVLoadPointers(
+            sequence_tensor=sequence_tensor,
+            primary_k_ptrs=primary_k,
+            primary_v_ptrs=primary_v,
+            primary_page_counts=primary_counts,
+            aux_k_ptrs=aux_k,
+            aux_v_ptrs=aux_v,
+            aux_page_counts=aux_counts,
+            primary_host_page_ids=primary_host_ids,
+            aux_host_page_ids=aux_host_ids,
+            primary_total_pages_per_seq=primary_total,
+            aux_total_pages_per_seq=aux_total,
+            primary_host_page_offsets=skip_offsets,
+            aux_host_page_offsets=skip_offsets,
+        )
 
     def _launch_dual_host_kv_load(
         self, ctx, pointers: _DualKVLoadPointers,
@@ -3646,6 +4142,18 @@ class KVCapacityEngine:
         host_view = ctx.host_view
         if not isinstance(host_view, DualHostKVCoordinator):
             raise RuntimeError("DSA dual KV load requires DualHostKVCoordinator")
+        if pointers.primary_host_page_ids is not None:
+            return host_view.async_load_owned_kv_pages_to_device_dual(
+                primary_host_page_ids=pointers.primary_host_page_ids,
+                primary_active_page_counts=pointers.primary_page_counts,
+                primary_k_device_ptrs=pointers.primary_k_ptrs,
+                primary_v_device_ptrs=pointers.primary_v_ptrs,
+                aux_host_page_ids=pointers.aux_host_page_ids,
+                aux_active_page_counts=pointers.aux_page_counts,
+                aux_k_device_ptrs=pointers.aux_k_ptrs,
+                aux_v_device_ptrs=pointers.aux_v_ptrs,
+                tensors=pointers,
+            )
         return host_view.async_load_layer_paged_kv_to_device_dual(
             sequence_ids=pointers.sequence_tensor,
             primary_active_page_counts=pointers.primary_page_counts,
@@ -3654,14 +4162,66 @@ class KVCapacityEngine:
             aux_active_page_counts=pointers.aux_page_counts,
             aux_k_device_ptrs=pointers.aux_k_ptrs,
             aux_v_device_ptrs=pointers.aux_v_ptrs,
+            primary_total_pages_per_seq=pointers.primary_total_pages_per_seq,
+            aux_total_pages_per_seq=pointers.aux_total_pages_per_seq,
+            primary_host_page_offsets=pointers.primary_host_page_offsets,
+            aux_host_page_offsets=pointers.aux_host_page_offsets,
             tensors=pointers,
             on_primary_launched=on_primary_launched,
+        )
+
+    def _begin_async_kda_restore(
+        self, ctx, new_load_global: Sequence[int]
+    ):
+        """Launch pipelined async KDA decode-state restore right after load launch."""
+        trajectories = getattr(ctx.sched, "trajectories", None)
+        kda_store = getattr(trajectories, "kda_record_store", None)
+        if kda_store is None or not new_load_global:
+            return None, None
+        from batchgen.worker import kda_lifecycle
+
+        begin_fn = getattr(kda_lifecycle, "begin_restore_decode_states", None)
+        if not callable(begin_fn):
+            return None, None
+        prior_handle = _PENDING_KDA_RESTORE_BY_STORE.pop(id(kda_store), None)
+        if prior_handle is not None:
+            finish_fn = getattr(
+                kda_lifecycle, "finish_restore_decode_states", None
+            )
+            if callable(finish_fn):
+                finish_fn(ctx, prior_handle)
+            else:
+                abort_fn = getattr(
+                    kda_lifecycle, "abort_restore_decode_states", None
+                )
+                if callable(abort_fn):
+                    abort_fn(prior_handle)
+        kda_group_size, kda_group_rank, _ = trajectories.group_geometry(
+            decode_attn_tp_size=ctx.facts.attn_tp_size,
+            rank=ctx.facts.rank,
+        )
+        pending = begin_fn(
+            kda_store,
+            [int(gid) for gid in new_load_global],
+            group_size=kda_group_size,
+            group_rank=kda_group_rank,
+            rank=ctx.facts.rank,
+        )
+        if pending is None:
+            return None, None
+        _PENDING_KDA_RESTORE_BY_STORE[id(kda_store)] = pending
+        return pending, (
+            lambda _store=kda_store: _abort_pending_kda_restore_for_store(
+                _store
+            )
         )
 
     def _load_host_kv_to_gpu(
         self, ctx,
         manager: GPUPagedKVCacheManager,
         global_sequence_ids: List[int],
+        *,
+        metrics: dict | None = None,
     ) -> None:
         """Copy prefetched host KV pages into the GPU cache."""
         if not global_sequence_ids:
@@ -3676,50 +4236,113 @@ class KVCapacityEngine:
         if worker_view is None:
             raise RuntimeError("Host paged KV worker view is not bound to the core engine")
 
-        # DIAGNOSTIC: Check if these are resuming sequences (have decoded tokens)
-        resuming_seq_info = []
-        for global_idx in global_sequence_ids:
-            # Find the sequence by global_idx
-            for uuid, local_idx in ctx.sched.seq_table.uuid_to_local.items():
-                seq = ctx.sched.pool.get_sequence(uuid)
-                if seq and seq.global_idx == global_idx and seq.decoded_length > 0:
+        if BATCHGEN_CB_DEBUG:
+            resuming_seq_info = []
+            for global_idx in global_sequence_ids:
+                seq = ctx.sched.pool.get_sequence_by_global_idx(global_idx)
+                if seq and seq.decoded_length > 0:
                     resuming_seq_info.append({
-                        'global_idx': global_idx,
-                        'decoded_length': seq.decoded_length,
-                        'current_context_length': seq.current_context_length,
+                        "global_idx": global_idx,
+                        "decoded_length": seq.decoded_length,
+                        "current_context_length": seq.current_context_length,
                     })
-                    break
-    
-        if resuming_seq_info and BATCHGEN_CB_DEBUG:
-            logging.debug(
-                f"Rank {ctx.facts.rank}: _load_host_kv_to_gpu loading KV for {len(resuming_seq_info)} RESUMING sequences. First 5: {resuming_seq_info[:5]}"
-            )
+            if resuming_seq_info:
+                logging.debug(
+                    "Rank %s: _load_host_kv_to_gpu loading KV for %d RESUMING sequences. First 5: %s",
+                    ctx.facts.rank, len(resuming_seq_info), resuming_seq_info[:5],
+                )
 
         logging.debug(
             f"Rank {ctx.facts.rank}: _load_host_kv_to_gpu launching async load for "
             f"{len(global_sequence_ids)} sequences..."
         )
 
+        _sharded_loader = globals().get("load_replicated_host_kv_sharded")
+        if _sharded_loader is not None and _sharded_loader(
+            ctx,
+            manager,
+            global_sequence_ids,
+            metrics=metrics,
+            max_pages_per_sequence=self._resolve_populated_load_max_pages(
+                ctx, manager, global_sequence_ids
+            ),
+        ):
+            return
+
         if isinstance(manager, DualKVCacheCoordinator):
             pointers = self._prepare_dual_kv_load_pointers(ctx, manager, global_sequence_ids)
             load_task = self._launch_dual_host_kv_load(ctx, pointers)
         else:
+            if getattr(manager, "kv_ownership", None) is not None:
+                raise RuntimeError(
+                    "context-parallel host KV restore is implemented only "
+                    "for the dual (DSA) KV coordinator; single-pool "
+                    "managers must not run under kv_ownership"
+                )
             sequence_tensor = torch.tensor(global_sequence_ids, dtype=torch.int64, device="cpu")
-            k_ptrs, v_ptrs = manager.get_padded_3d_page_pointers()
-            active_sequence_page_counts = manager.export_active_sequence_page_counts()
-            load_task = worker_view.async_load_layer_paged_kv_to_device(
-                sequence_ids=sequence_tensor,
-                active_page_counts=active_sequence_page_counts,
-                k_device_ptrs=k_ptrs,
-                v_device_ptrs=v_ptrs,
-            )
-    
-        # Wait for load to complete (this is synchronous load path used during prefill)
-        load_task.wait()
-        # CRITICAL: Sync CUDA after async task completes to ensure H2D DMA is done
-        torch.cuda.synchronize(ctx.facts.device)
+            if hasattr(worker_view, "async_load_layer_paged_kv_to_device_flat"):
+                skip_offsets = None
+                if hasattr(manager, "get_load_skip_leading_pages"):
+                    candidate_skips = manager.get_load_skip_leading_pages(
+                        global_sequence_ids
+                    )
+                    if any(int(v) > 0 for v in candidate_skips.tolist()):
+                        skip_offsets = candidate_skips
+                max_pages = self._resolve_populated_load_max_pages(
+                    ctx, manager, global_sequence_ids
+                )
+                (
+                    active_sequence_page_counts,
+                    total_pages_per_seq,
+                    k_ptrs,
+                    v_ptrs,
+                ) = manager.get_flat_2d_page_pointers_for_sequences(
+                    global_sequence_ids,
+                    skip_leading_pages=skip_offsets,
+                    max_pages_per_sequence=max_pages,
+                )
+                if all(int(c) == 0 for c in active_sequence_page_counts.tolist()):
+                    load_task = None
+                else:
+                    load_task = invoke_flat_paged_kv_load(
+                        worker_view,
+                        sequence_ids=sequence_tensor,
+                        active_page_counts=active_sequence_page_counts,
+                        total_pages_per_seq=total_pages_per_seq,
+                        k_device_ptrs=k_ptrs,
+                        v_device_ptrs=v_ptrs,
+                        tensors=(
+                            sequence_tensor,
+                            active_sequence_page_counts,
+                            total_pages_per_seq,
+                            k_ptrs,
+                            v_ptrs,
+                        ),
+                        host_page_offsets=skip_offsets,
+                    )
+            else:
+                k_ptrs, v_ptrs = manager.get_padded_3d_page_pointers()
+                active_sequence_page_counts = manager.export_active_sequence_page_counts()
+                load_task = worker_view.async_load_layer_paged_kv_to_device(
+                    sequence_ids=sequence_tensor,
+                    active_page_counts=active_sequence_page_counts,
+                    k_device_ptrs=k_ptrs,
+                    v_device_ptrs=v_ptrs,
+                )
+
+        if load_task is not None:
+            load_task.wait()
+            torch.cuda.synchronize(ctx.facts.device)
 
         load_duration = time.perf_counter() - copy_start
+        if metrics is not None:
+            if isinstance(manager, DualKVCacheCoordinator):
+                size = _loaded_page_bytes(manager.primary, pointers.primary_page_counts)
+                size += _loaded_page_bytes(manager.auxiliary, pointers.aux_page_counts)
+            else:
+                size = _loaded_page_bytes(manager, active_sequence_page_counts)
+            metrics["host_kv_load"] += load_duration
+            metrics["host_kv_bytes"] += size
         logging.debug(
             "Rank %s Loaded host KV for %d sequences into GPU cache in %.3fs",
             ctx.facts.rank, len(global_sequence_ids), load_duration,
@@ -3748,20 +4371,38 @@ class KVCapacityEngine:
             )
         with manager.capacity_snapshot():
             stats = manager.get_stats()
-            local = torch.tensor(
-                [int(stats.num_total_pages), int(stats.num_free_pages)],
-                dtype=torch.int64,
-                device=ctx.facts.device,
-            )
             if ctx.facts.world_size == 1:
+                local = torch.tensor(
+                    [int(stats.num_total_pages), int(stats.num_free_pages)],
+                    dtype=torch.int64,
+                )
                 rank_stats = [local]
             else:
                 if not dist.is_initialized():
                     raise RuntimeError(
                         "distributed process group is required for a multi-rank decode capacity snapshot"
                     )
-                rank_stats = [torch.zeros_like(local) for _ in range(ctx.facts.world_size)]
-                dist.all_gather(rank_stats, local)
+                _gloo_fn = globals().get("_get_kv_preflight_gloo_group")
+                gloo_group = _gloo_fn(ctx.facts.world_size) if _gloo_fn is not None else None
+                if gloo_group is not None:
+                    local = torch.tensor(
+                        [int(stats.num_total_pages), int(stats.num_free_pages)],
+                        dtype=torch.int64,
+                    )
+                    rank_stats = [
+                        torch.zeros_like(local) for _ in range(ctx.facts.world_size)
+                    ]
+                    dist.all_gather(rank_stats, local, group=gloo_group)
+                else:
+                    local = torch.tensor(
+                        [int(stats.num_total_pages), int(stats.num_free_pages)],
+                        dtype=torch.int64,
+                        device=ctx.facts.device,
+                    )
+                    rank_stats = [
+                        torch.zeros_like(local) for _ in range(ctx.facts.world_size)
+                    ]
+                    dist.all_gather(rank_stats, local)
         return reduce_decode_capacity_snapshot(
             tuple(int(item[0].item()) for item in rank_stats),
             tuple(int(item[1].item()) for item in rank_stats),
@@ -3781,6 +4422,7 @@ class KVCapacityEngine:
         chunk_size: int,
         per_node_host_stats: Optional[List[Dict[str, int]]],
         max_rank_bsz,
+        per_rank_free_state_slots: Tuple[int, ...] = (),
     ) -> BoundaryDecisionRequest:
         """Snapshot the boundary-decision inputs (rank 0 only).
 
@@ -3819,6 +4461,8 @@ class KVCapacityEngine:
             draft_kv_pages_per_seq=ctx.facts.draft_kv_pages_per_seq,
             enable_host_kv_eviction=ctx.facts.enable_host_kv_eviction,
             attn_tp_size=ctx.facts.attn_tp_size,
+            kv_ownership=getattr(ctx.gpu_kv, "kv_ownership", None),
+            per_rank_free_state_slots=tuple(per_rank_free_state_slots),
         )
 
     def _integrate_pending_async_load(
@@ -3868,7 +4512,12 @@ class KVCapacityEngine:
             if pending_async_task is not None:
                 pending_async_task.wait()
                 torch.cuda.synchronize(ctx.facts.device)
-            dist.barrier()
+            _gloo_fn = globals().get("_get_kv_preflight_gloo_group")
+            gloo_group = _gloo_fn(ctx.facts.world_size) if _gloo_fn is not None else None
+            if gloo_group is not None:
+                dist.barrier(group=gloo_group)
+            else:
+                dist.barrier()
         else:
             if pending_async_task is not None:
                 spins = 0
@@ -3907,6 +4556,9 @@ class KVCapacityEngine:
         With ``keep_buffers`` the manager only drops every sequence; its KV
         pools and CUDA-graph page-table storage stay at their addresses.
         """
+        _abort_kda = globals().get("abort_pending_kda_restores")
+        if callable(_abort_kda):
+            _abort_kda()
         state = self._require_kv_state()
         manager = state.gpu_paged_kv_cache_manager
         if manager is None:
@@ -3977,6 +4629,7 @@ class KVCapacityEngine:
         traj: Any,
         decode_attn_tp_size: int,
         ctx: DecodePhaseContext,
+        decode_kv_shard: str = "replicated",
     ) -> int:
         """Collect every region before allocating GPU pages or publishing L."""
         from batchgen.kv_cache.host_kv_mananger_config import (
@@ -3987,6 +4640,19 @@ class KVCapacityEngine:
 
         state = self._require_kv_state()
         profiles = [_resolve_profile(huggingface_ckpt_name, kv_dtype=kv_dtype)]
+        def _kv_ownership_for(kv_config):
+            if decode_kv_shard != KV_CONTEXT_PARALLEL:
+                if decode_kv_shard != KV_REPLICATED:
+                    raise ValueError(
+                        f"unknown decode kv_shard {decode_kv_shard!r}"
+                    )
+                return None, None
+            group = int(decode_attn_tp_size)
+            ownership = KVOwnership(
+                group_size=group, interleave=int(kv_config.page_size_tokens)
+            )
+            return ownership, int(rank) % group
+
         if is_dsa_model(huggingface_ckpt_name):
             profiles.append(_resolve_indexer_profile(huggingface_ckpt_name))
         page_bytes = [p.bytes_per_page() * p.num_layers for p in profiles]
@@ -3996,10 +4662,16 @@ class KVCapacityEngine:
         node = node_of_rank(rank, local_world_size)
         capacities = []
         host_views = self._host_views_by_group(ctx)
+        gpu_shards = (
+            int(decode_attn_tp_size)
+            if decode_kv_shard == KV_CONTEXT_PARALLEL
+            else 1
+        )
         for region, (profile, size) in enumerate(zip(profiles, page_bytes)):
             capacities.append(SequenceLengthCapacity(
                 "GPU KV", str(region), node, rank,
                 profile.page_size, size, gpu_pages,
+                shards=gpu_shards,
             ))
             if local_rank == 0:
                 capacities.append(SequenceLengthCapacity(
@@ -4088,7 +4760,71 @@ class KVCapacityEngine:
             "boundary host KV watermark", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
         )
         if probe is None:
-            dist.all_gather_object(all_stats, local_stats)
+            _gloo_fn = globals().get("_get_kv_preflight_gloo_group")
+            _gloo_group = _gloo_fn(world_size) if _gloo_fn is not None else None
+            _gloo_tensor_ok = (
+                _gloo_group is not None
+                and callable(getattr(dist, "all_gather", None))
+            )
+            _cuda_tensor_ok = (
+                not _gloo_tensor_ok
+                and callable(getattr(dist, "all_gather_into_tensor", None))
+                and callable(getattr(dist, "is_initialized", None))
+                and dist.is_initialized()
+                and callable(getattr(torch.cuda, "is_available", None))
+                and torch.cuda.is_available()
+            )
+            if _gloo_tensor_ok or _cuda_tensor_ok:
+                _vec_kwargs = (
+                    {"dtype": torch.int64}
+                    if _gloo_tensor_ok
+                    else {
+                        "dtype": torch.int64,
+                        "device": torch.device("cuda", torch.cuda.current_device()),
+                    }
+                )
+                if local_stats is not None:
+                    _local_vec = torch.tensor(
+                        [
+                            1,
+                            int(local_stats.get("node_id", 0)),
+                            int(local_stats.get("num_used_pages", 0)),
+                            int(local_stats.get("num_total_pages", 0)),
+                            int(local_stats.get("num_free_pages", 0)),
+                            int(local_stats.get("free_percent", 0)),
+                        ],
+                        **_vec_kwargs,
+                    )
+                else:
+                    _local_vec = torch.zeros(6, **_vec_kwargs)
+                if _gloo_tensor_ok:
+                    _gathered_list = [
+                        torch.zeros(6, dtype=torch.int64)
+                        for _ in range(world_size)
+                    ]
+                    dist.all_gather(_gathered_list, _local_vec, group=_gloo_group)
+                    _rows = [r.tolist() for r in _gathered_list]
+                else:
+                    _gathered_vec = torch.empty((world_size, 6), **_vec_kwargs)
+                    dist.all_gather_into_tensor(_gathered_vec, _local_vec)
+                    _rows = _gathered_vec.tolist()
+                node_stats = [
+                    {
+                        "node_id": int(r[1]),
+                        "num_used_pages": int(r[2]),
+                        "num_total_pages": int(r[3]),
+                        "num_free_pages": int(r[4]),
+                        "free_percent": int(r[5]),
+                    }
+                    for r in _rows
+                    if r[0] != 0
+                ]
+            else:
+                if _gloo_group is not None:
+                    dist.all_gather_object(all_stats, local_stats, group=_gloo_group)
+                else:
+                    dist.all_gather_object(all_stats, local_stats)
+                node_stats = [s for s in all_stats if s is not None]
         else:
             if device is None:
                 raise ValueError("bounded watermark gather requires a communication device")
@@ -4097,9 +4833,7 @@ class KVCapacityEngine:
             )
             if not completed:
                 raise BoundedCollectiveShutdown("cohort shutdown during boundary watermark gather")
-
-        # Filter to only node representatives
-        node_stats = [s for s in all_stats if s is not None]
+            node_stats = [s for s in all_stats if s is not None]
 
         if not node_stats:
             return False
@@ -4964,6 +5698,43 @@ class KVCapacityEngine:
                 f"{len(new_uuids)} legacy-mode sequences"
             )
 
+        # Mid-decode legacy loads admit PREFILLED rows whose GPU KDA slots were
+        # freed at prefill end; restore them before entering IN_DECODE.
+        trajectories = getattr(ctx.sched, "trajectories", None)
+        kda_store = getattr(trajectories, "kda_record_store", None)
+        if kda_store is not None:
+            from batchgen.worker import kda_lifecycle
+            group_size, group_rank, _ = trajectories.group_geometry(
+                decode_attn_tp_size=ctx.facts.attn_tp_size,
+                rank=ctx.facts.rank,
+            )
+            restored_sids = (
+                kda_lifecycle.restore_decode_states(
+                    kda_store,
+                    [
+                        int(ctx.sched.pool.get_sequence(ctx.sched.seq_table.local_to_uuid[idx]).global_idx)
+                        for idx in new_local_indices
+                    ],
+                    group_size=group_size,
+                    group_rank=group_rank,
+                    rank=ctx.facts.rank,
+                )
+                if new_local_indices
+                else ()
+            )
+            if hasattr(kda_lifecycle, "release_restored_decode_records"):
+                kda_lifecycle.release_restored_decode_records(
+                    kda_store,
+                    restored_sids,
+                    group_size=group_size,
+                    world_size=getattr(ctx.facts, "world_size", 1),
+                    rank=ctx.facts.rank,
+                    sequences=[
+                        ctx.sched.pool.get_sequence(uuid)
+                        for uuid in new_uuids
+                    ],
+                )
+
         # Update status AFTER load completes
         _update_batch_status(
             new_uuids, SequenceStatus.IN_DECODE, StatusEdge.DECODE_ENTRY
@@ -5013,7 +5784,7 @@ class KVCapacityEngine:
         )
 
         if pending_local_indices and isinstance(gpu_manager, DualKVCacheCoordinator):
-            if not isinstance(async_task, DualAsyncKVTask):
+            if not isinstance(async_task, (DualAsyncKVTask, NoOpAsyncKVTask)):
                 raise RuntimeError(
                     "DSA async load finalize requires a completed DualAsyncKVTask"
                 )
@@ -5062,6 +5833,86 @@ class KVCapacityEngine:
                 f"pending_count={len(pending_uuids)}, invalid={invalid_pending[:10]}"
             )
 
+        # Mid-decode async loads admit PREFILLED rows whose GPU KDA slots were
+        # freed at prefill end; finish any pipelined async KDA restore and run
+        # synchronous restore for any remaining uncovered sequences.
+        trajectories = getattr(ctx.sched, "trajectories", None)
+        kda_store = getattr(trajectories, "kda_record_store", None)
+        if kda_store is not None:
+            from batchgen.worker import kda_lifecycle
+            kda_group_size, kda_group_rank, _ = trajectories.group_geometry(
+                decode_attn_tp_size=ctx.facts.attn_tp_size,
+                rank=ctx.facts.rank,
+            )
+            restored_sids: list[int] = []
+            done_event = None
+            if pending_local_indices:
+                pending_sids = [
+                    int(ctx.sched.pool.get_sequence(ctx.sched.seq_table.local_to_uuid[idx]).global_idx)
+                    for idx in pending_local_indices
+                ]
+                registry = globals().get("_PENDING_KDA_RESTORE_BY_STORE")
+                pending_handle = (
+                    registry.pop(id(kda_store), None)
+                    if registry is not None
+                    else None
+                )
+                if pending_handle is not None and hasattr(
+                    kda_lifecycle, "finish_restore_decode_states"
+                ):
+                    kda_lifecycle.finish_restore_decode_states(ctx, pending_handle)
+                    done_event = getattr(pending_handle, "done_event", None)
+                    covered = {
+                        int(sid)
+                        for sid in getattr(pending_handle, "sequence_ids", ())
+                    }
+                    restored_sids.extend(
+                        int(sid)
+                        for sid in getattr(pending_handle, "sequence_ids", ())
+                    )
+                    remaining_sids = [
+                        sid for sid in pending_sids if sid not in covered
+                    ]
+                    if remaining_sids:
+                        extra = kda_lifecycle.restore_decode_states(
+                            kda_store,
+                            remaining_sids,
+                            group_size=kda_group_size,
+                            group_rank=kda_group_rank,
+                            rank=ctx.facts.rank,
+                        )
+                        restored_sids.extend(extra)
+                        if extra:
+                            done_event = getattr(
+                                kda_store, "last_restore_done_event", done_event
+                            )
+                else:
+                    extra = kda_lifecycle.restore_decode_states(
+                        kda_store,
+                        pending_sids,
+                        group_size=kda_group_size,
+                        group_rank=kda_group_rank,
+                        rank=ctx.facts.rank,
+                    )
+                    restored_sids.extend(extra)
+                    if extra:
+                        done_event = getattr(
+                            kda_store, "last_restore_done_event", None
+                        )
+            if hasattr(kda_lifecycle, "release_restored_decode_records"):
+                kda_lifecycle.release_restored_decode_records(
+                    kda_store,
+                    restored_sids,
+                    group_size=kda_group_size,
+                    world_size=getattr(ctx.facts, "world_size", 1),
+                    rank=ctx.facts.rank,
+                    done_event=done_event,
+                    sequences=[
+                        ctx.sched.pool.get_sequence(uuid)
+                        for uuid in valid_pending_uuids
+                    ],
+                )
+
         update_batch_status(
             ctx.sched.pool,
             ctx.facts.rank,
@@ -5070,6 +5921,7 @@ class KVCapacityEngine:
             StatusEdge.DECODE_ENTRY,
         )
 
+        debug_enabled = logging.getLogger().isEnabledFor(logging.DEBUG)
         for local_idx in pending_local_indices:
             uuid = ctx.sched.seq_table.local_to_uuid[local_idx]
             seq = ctx.sched.pool.get_sequence(uuid)
@@ -5083,11 +5935,12 @@ class KVCapacityEngine:
             seq.validate_metadata(f"rank {ctx.facts.rank} _finalize_async_load_minimal")
             seq.log_event(SeqEvent.KV_LOAD_DONE, ctx.facts.rank,
                 f"gpu_pages={seq.gpu_pages_allocated}")
-            logging.debug(
-                f"[LOAD_CONFIRM] Rank {ctx.facts.rank}: finalized uuid={uuid[:8]} "
-                f"gid={seq.global_idx} status=IN_DECODE gpu_pages={seq.gpu_pages_allocated} "
-                f"ctx={seq.current_context_length} host_pages={seq.host_pages_allocated}"
-            )
+            if debug_enabled:
+                logging.debug(
+                    f"[LOAD_CONFIRM] Rank {ctx.facts.rank}: finalized uuid={uuid[:8]} "
+                    f"gid={seq.global_idx} status=IN_DECODE gpu_pages={seq.gpu_pages_allocated} "
+                    f"ctx={seq.current_context_length} host_pages={seq.host_pages_allocated}"
+                )
             # Refresh query_book entry for resumed ON_HOLD sequences to prevent stale references
             if local_idx in query_book:
                 refresh_query_book_entry(

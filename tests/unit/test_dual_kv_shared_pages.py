@@ -816,3 +816,25 @@ def test_the_credit_and_the_keys_share_one_condition():
     ):
         has_sources = worker._shared_page_identity_sources(coordinator) is not None
         assert worker._decode_shared_prefix_credit_enabled() is has_sources
+
+
+def test_context_parallel_coordinator_disables_gpu_shared_pages_and_credit():
+    KVOwnership = pytest.importorskip(
+        "batchgen.ops.attention.mla.context_parallel"
+    ).KVOwnership
+
+    ownership = KVOwnership(group_size=8, interleave=64)
+    primary = KV.GPUPagedKVCacheManager(
+        config=_config(16), device="cpu", kv_ownership=ownership, kv_ownership_rank=0
+    )
+    primary.initialize()
+    auxiliary = KV.GPUPagedKVCacheManager(
+        config=_config(16), device="cpu", kv_ownership=ownership, kv_ownership_rank=0
+    )
+    auxiliary.initialize()
+    coordinator = KV.DualKVCacheCoordinator(primary, auxiliary)
+    worker = _dual_worker(coordinator, prefix_cache=True, admission=True)
+
+    assert worker._shared_page_identity_sources(coordinator) is None
+    assert worker._host_identity_page_keys(coordinator, [101], [PAGE_TOKENS]) is None
+    assert worker._decode_shared_prefix_credit_enabled() is False

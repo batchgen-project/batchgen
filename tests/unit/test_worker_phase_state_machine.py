@@ -153,6 +153,7 @@ def _worker(manager, events):
     worker.core_engine = SimpleNamespace(
         stop_h2d_worker=lambda: events.append("stop_h2d"),
         clear_kv_copy_queue=lambda: events.append("clear_kv"),
+        suspend_prefill_buffer=lambda: events.append("suspend_prefill"),
         reset_decoding_buffer=lambda: events.append("reset_decode"),
     )
     worker._destroy_gpu_paged_kv_cache = lambda **kwargs: events.append(
@@ -472,6 +473,7 @@ def test_prepare_phase_exit_orders_cleanup_before_manager_exit_and_resets_only_f
     worker._phase_runtime.kept_phase_keys = _BOTH_KEPT_STREAMED.copy()
     worker._transition_phase(PhaseKey("decode", "streamed"))
     assert "reset_decode" not in events
+    assert "suspend_prefill" in events
 
     events = []
     manager = _Manager(events, {"prefill": True, "decode": True})
@@ -1282,14 +1284,16 @@ def test_generate_releases_decode_model_before_interval_cleanup(monkeypatch, spe
         raise _RetirementChecked
 
     worker.deep_free_model_memory = deep_free
+    from batchgen.worker.engine.batchgen_worker import _PhaseSpans
     generate = _phase_method(
         "generate", torch=torch, dist=SimpleNamespace(is_initialized=lambda: True),
-        _decode_engine=decode_engine, BATCHGEN_MULTI_BATCH_DIAG=False,
+        _decode_engine=decode_engine, _PhaseSpans=_PhaseSpans, BATCHGEN_MULTI_BATCH_DIAG=False,
         IndexLookupRequest=SimpleNamespace, SyncContext=SimpleNamespace,
         prepare_decode_wave_model_and_kv=lambda **kw: None,
         select_and_sync_decode_wave_batch=lambda **kw: ["seq"],
         configure_decode_wave_local_rows_and_graphs=lambda **kw: SimpleNamespace(
             local_decode_indices=[], config_elapsed_s=0.0,
+            kda_restore_s=0.0, host_kv_load_s=0.0, kda_bytes=0, host_kv_bytes=0,
         ),
         finalize_decode_wave_interval=decode_engine.finalize_decode_wave_interval,
     )

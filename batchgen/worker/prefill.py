@@ -14,6 +14,7 @@ MODULE_CONTRACT = {
 }
 
 import logging
+from collections import defaultdict
 from dataclasses import dataclass
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -113,6 +114,16 @@ class PrefillCandidate:
     # logical page sum instead of the physical one. Empty means "charge this
     # row in full", which is every non-pooled caller.
     shared_prefix_segments: Tuple[Tuple[int, int], ...] = ()
+    # Tokens this candidate's prefill computes (clause C7): its prompt minus
+    # the prefix restored from cache. ``None`` means the whole prompt. A
+    # prefix shared with an earlier candidate of the same attention group in this
+    # wave is credited by the walk (``shared_prefix_segments``), not here.
+    computed_tokens: Optional[int] = None
+    # The candidate must run on ``assigned_rank``: an EVICTED re-entry, or any
+    # sequence whose state already lives on that rank. Read only under
+    # ``PrefillSelectionRequest.free_rank_placement``; a candidate that is not
+    # pinned there takes whichever rank the wave's placement gives it.
+    rank_pinned: bool = False
 
 
 @dataclass(frozen=True)
@@ -148,17 +159,45 @@ class PrefillSelectionRequest:
     # state. Never shared between sequences, so the shared-prefix ledger
     # must not discount it.
     kda_record_pages: int = 0
+    # Clause C7: the planner's compute-token budget of ONE prefill attention
+    # group for one wave (N x the per-micro-batch token cap; the group's ranks
+    # share one micro-batch plan). A candidate that would take its group past
+    # the budget is skipped for this wave, like a row that does not fit the
+    # Host pages; a group's first candidate is always taken (an oversized
+    # prompt is split into micro-batches, never starved). ``None`` sets no
+    # wave budget, which only capacity unit tests use; the engine always
+    # passes one.
+    group_compute_token_budget: Optional[int] = None
+    # Ranks in one prefill attention group: a candidate belongs to group
+    # ``assigned_rank // prefill_attn_group_size``.
+    prefill_attn_group_size: int = 1
+    decode_attn_group_size: int = 1
+    # Single-node DP prefill whose ranks all belong to ONE decode group: a
+    # candidate that is not ``rank_pinned`` has no rank yet, because the wave
+    # places it after selection (``rank_packing.pack_wave_ranks`` with
+    # per-rank item caps). Such a candidate is admitted against the WAVE's
+    # aggregates -- every prefill group's compute-token budget together and
+    # every rank's free sequence slots together -- instead of against the
+    # rank it happened to be stamped with at admission. Pinned candidates keep
+    # their rank's own limits. See ``_admit``.
+    free_rank_placement: bool = False
+    # True when at least one sequence is already buffered for decode
+    # (PREFILLED, ON_HOLD, or IN_DECODE) across any rank. Guarantees strict
+    # deadlock-freedom when deferring an undersized host_kv_pages tail wave
+    # into decode so decode frees Host KV pages before streaming full weights.
+    has_buffered_decode_work: bool = False
 
 
 # Binding-cap names (design-contract clause C7): the quantity that stopped
 # wave formation from taking the next candidate, recorded once per wave by
-# the worker. One name per actual exit path -- the two ``_admit`` skip
-# branches, the exhausted-candidates walk, and the two selected-nothing
-# early exits of ``_prepare_prefill_batch``. There is deliberately no
-# token-budget name: no wave-level token budget exists today
-# (``prefill_micro_batch_token_cap`` only splits micro-batches inside an
-# already-cut wave and never stops admission).
+# the worker. One name per actual exit path -- the three ``_admit`` skip
+# branches (token budget, sequence slots, host pages), the
+# exhausted-candidates walk, and the two selected-nothing early exits of
+# ``_prepare_prefill_batch``.
 PREFILL_CAP_HOST_KV_PAGES = "host_kv_pages"
+# The attention group's wave compute-token budget was full: the clause's intended
+# binding cap in a correctly planned configuration.
+PREFILL_CAP_TOKEN_BUDGET = "token_budget"
 PREFILL_CAP_SEQUENCE_SLOTS = "sequence_slots"
 # The wave admitted every candidate offered. Not a cap at all; named so a
 # run summary can tell "took everything" from every capacity verdict.
@@ -215,12 +254,50 @@ class PrefillWaveCapRecord:
         return text
 
 
+# Minimum shared-prefix fraction of a candidate's prompt (1 / 4 = 25%) for a
+# prefix segment to qualify as an atomic family key in
+# ``_balance_free_grouped_wave``. Excludes incidental boilerplate headers so
+# distinct long prompts are never dropped as an incomplete family.
+_ATOMIC_PREFIX_MIN_PROMPT_RATIO_DENOM = 4
+
+
 @dataclass(frozen=True)
 class PrefillWaveSelection:
     """``select_prefill_wave`` result: admitted uuids plus the cap record."""
 
     admitted_uuids: Tuple[str, ...]
     cap_record: PrefillWaveCapRecord
+    deferred_undersized_host_kv_wave: bool = False
+    deferred_admitted_count: int = 0
+    deferred_admitted_prompt_tokens: int = 0
+
+
+def free_placement_rank_caps(
+    per_rank_sequence_free: Optional[Sequence[int]],
+    pinned_ranks: Sequence[int],
+) -> Optional[Tuple[int, ...]]:
+    """Per-rank item caps for placing a free-placement wave's free members.
+
+    ``per_rank_sequence_free`` is the slot vector the wave was selected with
+    and ``pinned_ranks`` holds the rank of every pinned member the wave
+    admitted. What is left on each rank is what the placement may give that
+    rank (``pack_wave_ranks(max_items_per_rank=...)``). ``_admit`` admitted
+    no more free members than these caps sum to, so the placement is always
+    feasible. ``None`` (no slot limit) stays ``None``.
+    """
+    if per_rank_sequence_free is None:
+        return None
+    caps = [int(value) for value in per_rank_sequence_free]
+    for rank in pinned_ranks:
+        if not 0 <= int(rank) < len(caps):
+            raise ValueError(f"pinned rank {rank} outside {len(caps)} ranks")
+        caps[int(rank)] -= 1
+    if any(value < 0 for value in caps):
+        raise ValueError(
+            f"pinned members exceed per-rank sequence slots: free="
+            f"{list(per_rank_sequence_free)}, pinned={sorted(pinned_ranks)}"
+        )
+    return tuple(caps)
 
 
 def record_prefill_binding_cap(
@@ -333,6 +410,31 @@ class PrefillScheduler:
         return result.marginal_pages * factor + record_pages
 
     @staticmethod
+    def wave_computed_tokens(candidate: PrefillCandidate, group_segments) -> int:
+        """Tokens ``candidate`` adds to its attention group's wave (clause C7).
+
+        Its computed tokens (prompt minus the cached prefix), less the shared
+        prefix segments its group already computes in this wave: a prefix
+        shared inside the wave counts once. Never below one token, the row's
+        own last position.
+        """
+        computed = (
+            candidate.prompt_length
+            if candidate.computed_tokens is None
+            else int(candidate.computed_tokens)
+        )
+        if not 0 <= computed <= candidate.prompt_length:
+            raise ValueError(
+                f"candidate {candidate.uuid} has computed_tokens={computed} "
+                f"outside [0, {candidate.prompt_length}]")
+        shared = sum(
+            int(pages) * int(candidate.page_size)
+            for key, pages in candidate.shared_prefix_segments
+            if key in group_segments
+        )
+        return max(1, computed - shared)
+
+    @staticmethod
     def select_prefill_batch(req: PrefillSelectionRequest) -> List[str]:
         """Select which candidate sequences to prefill, bounded by host KV.
 
@@ -359,6 +461,66 @@ class PrefillScheduler:
         )
 
     @staticmethod
+    def host_kv_tail_deferral_token_threshold(
+        group_compute_token_budget: Optional[int],
+    ) -> Optional[int]:
+        """Return the minimum prompt-token floor for a host_kv_pages tail wave."""
+        if (
+            group_compute_token_budget is None
+            or int(group_compute_token_budget) <= 0
+        ):
+            return None
+        return max(1, int(group_compute_token_budget) // 4)
+
+    @staticmethod
+    def defer_undersized_host_kv_wave(
+        wave_selection: PrefillWaveSelection,
+        req: PrefillSelectionRequest,
+    ) -> PrefillWaveSelection:
+        """Defer an undersized ``host_kv_pages`` tail wave into decode.
+
+        Only triggers when ALL four invariants hold:
+        1. ``cap_record.cap == PREFILL_CAP_HOST_KV_PAGES`` (Host KV is the
+           binding cap and unadmitted candidates remain),
+        2. ``req.has_buffered_decode_work`` is True (strict deadlock-freedom:
+           decode has buffered work that will run and release Host KV pages),
+        3. ``req.group_compute_token_budget`` is positive, and
+        4. the wave is non-empty and its ``admitted_prompt_tokens`` falls below
+           ``max(1, group_compute_token_budget // 4)``.
+        """
+        cap_record = wave_selection.cap_record
+        threshold = PrefillScheduler.host_kv_tail_deferral_token_threshold(
+            req.group_compute_token_budget
+        )
+        if (
+            cap_record.cap == PREFILL_CAP_HOST_KV_PAGES
+            and req.has_buffered_decode_work
+            and threshold is not None
+            and wave_selection.admitted_uuids
+            and cap_record.admitted_prompt_tokens < threshold
+        ):
+            deferred_count = len(wave_selection.admitted_uuids)
+            deferred_tokens = cap_record.admitted_prompt_tokens
+            deferred_record = PrefillWaveCapRecord(
+                cap=cap_record.cap,
+                candidates_offered=cap_record.candidates_offered,
+                candidates_admitted=0,
+                admitted_prompt_tokens=0,
+                first_blocked_uuid=cap_record.first_blocked_uuid,
+                first_blocked_node=cap_record.first_blocked_node,
+                first_blocked_needed=cap_record.first_blocked_needed,
+                first_blocked_available=cap_record.first_blocked_available,
+            )
+            return PrefillWaveSelection(
+                admitted_uuids=(),
+                cap_record=deferred_record,
+                deferred_undersized_host_kv_wave=True,
+                deferred_admitted_count=deferred_count,
+                deferred_admitted_prompt_tokens=deferred_tokens,
+            )
+        return wave_selection
+
+    @staticmethod
     def select_prefill_wave(
         req: PrefillSelectionRequest,
     ) -> PrefillWaveSelection:
@@ -372,10 +534,11 @@ class PrefillScheduler:
         admitted, cap_record = PrefillScheduler._admit(
             req, bound_by_host_pages=True
         )
-        return PrefillWaveSelection(
+        selection = PrefillWaveSelection(
             admitted_uuids=tuple(candidate.uuid for candidate in admitted),
             cap_record=cap_record,
         )
+        return PrefillScheduler.defer_undersized_host_kv_wave(selection, req)
 
     @staticmethod
     def slot_admissible_candidates(
@@ -454,7 +617,7 @@ class PrefillScheduler:
                 )
             ]
         node_pages_used = [0] * req.num_nodes
-        rank_sequences_used: dict[int, int] = {}
+        slots_used: dict[int, int] = {}
         node_sequences_used = [0] * req.num_nodes
         admitted: List[PrefillCandidate] = []
         # Clause C7: the FIRST candidate (priority order) a capacity refused,
@@ -464,11 +627,62 @@ class PrefillScheduler:
         # binding cap is the quantity that stopped the wave from taking the
         # NEXT candidate.
         first_blocked: Optional[Tuple[str, PrefillCandidate, int, int]] = None
-        # One ledger per node: Host KV is per-node, so a prefix one node holds
-        # saves nothing for a candidate admitted on another. A rejected
-        # candidate is never charged (the fit test only previews), so skipping
-        # a row that does not fit cannot credit a prefix nobody reads.
-        node_prefix_ledgers = [SharedPrefixLedger() for _ in range(req.num_nodes)]
+        # Host capacity is per node. When a decode group contains independent
+        # prefill pools, even identical segments use separate physical pages.
+        cross_group = req.prefill_attn_group_size < req.decode_attn_group_size
+        prefix_ledgers = defaultdict(SharedPrefixLedger)
+        budget = req.group_compute_token_budget
+        if budget is not None and int(budget) <= 0:
+            raise ValueError(
+                f"group_compute_token_budget must be > 0, got {budget}")
+        if int(req.prefill_attn_group_size) <= 0:
+            raise ValueError(
+                f"prefill_attn_group_size must be > 0, got {req.prefill_attn_group_size}")
+        # A rank-scoped recurrent slot must be available on every rank that
+        # executes the sequence. Node-scoped decode limits stay node-scoped.
+        slot_width = req.prefill_attn_group_size if cross_group else 1
+        slots_free = req.per_rank_sequence_free
+        if slots_free is not None and slot_width > 1:
+            if len(slots_free) % slot_width:
+                raise ValueError("incomplete prefill group in per_rank_sequence_free")
+            slots_free = tuple(
+                min(slots_free[i:i + slot_width]) for i in range(0, len(slots_free), slot_width)
+            )
+        # Clause C7: computed tokens taken per attention group, and the shared
+        # prefix segments that group already computes in this wave (counted
+        # once, at the first candidate that brings them).
+        group_tokens_used: dict[int, int] = {}
+        group_segments: dict[int, set] = {}
+        # ``free_rank_placement``: a free candidate has no rank until the wave
+        # is placed, so it is admitted against wave-wide aggregates. They are
+        # exactly what the placement can honour: it packs with per-rank item
+        # caps that sum to the slots left after the pinned candidates, and it
+        # balances computed tokens across every prefill group.
+        free_mode = bool(req.free_rank_placement)
+        if free_mode:
+            if req.num_nodes != 1:
+                raise ValueError("free_rank_placement needs a single node")
+            if int(req.prefill_attn_group_size) != 1:
+                raise ValueError("free_rank_placement needs DP prefill (group size 1)")
+            if req.per_node_sequence_free is not None:
+                raise ValueError(
+                    "free_rank_placement places by rank; its sequence slots "
+                    "must be rank-scoped"
+                )
+        wave_groups = 1
+        wave_budget = None
+        if free_mode:
+            wave_groups = int(req.num_nodes) * int(req.gpus_per_node)
+            if slots_free is not None:
+                wave_groups = len(slots_free)
+            if budget is not None:
+                wave_budget = int(budget) * wave_groups
+        wave_tokens_used = 0
+        wave_segments: set = set()
+        wave_slots_free = (
+            sum(slots_free) if free_mode and slots_free is not None else None
+        )
+        wave_slots_used = 0
 
         for c in all_candidates:
             seq_node = c.node_id
@@ -477,6 +691,37 @@ class PrefillScheduler:
                     f"candidate {c.uuid} has invalid node_id={seq_node} "
                     f"for num_nodes={req.num_nodes}"
                 )
+            free = free_mode and not c.rank_pinned
+            # Clause C7: the wave's compute-token budget is the first
+            # admission constraint; state capacities follow.
+            group = c.assigned_rank // int(req.prefill_attn_group_size)
+            if free:
+                # A shared prefix counts once per wave: the placement keeps a
+                # family on one rank unless splitting it lowers the busiest.
+                computed = PrefillScheduler.wave_computed_tokens(c, wave_segments)
+                if (
+                    wave_budget is not None
+                    and wave_tokens_used > 0
+                    and wave_tokens_used + computed > wave_budget
+                ):
+                    if first_blocked is None:
+                        first_blocked = (
+                            PREFILL_CAP_TOKEN_BUDGET, c, computed,
+                            wave_budget - wave_tokens_used,
+                        )
+                    continue
+            else:
+                computed = PrefillScheduler.wave_computed_tokens(
+                    c, group_segments.get(group, set()))
+            if budget is not None and not free:
+                used = group_tokens_used.get(group, 0)
+                if used > 0 and used + computed > int(budget):
+                    if first_blocked is None:
+                        first_blocked = (
+                            PREFILL_CAP_TOKEN_BUDGET, c, computed,
+                            int(budget) - used,
+                        )
+                    continue
             if (
                 req.per_rank_sequence_free is not None
                 and c.assigned_rank >= len(req.per_rank_sequence_free)
@@ -485,18 +730,31 @@ class PrefillScheduler:
                     f"candidate {c.uuid} has assigned_rank={c.assigned_rank} "
                     "outside per_rank_sequence_free"
                 )
+            slot_group = c.assigned_rank // slot_width
+            # A pinned candidate needs a slot on its own rank; under free
+            # placement every admitted candidate also needs one of the wave's
+            # slots, or the free ones admitted earlier would lose theirs.
             if (
-                req.per_rank_sequence_free is not None
-                and rank_sequences_used.get(c.assigned_rank, 0)
-                >= req.per_rank_sequence_free[c.assigned_rank]
+                wave_slots_free is not None
+                and wave_slots_used >= wave_slots_free
+            ):
+                if first_blocked is None:
+                    first_blocked = (
+                        PREFILL_CAP_SEQUENCE_SLOTS, c, 1,
+                        wave_slots_free - wave_slots_used,
+                    )
+                continue
+            if (
+                not free
+                and slots_free is not None
+                and slots_used.get(slot_group, 0) >= slots_free[slot_group]
             ):
                 if first_blocked is None:
                     first_blocked = (
                         PREFILL_CAP_SEQUENCE_SLOTS,
                         c,
                         1,
-                        req.per_rank_sequence_free[c.assigned_rank]
-                        - rank_sequences_used.get(c.assigned_rank, 0),
+                        slots_free[slot_group] - slots_used.get(slot_group, 0),
                     )
                 continue
             if (
@@ -518,8 +776,16 @@ class PrefillScheduler:
                     f"candidate {c.uuid} has invalid host_kv_replication_factor="
                     f"{c.host_kv_replication_factor}"
                 )
-            ledger = node_prefix_ledgers[seq_node]
-            req_pages = PrefillScheduler.marginal_host_pages(c, req, ledger)
+            ledger = prefix_ledgers[group if cross_group else seq_node]
+            if free:
+                # Each prefill rank owns its pool, so a shared copy is credited
+                # only to rows on one rank, and a free row has no rank yet. It
+                # pays its standalone reservation: placement may split its
+                # family, and an under-charged wave would fail the Host
+                # reservation and re-form unchanged.
+                req_pages = PrefillScheduler.required_host_pages(c, req)
+            else:
+                req_pages = PrefillScheduler.marginal_host_pages(c, req, ledger)
 
             if (
                 not bound_by_host_pages
@@ -528,6 +794,12 @@ class PrefillScheduler:
             ):
                 admitted.append(c)
                 node_pages_used[seq_node] += req_pages
+                node_sequences_used[seq_node] += 1
+                wave_slots_used += 1
+                wave_tokens_used += computed
+                wave_segments.update(key for key, _ in c.shared_prefix_segments)
+                if free:
+                    continue
                 # Charge only now: the ledger must record exactly the rows this
                 # wave admits, so the next row of the same prefix sees it as
                 # paid for and a row the greedy skipped leaves no credit behind.
@@ -539,10 +811,13 @@ class PrefillScheduler:
                     ),
                     segments=segments_from_pairs(c.shared_prefix_segments),
                 )
-                rank_sequences_used[c.assigned_rank] = (
-                    rank_sequences_used.get(c.assigned_rank, 0) + 1
+                slots_used[slot_group] = slots_used.get(slot_group, 0) + 1
+                group_tokens_used[group] = (
+                    group_tokens_used.get(group, 0) + computed
                 )
-                node_sequences_used[seq_node] += 1
+                group_segments.setdefault(group, set()).update(
+                    key for key, _ in c.shared_prefix_segments
+                )
             elif first_blocked is None:
                 # The Host-page check above is the only way to reach here:
                 # ``bound_by_host_pages`` was true and the node lacked
@@ -554,6 +829,19 @@ class PrefillScheduler:
                     per_node_effective_free[seq_node]
                     - node_pages_used[seq_node],
                 )
+
+        if (
+            free_mode
+            and first_blocked is not None
+            and wave_groups > 1
+        ):
+            admitted = PrefillScheduler._balance_free_grouped_wave(
+                admitted=admitted,
+                all_candidates=all_candidates,
+                wave_groups=wave_groups,
+                per_rank_sequence_free=slots_free,
+                group_compute_token_budget=budget,
+            )
 
         admitted_prompt_tokens = sum(c.prompt_length for c in admitted)
         if first_blocked is None:
@@ -576,6 +864,357 @@ class PrefillScheduler:
                 first_blocked_available=available,
             )
         return admitted, cap_record
+
+    @staticmethod
+    def _balance_free_grouped_wave(
+        *,
+        admitted: List[PrefillCandidate],
+        all_candidates: Sequence[PrefillCandidate],
+        wave_groups: int,
+        per_rank_sequence_free: Optional[Sequence[int]] = None,
+        group_compute_token_budget: Optional[int] = None,
+        micro_batch_token_cap: Optional[int] = None,
+    ) -> List[PrefillCandidate]:
+        """Balance a multi-wave free-placement selection across DP ranks.
+
+        General prefix-family-aware wave sizing (clauses K2, C7, K9): runs
+        whenever ``free_rank_placement`` is active, ``wave_groups > 1``, and
+        unadmitted candidates remain for subsequent waves.
+
+        1. **Tree-aware atomic family key**: exclude wave-spanning or
+           unplaceable ancestor segments (spanning all admitted rows when
+           ``len(admitted) > wave_groups``, exceeding one rank's slot cap, or
+           splitting into ``>= wave_groups`` child segments across more than
+           one rank's share), and ignore incidental segments covering less than
+           25% of the candidate's prompt tokens. Among remaining segments on a
+           candidate's chain, pick the heaviest rank-placeable segment by
+           ``(pages, -seg_index)`` (tie-breaking toward the shallower ancestor,
+           never by hash). Rows with no remaining material shared segment form
+           their own 1-member units.
+        2. **Complete-family integrity**: drop every free shared-prefix family
+           whose atomic key still has unadmitted members in ``all_candidates``,
+           as long as at least one complete unit (free or pinned) remains and
+           trimming does not shrink a multi-rank wave from ``>= wave_groups``
+           candidates down to ``< wave_groups`` candidates.
+        3. **General pass-skew trimming**: keep ``rank_pinned`` candidates
+           fixed on their ``assigned_rank``, pack the ordered free atomic
+           units onto ``wave_groups`` ranks via LPT (respecting per-rank slot
+           caps), and if ``max(passes) > min(passes)`` and ``max(passes) > 1``,
+           keep the largest prefix ``U_0 .. U_{k-1}`` (``k >= 1``) whose LPT
+           pack strictly lowers ``max(passes)`` without shrinking a
+           ``>= wave_groups`` wave below ``wave_groups`` candidates.
+        """
+        if (
+            wave_groups <= 1
+            or not admitted
+            or len(admitted) >= len(all_candidates)
+        ):
+            return admitted
+
+        all_seg_count: Dict[int, int] = defaultdict(int)
+        child_keys: Dict[int, set[int]] = defaultdict(set)
+        for candidate in all_candidates:
+            chain = candidate.shared_prefix_segments
+            for idx, (raw_key, raw_pages) in enumerate(chain):
+                if int(raw_pages) <= 0:
+                    continue
+                key = int(raw_key)
+                all_seg_count[key] += 1
+                if idx + 1 < len(chain) and int(chain[idx + 1][1]) > 0:
+                    child_keys[key].add(int(chain[idx + 1][0]))
+
+        adm_seg_count: Dict[int, int] = defaultdict(int)
+        for candidate in admitted:
+            for raw_key, raw_pages in candidate.shared_prefix_segments:
+                if int(raw_pages) > 0:
+                    adm_seg_count[int(raw_key)] += 1
+
+        rank_caps = (
+            tuple(int(v) for v in per_rank_sequence_free)
+            if per_rank_sequence_free is not None
+            else None
+        )
+        max_rank_cap = max(rank_caps) if rank_caps is not None else None
+        per_rank_share = max(1, len(all_candidates) // wave_groups)
+
+        excluded_segments: set[int] = set()
+        for key, total_count in all_seg_count.items():
+            adm_count = adm_seg_count.get(key, 0)
+            if len(admitted) > wave_groups and adm_count >= len(admitted):
+                excluded_segments.add(key)
+            elif max_rank_cap is not None and total_count > max_rank_cap:
+                excluded_segments.add(key)
+            elif (
+                len(child_keys.get(key, ())) >= wave_groups
+                and total_count > per_rank_share
+            ):
+                excluded_segments.add(key)
+
+        def _atomic_unit_key(
+            candidate: PrefillCandidate,
+        ) -> Tuple[str, object]:
+            best_key: Optional[int] = None
+            best_rank: Optional[Tuple[int, int]] = None
+            prompt_tokens = max(1, int(candidate.prompt_length))
+            page_size = int(candidate.page_size)
+            for seg_index, (raw_key, raw_pages) in enumerate(
+                candidate.shared_prefix_segments
+            ):
+                pages = int(raw_pages)
+                key = int(raw_key)
+                if pages <= 0 or key in excluded_segments:
+                    continue
+                if (
+                    pages * page_size * _ATOMIC_PREFIX_MIN_PROMPT_RATIO_DENOM
+                    < prompt_tokens
+                ):
+                    continue
+                rank = (pages, -seg_index)
+                if best_rank is None or rank > best_rank:
+                    best_rank = rank
+                    best_key = key
+            if best_key is not None:
+                return ("seg", best_key)
+            return ("seq", candidate.uuid)
+
+        pinned: List[PrefillCandidate] = []
+        free_admitted: List[PrefillCandidate] = []
+        for candidate in admitted:
+            if candidate.rank_pinned:
+                pinned.append(candidate)
+            else:
+                free_admitted.append(candidate)
+
+        if not free_admitted:
+            return admitted
+
+        units: List[Tuple[Tuple[str, object], List[PrefillCandidate]]] = []
+        unit_index: Dict[Tuple[str, object], int] = {}
+        for candidate in free_admitted:
+            ukey = _atomic_unit_key(candidate)
+            idx = unit_index.get(ukey)
+            if idx is None:
+                unit_index[ukey] = len(units)
+                units.append((ukey, [candidate]))
+            else:
+                units[idx][1].append(candidate)
+
+        admitted_uuids = {c.uuid for c in admitted}
+        unadmitted_seg_keys: set[Tuple[str, object]] = set()
+        for candidate in all_candidates:
+            if candidate.uuid in admitted_uuids:
+                continue
+            ukey = _atomic_unit_key(candidate)
+            if ukey[0] == "seg":
+                unadmitted_seg_keys.add(ukey)
+
+        complete_units = [
+            unit for unit in units if unit[0] not in unadmitted_seg_keys
+        ]
+        complete_candidate_count = len(pinned) + sum(
+            len(members) for _, members in complete_units
+        )
+        min_required = wave_groups if len(admitted) >= wave_groups else 1
+        if complete_candidate_count >= min_required:
+            units = complete_units
+
+        if not units:
+            kept_uuids = {c.uuid for c in pinned}
+            return [c for c in admitted if c.uuid in kept_uuids]
+
+        def _members_compute_tokens(
+            members: Sequence[PrefillCandidate],
+        ) -> int:
+            seen_segments: set[int] = set()
+            total = 0
+            for member in members:
+                total += PrefillScheduler.wave_computed_tokens(
+                    member, seen_segments
+                )
+                seen_segments.update(
+                    int(key)
+                    for key, pages in member.shared_prefix_segments
+                    if int(pages) > 0
+                )
+            return total
+
+        pinned_loads = [0] * wave_groups
+        pinned_counts = [0] * wave_groups
+        pinned_segments: List[set[int]] = [set() for _ in range(wave_groups)]
+        pinned_seq_lengths: List[List[int]] = [[] for _ in range(wave_groups)]
+        for candidate in pinned:
+            rank = int(candidate.assigned_rank)
+            if not 0 <= rank < wave_groups:
+                raise ValueError(
+                    f"pinned candidate {candidate.uuid} has assigned_rank="
+                    f"{rank} outside {wave_groups} wave groups"
+                )
+            computed = PrefillScheduler.wave_computed_tokens(
+                candidate, pinned_segments[rank]
+            )
+            pinned_loads[rank] += computed
+            pinned_seq_lengths[rank].append(computed)
+            pinned_segments[rank].update(
+                int(key)
+                for key, pages in candidate.shared_prefix_segments
+                if int(pages) > 0
+            )
+            pinned_counts[rank] += 1
+
+        unit_specs: List[Tuple[int, int, int, List[PrefillCandidate]]] = [
+            (
+                _members_compute_tokens(members),
+                len(members),
+                order_idx,
+                members,
+            )
+            for order_idx, (_, members) in enumerate(units)
+        ]
+
+        def _pack_rank_seq_lengths(prefix_len: int) -> Tuple[List[int], List[List[int]]]:
+            loads = list(pinned_loads)
+            counts = list(pinned_counts)
+            rank_segments = [set(s) for s in pinned_segments]
+            rank_seqs = [list(s) for s in pinned_seq_lengths]
+            ordered_items = sorted(
+                unit_specs[:prefix_len],
+                key=lambda item: (-item[0], -item[1], item[2]),
+            )
+
+            def _assign_members(rank_idx: int, piece: Sequence[PrefillCandidate]) -> None:
+                segs = rank_segments[rank_idx]
+                seqs = rank_seqs[rank_idx]
+                for member in piece:
+                    computed = PrefillScheduler.wave_computed_tokens(member, segs)
+                    loads[rank_idx] += computed
+                    seqs.append(computed)
+                    segs.update(
+                        int(key)
+                        for key, pages in member.shared_prefix_segments
+                        if int(pages) > 0
+                    )
+                counts[rank_idx] += len(piece)
+
+            for _, count, _, members in ordered_items:
+                best_rank: Optional[int] = None
+                best_key: Optional[Tuple[int, int, int]] = None
+                for rank in range(wave_groups):
+                    if (
+                        rank_caps is not None
+                        and counts[rank] + count > rank_caps[rank]
+                    ):
+                        continue
+                    rkey = (loads[rank], counts[rank], rank)
+                    if best_key is None or rkey < best_key:
+                        best_key = rkey
+                        best_rank = rank
+                if best_rank is not None:
+                    _assign_members(best_rank, members)
+                    continue
+                # Unit exceeds every single rank's remaining slot cap: model
+                # the prefix-order split across the ranks with largest room.
+                offset = 0
+                remaining = count
+                while remaining > 0:
+                    split_rank = max(
+                        range(wave_groups),
+                        key=lambda r: (
+                            (rank_caps[r] - counts[r])
+                            if rank_caps is not None
+                            else remaining,
+                            -loads[r],
+                            -r,
+                        ),
+                    )
+                    room = (
+                        rank_caps[split_rank] - counts[split_rank]
+                        if rank_caps is not None
+                        else remaining
+                    )
+                    if room <= 0:
+                        break
+                    take = min(remaining, room)
+                    piece = members[offset : offset + take]
+                    _assign_members(split_rank, piece)
+                    offset += take
+                    remaining -= take
+            return loads, rank_seqs
+
+        initial_loads, initial_rank_seqs = _pack_rank_seq_lengths(len(unit_specs))
+        max_unit_cost = max(item[0] for item in unit_specs)
+        max_initial_load = max(initial_loads)
+        if max_unit_cost > 0 and max_initial_load > 0:
+            budget_pass = (
+                max(1, int(micro_batch_token_cap))
+                if micro_batch_token_cap is not None and int(micro_batch_token_cap) > 0
+                else (
+                    max(1, int(group_compute_token_budget) // 4)
+                    if group_compute_token_budget is not None
+                    else None
+                )
+            )
+            pass_tokens = budget_pass if budget_pass is not None else max_unit_cost
+
+            def _count_micro_batch_passes(seq_lens: Sequence[int]) -> int:
+                # Exact pure-Python pass count matching
+                # batchgen.prefill.prepack.build_prefill_micro_batches
+                # (keeps batchgen.worker.prefill torch-free and K15-pure).
+                num_seqs = len(seq_lens)
+                if num_seqs == 0:
+                    return 0
+                total_tokens = sum(seq_lens)
+                total_l2 = sum(s * s for s in seq_lens)
+                est_num_mb = max(1, (total_tokens + pass_tokens - 1) // pass_tokens)
+                l2_cap = int(1.2 * total_l2 / est_num_mb) if est_num_mb > 0 else 0
+                passes = 0
+                batch_start = 0
+                cur_tokens = 0
+                cur_l2 = 0
+                for seq_idx, seq_len in enumerate(seq_lens):
+                    seq_l2 = seq_len * seq_len
+                    over_tokens = cur_tokens + seq_len > pass_tokens
+                    over_l2 = (l2_cap > 0) and (cur_l2 + seq_l2 > l2_cap)
+                    if (over_tokens or over_l2) and cur_tokens > 0:
+                        passes += 1
+                        batch_start = seq_idx
+                        cur_tokens = 0
+                        cur_l2 = 0
+                    cur_tokens += seq_len
+                    cur_l2 += seq_l2
+                if batch_start < num_seqs:
+                    passes += 1
+                return passes
+
+            def _rank_passes(rank_seqs: Sequence[Sequence[int]]) -> List[int]:
+                return [_count_micro_batch_passes(seq_lens) for seq_lens in rank_seqs]
+
+            initial_passes = _rank_passes(initial_rank_seqs)
+            initial_max_passes = max(initial_passes)
+            initial_min_passes = min(initial_passes)
+            if (
+                initial_max_passes > initial_min_passes
+                and initial_max_passes > 1
+            ):
+                for keep in range(len(unit_specs) - 1, 0, -1):
+                    kept_count = len(pinned) + sum(
+                        item[1] for item in unit_specs[:keep]
+                    )
+                    if (
+                        len(admitted) >= wave_groups
+                        and kept_count < wave_groups
+                    ):
+                        break
+                    _, candidate_seqs = _pack_rank_seq_lengths(keep)
+                    candidate_passes = _rank_passes(candidate_seqs)
+                    if max(candidate_passes) < initial_max_passes:
+                        units = units[:keep]
+                        break
+
+        kept_uuids = {c.uuid for c in pinned}
+        for _, members in units:
+            for member in members:
+                kept_uuids.add(member.uuid)
+        return [c for c in admitted if c.uuid in kept_uuids]
 
 
 # Consecutive scheduler iterations that may admit nothing, with nothing live

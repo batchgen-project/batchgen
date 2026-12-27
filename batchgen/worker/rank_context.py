@@ -7,12 +7,14 @@ Out of scope: Initializing process groups or moving sequence state.
 
 ``RankContext`` is built once, after the parallel strategy manager exists
 (that is when the decode attention TP group size G becomes known), and never
-changes afterwards. It is the single owner of three terms:
+changes afterwards. It is the single owner of:
 
 * "node of a rank": ``node_of_rank`` / ``RankContext.node_of``. Every
   host-KV, trajectory-book and memfd computation that needs a rank's physical
   node goes through it.
 * the physical node COUNT: ``RankContext.num_nodes``.
+* prefill execution: ``owns_prefill_sequence`` selects the attention group
+  that produces a sequence's prompt state and first token.
 * decode-group ownership of a sequence: ``owns_sequence`` (which ranks bind
   the sequence into their local maps) and ``owns_host_kv`` (the single rank
   that drives the per-node shared host-KV region). The decode-group geometry
@@ -66,6 +68,42 @@ class RankContext:
     local_rank: int
     local_world_size: int
     decode_group_size: int
+    prefill_group_size: int | None = None
+
+    def __post_init__(self) -> None:
+        # Callers that only supply decode geometry describe a single layout.
+        if self.prefill_group_size is None:
+            object.__setattr__(self, "prefill_group_size", self.decode_group_size)
+        if self.prefill_group_size < 1 or self.decode_group_size % self.prefill_group_size:
+            raise ValueError(
+                f"prefill attention group {self.prefill_group_size} must divide "
+                f"decode attention group {self.decode_group_size}"
+            )
+
+    @property
+    def cross_group_prefill(self) -> bool:
+        return self.prefill_group_size < self.decode_group_size
+
+    def prefill_leader(self, seq) -> int:
+        """First rank of the attention group executing this prompt."""
+        if not self.cross_group_prefill:
+            if self.decode_group_size == 1:
+                return seq.assigned_rank
+            return host_kv_owner_rank(seq.decode_dp_group, self.decode_group_size)
+        rank = seq.assigned_rank
+        if (rank is None or not 0 <= rank < self.world_size
+                or rank // self.decode_group_size != seq.decode_dp_group):
+            raise ValueError(
+                f"prefill rank {rank} outside decode group {seq.decode_dp_group} "
+                f"of size {self.decode_group_size}"
+            )
+        return rank - rank % self.prefill_group_size
+
+    def owns_prefill_sequence(self, seq) -> bool:
+        """Select forward rows independently of replicated decode bindings."""
+        if not self.cross_group_prefill:
+            return self.owns_sequence(seq)
+        return self.prefill_leader(seq) == self.rank - self.rank % self.prefill_group_size
 
     def node_of(self, rank: int) -> int:
         """Physical node id of ``rank`` (any global rank, not only this one)."""
@@ -86,18 +124,7 @@ class RankContext:
         return max(1, math.ceil(self.world_size / self.local_world_size))
 
     def owns_sequence(self, seq) -> bool:
-        """Whether this rank binds ``seq`` into its LOCAL maps and drives it
-        through prefill/decode.
-
-        Pure DP (G == 1, the validated path): the single ``assigned_rank`` owns
-        it. Option 1 unified resident TP (G > 1): ALL G ranks of the
-        sequence's ``decode_dp_group`` hold it. The group runs prefill and
-        decode in TP-G lockstep on identical sequences (replicated attention,
-        head-sharded KDA state), so the o_proj all_reduce couples matching
-        tokens and no prefill->decode reshard is ever needed. Requires
-        ``decode_dp_group`` to be stamped (done at admission / prefill config
-        before binding).
-        """
+        """Bind the row for every decode participant, including during prefill."""
         G = self.decode_group_size
         if G <= 1:
             return seq.assigned_rank == self.rank

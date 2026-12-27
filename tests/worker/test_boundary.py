@@ -96,6 +96,7 @@ def _req(
     global_candidate_info=None, per_node_host_stats=None, seq_meta=None,
     chunk_size=64, enable_host_kv_eviction=False,
     attn_tp_size=1, per_rank_total=None, max_rank_bsz=0,
+    per_rank_free_state_slots=(),
 ):
     if seq_meta is None:
         seq_meta = {u: _meta(i) for i, u in enumerate(decode_uuids)}
@@ -117,6 +118,7 @@ def _req(
         enable_host_kv_eviction=enable_host_kv_eviction,
         attn_tp_size=attn_tp_size,
         max_rank_bsz=max_rank_bsz,
+        per_rank_free_state_slots=tuple(per_rank_free_state_slots),
     )
 
 
@@ -324,7 +326,7 @@ def test_boundary_capacity_validation_precedes_rank0_broadcast():
         if isinstance(node, ast.FunctionDef) and node.name == "dispatch_page_boundary"
     ]
     boundary_source = ast.get_source_segment(source, dispatch)
-    uuid_guard = boundary_source.index("all_gather_object(all_decode_sets")
+    uuid_guard = boundary_source.index("verify_decode_set_agreement(")
     empty_return = boundary_source.index("if not decode_uuids:")
     # The gather and the rank-0 decision live in BoundaryPlanner.plan.
     planner_source = (package / "worker" / "admission" / "boundary_planner.py").read_text()
@@ -833,3 +835,64 @@ def test_growth_phase_reclaims_before_the_fresh_preflight():
     gather = ast.unparse(_kv_engine_method_node("_gather_host_kv_stats_by_node"))
     assert "count_releasable_pages(0)" in gather
     assert "'num_reclaimable_pages'" in gather
+
+
+def test_boundary_load_bounds_new_prefilled_by_onhold_state_holders():
+    # Active: 1 IN_DECODE row. Candidates: 2 ON_HOLD rows (1 fits free KV,
+    # 1 too big so it remains ON_HOLD holding its state slot) + 3 PREFILLED
+    # rows. With max_rank_bsz=4, live holders are 1 IN_DECODE + 2 ON_HOLD = 3,
+    # so only 1 new PREFILLED row may load alongside the resumed ON_HOLD row.
+    state = {
+        "dec-0": _state(assigned_rank=0, gpu_pages_allocated=4),
+    }
+    candidates = {
+        "oh-fit": {
+            "pages_needed": 4,
+            "assigned_rank": 0,
+            "decode_dp_group": None,
+            "status": "ON_HOLD",
+            "decoded_length": 0,
+        },
+        "oh-big": {
+            "pages_needed": 90,
+            "assigned_rank": 0,
+            "decode_dp_group": None,
+            "status": "ON_HOLD",
+            "decoded_length": 0,
+        },
+        "pf-0": {
+            "pages_needed": 4,
+            "assigned_rank": 0,
+            "decode_dp_group": None,
+            "status": "PREFILLED",
+            "decoded_length": 0,
+        },
+        "pf-1": {
+            "pages_needed": 4,
+            "assigned_rank": 0,
+            "decode_dp_group": None,
+            "status": "PREFILLED",
+            "decoded_length": 0,
+        },
+    }
+    seq_meta = {
+        "dec-0": _meta(0),
+        "pf-0": _meta(1),
+        "pf-1": _meta(2),
+        "oh-fit": _meta(100),
+        "oh-big": _meta(101),
+    }
+    plan = BoundaryHandler.compute_decisions(
+        _req(
+            decode_uuids=["dec-0"],
+            global_seq_state=state,
+            global_candidate_info=candidates,
+            per_rank_free=[50],
+            per_rank_total=[100],
+            world_size=1,
+            seq_meta=seq_meta,
+            max_rank_bsz=4,
+            per_rank_free_state_slots=[1],
+        )
+    )
+    assert plan.new_load_uuids == ["oh-fit", "pf-0"]

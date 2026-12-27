@@ -54,19 +54,22 @@ MODULE_CONTRACT = {
         "pool.assign_rank",
         "pool.get_sequence",
         "pool.get_sequence().assigned_rank",
+        "pool.get_sequence().status",
         "pool.get_sequence().uuid",
         "pool[].assigned_rank",
+        "pool[].status",
         "pool[].uuid",
         "prefix_reuse.stamp_prefix_prefill_order",
         "prompt_ids[].numel",
+        "rank_ctx.decode_group_size",
         "rank_ctx.owns_sequence",
         "rank_ctx.rank",
         "rank_ctx.world_size",
         "response_queue.put",
         "seq.prompt_length",
+        "seq.uuid",
         "seqs[].decode_dp_group",
         "seqs[].evicted_from_dp_group",
-        "seqs[].image_digest",
         "seqs[].prompt_length",
         "seqs[].status",
         "seqs[].uuid",
@@ -458,18 +461,39 @@ class IntakePolicy:
             if callable(prefill_prefix_pool_enabled)
             else bool(prefill_prefix_pool_enabled)
         )
-        if is_pool_enabled:
-            if stamp_prefix_prefill_order is not None:
-                stamp_prefix_prefill_order(valid_uuids)
-            elif packing_mode_enabled is not None:
-                prefix_reuse.stamp_prefix_prefill_order(
-                    valid_uuids, global_batch=resolved_pool, traj_store=resolved_traj,
-                    packing_mode_enabled=packing_mode_enabled,
-                )
-        if assign_ranks is not None:
-            assign_ranks(valid_uuids)
-        if assign_decode_dp_groups is not None:
-            assign_decode_dp_groups(valid_uuids)
+        # Reuse the already-materialized prompt tensors across admission-time
+        # prefix ordering and rank/group packing so we do not re-copy every
+        # prompt out of QueryBook multiple times.
+        prompt_cache = {seq.uuid: token_ids for seq, token_ids in valid_pairs}
+        prev_cache = (
+            None
+            if resolved_traj is None
+            else getattr(resolved_traj, "_admitted_prompt_tokens_cache", None)
+        )
+        if resolved_traj is not None:
+            try:
+                resolved_traj._admitted_prompt_tokens_cache = prompt_cache
+            except AttributeError:
+                pass
+        try:
+            if is_pool_enabled:
+                if stamp_prefix_prefill_order is not None:
+                    stamp_prefix_prefill_order(valid_uuids)
+                elif packing_mode_enabled is not None:
+                    prefix_reuse.stamp_prefix_prefill_order(
+                        valid_uuids, global_batch=resolved_pool, traj_store=resolved_traj,
+                        packing_mode_enabled=packing_mode_enabled,
+                    )
+            if assign_ranks is not None:
+                assign_ranks(valid_uuids)
+            if assign_decode_dp_groups is not None:
+                assign_decode_dp_groups(valid_uuids)
+        finally:
+            if resolved_traj is not None:
+                try:
+                    resolved_traj._admitted_prompt_tokens_cache = prev_cache
+                except AttributeError:
+                    pass
 
         if decode_state is not None:
             from batchgen.worker.token_logprobs import TokenLogprobHistory
@@ -558,10 +582,17 @@ class IntakePolicy:
                 continue
             fixed.append((int(seq.decode_dp_group), pinned_load(seq)))
 
-        prompts = [
-            planning_tokens(seq, resolved_tokens(seq, length=seq.prompt_length).tolist())
-            for seq in queued
-        ]
+        cached_prompts = (
+            None
+            if resolved_traj is None
+            else getattr(resolved_traj, "_admitted_prompt_tokens_cache", None)
+        )
+        prompts = []
+        for seq in queued:
+            tok = None if cached_prompts is None else cached_prompts.get(seq.uuid)
+            if tok is None or int(tok.numel()) != int(seq.prompt_length):
+                tok = resolved_tokens(seq, length=seq.prompt_length)
+            prompts.append(planning_tokens(seq, tok))
         packed = iter(pack_groups_for_sharing(
             prompts,
             num_groups=num_dp,
@@ -582,7 +613,7 @@ class IntakePolicy:
         ctx: Optional[IntakeContext],
         seqs: Sequence[Any],
         ranks: Sequence[int],
-        prompts: Sequence[List[int]],
+        prompts: Sequence[Any],
         fixed: Sequence[Tuple[int, float]],
         *,
         rank_ctx: Optional[Any] = None,
@@ -590,6 +621,7 @@ class IntakePolicy:
         traj_store: Optional[Any] = None,
         trajectory_tokens: Optional[Callable[..., torch.Tensor]] = None,
         dist_module: Any = None,
+        max_items_per_rank: Any = None,
     ) -> None:
         """Single-point cross-rank determinism check for prefix rank packing."""
         if dist_module is None:
@@ -611,15 +643,20 @@ class IntakePolicy:
         for index, assigned in enumerate(ranks):
             digest = (digest * 1_000_003 + (index + 1) * 131 + assigned + 1) % mod
         hasher = hashlib.blake2b(digest_size=7)
-        for seq in seqs:
-            hasher.update(
-                resolved_tokens(seq, length=seq.prompt_length).numpy().tobytes()
+        for seq, prompt in zip(seqs, prompts):
+            tok = (
+                prompt
+                if isinstance(prompt, torch.Tensor)
+                else resolved_tokens(seq, length=seq.prompt_length)
             )
+            hasher.update(tok.numpy().tobytes())
             if identity := digest_bytes(seq):
                 hasher.update(identity)
             hasher.update(int(seq.prompt_length).to_bytes(8, "little"))
         for fixed_rank, load in fixed:
             hasher.update(f"{fixed_rank}:{load:.9e};".encode())
+        if max_items_per_rank is not None:
+            hasher.update(f"caps:{list(max_items_per_rank)};".encode())
         inputs = int.from_bytes(hasher.digest(), "little")
 
         check = torch.tensor(
@@ -635,10 +672,14 @@ class IntakePolicy:
             per_prompt = torch.tensor(
                 [
                     int.from_bytes(hashlib.blake2b(
-                        resolved_tokens(seq, length=seq.prompt_length).numpy().tobytes(),
+                        (
+                            prompt
+                            if isinstance(prompt, torch.Tensor)
+                            else resolved_tokens(seq, length=seq.prompt_length)
+                        ).numpy().tobytes(),
                         digest_size=7,
                     ).digest(), "little")
-                    for seq in seqs
+                    for seq, prompt in zip(seqs, prompts)
                 ] + [getattr(seq, "_buffer_slot", -1) for seq in seqs],
                 dtype=torch.int64,
                 device=resolved_device,
@@ -683,9 +724,15 @@ class IntakePolicy:
         trajectory_tokens: Optional[Callable[..., torch.Tensor]] = None,
         release_slot: Optional[Callable] = None,
         dist_module: Any = None,
+        max_items_per_rank: Any = None,
     ) -> None:
         """Keep prompts sharing a prefix on one DP rank."""
-        if current_wave and rank_ctx is not None and rank_ctx.decode_group_size > 1:
+        if (
+            current_wave
+            and rank_ctx is not None
+            and rank_ctx.decode_group_size > 1
+            and not getattr(rank_ctx, "cross_group_prefill", False)
+        ):
             raise RuntimeError(
                 "Pure-DP wave rank reassignment (current_wave=True) is invalid "
                 "under replicated TP-G ownership (decode_group_size > 1)"
@@ -719,6 +766,18 @@ class IntakePolicy:
         resolved_tokens = (
             trajectory_tokens if trajectory_tokens is not None else resolved_traj.tokens
         )
+        cached_prompts = (
+            None
+            if resolved_traj is None
+            else getattr(resolved_traj, "_admitted_prompt_tokens_cache", None)
+        )
+
+        def prompt_tokens(seq) -> torch.Tensor:
+            if cached_prompts is not None:
+                tok = cached_prompts.get(seq.uuid)
+                if tok is not None and int(tok.numel()) == int(seq.prompt_length):
+                    return tok
+            return resolved_tokens(seq, length=seq.prompt_length)
 
         pending = set(uuids)
         seqs = [
@@ -773,10 +832,7 @@ class IntakePolicy:
                 else:
                     queued.append(seq)
             seqs = queued
-            prompts = [
-                planning_tokens(seq, resolved_tokens(seq, length=seq.prompt_length).tolist())
-                for seq in seqs
-            ]
+            prompts = [planning_tokens(seq, prompt_tokens(seq)) for seq in seqs]
             packing = pack_wave_ranks(
                 prompts,
                 world_size=resolved_world_size,
@@ -784,6 +840,7 @@ class IntakePolicy:
                 chunk_tokens=chunk_tokens,
                 profile=profile,
                 fixed=fixed,
+                max_items_per_rank=max_items_per_rank,
             )
             ranks = packing.ranks
             IntakePolicy.verify_rank_assignment_determinism(
@@ -797,23 +854,43 @@ class IntakePolicy:
                 traj_store=resolved_traj,
                 trajectory_tokens=resolved_tokens,
                 dist_module=dist_module,
+                max_items_per_rank=max_items_per_rank,
             )
         else:
+            if max_items_per_rank is not None:
+                raise RuntimeError(
+                    "per-rank item caps need --prefix-rank-assignment-mode packing_v2"
+                )
             loads = [0] * resolved_world_size
             if not current_wave:
+                owes_prefill = (
+                    SequenceStatus.QUEUEING,
+                    SequenceStatus.IN_PREFILL,
+                    SequenceStatus.EVICTED,
+                )
                 for seq in resolved_pool:
-                    if seq.uuid in pending or seq.assigned_rank is None:
+                    if (
+                        seq.uuid in pending
+                        or seq.assigned_rank is None
+                        or seq.status not in owes_prefill
+                    ):
                         continue
                     loads[seq.assigned_rank] += int(getattr(seq, "prompt_length", 0) or 0)
             ranks = assign_ranks_for_sharing(
-                [planning_tokens(seq, resolved_tokens(seq, length=seq.prompt_length).tolist()) for seq in seqs],
+                [planning_tokens(seq, prompt_tokens(seq)) for seq in seqs],
                 world_size=resolved_world_size,
                 block_tokens=resolved_page_tokens,
                 initial_loads=loads,
             )
 
+        single_owner = int(getattr(rank_ctx, "decode_group_size", 1)) <= 1
         for seq, assigned in zip(seqs, ranks):
-            if current_wave and seq.assigned_rank == resolved_rank and assigned != resolved_rank:
+            if (
+                current_wave
+                and single_owner
+                and seq.assigned_rank == resolved_rank
+                and assigned != resolved_rank
+            ):
                 local_idx = release_slot(
                     seq.uuid,
                     query_book=query_book,
@@ -858,10 +935,20 @@ def assign_admitted_sequences_to_ranks(
     use_l2 = os.environ.get("BATCHGEN_L2_BALANCE", "1") == "1"
 
     if use_l2:
-        # Per-rank load = sum of (prompt_length ** 2) over already-assigned seqs.
+        # Per-rank load = sum of (prompt_length ** 2) over already-assigned seqs
+        # that still owe prefill.
+        owes_prefill = (
+            SequenceStatus.QUEUEING,
+            SequenceStatus.IN_PREFILL,
+            SequenceStatus.EVICTED,
+        )
         rank_load = [0.0] * resolved_world_size
         for seq in pool:
-            if seq.uuid in uuids or seq.assigned_rank is None:
+            if (
+                seq.uuid in uuids
+                or seq.assigned_rank is None
+                or seq.status not in owes_prefill
+            ):
                 continue
             L = getattr(seq, "prompt_length", 0) or 0
             rank_load[seq.assigned_rank] += float(L) * float(L)

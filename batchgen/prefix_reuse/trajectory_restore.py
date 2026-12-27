@@ -58,31 +58,41 @@ suffix-prefill kernel can be enqueued ahead of the copy.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
 from typing import Callable, Mapping, NoReturn, Sequence
 
-from batchgen.prefix_reuse.trajectory_commit import (
-    PREFIX as COMMIT_LOG_PREFIX,
+# Slice 2 shares Slice 1b's debug-state key: ONE flag governs the whole
+# trajectory path, so an operator cannot turn commits on and lookups off and
+# get a half-wired mechanism. Re-exported so the worker has one import site.
+from batchgen.prefix_reuse import trajectory_commit as _trajectory_commit
+from batchgen.prefix_reuse.trajectory_commit import (  # noqa: E402
+    DEBUG_FLAG,
     SNAPSHOT_CHUNK_NAMES,
     SnapshotArena,
     SnapshotArenaCorrupt,
     SnapshotLayout,
     TrajectorySnapshotShapeMismatch,
     TrajectoryStateUnavailable,
+    _build_direct_host_page_target,
+    _copy_snapshot_pages,
+    _cpu_transfer,
+    _direct_page_io,
+    _run_page_tasks,
+    _snapshot_dma_pools,
+    _snapshot_pool_views,
+    _wire_copy,
     merge_unit_chunks,
     rank_unit_window,
 )
+from batchgen.prefix_reuse.trajectory_commit import (
+    PREFIX as COMMIT_LOG_PREFIX,
+)
+from batchgen.prefix_reuse.trajectory_commit import (
+    trajectory_commit_enabled as trajectory_reuse_enabled,
+)
 from batchgen.prefix_reuse.trajectory_frontier import (
     TrajectoryFrontierRecord,
-)
-
-
-# Slice 2 shares Slice 1b's debug-state key: ONE flag governs the whole
-# trajectory path, so an operator cannot turn commits on and lookups off and
-# get a half-wired mechanism. Re-exported so the worker has one import site.
-from batchgen.prefix_reuse.trajectory_commit import (  # noqa: E402
-    DEBUG_FLAG,
-    trajectory_commit_enabled as trajectory_reuse_enabled,
 )
 
 PREFIX = "TRAJECTORY_RESTORE"
@@ -360,6 +370,15 @@ class HostKVSnapshotArenaReader:
             self._torch = torch
         return self._torch
 
+    def direct_page_target(
+        self,
+        arenas_by_sid: Mapping[int, SnapshotArena],
+        unit_indices: Sequence[int],
+    ):
+        return _build_direct_host_page_target(
+            self._host_views_provider, arenas_by_sid, unit_indices
+        )
+
     def read(
         self,
         arena: SnapshotArena,
@@ -386,6 +405,10 @@ class HostKVSnapshotArenaReader:
                 "no Host KV worker views to read a snapshot arena from"
             )
         needed = int(layout.total_bytes)
+        if _direct_page_io(views):
+            blob = torch.empty(needed, device="cpu", dtype=torch.uint8)
+            _copy_snapshot_pages(views, arena.unit_window(unit_index), (blob,), write=False)
+            return blob.split(layout.chunk_bytes)
         pseudo_sid = int(self._next_pseudo_sid())
         if pseudo_sid >= 0:
             raise SnapshotArenaCorrupt(
@@ -437,6 +460,111 @@ class HostKVSnapshotArenaReader:
             )
         return chunks
 
+    def read_into(
+        self,
+        arena: SnapshotArena,
+        *,
+        layout: SnapshotLayout,
+        unit_index: int = 0,
+        destination,
+    ) -> int:
+        """Read one unit blob verbatim into a preallocated 1D CPU uint8 buffer.
+
+        Uses ``view.read_sequence_kv_into_buffer`` when available (zero extra
+        allocations and no ``torch.cat`` across KV groups), or copies out of
+        ``read_sequence_kv_to_cpu`` for views without that method. Returns
+        exact bytes written (equal to ``layout.total_bytes``).
+        """
+
+        torch = self._torch_module()
+        if len(layout.chunk_bytes) != len(SNAPSHOT_CHUNK_NAMES):
+            raise TrajectorySnapshotShapeMismatch(
+                f"a KDA snapshot is {len(SNAPSHOT_CHUNK_NAMES)} chunks "
+                f"({', '.join(SNAPSHOT_CHUNK_NAMES)}), the layout gave "
+                f"{len(layout.chunk_bytes)}"
+            )
+        needed = int(layout.total_bytes)
+        if (
+            destination.dim() != 1
+            or destination.dtype != torch.uint8
+            or destination.device.type != "cpu"
+            or not destination.is_contiguous()
+        ):
+            raise TrajectorySnapshotShapeMismatch(
+                "snapshot arena read_into requires a 1D contiguous CPU uint8 "
+                "destination buffer"
+            )
+        if int(destination.numel()) < needed:
+            raise TrajectorySnapshotShapeMismatch(
+                f"snapshot arena destination holds {int(destination.numel())} B "
+                f"but the blob needs {needed} B"
+            )
+        views = dict(self._host_views_provider())
+        if not views:
+            raise SnapshotArenaCorrupt(
+                "no Host KV worker views to read a snapshot arena from"
+            )
+        if _direct_page_io(views):
+            _copy_snapshot_pages(
+                views, arena.unit_window(unit_index), (destination[:needed],), write=False
+            )
+            return needed
+        pseudo_sid = int(self._next_pseudo_sid())
+        if pseudo_sid >= 0:
+            raise SnapshotArenaCorrupt(
+                "a snapshot arena must be read under a NEGATIVE pseudo "
+                f"sequence id so it cannot collide with a real sequence, got "
+                f"{pseudo_sid}"
+            )
+        window_by_group = arena.unit_window(int(unit_index))
+        collected = 0
+        registered: list[int] = []
+        try:
+            for group_id, page_ids in sorted(window_by_group.items()):
+                view = views.get(int(group_id))
+                if view is None:
+                    raise SnapshotArenaCorrupt(
+                        "missing Host KV worker view for snapshot arena group "
+                        f"{group_id}"
+                    )
+                view.register_sequences([pseudo_sid])
+                registered.append(int(group_id))
+                view.attach_shared_prefix_pages(
+                    pseudo_sid, [int(page) for page in page_ids]
+                )
+                remaining = needed - collected
+                target_slice = destination.narrow(0, collected, remaining)
+                if hasattr(view, "read_sequence_kv_into_buffer"):
+                    written = int(
+                        view.read_sequence_kv_into_buffer(
+                            pseudo_sid, target_slice
+                        )
+                    )
+                    if written < 0 or written > remaining:
+                        raise SnapshotArenaCorrupt(
+                            f"snapshot arena group {group_id} reported "
+                            f"{written} B written into a {remaining} B slice"
+                        )
+                    collected += written
+                else:
+                    window = view.read_sequence_kv_to_cpu(pseudo_sid)[0]
+                    flat = window.reshape(-1).view(torch.uint8)
+                    take = min(int(flat.numel()), remaining)
+                    if take > 0:
+                        target_slice[:take].copy_(flat[:take])
+                    collected += take
+                if collected >= needed:
+                    break
+        finally:
+            self._unregister(views, registered, pseudo_sid)
+        if collected < needed:
+            raise SnapshotArenaCorrupt(
+                f"snapshot arena handed back {collected} B of Host pages but "
+                f"the blob is {needed} B; the arena no longer matches its "
+                "profile"
+            )
+        return collected
+
     def _unregister(
         self,
         views: Mapping[int, object],
@@ -486,6 +614,8 @@ class KDAStateSnapshotWriter:
     owned must not be freed by a failed restore.
     """
 
+    supports_direct_page_dma = True
+
     def __init__(
         self,
         *,
@@ -496,6 +626,8 @@ class KDAStateSnapshotWriter:
         self._state_manager_provider = state_manager_provider
         self._profile = profile
         self._torch = torch_module
+        self._restore_transfer: _KDADecodeRestoreTransfer | None = None
+        self._restore_transfer_key = None
 
     @property
     def profile(self):
@@ -520,12 +652,18 @@ class KDAStateSnapshotWriter:
     def has_slot(self, sequence_id: int) -> bool:
         return bool(self._manager().has_sequence_state_item(int(sequence_id)))
 
-    def allocate_slot(self, sequence_id: int) -> int:
+    def allocate_slot(
+        self, sequence_id: int, *, zero_state: bool = True
+    ) -> int:
         """Bind a free slot to the sequence, or report exhaustion by name."""
 
         manager = self._manager()
         try:
-            return int(manager.allocate_state_item(int(sequence_id)))
+            if zero_state:
+                return int(manager.allocate_state_item(int(sequence_id)))
+            return int(
+                manager.allocate_state_item(int(sequence_id), zero_state=False)
+            )
         except Exception as exc:
             if not any(
                 marker in str(exc) for marker in _SLOT_PRESSURE_MARKERS
@@ -536,6 +674,43 @@ class KDAStateSnapshotWriter:
             raise KDAStateSlotsExhausted(
                 f"no free KDA state slot for sequence {sequence_id}: {exc}"
             ) from exc
+
+    def allocate_slots_without_zero(
+        self, sequence_ids: Sequence[int]
+    ) -> list[int]:
+        """Bind free slots for a full-slot decode restore without zeroing pools."""
+
+        sids = [int(seq_id) for seq_id in sequence_ids]
+        if not sids:
+            return []
+        manager = self._manager()
+        batch_fn = getattr(manager, "allocate_slots_without_zero", None)
+        if callable(batch_fn):
+            try:
+                allocated_map = batch_fn(sids)
+                return [int(allocated_map[sid]) for sid in sids]
+            except Exception as exc:
+                if not any(
+                    marker in str(exc) for marker in _SLOT_PRESSURE_MARKERS
+                ):
+                    raise
+                raise KDAStateSlotsExhausted(
+                    f"no free KDA state slots for {len(sids)} sequence(s): {exc}"
+                ) from exc
+        allocated: list[int] = []
+        slots: list[int] = []
+        try:
+            for sid in sids:
+                slots.append(self.allocate_slot(sid))
+                allocated.append(sid)
+            return slots
+        except BaseException:
+            for sid in allocated:
+                try:
+                    self.release_slot(sid)
+                except Exception:
+                    pass
+            raise
 
     def release_slot(self, sequence_id: int) -> None:
         self._manager().release_sequence_states([int(sequence_id)])
@@ -556,13 +731,10 @@ class KDAStateSnapshotWriter:
         torch = self._torch_module()
         manager = self._manager()
         slot = int(manager.get_sequence_state_item(int(sequence_id)))
-        recurrent = manager.get_recurrent_tensors()[:, slot]
-        conv_q, conv_k, conv_v = (
-            tensor[:, slot] for tensor in manager.get_conv_tensors()
-        )
+        targets = tuple(t[:, slot] for t in _snapshot_pool_views(manager))
         return snapshot_chunks_digest([
             tensor.contiguous().reshape(-1).to("cpu").view(torch.uint8)
-            for tensor in (recurrent, conv_q, conv_k, conv_v)
+            for tensor in targets
         ])
 
     def write_slot(
@@ -577,11 +749,7 @@ class KDAStateSnapshotWriter:
                 "into; allocate_slot must run first"
             )
         slot = int(manager.get_sequence_state_item(int(sequence_id)))
-        recurrent = manager.get_recurrent_tensors()[:, slot]
-        conv_q, conv_k, conv_v = (
-            tensor[:, slot] for tensor in manager.get_conv_tensors()
-        )
-        targets = (recurrent, conv_q, conv_k, conv_v)
+        targets = tuple(t[:, slot] for t in _snapshot_pool_views(manager))
         if len(chunks) != len(targets):
             raise TrajectorySnapshotShapeMismatch(
                 f"a KDA snapshot is {len(targets)} chunks "
@@ -619,6 +787,642 @@ class KDAStateSnapshotWriter:
         source = source.view(target.dtype).reshape(target.shape)
         target.copy_(source)
         return expected
+
+    def begin_restore_sequences(
+        self,
+        sequence_ids: Sequence[int],
+        *,
+        unit_profile,
+        unit_indices: Sequence[int],
+        read_unit_into: Callable,
+        direct_target=None,
+    ) -> PendingRestoreHandle:
+        """Start restoring this rank's decode wave from host records without blocking.
+
+        On CUDA devices, submits H2D + unpack to the dedicated background
+        transfer/unpack streams and returns a ``PendingRestoreHandle`` whose
+        ``done_event`` is awaited on the compute stream by
+        ``finish_restore_sequences`` (zero CPU synchronize). On CPU-only
+        pools, copies inline and returns an already-completed handle.
+        """
+        sids = tuple(int(sid) for sid in sequence_ids)
+        if not sids:
+            return PendingRestoreHandle(
+                sequence_ids=(),
+                slots=(),
+                bytes_per_sequence=0,
+                completed=True,
+            )
+        manager = self._manager()
+        slots = tuple(self._slot_for(manager, sid) for sid in sids)
+        torch = self._torch_module()
+        units = tuple(int(unit) for unit in unit_indices)
+        layout = getattr(manager, "recurrent_layout", "kv")
+        pools = _snapshot_dma_pools(manager, layout)
+        if _cpu_transfer(torch, pools):
+            shard = replace(
+                unit_profile, num_heads=unit_profile.num_heads * len(units),
+                conv_dim=unit_profile.conv_dim * len(units),
+            )
+            snap_layout = SnapshotLayout(shard)
+            unit_bytes = snap_layout.total_bytes // len(units)
+            wire = torch.empty((1, len(units), unit_bytes),
+                               device="cpu", dtype=torch.uint8)
+            native_cpu = direct_target is not None
+            for sid, slot in zip(sids, slots, strict=True):
+                copied = False
+                if native_cpu:
+                    copied = _trajectory_commit._copy_kda_snapshot_pages_cpu(
+                        wire.reshape(-1, unit_bytes),
+                        direct_target.group_layer_bases,
+                        direct_target.group_page_bytes,
+                        direct_target.group_page_counts,
+                        direct_target.unit_page_ids_for((sid,)),
+                        unit_bytes,
+                        to_host=False,
+                    )
+                    if not copied:
+                        native_cpu = False
+                if not copied:
+                    _run_page_tasks(read_unit_into, (
+                        (sid, unit, wire[0, pos]) for pos, unit in enumerate(units)
+                    ))
+                _wire_copy(pools, (slot,), wire, snap_layout, pack=False)
+            outcomes = tuple((slot, snap_layout.total_bytes) for slot in slots)
+            return PendingRestoreHandle(
+                sequence_ids=sids,
+                slots=slots,
+                bytes_per_sequence=snap_layout.total_bytes,
+                completed=True,
+                outcomes=outcomes,
+            )
+        key = (pools[0].device, unit_profile, len(units), layout)
+        if self._restore_transfer is None or self._restore_transfer_key != key:
+            if self._restore_transfer is not None:
+                self._restore_transfer.close()
+            self._restore_transfer = _KDADecodeRestoreTransfer(
+                torch, pools[0].device, unit_profile, len(units)
+            )
+            self._restore_transfer_key = key
+        return self._restore_transfer.begin(
+            pools,
+            sids,
+            slots,
+            units,
+            read_unit_into,
+            direct_target=direct_target,
+        )
+
+    def finish_restore_sequences(
+        self, handle: PendingRestoreHandle | None
+    ) -> int:
+        """Order ``compute_stream`` after an in-flight restore without CPU sync.
+
+        Returns the number of sequences restored (0 when ``handle`` is ``None``
+        or empty). Populates ``handle.outcomes`` with ``((slot, bytes), ...)``
+        in ``handle.sequence_ids`` order.
+        """
+        if handle is None or not handle.sequence_ids:
+            if handle is not None:
+                handle.finished = True
+            return 0
+        if handle.finished:
+            raise TrajectoryRestoreError(
+                "pending KDA decode restore handle was already finished"
+            )
+        handle.finished = True
+        if not handle.completed:
+            assert handle._transfer is not None
+            bytes_per_sequence = handle._transfer.finish(handle)
+            handle.outcomes = tuple(
+                (slot, bytes_per_sequence) for slot in handle.slots
+            )
+            handle.completed = True
+        return len(handle.sequence_ids)
+
+    def abort_restore_sequences(
+        self, handle: PendingRestoreHandle | None
+    ) -> None:
+        """Drain an in-flight async restore so its slots can be safely released."""
+        if handle is None or handle.finished:
+            return
+        handle.finished = True
+        if not handle.completed and handle._transfer is not None:
+            handle._transfer.abort(handle)
+            handle.completed = True
+
+    def restore_sequences(
+        self,
+        sequence_ids: Sequence[int],
+        *,
+        unit_profile,
+        unit_indices: Sequence[int],
+        read_unit_into: Callable,
+        direct_target=None,
+    ) -> int:
+        """Synchronously enqueue and stream-order a decode KDA restore wave."""
+        handle = self.begin_restore_sequences(
+            sequence_ids,
+            unit_profile=unit_profile,
+            unit_indices=unit_indices,
+            read_unit_into=read_unit_into,
+            direct_target=direct_target,
+        )
+        return self.finish_restore_sequences(handle)
+
+    def write_restore_wave(
+        self,
+        sequence_ids: Sequence[int],
+        *,
+        unit_profile,
+        unit_indices: Sequence[int],
+        read_unit_into: Callable,
+        direct_target=None,
+    ) -> tuple[tuple[int, int], ...]:
+        """Restore this rank's decode wave from host records via direct or pinned H2D.
+
+        Returns ``((slot, bytes_written), ...)`` in ``sequence_ids`` order.
+        """
+        if not sequence_ids:
+            return ()
+        handle = self.begin_restore_sequences(
+            sequence_ids,
+            unit_profile=unit_profile,
+            unit_indices=unit_indices,
+            read_unit_into=read_unit_into,
+            direct_target=direct_target,
+        )
+        self.finish_restore_sequences(handle)
+        return handle.outcomes
+
+    @staticmethod
+    def _slot_for(manager, sequence_id: int) -> int:
+        if not manager.has_sequence_state_item(int(sequence_id)):
+            raise TrajectoryStateUnavailable(
+                f"sequence {sequence_id} holds no KDA state slot to restore "
+                "into; allocate_slot must run first"
+            )
+        return int(manager.get_sequence_state_item(int(sequence_id)))
+
+
+@dataclass
+class PendingRestoreHandle:
+    """In-flight async KDA decode restore returned by ``begin_restore_sequences``."""
+
+    sequence_ids: tuple[int, ...]
+    slots: tuple[int, ...]
+    bytes_per_sequence: int
+    done_event: object | None = None
+    future: object | None = None
+    device: object | None = None
+    completed: bool = False
+    finished: bool = False
+    outcomes: tuple[tuple[int, int], ...] = ()
+    _torch: object | None = None
+    _transfer: object | None = None
+
+
+_RESTORE_STAGING_TARGET_BYTES = 512 * 1024**2  # per wave buffer/slab, or one oversized slot
+
+
+def _copy_kda_rows_from_host(source, destination) -> None:
+    from batchgen.runtime.native_loader import core_engine
+
+    core_engine.copy_kda_snapshot_rows_from_host(source, destination)
+
+
+class _KDADecodeRestoreTransfer:
+    """DMA directly from Host KV or fill two pinned slabs, then unpack after H2D.
+
+    Double-buffered on the device: two cached wave buffers
+    (``self._wave_device``, pre-sized to ``self._capacity`` once at init and
+    reused across restore waves with zero dynamic growth or unpack-stream sync)
+    alternate over the chunks. Chunk i+1's H2D (direct Host-page DMA or pinned
+    slab copy) runs on the copy stream while chunk i unpacks into the state
+    slots on the unpack stream; ``h2d_done[b]`` hands buffer b to the unpack
+    and ``unpack_done[b]`` hands it back to the next H2D, kept across waves
+    because the compute stream, not the host, waits for a wave's unpacks.
+    A pinned slab is reusable as soon as its H2D completes (``copy_done``).
+    """
+
+    def __init__(self, torch, device, unit_profile, unit_count: int):
+        self._torch = torch
+        self._device = device
+        self._unit_count = int(unit_count)
+        if self._unit_count <= 0:
+            raise TrajectorySnapshotShapeMismatch(
+                "decode KDA restore needs at least one head unit, got "
+                f"{unit_count}"
+            )
+        shard_profile = replace(
+            unit_profile,
+            num_heads=int(unit_profile.num_heads) * self._unit_count,
+            conv_dim=int(unit_profile.conv_dim) * self._unit_count,
+        )
+        self._shard_layout = SnapshotLayout(profile=shard_profile)
+        self._capacity = max(
+            1, _RESTORE_STAGING_TARGET_BYTES // self._shard_layout.total_bytes
+        )
+        self._staging: tuple | None = None
+        self._stream = torch.cuda.Stream(device=device)
+        self._compute_ready = torch.cuda.Event()
+        self._copy_done = tuple(torch.cuda.Event() for _ in range(2))
+        self._restore_done = torch.cuda.Event()
+        self._slab_in_flight = [False, False]
+        # Pre-size the two device wave buffers to full capacity once at init so
+        # no mid-wave reallocation or _unpack_stream.synchronize() ever occurs.
+        self._wave_device: tuple | None = None
+        self._buffer_in_flight = [False, False]
+        self._allocate_wave_device()
+        self._unpack_stream = None
+        self._h2d_done: tuple | None = None
+        self._unpack_done: tuple | None = None
+        # Cached 2-slot pinned int64 ring + device vector for async H2D of
+        # fragmented slot indices on CUDA (zero pageable H2D sync).
+        self._slot_idx_host: list | None = None
+        self._slot_idx_dev = None
+        self._slot_idx_done: tuple | None = None
+        self._slot_idx_in_flight = [False, False]
+        self._slot_idx_ring = 0
+        # A fresh thread's current CUDA device is 0, not this rank's; bind
+        # the pool's device once at thread start so no CUDA call in this
+        # executor runs under (and retains) a foreign device-0 context.
+        self._executor = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="kda-restore",
+            initializer=torch.cuda.set_device,
+            initargs=(device,),
+        )
+
+    def _allocate_wave_device(self):
+        torch = self._torch
+        unit_bytes = self._shard_layout.total_bytes // self._unit_count
+        with torch.inference_mode(False):
+            self._wave_device = tuple(
+                torch.empty(
+                    (self._capacity, self._unit_count, unit_bytes),
+                    dtype=torch.uint8,
+                    device=self._device,
+                )
+                for _ in range(2)
+            )
+        self._buffer_in_flight = [False, False]
+        return self._wave_device
+
+    def _make_slab(self, layout: SnapshotLayout):
+        slab = self._torch.empty(
+            self._capacity * layout.total_bytes,
+            dtype=self._torch.uint8,
+            device="cpu",
+            pin_memory=True,
+        )
+        return slab.view(self._capacity, self._unit_count, -1)
+
+    def _ensure_staging(self):
+        if self._staging is None:
+            with self._torch.inference_mode(False):
+                self._staging = tuple(
+                    self._make_slab(self._shard_layout) for _ in range(2)
+                )
+        return self._staging
+
+    def _ensure_unpack_pipeline(self):
+        if self._unpack_stream is None:
+            torch = self._torch
+            self._unpack_stream = torch.cuda.Stream(device=self._device)
+            self._h2d_done = tuple(torch.cuda.Event() for _ in range(2))
+            self._unpack_done = tuple(torch.cuda.Event() for _ in range(2))
+        return self._unpack_stream, self._h2d_done, self._unpack_done
+
+    def _ensure_wave_device(self):
+        """Return the two pre-sized device wave buffers (full capacity)."""
+        if self._wave_device is None:
+            return self._allocate_wave_device()
+        return self._wave_device
+
+    def _stage_wave_slot_indices(self, ordered_slots: Sequence[int], unpack_stream):
+        """Stage a wave's slot indices onto the device via cached pinned async H2D.
+
+        Returns a 1D ``torch.long`` tensor on ``self._device`` (or ``None``
+        when every chunk is trivially contiguous), uploaded once per wave on
+        ``unpack_stream`` so fragmented ``_wire_copy`` launches pay zero
+        pageable H2D synchronization.
+        """
+        count = len(ordered_slots)
+        if count <= 1 or ordered_slots[-1] - ordered_slots[0] == count - 1:
+            return None
+        import torch as real_torch
+
+        if getattr(self._device, "type", None) != "cuda":
+            return real_torch.tensor(
+                ordered_slots, dtype=real_torch.long, device=self._device
+            )
+        ring = self._slot_idx_ring
+        self._slot_idx_ring = 1 - ring
+        if self._slot_idx_done is None:
+            self._slot_idx_done = tuple(real_torch.cuda.Event() for _ in range(2))
+            self._slot_idx_host = [None, None]
+        if self._slot_idx_in_flight[ring]:
+            self._slot_idx_done[ring].synchronize()
+            self._slot_idx_in_flight[ring] = False
+        host = self._slot_idx_host[ring]
+        if host is None or int(host.numel()) < count:
+            alloc = max(count, self._capacity, 64)
+            with real_torch.inference_mode(False):
+                host = real_torch.empty(
+                    alloc, dtype=real_torch.long, device="cpu", pin_memory=True
+                )
+            self._slot_idx_host[ring] = host
+        if self._slot_idx_dev is None or int(self._slot_idx_dev.numel()) < count:
+            alloc = max(count, self._capacity, 64)
+            with real_torch.inference_mode(False):
+                self._slot_idx_dev = real_torch.empty(
+                    alloc, dtype=real_torch.long, device=self._device
+                )
+        host_slice = host[:count]
+        host_slice.copy_(real_torch.tensor(ordered_slots, dtype=real_torch.long))
+        dev_slice = self._slot_idx_dev[:count]
+        with real_torch.cuda.stream(unpack_stream):
+            dev_slice.copy_(host_slice, non_blocking=True)
+            self._slot_idx_done[ring].record(unpack_stream)
+        self._slot_idx_in_flight[ring] = True
+        return dev_slice
+
+    def close(self) -> None:
+        if any(self._slab_in_flight):
+            self._stream.synchronize()
+            self._slab_in_flight = [False] * len(self._slab_in_flight)
+        if self._unpack_stream is not None and any(self._buffer_in_flight):
+            self._unpack_stream.synchronize()
+        self._buffer_in_flight = [False, False]
+        self._wave_device = None
+        self._staging = None
+        self._slot_idx_host = None
+        self._slot_idx_dev = None
+        self._slot_idx_done = None
+        self._slot_idx_in_flight = [False, False]
+        self._executor.shutdown(wait=True)
+
+    def begin(
+        self,
+        pools,
+        sequence_ids,
+        slots,
+        unit_indices,
+        read_unit_into,
+        *,
+        direct_target=None,
+    ) -> PendingRestoreHandle:
+        sids = tuple(int(sid) for sid in sequence_ids)
+        slot_tuple = tuple(int(slot) for slot in slots)
+        if not sids:
+            return PendingRestoreHandle(
+                sequence_ids=(),
+                slots=(),
+                bytes_per_sequence=0,
+                completed=True,
+                _torch=self._torch,
+                _transfer=self,
+            )
+        torch = self._torch
+        if len(sids) != len(slot_tuple):
+            raise TrajectorySnapshotShapeMismatch(
+                "decode KDA restore sequence_ids and slots length mismatch"
+            )
+        if len(unit_indices) != self._unit_count:
+            raise TrajectorySnapshotShapeMismatch(
+                f"decode KDA restore expected {self._unit_count} unit(s), "
+                f"got {len(unit_indices)}"
+            )
+        if len(set(slot_tuple)) != len(slot_tuple):
+            raise TrajectorySnapshotShapeMismatch(
+                "decode KDA rows share a state slot"
+            )
+        destinations = pools
+        compute_stream = torch.cuda.current_stream(device=self._device)
+        # Order allocate_slot's reset_state_items zero-fills (and any prior
+        # compute-stream work on recycled slots) strictly before H2D writes.
+        self._compute_ready.record(compute_stream)
+        future = self._executor.submit(
+            self._drain,
+            destinations,
+            sids,
+            slot_tuple,
+            tuple(unit_indices),
+            read_unit_into,
+            direct_target,
+        )
+        return PendingRestoreHandle(
+            sequence_ids=sids,
+            slots=slot_tuple,
+            bytes_per_sequence=self._shard_layout.total_bytes,
+            done_event=self._restore_done,
+            future=future,
+            device=self._device,
+            completed=False,
+            _torch=torch,
+            _transfer=self,
+        )
+
+    def finish(self, handle: PendingRestoreHandle) -> int:
+        if handle.future is not None:
+            handle.future.result()
+        # GPU-GPU ordering: decode kernels on the compute stream wait for the
+        # final unpack without an extra host-side synchronize.
+        compute_stream = self._torch.cuda.current_stream(device=self._device)
+        compute_stream.wait_event(handle.done_event)
+        return int(handle.bytes_per_sequence)
+
+    def abort(self, handle: PendingRestoreHandle) -> None:
+        if handle.future is not None:
+            try:
+                handle.future.result()
+            except BaseException:
+                pass
+        if any(self._slab_in_flight):
+            self._stream.synchronize()
+            self._slab_in_flight = [False] * len(self._slab_in_flight)
+        if self._unpack_stream is not None and any(self._buffer_in_flight):
+            self._unpack_stream.synchronize()
+            self._buffer_in_flight = [False, False]
+
+    def run(
+        self,
+        pools,
+        sequence_ids,
+        slots,
+        unit_indices,
+        read_unit_into,
+        *,
+        direct_target=None,
+    ) -> int:
+        if not sequence_ids:
+            return 0
+        handle = self.begin(
+            pools,
+            sequence_ids,
+            slots,
+            unit_indices,
+            read_unit_into,
+            direct_target=direct_target,
+        )
+        return self.finish(handle)
+
+    def _drain(
+        self,
+        destinations,
+        sequence_ids,
+        slots,
+        unit_indices,
+        read_unit_into,
+        direct_target=None,
+    ) -> None:
+        torch = self._torch
+        order = sorted(range(len(slots)), key=slots.__getitem__)
+        ordered_sids = [sequence_ids[index] for index in order]
+        ordered_slots = [slots[index] for index in order]
+        unit_bytes = self._shard_layout.total_bytes // self._unit_count
+        direct_active = direct_target is not None
+        direct_read_any = False
+        unpack_stream, h2d_done, unpack_done = self._ensure_unpack_pipeline()
+        wave_slot_indices = self._stage_wave_slot_indices(
+            ordered_slots, unpack_stream
+        )
+
+        def unpack(buf_idx, chunk_slots, device_slice, chunk_slot_indices):
+            # Buffer b's H2D is queued: unpack it on the unpack stream while
+            # the copy stream moves on to the next chunk's H2D.
+            h2d_done[buf_idx].record(self._stream)
+            with torch.cuda.stream(unpack_stream):
+                unpack_stream.wait_event(h2d_done[buf_idx])
+                _wire_copy(
+                    destinations,
+                    chunk_slots,
+                    device_slice,
+                    self._shard_layout,
+                    pack=False,
+                    slot_indices=chunk_slot_indices,
+                )
+                unpack_done[buf_idx].record(unpack_stream)
+            self._buffer_in_flight[buf_idx] = True
+
+        with torch.inference_mode(), torch.cuda.stream(self._stream):
+            self._stream.wait_event(self._compute_ready)
+            try:
+                wave_device = self._ensure_wave_device()
+                for chunk_no, start in enumerate(
+                    range(0, len(ordered_slots), self._capacity)
+                ):
+                    stop = start + self._capacity
+                    chunk_sids = ordered_sids[start:stop]
+                    chunk_slots = ordered_slots[start:stop]
+                    chunk_slot_indices = (
+                        None
+                        if wave_slot_indices is None
+                        else wave_slot_indices[start:stop]
+                    )
+                    buf_idx = chunk_no % len(wave_device)
+                    device_slice = wave_device[buf_idx][:len(chunk_slots)]
+                    if self._buffer_in_flight[buf_idx]:
+                        # Buffer b's previous unpack (this wave or the last)
+                        # must read it out before the H2D overwrites it.
+                        self._stream.wait_event(unpack_done[buf_idx])
+
+                    if direct_active:
+                        unit_page_ids = direct_target.unit_page_ids_for(chunk_sids)
+                        ok = _trajectory_commit._dma_kda_snapshot_pages_batch(
+                            device_slice.reshape(-1, unit_bytes),
+                            direct_target.group_layer_bases,
+                            direct_target.group_page_bytes,
+                            direct_target.group_page_counts,
+                            unit_page_ids,
+                            unit_bytes,
+                            to_host=False,
+                        )
+                        if ok:
+                            unpack(
+                                buf_idx,
+                                chunk_slots,
+                                device_slice,
+                                chunk_slot_indices,
+                            )
+                            direct_read_any = True
+                            continue
+                        if direct_read_any:
+                            raise SnapshotArenaCorrupt(
+                                "direct KDA GPU DMA became unavailable mid-wave"
+                            )
+                        direct_active = False
+
+                    staging = self._ensure_staging()
+                    ring_index = chunk_no % len(staging)
+                    if self._slab_in_flight[ring_index]:
+                        self._copy_done[ring_index].synchronize()
+                        self._slab_in_flight[ring_index] = False
+                    self._fill_chunk(
+                        ring_index,
+                        chunk_sids,
+                        unit_indices,
+                        read_unit_into,
+                        direct_target,
+                    )
+                    host = staging[ring_index][:len(chunk_slots)]
+                    _copy_kda_rows_from_host(
+                        host.flatten(1), device_slice.flatten(1)
+                    )
+                    # The slab is free once its H2D lands, not after unpack.
+                    self._copy_done[ring_index].record(self._stream)
+                    self._slab_in_flight[ring_index] = True
+                    unpack(
+                        buf_idx,
+                        chunk_slots,
+                        device_slice,
+                        chunk_slot_indices,
+                    )
+                # The unpack stream runs the chunks in order: its last unpack
+                # covers every H2D and unpack of the wave.
+                self._restore_done.record(unpack_stream)
+            except BaseException:
+                # A host read or enqueue may fail while an earlier slab's DMA
+                # or a buffer's unpack is still running; drain both before
+                # rollback frees the slots.
+                self._stream.synchronize()
+                if unpack_stream is not self._stream:
+                    unpack_stream.synchronize()
+                self._slab_in_flight = [False] * len(self._slab_in_flight)
+                self._buffer_in_flight = [False] * len(self._buffer_in_flight)
+                raise
+            finally:
+                wave_device = None
+
+    def _fill_chunk(
+        self,
+        ring_index: int,
+        sequence_ids,
+        unit_indices,
+        read_unit_into,
+        direct_target=None,
+    ) -> None:
+        slab = self._staging[ring_index]
+        if direct_target is not None:
+            unit_bytes = self._shard_layout.total_bytes // self._unit_count
+            host_rows = slab[:len(sequence_ids)]
+            if _trajectory_commit._copy_kda_snapshot_pages_cpu(
+                host_rows.reshape(-1, unit_bytes),
+                direct_target.group_layer_bases,
+                direct_target.group_page_bytes,
+                direct_target.group_page_counts,
+                direct_target.unit_page_ids_for(sequence_ids),
+                unit_bytes,
+                to_host=False,
+            ):
+                return
+        _run_page_tasks(
+            read_unit_into,
+            ((sid, unit, slab[column, pos])
+             for column, sid in enumerate(sequence_ids)
+             for pos, unit in enumerate(unit_indices)),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1383,6 +2187,7 @@ __all__ = [
     "KDAStateSlotsExhausted",
     "KDAStateSnapshotWriter",
     "PREFIX",
+    "PendingRestoreHandle",
     "TrajectoryAttachment",
     "TrajectoryAttachmentInvalid",
     "TrajectoryPlannedRestoreFailed",

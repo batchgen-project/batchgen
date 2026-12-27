@@ -14,6 +14,7 @@ from dataclasses import dataclass
 import operator
 from typing import Dict, Optional, Sequence
 
+import numpy as np
 import torch
 
 MODULE_CONTRACT = {
@@ -904,8 +905,16 @@ class QueryBook:
             # copy_ performs the dtype conversion and device transfer in one
             # operation; do not create a temporary GPU int64 tensor here.
             flat_out = out.reshape(-1)
-            flat_out[:length].copy_(source)
+            if target_device.type == "cpu" and dtype == torch.int32:
+                np.copyto(flat_out[:length].numpy(), source.numpy())
+            else:
+                flat_out[:length].copy_(source)
             return flat_out[:length]
+        if target_device.type == "cpu":
+            if dtype == torch.int32:
+                return source
+            if dtype == torch.int64:
+                return torch.from_numpy(source.numpy().astype(np.int64))
         return source.to(device=target_device, dtype=dtype)
 
     def _check_active_slot(self, slot: int) -> None:
@@ -940,7 +949,16 @@ class QueryBook:
     def _prepare_tokens(tokens: torch.Tensor) -> torch.Tensor:
         if not isinstance(tokens, torch.Tensor):
             raise TypeError("tokens must be a torch.Tensor")
-        return tokens.reshape(-1).to(dtype=torch.int32, device="cpu")
+        if tokens.device.type == "cpu":
+            flat = tokens.detach().reshape(-1)
+            if flat.dtype == torch.int32 and flat.is_contiguous():
+                return flat
+            # Single-threaded C conversion avoids PyTorch CPU OpenMP thread
+            # wakeup across all worker processes on multi-core hosts.
+            return torch.from_numpy(
+                np.ascontiguousarray(flat.numpy(), dtype=np.int32)
+            )
+        return tokens.reshape(-1).to(dtype=torch.int32, device="cpu").contiguous()
 
     def _check_length(self, slot: int, length: int) -> None:
         max_tokens = self._records[slot].max_tokens
@@ -1035,39 +1053,25 @@ class QueryBook:
         self._tail_offsets[slot] = offset
 
     def _write_span(self, slot: int, start: int, tokens: torch.Tensor) -> None:
-        source = tokens.reshape(-1).to(dtype=torch.int32, device="cpu")
-        remaining = int(source.numel())
-        source_offset = 0
-        logical = start
-        while remaining:
-            page_index, page_offset = divmod(logical, self.page_tokens)
-            count = min(remaining, self.page_tokens - page_offset)
-            page_start, _ = self._page_ranges[slot]
-            page = self.storage[page_start + page_index]
-            page[page_offset : page_offset + count].copy_(
-                source[source_offset : source_offset + count]
-            )
-            logical += count
-            source_offset += count
-            remaining -= count
+        source = self._prepare_tokens(tokens)
+        length = int(source.numel())
+        if length == 0:
+            return
+        page_start, page_count = self._page_ranges[slot]
+        extent = self.storage[page_start : page_start + page_count].reshape(-1)
+        # Single-threaded C memcpy via NumPy avoids PyTorch Tensor.copy_()
+        # waking all OpenMP threads (e.g. 128 threads x 8 worker ranks) on
+        # every 64K-token (256 KB) prompt span.
+        np.copyto(extent[start : start + length].numpy(), source.numpy())
 
     def _copy_span_to(
         self, slot: int, start: int, length: int, output: torch.Tensor
     ) -> None:
-        remaining = length
-        output_offset = 0
-        logical = start
-        while remaining:
-            page_index, page_offset = divmod(logical, self.page_tokens)
-            count = min(remaining, self.page_tokens - page_offset)
-            page_start, _ = self._page_ranges[slot]
-            page = self.storage[page_start + page_index]
-            output[output_offset : output_offset + count].copy_(
-                page[page_offset : page_offset + count]
-            )
-            logical += count
-            output_offset += count
-            remaining -= count
+        if length == 0:
+            return
+        page_start, page_count = self._page_ranges[slot]
+        extent = self.storage[page_start : page_start + page_count].reshape(-1)
+        np.copyto(output[:length].numpy(), extent[start : start + length].numpy())
 
     def _take_extent(self, page_count: int) -> int:
         """Take one contiguous free extent and return its first page."""

@@ -6,30 +6,64 @@ from dataclasses import dataclass
 from typing import Callable, Mapping, Sequence
 
 
+def _is_contiguous_cpu_int_tensor(value: object) -> bool:
+    device = getattr(value, "device", None)
+    if device is None or getattr(device, "type", None) != "cpu":
+        return False
+    dim = getattr(value, "dim", None)
+    is_contiguous = getattr(value, "is_contiguous", None)
+    if not callable(dim) or not callable(is_contiguous):
+        return False
+    if int(dim()) != 1 or not bool(is_contiguous()):
+        return False
+    return str(getattr(value, "dtype", "")) in ("torch.int32", "torch.int64")
+
+
 @dataclass(frozen=True)
 class PrefixCommitRequest:
     namespace_digest: tuple[int, int, int, int]
-    token_ids: list[int]
+    token_ids: object
     commit_tokens: int
     publish_boundary_tokens: int
     page_ids_by_group: dict[int, list[int]]
+    base_attachment_handle: int = 0
+    base_attached_tokens: int = 0
 
     def commit(self, coordinator: object):
+        groups = [
+            (group_id, page_ids)
+            for group_id, page_ids in sorted(self.page_ids_by_group.items())
+        ]
+        if self.base_attachment_handle:
+            suffix_fn = getattr(
+                coordinator, "commit_prefix_suffix_page_ids", None
+            )
+            if not callable(suffix_fn):
+                raise RuntimeError(
+                    "prefix coordinator does not support suffix commits from "
+                    "an existing attachment handle"
+                )
+            return suffix_fn(
+                list(self.namespace_digest),
+                int(self.base_attachment_handle),
+                self.token_ids,
+                int(self.commit_tokens),
+                groups,
+                True,
+            )
         return coordinator.commit_prefix_page_ids(
             list(self.namespace_digest),
             self.token_ids,
             int(self.commit_tokens),
-            [
-                (group_id, page_ids)
-                for group_id, page_ids in sorted(
-                    self.page_ids_by_group.items()
-                )
-            ],
+            groups,
             True,
         )
 
     def capacity_requirements(self) -> tuple[int, int, int]:
-        nodes = self.commit_tokens // self.publish_boundary_tokens
+        new_tokens = max(
+            0, int(self.commit_tokens) - int(self.base_attached_tokens)
+        )
+        nodes = new_tokens // self.publish_boundary_tokens
         return (
             nodes,
             nodes * len(self.page_ids_by_group),
@@ -48,14 +82,36 @@ def aligned_prefix_tokens(total_tokens: int, boundary_tokens: int) -> int:
 def build_prefix_commit_request(
     *,
     namespace_digest: Sequence[int],
-    token_ids: Sequence[int],
+    token_ids: Sequence[int] | object,
     publish_boundary_tokens: int,
     pages_by_group: Mapping[int, Sequence[int | object]],
+    base_attachment_handle: int = 0,
+    base_attached_tokens: int = 0,
+    total_tokens: int | None = None,
 ) -> PrefixCommitRequest | None:
-    commit_tokens = aligned_prefix_tokens(
-        len(token_ids), publish_boundary_tokens
-    )
-    if commit_tokens == 0:
+    if base_attachment_handle:
+        if base_attached_tokens <= 0:
+            raise ValueError(
+                "base_attached_tokens must be positive when "
+                "base_attachment_handle is set"
+            )
+        if base_attached_tokens % int(publish_boundary_tokens) != 0:
+            raise ValueError(
+                "base_attached_tokens must align to publish_boundary_tokens"
+            )
+        token_len = (
+            int(total_tokens)
+            if total_tokens is not None
+            else int(base_attached_tokens) + len(token_ids)
+        )
+    else:
+        token_len = (
+            int(total_tokens) if total_tokens is not None else len(token_ids)
+        )
+    commit_tokens = aligned_prefix_tokens(token_len, publish_boundary_tokens)
+    if commit_tokens == 0 or (
+        base_attachment_handle and commit_tokens <= int(base_attached_tokens)
+    ):
         return None
     page_ids = {
         int(group_id): [_page_id(page) for page in pages]
@@ -63,13 +119,77 @@ def build_prefix_commit_request(
     }
     if not page_ids or any(not pages for pages in page_ids.values()):
         raise ValueError("prefix commit requires pages for every KV group")
+    prepared_tokens = (
+        token_ids
+        if _is_contiguous_cpu_int_tensor(token_ids)
+        else [int(token_id) for token_id in token_ids]
+    )
     return PrefixCommitRequest(
         namespace_digest=tuple(int(value) for value in namespace_digest),
-        token_ids=[int(token_id) for token_id in token_ids],
+        token_ids=prepared_tokens,
         commit_tokens=commit_tokens,
         publish_boundary_tokens=int(publish_boundary_tokens),
         page_ids_by_group=page_ids,
+        base_attachment_handle=int(base_attachment_handle),
+        base_attached_tokens=int(base_attached_tokens),
     )
+
+
+def collect_batch_group_pages_for_commit(
+    *,
+    worker_views_by_group: Mapping[int, object],
+    sequence_commit_specs: Sequence[tuple[int, int, int]],
+    raw_page_tokens_by_group: Mapping[int, int],
+) -> dict[int, dict[int, list[int]]]:
+    """Batch-fetch Host KV page tables once per KV group for commit specs.
+
+    Each spec is ``(sequence_id, start_tokens, commit_tokens)`` and returns the
+    pages covering ``[start_tokens, commit_tokens)`` for every KV group.
+    """
+    if not sequence_commit_specs:
+        return {}
+    sids = [int(spec[0]) for spec in sequence_commit_specs]
+    result: dict[int, dict[int, list[int]]] = {sid: {} for sid in sids}
+    for group_id, raw_page_tokens in sorted(raw_page_tokens_by_group.items()):
+        worker_view = worker_views_by_group.get(int(group_id))
+        if worker_view is None:
+            raise RuntimeError(
+                f"missing Host KV worker view for prefix group {group_id}"
+            )
+        page_tokens = int(raw_page_tokens)
+        if page_tokens <= 0:
+            raise RuntimeError(
+                f"prefix group {group_id} has non-positive raw_page_tokens"
+            )
+        tables = worker_view.build_page_table(sids)
+        for (sid, start_tokens, commit_tokens), logical_pages in zip(
+            sequence_commit_specs, tables, strict=True
+        ):
+            sid_int = int(sid)
+            start = int(start_tokens)
+            end = int(commit_tokens)
+            if start < 0 or end < start:
+                raise RuntimeError(
+                    f"invalid prefix commit token range [{start}, {end}) "
+                    f"for sequence {sid_int}"
+                )
+            if start % page_tokens != 0 or end % page_tokens != 0:
+                raise RuntimeError(
+                    f"prefix group {group_id} cannot represent "
+                    f"[{start}, {end}) tokens"
+                )
+            start_page = start // page_tokens
+            end_page = end // page_tokens
+            expected_pages = end_page - start_page
+            pages = [int(page) for page in logical_pages[start_page:end_page]]
+            if len(pages) != expected_pages:
+                raise RuntimeError(
+                    f"prefix group {group_id} has {len(pages)} pages in "
+                    f"[{start_page}, {end_page}) for sequence {sid_int}, "
+                    f"expected {expected_pages}"
+                )
+            result[sid_int][int(group_id)] = pages
+    return result
 
 
 def collect_group_pages_for_commit(
@@ -79,30 +199,11 @@ def collect_group_pages_for_commit(
     commit_tokens: int,
     raw_page_tokens_by_group: Mapping[int, int],
 ) -> dict[int, list[int]]:
-    pages_by_group: dict[int, list[int]] = {}
-    for group_id, raw_page_tokens in sorted(raw_page_tokens_by_group.items()):
-        worker_view = worker_views_by_group.get(int(group_id))
-        if worker_view is None:
-            raise RuntimeError(
-                f"missing Host KV worker view for prefix group {group_id}"
-            )
-        page_tokens = int(raw_page_tokens)
-        if page_tokens <= 0 or int(commit_tokens) % page_tokens != 0:
-            raise RuntimeError(
-                f"prefix group {group_id} cannot represent {commit_tokens} tokens"
-            )
-        expected_pages = int(commit_tokens) // page_tokens
-        logical_pages = list(
-            worker_view.build_page_table([int(sequence_id)])[0]
-        )
-        pages = [int(page) for page in logical_pages[:expected_pages]]
-        if len(pages) != expected_pages:
-            raise RuntimeError(
-                f"prefix group {group_id} has {len(pages)} pages for sequence "
-                f"{sequence_id}, expected {expected_pages}"
-            )
-        pages_by_group[int(group_id)] = pages
-    return pages_by_group
+    return collect_batch_group_pages_for_commit(
+        worker_views_by_group=worker_views_by_group,
+        sequence_commit_specs=((int(sequence_id), 0, int(commit_tokens)),),
+        raw_page_tokens_by_group=raw_page_tokens_by_group,
+    )[int(sequence_id)]
 
 
 def retain_inserted_prefix_pages(
