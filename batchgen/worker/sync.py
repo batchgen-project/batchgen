@@ -27,6 +27,7 @@ MODULE_CONTRACT = {
         "SequenceBatch",
         "batchgen.sequence",
         "batchgen.worker.admission.plan",
+        "batchgen.worker.bounded_collective",
         "torch.distributed",
     ),
     "reads": (
@@ -317,6 +318,8 @@ def verify_decode_set_agreement(
     rank: int,
     world_size: int,
     decode_uuids: List[str],
+    *,
+    probe=None,
 ) -> None:
     """Verify every rank entered a page boundary with the exact same decode UUID set.
 
@@ -329,6 +332,11 @@ def verify_decode_set_agreement(
     if world_size <= 1:
         return
     import hashlib
+    from batchgen.worker.bounded_collective import (
+        BoundedCollectiveShutdown,
+        bounded_all_gather_object,
+        bounded_all_reduce,
+    )
 
     local_decode_set = tuple(sorted(set(decode_uuids)))
     gloo_group = get_cpu_control_group(world_size, dist_mod=dist_mod)
@@ -353,22 +361,43 @@ def verify_decode_set_agreement(
         d1 = int.from_bytes(digest[8:], "little") & mask
         if fast_sync_gloo:
             vec = torch.tensor([d0, d1, -d0, -d1], dtype=torch.int64)
-            dist_mod.all_reduce(vec, op=dist_mod.ReduceOp.MAX, group=gloo_group)
+            if probe is None:
+                dist_mod.all_reduce(vec, op=dist_mod.ReduceOp.MAX, group=gloo_group)
+            elif not bounded_all_reduce(
+                vec, op=dist_mod.ReduceOp.MAX, probe=probe, group=gloo_group,
+            ):
+                raise BoundedCollectiveShutdown("cohort shutdown during boundary UUID hash check")
         else:
             vec = torch.tensor(
                 [d0, d1, -d0, -d1], dtype=torch.int64, device=torch_device
             )
-            dist_mod.all_reduce(vec, op=dist_mod.ReduceOp.MAX)
+            if probe is None:
+                dist_mod.all_reduce(vec, op=dist_mod.ReduceOp.MAX)
+            elif not bounded_all_reduce(
+                vec, op=dist_mod.ReduceOp.MAX, probe=probe,
+            ):
+                raise BoundedCollectiveShutdown("cohort shutdown during boundary UUID hash check")
         vals = vec.tolist()
         if vals[0] == -vals[2] and vals[1] == -vals[3]:
             return
-    all_decode_sets = [None] * world_size
-    if gloo_group is not None:
-        dist_mod.all_gather_object(
-            all_decode_sets, local_decode_set, group=gloo_group
+    if probe is not None:
+        completed, all_decode_sets = bounded_all_gather_object(
+            local_decode_set,
+            world_size=world_size,
+            device=torch_device,
+            probe=probe,
+            group=gloo_group,
         )
+        if not completed:
+            raise BoundedCollectiveShutdown("cohort shutdown during boundary UUID gather")
     else:
-        dist_mod.all_gather_object(all_decode_sets, local_decode_set)
+        all_decode_sets = [None] * world_size
+        if gloo_group is not None:
+            dist_mod.all_gather_object(
+                all_decode_sets, local_decode_set, group=gloo_group
+            )
+        else:
+            dist_mod.all_gather_object(all_decode_sets, local_decode_set)
     all_sets_equal = all(s == local_decode_set for s in all_decode_sets if s is not None)
     if not all_sets_equal:
         logger.error(
