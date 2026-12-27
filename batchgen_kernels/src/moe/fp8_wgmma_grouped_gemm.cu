@@ -1,4 +1,5 @@
 #include <torch/extension.h>
+#include "../utils/cuda_tensormap_compat.cuh"
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>

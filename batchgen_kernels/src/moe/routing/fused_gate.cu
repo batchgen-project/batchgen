@@ -12,6 +12,7 @@
  */
 
 #include <torch/extension.h>
+#include "../../utils/cuda_tensormap_compat.cuh"
 #include <c10/cuda/CUDAStream.h>
 #include <float.h>
 #include "wgmma_common.cuh"

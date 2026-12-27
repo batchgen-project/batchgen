@@ -43,6 +43,11 @@ from distutils.errors import CompileError, LinkError
 from pathlib import Path
 from typing import List
 
+from batchgen_kernels._cuda_include import (  # noqa: F401  single source of truth
+    cuda_wheel_include_paths,
+    require_cuda_headers,
+)
+
 YELLOW = "\033[93m"
 END = "\033[0m"
 WARNING = f"{YELLOW} [WARNING] {END}"
@@ -78,6 +83,42 @@ def installed_cuda_version(name=""):
     # Ignore patch versions, only look at major + minor
     cuda_major, cuda_minor = release[:2]
     return int(cuda_major), int(cuda_minor)
+
+
+def nvcc_supported_compute_capabilities():
+    """The architectures the ACTIVE nvcc can build, as "major.minor" strings.
+
+    Read from ``nvcc --list-gpu-arch`` rather than assumed: CUDA 13 dropped
+    Maxwell, Pascal and Volta, so the inherited default list ("6.0;6.1;7.0")
+    makes every .cu unit fail with ``nvcc fatal : Unsupported gpu architecture
+    'compute_60'`` on a CUDA 13 image. Returns an empty tuple when nvcc cannot
+    be asked, in which case no filtering happens and the compiler's own error
+    stands.
+    """
+    global _NVCC_ARCHS
+    try:
+        return _NVCC_ARCHS
+    except NameError:
+        pass
+    from torch.utils.cpp_extension import CUDA_HOME
+
+    archs = []
+    nvcc = os.path.join(CUDA_HOME, "bin", "nvcc") if CUDA_HOME else "nvcc"
+    try:
+        out = subprocess.run(
+            [nvcc, "--list-gpu-arch"], capture_output=True, text=True, timeout=60
+        )
+        for line in out.stdout.splitlines():
+            line = line.strip()
+            if not line.startswith("compute_"):
+                continue
+            digits = line.split("_", 1)[1]
+            if digits.isdigit() and len(digits) >= 2:
+                archs.append(f"{digits[:-1]}.{digits[-1]}")
+    except Exception:
+        archs = []
+    _NVCC_ARCHS = tuple(dict.fromkeys(archs))
+    return _NVCC_ARCHS
 
 
 def get_default_compute_capabilities():
@@ -545,7 +586,10 @@ class OpBuilder(ABC):
             sources=self.strip_empty_entries(self.sources()),
             include_dirs=self.strip_empty_entries(abs_include_paths),
             extra_compile_args={
-                "cxx": self.strip_empty_entries(self.cxx_args())
+                "cxx": self.strip_empty_entries(
+                    self.cxx_args()
+                    + [f"-I{path}" for path in cuda_wheel_include_paths()]
+                )
             },
             extra_link_args=self.strip_empty_entries(self.extra_ldflags()),
         )
@@ -591,7 +635,10 @@ class OpBuilder(ABC):
             os.environ["TORCH_CUDA_ARCH_LIST"] = ""
 
         nvcc_args = self.strip_empty_entries(self.nvcc_args())
-        cxx_args = self.strip_empty_entries(self.cxx_args())
+        cxx_args = self.strip_empty_entries(
+            self.cxx_args()
+            + [f"-I{path}" for path in cuda_wheel_include_paths()]
+        )
 
         if isinstance(self, CUDAOpBuilder):
             if not self.build_for_cpu and self.enable_bf16:
@@ -642,6 +689,13 @@ class CUDAOpBuilder(OpBuilder):
 
         """
         ccs = []
+        # Whether the architecture list was REQUESTED (by the caller or the
+        # environment) rather than defaulted. Only a requested arch the
+        # toolkit cannot build is an error; a defaulted one is dropped.
+        requested_explicitly = (
+            cross_compile_archs is not None
+            or os.environ.get("TORCH_CUDA_ARCH_LIST") is not None
+        )
         if self.jit_mode:
             # Compile for underlying architectures since we know those at runtime
             for i in range(torch.cuda.device_count()):
@@ -668,6 +722,36 @@ class CUDAOpBuilder(OpBuilder):
             ccs = cross_compile_archs.split(";")
 
         ccs = self.filter_ccs(ccs)
+        # Drop architectures the ACTIVE nvcc cannot build: the inherited
+        # default list starts at 6.0, which CUDA 13 no longer supports. Only a
+        # defaulted entry may be dropped; a requested one (caller, environment,
+        # or a visible GPU in jit_mode) raises, since dropping it would build
+        # something other than what is needed.
+        supported = nvcc_supported_compute_capabilities()
+        if supported:
+            # nvcc reports NUMERIC capabilities ("10.3"); a request may carry a
+            # code-flavour suffix ("10.3a") of the same capability, so the
+            # suffix is stripped for the support test and kept for codegen.
+            def _capability_of(cc):
+                base = cc.split("+")[0]
+                return base[:-1] if base and base[-1].isalpha() else base
+
+            unsupported = [
+                cc for cc in ccs if _capability_of(cc) not in supported
+            ]
+            if unsupported and (self.jit_mode or requested_explicitly):
+                asked = "the visible GPUs" if self.jit_mode else repr(cross_compile_archs)
+                raise RuntimeError(
+                    f"{self.name}: this CUDA toolkit cannot build "
+                    f"{unsupported}; it supports {list(supported)}. Asked for "
+                    f"{asked}."
+                )
+            if unsupported:
+                print(  # noqa: hygiene - build output
+                    f"{WARNING} {self.name}: dropping defaulted {unsupported} - "
+                    f"this CUDA toolkit builds only {list(supported)}"
+                )
+                ccs = [cc for cc in ccs if _capability_of(cc) in supported]
         if len(ccs) == 0:
             raise RuntimeError(
                 f"Unable to load {self.name} op due to no compute capabilities remaining after filtering"
@@ -682,10 +766,14 @@ class CUDAOpBuilder(OpBuilder):
                     "PR_MERGE_POLICY.md §1.8 forbids PTX embeds — list every "
                     "SASS arch explicitly instead"
                 )
-            # "major.minor"; majors can be two digits (10.0, 10.3), so never
-            # index into the string.
+            # "major.minor[flavour]" ("10.0", "10.3a"): majors can be two
+            # digits, so never index into the string; the flavour letter is not
+            # part of the number but must reach the emitted arch.
             major, minor = cc.split(".")
-            num = f"{int(major)}{int(minor)}"
+            flavour = ""
+            if minor and minor[-1].isalpha():
+                minor, flavour = minor[:-1], minor[-1]
+            num = f"{int(major)}{int(minor)}{flavour}"
             args.append(f"-gencode=arch=compute_{num},code=sm_{num}")
 
             if int(major) <= 7:
@@ -736,11 +824,26 @@ class CUDAOpBuilder(OpBuilder):
             )
 
         compile_args = (
-            {"cxx": self.strip_empty_entries(self.cxx_args())}
+            {
+                "cxx": self.strip_empty_entries(
+                    self.cxx_args()
+                    + [f"-I{path}" for path in cuda_wheel_include_paths()]
+                ),
+            }
             if self.build_for_cpu
             else {
-                "cxx": self.strip_empty_entries(self.cxx_args()),
-                "nvcc": self.strip_empty_entries(self.nvcc_args()),
+                "cxx": self.strip_empty_entries(
+                    self.cxx_args()
+                    + [f"-I{path}" for path in cuda_wheel_include_paths()]
+                ),
+                "nvcc": self.strip_empty_entries(
+                    self.nvcc_args()
+                    + [
+                        flag
+                        for path in cuda_wheel_include_paths()
+                        for flag in ("-isystem", path)
+                    ]
+                ),
             }
         )
 

@@ -505,6 +505,7 @@ def arm_at_readiness(strict: bool = False, *, rank=None) -> bool:
 class PrewarmEntry:
     name: str
     run: Callable[[], object]
+    required: bool = False
 
 
 @dataclass
@@ -530,7 +531,9 @@ def _run_phase(name, entries, recorder, rank, sync,
             # A strict guard (armed at readiness) refusing a phase's compile:
             # that is the verdict strict mode exists to deliver.
             raise
-        except Exception:  # noqa: BLE001 - one bad entry must not stop startup
+        except Exception as exc:
+            if entry.required:
+                raise RuntimeError(f"Required prewarm entry {entry.name} failed") from exc
             failed += 1
             logger.warning(
                 "%s rank=%s %s entry=%s failed", log_tag, rank, name,
