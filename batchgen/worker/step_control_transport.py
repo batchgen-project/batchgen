@@ -42,6 +42,8 @@ MODULE_CONTRACT = {
         "SideStreamNcclStepControlTransport._send_device",
         "SideStreamNcclStepControlTransport._gather_device",
         "SideStreamNcclStepControlTransport._gather_host",
+        "AsyncGlooStepControlTransport._send_host",
+        "AsyncGlooStepControlTransport._gather_host",
     ),
     "allowed_collaborators": (
         "batchgen.contracts.decode_step", "batchgen.worker.bounded_collective",
@@ -422,12 +424,105 @@ class SideStreamNcclStepControlTransport(_ConsensusTransport):
         )
 
 
+class AsyncGlooStepControlTransport(_ConsensusTransport):
+    """Non-blocking CPU Gloo step-vote transport with zero GPU stream/SM contention.
+
+    Runs the 72-byte per-step vote all-gather on a dedicated CPU Gloo process
+    group so overlapping step-control voting never contends with Stream-0 CUDA
+    graphs, NVLS/mixed_comm kernels, or NCCL collectives.
+    """
+
+    name = "gloo"
+
+    def __init__(
+        self,
+        *,
+        world_size,
+        dist=None,
+        process_group=None,
+        tensor_factory=None,
+        **kwargs,
+    ):
+        super().__init__(world_size=world_size, **kwargs)
+        import torch
+
+        self._dist = torch.distributed if dist is None else dist
+        self.process_group = _process_group(
+            self._dist, process_group, "gloo", world_size
+        )
+        factory = torch.empty if tensor_factory is None else tensor_factory
+        self._send_host = factory(
+            (STEP_CONTROL_VOTE_WORDS,), dtype=torch.int64, device="cpu"
+        )
+        self._gather_host = factory(
+            (world_size, STEP_CONTROL_VOTE_WORDS), dtype=torch.int64, device="cpu"
+        )
+        self._gather_list = [self._gather_host[i] for i in range(world_size)]
+
+    def _latch_failure(self, handle) -> None:
+        self._failed = True
+        if self._pending is handle:
+            self._pending = None
+        if handle is not None:
+            handle.work_verified = False
+
+    def submit_vote(self, vote):
+        handle = self._begin(vote)
+        try:
+            for index, word in enumerate(vote.to_words()):
+                self._send_host[index] = word
+            handle.work = self._dist.all_gather(
+                self._gather_list,
+                self._send_host,
+                group=self.process_group,
+                async_op=True,
+            )
+            if handle.work is None:
+                raise RuntimeError("async step control all_gather returned no Work handle")
+        except Exception:
+            self._latch_failure(handle)
+            raise
+        return handle
+
+    def poll_commit(self, handle, *, step_id, previous_step_id):
+        self._check(handle, step_id, previous_step_id)
+        if handle.commit is not None:
+            return handle.commit
+        try:
+            if not handle.work_verified:
+                if not check_dist_work_error(handle.work):
+                    return None
+                handle.work_verified = True
+            return self._assemble(
+                handle, self._gather_host.tolist(), step_id, previous_step_id
+            )
+        except Exception:
+            self._latch_failure(handle)
+            raise
+
+    def wait_commit(self, handle, *, step_id, previous_step_id):
+        """Blocking helper for tests; production loops must use poll_commit()."""
+        self._check(handle, step_id, previous_step_id)
+        if handle.commit is None:
+            try:
+                if not handle.work_verified:
+                    handle.work.wait()
+                    handle.work_verified = True
+            except Exception:
+                self._latch_failure(handle)
+                raise
+        return self.poll_commit(
+            handle, step_id=step_id, previous_step_id=previous_step_id
+        )
+
+
 def create_step_control_transport(
     backend: str, **kwargs
 ) -> StepControlTransport:
-    """Select local or side-stream NCCL consensus; reject retired backends."""
+    """Select local, async Gloo, or side-stream NCCL consensus; reject retired backends."""
     backends = {
         "local": LocalSingleRankStepControlTransport,
+        "gloo": AsyncGlooStepControlTransport,
         "side_stream_nccl": SideStreamNcclStepControlTransport,
     }
     if backend not in backends:

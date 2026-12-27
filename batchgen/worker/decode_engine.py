@@ -3054,6 +3054,8 @@ def reset_quiesced_step_channels(decode_state, device):
         kwargs = {}
         if transport.stream is not None:
             kwargs = dict(process_group=transport.process_group, side_stream=transport.stream, device=device)
+        elif getattr(transport, "process_group", None) is not None:
+            kwargs = dict(process_group=transport.process_group)
         return create_step_control_transport(
             transport.name, world_size=transport.world_size,
             tp_group_ranks=transport.tp_group_ranks,
@@ -3650,10 +3652,13 @@ def run_decoupled_gpu_decode(
     from batchgen.worker.vanilla_stepper import DecodeForwardInputs
     if deps.decode_state.control_transport is None:
         _tp_size = deps.phase_ctx.facts.attn_tp_size
+        # Per-step control votes overlap with Stream-0 CUDA graphs and NVLS/NCCL
+        # collectives; use async CPU Gloo so voting never contends with GPU SMs
+        # or NCCL communicators. Boundary transport runs only on quiesced boundaries
+        # and supplies the NCCL group/stream borrowed by speculative decoding.
         control = create_step_control_transport(
-            "local" if deps.rank_ctx.world_size == 1 else "side_stream_nccl",
+            "local" if deps.rank_ctx.world_size == 1 else "gloo",
             world_size=deps.rank_ctx.world_size,
-            **({"device": deps.torch_device} if deps.rank_ctx.world_size > 1 else {}),
             tp_group_ranks=tuple(tuple(range(i, i + _tp_size))
                 for i in range(0, deps.rank_ctx.world_size, _tp_size)),
         )
