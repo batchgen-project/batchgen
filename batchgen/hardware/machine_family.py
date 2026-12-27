@@ -107,7 +107,7 @@ FAMILY_SIGNATURES: tuple[FamilySignature, ...] = (
     ),
     # Blackwell Ultra HGX (x86 host), 10.3, 148 SM; CUDA reports 267.68 GiB.
     FamilySignature(
-        MachineFamily.B300, frozenset({(10, 3)}), 148, (270_000, 280_000), _X86, 8,
+        MachineFamily.B300, frozenset({(10, 3)}), 148, (270_000, 275 * 1024), _X86, 8,
     ),
     # Blackwell Ultra on a Grace host (C2C), 10.3, 152 SM, 4 GPUs per tray.
     FamilySignature(

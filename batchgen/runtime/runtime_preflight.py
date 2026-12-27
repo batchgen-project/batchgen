@@ -28,6 +28,7 @@ MODULE_CONTRACT = {
         "batchgen.config.model_registry",
         "batchgen.config.tokenizer_registry",
         "batchgen.runtime.kernel_compat",
+        "batchgen.hardware.torch_pins",
         "batchgen_kernels.jit_site_registry",
     ),
 }
@@ -37,6 +38,13 @@ import torch
 from batchgen.runtime.kernel_compat import (
     check_flashinfer_version,
     check_kernels_version,
+)
+from batchgen.hardware.torch_pins import (
+    DEFAULT_CHANNEL,
+    accepted_torch,
+    cuda_version_of,
+    describe_accepted,
+    torch_matches,
 )
 
 logger = logging.getLogger(__name__)
@@ -693,32 +701,21 @@ def _check_core_engine() -> None:
         )
 
 
-# Pinned Torch per CUDA channel. Keep in sync with the check in
-# scripts/build_source_runtime.sh.
-_TORCH_PINS = {"cu128": ("2.9.0",), "cu130": ("2.13.0", "2.14."), "cu132": ("2.15.0",)}
-
-
 def _check_torch() -> None:
     version = torch.__version__
-    expected_channel = os.environ.get("TORCH_CUDA_CHANNEL", "cu128")
-    pinned = _TORCH_PINS.get(expected_channel)
-    if pinned is None:
+    expected_channel = os.environ.get("TORCH_CUDA_CHANNEL", DEFAULT_CHANNEL)
+    try:
+        accepted_torch(expected_channel)
+    except ValueError as exc:
+        raise RuntimePreflightError(str(exc)) from exc
+    if not torch_matches(expected_channel, version):
         raise RuntimePreflightError(
-            f"TORCH_CUDA_CHANNEL {expected_channel!r} has no pinned Torch; "
-            f"expected one of {sorted(_TORCH_PINS)}"
+            f"Torch {version!r} is unsupported; expected "
+            f"{describe_accepted(expected_channel)} for {expected_channel} "
+            "with the pinned CUDA ABI"
         )
-    if not version.startswith(pinned):
-        expected = " or ".join(p + "x" if p.endswith(".") else p for p in pinned)
-        raise RuntimePreflightError(
-            f"Torch {version!r} is unsupported; expected {expected} for "
-            f"{expected_channel} with the pinned CUDA ABI"
-        )
-    expected_cuda = (
-        f"{expected_channel[2:-1]}.{expected_channel[-1]}"
-        if expected_channel.startswith("cu") and expected_channel[2:].isdigit()
-        else None
-    )
-    if expected_cuda and torch.version.cuda != expected_cuda:
+    expected_cuda = cuda_version_of(expected_channel)
+    if torch.version.cuda != expected_cuda:
         raise RuntimePreflightError(
             f"Torch CUDA runtime {torch.version.cuda!r} does not match "
             f"TORCH_CUDA_CHANNEL={expected_channel!r} ({expected_cuda})"
