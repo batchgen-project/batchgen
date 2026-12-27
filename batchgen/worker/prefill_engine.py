@@ -4895,13 +4895,14 @@ class PrefillEngine:
             torch.cuda.reset_peak_memory_stats(local_rank)
 
         owns_seq_fn = (
+            rank_ctx.owns_sequence
+            if owns_local_sequence is None
+            else owns_local_sequence
+        )
+        owns_prefill_fn = (
             owns_prefill_sequence
             if owns_prefill_sequence is not None
-            else (
-                rank_ctx.owns_sequence
-                if owns_local_sequence is None
-                else owns_local_sequence
-            )
+            else owns_seq_fn
         )
         if (
             not persistent
@@ -4911,7 +4912,7 @@ class PrefillEngine:
             local_lengths = [
                 int(seq.prompt_length)
                 for seq in prefill_sequences
-                if owns_seq_fn(seq)
+                if owns_prefill_fn(seq)
             ]
             use_l2 = os.environ.get("BATCHGEN_L2_BALANCE", "1") == "1"
             predicted_batches, _ = build_prefill_micro_batches(
