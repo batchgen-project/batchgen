@@ -17,6 +17,7 @@ MODULE_CONTRACT = {
     "allowed_collaborators": (
         'batchgen.worker.engine.continuous_batching',
         'batchgen.distributed.decode_dp_group',
+        'batchgen.ops.attention.mla.context_parallel',
         'batchgen.worker.decode',
     ),
 }
