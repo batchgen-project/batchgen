@@ -992,33 +992,16 @@ def dispatch_page_boundary(
     # the full payload gather below as its next collective.
     t_sync = time.perf_counter()
     if world_size > 1:
-        if probe is None:
-            from batchgen.worker.sync import verify_decode_set_agreement
+        from batchgen.worker.sync import verify_decode_set_agreement
 
-            verify_decode_set_agreement(
-                dist,
-                torch_device,
-                rank,
-                world_size,
-                decode_uuids,
-            )
-        else:
-            local_decode_set = tuple(sorted(set(decode_uuids)))
-            completed, all_decode_sets = bounded_all_gather_object(
-                local_decode_set, world_size=world_size, device=torch_device, probe=probe,
-            )
-            if not completed:
-                raise BoundedCollectiveShutdown("cohort shutdown during boundary UUID gather")
-            all_sets_equal = all(s == local_decode_set for s in all_decode_sets if s is not None)
-            if not all_sets_equal:
-                logging.error(
-                    f"Rank {rank}: decode_uuids DESYNC detected at boundary start: "
-                    f"rank_sets={all_decode_sets}"
-                )
-                raise RuntimeError(
-                    "[SCHED_INVARIANT] decode UUID set diverged before boundary "
-                    "pending-load/empty handling"
-                )
+        verify_decode_set_agreement(
+            dist,
+            torch_device,
+            rank,
+            world_size,
+            decode_uuids,
+            probe=probe,
+        )
     timing.sync_decode_uuids_ms = (time.perf_counter() - t_sync) * 1000
 
     # Integrate previous async load if any
@@ -1039,15 +1022,19 @@ def dispatch_page_boundary(
 
         # CPU Gloo barrier ensures all ranks finish async load before continuing
         # without touching CUDA stream 0.
-        if probe is None:
-            from batchgen.worker.sync import get_cpu_control_group
+        from batchgen.worker.sync import get_cpu_control_group
 
-            _wa_barrier_group = get_cpu_control_group(world_size, dist_mod=dist)
+        _wa_barrier_group = get_cpu_control_group(world_size, dist_mod=dist)
+        if probe is None:
             if _wa_barrier_group is not None:
                 dist.barrier(group=_wa_barrier_group)
             else:
                 dist.barrier()
-        elif not bounded_barrier(device=torch_device, probe=probe):
+        elif not bounded_barrier(
+            device="cpu" if _wa_barrier_group is not None else torch_device,
+            probe=probe,
+            group=_wa_barrier_group,
+        ):
             raise BoundedCollectiveShutdown("cohort shutdown during boundary load barrier")
 
         t0 = time.perf_counter()
@@ -1121,15 +1108,19 @@ def dispatch_page_boundary(
 
     # ========== SINGLE FINAL BARRIER (CPU GLOO) ==========
     t0 = time.perf_counter()
-    if probe is None:
-        from batchgen.worker.sync import get_cpu_control_group
+    from batchgen.worker.sync import get_cpu_control_group
 
-        _final_barrier_group = get_cpu_control_group(world_size, dist_mod=dist)
+    _final_barrier_group = get_cpu_control_group(world_size, dist_mod=dist)
+    if probe is None:
         if _final_barrier_group is not None:
             dist.barrier(group=_final_barrier_group)
         else:
             dist.barrier()
-    elif not bounded_barrier(device=torch_device, probe=probe):
+    elif not bounded_barrier(
+        device="cpu" if _final_barrier_group is not None else torch_device,
+        probe=probe,
+        group=_final_barrier_group,
+    ):
         raise BoundedCollectiveShutdown("cohort shutdown during final boundary barrier")
     timing.barrier_ms = (time.perf_counter() - t0) * 1000
 

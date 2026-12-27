@@ -428,8 +428,17 @@ class CompletionOutlet:
             all_tokens = [None] * facts.world_size
             dist.all_gather_object(all_tokens, my_tokens)
         else:
+            from batchgen.worker.sync import get_cpu_control_group
+
+            group = None
+            if callable(getattr(dist, "is_initialized", None)) and dist.is_initialized():
+                group = get_cpu_control_group(facts.world_size, dist_mod=dist)
             completed, all_tokens = bounded_all_gather_object(
-                my_tokens, world_size=facts.world_size, device=facts.device, probe=probe,
+                my_tokens,
+                world_size=facts.world_size,
+                device=facts.device,
+                probe=probe,
+                group=group,
             )
             if not completed:
                 raise BoundedCollectiveShutdown("cohort shutdown during gather_completed_tokens")

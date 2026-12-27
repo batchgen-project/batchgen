@@ -224,3 +224,69 @@ def test_kv_capacity_engine_imports_sharded_replicated_host_kv_loader() -> None:
     assert "load_replicated_host_kv_sharded" in imported
 
 
+def test_sync_decode_moe_rank_counts_handles_probe_without_unbound_local(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import torch
+    from batchgen.worker import rank_sync_engine as rse
+    from batchgen.worker.decode_state import DecodeRuntimeState
+
+    # 1. Pure TP decode (_G == world_size) with active shutdown_probe uses the
+    # zero-collective CPU path and delivers host counts without UnboundLocalError.
+    engine = rse.RankSyncEngine()
+    host_counts_seen = []
+    ntp_seen = []
+    pm = SimpleNamespace(
+        attn_tp_size=8,
+        set_num_tokens_per_rank=lambda n: ntp_seen.append(n),
+        set_rank_token_counts_host=lambda t: host_counts_seen.append(t.tolist()),
+        set_rank_token_counts=lambda t: (_ for _ in ()).throw(AssertionError("unexpected GPU sync")),
+    )
+    ctx = SimpleNamespace(
+        facts=SimpleNamespace(rank=0, world_size=8, device=torch.device("cpu"), attn_tp_size=8),
+        parallel_manager=pm,
+    )
+    fake_dist = SimpleNamespace(
+        is_initialized=lambda: True,
+        new_group=lambda *a, **k: object(),
+    )
+    monkeypatch.setattr(rse, "dist", fake_dist)
+    decode_state = DecodeRuntimeState()
+    out = engine.sync_decode_moe_rank_counts(
+        ctx,
+        [0, 1, 2, 3],
+        reason="decode_entry",
+        decode_state=decode_state,
+        shutdown_probe=lambda: False,
+    )
+    assert out == 4
+    assert host_counts_seen == [[4] * 8]
+    assert ntp_seen == [1]
+
+    # 2. Fallback path (world_size=1, all_rank_counts_cpu is None) with active
+    # shutdown_probe must not raise UnboundLocalError.
+    gpu_counts_seen = []
+    pm_single = SimpleNamespace(
+        attn_tp_size=1,
+        set_num_tokens_per_rank=lambda n: None,
+        set_rank_token_counts_host=lambda t: (_ for _ in ()).throw(AssertionError("unexpected host counts")),
+        set_rank_token_counts=lambda t: gpu_counts_seen.append(t.tolist()),
+    )
+    ctx_single = SimpleNamespace(
+        facts=SimpleNamespace(rank=0, world_size=1, device=torch.device("cpu"), attn_tp_size=1),
+        parallel_manager=pm_single,
+    )
+    monkeypatch.setattr(rse, "bounded_all_gather", lambda out_list, inp, probe=None, group=None: (out_list[0].copy_(inp), True)[1])
+    decode_state_single = DecodeRuntimeState()
+    out_single = engine.sync_decode_moe_rank_counts(
+        ctx_single,
+        [0, 1, 2],
+        reason="decode_entry",
+        decode_state=decode_state_single,
+        shutdown_probe=lambda: False,
+    )
+    assert out_single == 3
+    assert gpu_counts_seen == [[3]]
+
+
+

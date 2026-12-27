@@ -826,9 +826,6 @@ class RankSyncEngine:
         probe = make_wait_probe(
             "boundary MoE rank counts", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
         )
-        if probe is not None and str(ctx.facts.device).startswith("cuda"):
-            if not drain_cuda_stream_bounded(ctx.facts.device, probe=probe):
-                raise BoundedCollectiveShutdown("cohort shutdown before boundary MoE rank counts")
         local_count = int(len(batch))
         if decode_state.decode_local_count_tensor is None:
             with torch.inference_mode(False):
@@ -847,13 +844,13 @@ class RankSyncEngine:
                 )
         local_count_tensor = decode_state.decode_local_count_tensor
         all_rank_counts = decode_state.decode_all_rank_counts
+        all_rank_counts_cpu = None
         _G = int(
             getattr(ctx.parallel_manager, "attn_tp_size", None)
             or getattr(ctx.facts, "attn_tp_size", 1)
         )
         if (
-            probe is None
-            and ctx.facts.world_size > 1
+            ctx.facts.world_size > 1
             and callable(getattr(dist, "new_group", None))
             and callable(getattr(dist, "is_initialized", None))
             and dist.is_initialized()
@@ -875,6 +872,8 @@ class RankSyncEngine:
                     )
             all_rank_counts_cpu = self._decode_all_rank_counts_cpu
             if _G == ctx.facts.world_size:
+                if probe is not None and probe():
+                    raise BoundedCollectiveShutdown("cohort shutdown before boundary MoE rank counts")
                 with torch.inference_mode(False):
                     all_rank_counts_cpu.fill_(local_count)
                 max_batch_size = local_count
@@ -892,9 +891,17 @@ class RankSyncEngine:
                 local_cpu = self._decode_local_count_cpu
                 with torch.inference_mode(False):
                     local_cpu[0] = local_count
-                dist.all_gather_into_tensor(
-                    all_rank_counts_cpu, local_cpu, group=gloo_group
-                )
+                if probe is None:
+                    dist.all_gather_into_tensor(
+                        all_rank_counts_cpu, local_cpu, group=gloo_group
+                    )
+                elif not bounded_all_gather(
+                    list(all_rank_counts_cpu.split(1)),
+                    local_cpu,
+                    probe=probe,
+                    group=gloo_group,
+                ):
+                    raise BoundedCollectiveShutdown("cohort shutdown during boundary MoE rank counts")
                 max_batch_size = int(all_rank_counts_cpu.max().item())
             target_device = torch.device(ctx.facts.device)
             if (
@@ -918,6 +925,9 @@ class RankSyncEngine:
             all_rank_counts = self._decode_all_rank_counts_gpu
             decode_state.update_batch_sizing(all_rank_counts=all_rank_counts)
         else:
+            if probe is not None and str(ctx.facts.device).startswith("cuda"):
+                if not drain_cuda_stream_bounded(ctx.facts.device, probe=probe):
+                    raise BoundedCollectiveShutdown("cohort shutdown before boundary MoE rank counts")
             local_count_tensor.fill_(local_count)
             if probe is None:
                 dist.all_gather_into_tensor(all_rank_counts, local_count_tensor)
