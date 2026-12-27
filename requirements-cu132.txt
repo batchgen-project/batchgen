@@ -1,0 +1,9 @@
+# CUDA 13.2 channel: the ABI-bearing wheels. Install together with
+# requirements.txt.
+#
+# As on cu130, Torch, Triton and the nvidia-*-cu13 runtime wheels come with the
+# base image and are not pinned here; the installer's ABI gate checks the
+# image's Torch against batchgen/hardware/torch_pins.py.
+# libucx: UCX >= 1.14 (UCP memory-handle API) for the core_engine
+# distributed-weight daemon; the wheel ships headers and libraries.
+libucx-cu13>=1.15

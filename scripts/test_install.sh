@@ -288,9 +288,9 @@ divider
 if [[ $SKIP_DEPS -eq 1 ]]; then
     warn "Phase 3: Skipping flash-attn/FlashMLA/DeepGEMM (--skip-deps)"
 
-    step "Installing deps from requirements.txt..."
+    step "Installing deps from requirements.txt and requirements-cu128.txt..."
     cd "$BATCHGEN_DIR"
-    pip install -r requirements.txt 2>&1 | tail -5
+    pip install -r requirements.txt -r requirements-cu128.txt 2>&1 | tail -5
     ok "Requirements installed"
 elif [[ -n "$WHEEL_DIR" && -d "$WHEEL_DIR" ]]; then
     step "Phase 3: Installing Hopper dependencies from pre-built wheels"
@@ -305,7 +305,7 @@ elif [[ -n "$WHEEL_DIR" && -d "$WHEEL_DIR" ]]; then
 
     # Install remaining requirements
     cd "$BATCHGEN_DIR"
-    pip install -r requirements.txt 2>&1 | tail -5
+    pip install -r requirements.txt -r requirements-cu128.txt 2>&1 | tail -5
     ok "Requirements installed"
 else
     step "Phase 3: Installing Hopper dependencies from source"
@@ -350,7 +350,7 @@ else
 
     # Install remaining requirements
     cd "$BATCHGEN_DIR"
-    pip install -r requirements.txt 2>&1 | tail -5
+    pip install -r requirements.txt -r requirements-cu128.txt 2>&1 | tail -5
 fi
 
 if [[ $SKIP_DEPS -eq 0 ]]; then

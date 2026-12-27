@@ -10,6 +10,15 @@
   (`#include <numa.h>`). `install_deps.sh` installs these automatically; without them
   the installation fails with `numa.h: No such file or directory`.
 - **Model-specific (Kimi-K3 / Kimi-linear)**: `fla-core>=0.5.0` (flash-linear-attention) provides the `fla` Kimi-Delta-Attention kernels. It is listed in `requirements.txt`, so `pip install .` (and `install_deps.sh`) pull it automatically — no separate step.
+- **CUDA channel**: `TORCH_CUDA_CHANNEL` (`cu128` by default, `cu130`, `cu132`)
+  selects the Torch ABI. `requirements.txt` holds the channel-neutral
+  dependencies; Torch, Triton, the `nvidia-*-cuNN` wheels and the
+  `libucx-cuNN` wheel live in `requirements-<channel>.txt`, so install both:
+  `pip install -r requirements.txt -r requirements-cu128.txt`. The accepted
+  Torch versions of each channel are listed in `batchgen/hardware/torch_pins.py`;
+  `install_deps.sh`, `scripts/build_source_runtime.sh` and the runtime
+  preflight refuse any other. On `cu130` and `cu132`, Torch comes with the
+  CUDA 13 base image and the channel file does not pin it.
 - **GitHub access**: the repository is currently **private** — anonymous
   `git clone` and raw release-asset URLs fail (404). Authenticate first
   (e.g. `gh auth login`), clone via `gh repo clone batchgen-project/batchgen`,

@@ -126,8 +126,8 @@ check_prerequisites() {
 
     # System headers needed by the core_engine AOT build (numa.h -> numactl-devel).
     # UCX (for the core_engine distributed-weight daemon's UCP memory-handle API) is
-    # provided by the `libucx-cu12` pip wheel declared in requirements.txt (installed
-    # with the batchgen package), so no system UCX or source build is needed here.
+    # provided by the channel's libucx pip wheel declared in requirements-<channel>.txt
+    # (installed with the batchgen package), so no system UCX or source build is needed here.
     install_system_deps
 
     # Check Python
@@ -177,7 +177,7 @@ check_prerequisites() {
         CUDA_VERSION=$(nvcc --version | grep "release" | sed -n 's/.*release \([0-9]*\.[0-9]*\).*/\1/p')
         print_success "CUDA $CUDA_VERSION found (nvcc: $(command -v nvcc))"
         if [[ "${CUDA_VERSION%%.*}" != "12" ]]; then
-            print_warning "Reference build targets CUDA 12.8 (torch 2.9.0+cu128); found CUDA $CUDA_VERSION."
+            print_warning "The Hopper reference build targets CUDA 12.8 (channel cu128, pinned in batchgen/hardware/torch_pins.py); found CUDA $CUDA_VERSION."
             print_warning "A different major CUDA will likely fail the FA3/FlashMLA/DeepGEMM builds or mismatch the pinned torch."
             print_warning "Point CUDA_HOME at a 12.8 toolkit to override: CUDA_HOME=/path/to/cuda-12.8 bash scripts/install_deps.sh"
         fi
@@ -236,38 +236,63 @@ else:
 # the freshly installed wheel and fails the check.
 in_neutral_dir() { (cd / && "$@"); }
 
+# Query batchgen/hardware/torch_pins.py, the Torch-ABI table the runtime preflight
+# and the source build also read: `torch_pins_query <function> <channel>` prints
+# the result, or the table's error on stderr for an unlisted channel.
+torch_pins_query() {
+    python - "$BATCHGEN_DIR" "$1" "$2" <<'PY'
+import sys
+
+root, query, channel = sys.argv[1:]
+sys.path.insert(0, root)
+import batchgen.hardware.torch_pins as pins
+
+try:
+    print(getattr(pins, query)(channel))
+except ValueError as exc:
+    sys.exit(str(exc))
+PY
+}
+
 torch_contract_ok() {
-    python - "$1" "$2" <<'PY'
+    python - "$BATCHGEN_DIR" "$1" <<'PY'
 import sys
 import torch
 
-expected, channel = sys.argv[1:]
-digits = channel[2:]
-expected_cuda = f"{digits[:-1]}.{digits[-1]}" if digits.isdigit() else ""
-if torch.__version__ != expected or torch.version.cuda != expected_cuda:
+root, channel = sys.argv[1:]
+sys.path.insert(0, root)
+from batchgen.hardware.torch_pins import cuda_version_of, torch_matches
+
+if not torch_matches(channel, torch.__version__) or torch.version.cuda != cuda_version_of(channel):
     raise SystemExit(1)
 PY
 }
 
 enforce_torch_contract() {
     local cuda_channel="${TORCH_CUDA_CHANNEL:-cu128}"
-    local torch_ver="2.9.0+${cuda_channel}"
+    local pinned accepted
+    if ! pinned=$(torch_pins_query pinned_torch "$cuda_channel") \
+        || ! accepted=$(torch_pins_query describe_accepted "$cuda_channel"); then
+        print_error "No pinned Torch for TORCH_CUDA_CHANNEL=${cuda_channel}"
+        return 1
+    fi
+    local torch_ver="${pinned}+${cuda_channel}"
 
-    if torch_contract_ok "$torch_ver" "$cuda_channel"; then
+    if torch_contract_ok "$cuda_channel"; then
         TORCH_VERSION=$(python -c "import torch; print(torch.__version__)")
         print_success "PyTorch $TORCH_VERSION / CUDA ${cuda_channel} ABI verified"
         return 0
     fi
 
     if [[ "${REPAIR_TORCH:-0}" != "1" ]]; then
-        print_error "Existing PyTorch does not match ${torch_ver} / CUDA ${cuda_channel}"
+        print_error "Existing PyTorch does not match ${accepted} / CUDA ${cuda_channel}"
         print_error "Refusing to modify the environment; rerun with --repair to replace it"
         return 1
     fi
 
     print_warning "PyTorch ABI mismatch; --repair requested, reinstalling ${torch_ver}"
     pip install "torch==${torch_ver}" --index-url "https://download.pytorch.org/whl/${cuda_channel}"
-    if ! torch_contract_ok "$torch_ver" "$cuda_channel"; then
+    if ! torch_contract_ok "$cuda_channel"; then
         print_error "PyTorch repair did not produce the required ${torch_ver}/${cuda_channel} ABI"
         return 1
     fi
@@ -281,7 +306,12 @@ install_torch() {
     # Resolve the CUDA channel: honour TORCH_CUDA_CHANNEL env var (set by
     # provision_machine.sh based on GPU arch), default to cu128 (Hopper).
     local cuda_channel="${TORCH_CUDA_CHANNEL:-cu128}"
-    local torch_ver="2.9.0+${cuda_channel}"
+    local pinned
+    if ! pinned=$(torch_pins_query pinned_torch "$cuda_channel"); then
+        print_error "No pinned Torch for TORCH_CUDA_CHANNEL=${cuda_channel}"
+        return 1
+    fi
+    local torch_ver="${pinned}+${cuda_channel}"
 
     if python -c "import torch; print(torch.__version__)" &> /dev/null; then
         TORCH_VERSION=$(python -c "import torch; print(torch.__version__)")
@@ -580,9 +610,15 @@ install_batchgen() {
         # Replace stale editable/direct-url installs from another worktree
         # without allowing dependency resolution to change the verified ABI.
         # --no-deps keeps pip from re-resolving Torch, so install the pinned
-        # runtime requirements explicitly (libucx-cu12 also ships the UCX
-        # headers the core_engine build needs) and re-verify the Torch ABI.
-        pip install -r requirements.txt
+        # runtime requirements explicitly and re-verify the Torch ABI. The
+        # ABI-bearing wheels, including the libucx wheel whose UCX headers the
+        # core_engine build needs, live in the channel's requirements file.
+        local channel_requirements
+        if ! channel_requirements=$(torch_pins_query requirements_file "${TORCH_CUDA_CHANNEL:-cu128}"); then
+            print_error "No requirements file for TORCH_CUDA_CHANNEL=${TORCH_CUDA_CHANNEL:-cu128}"
+            return 1
+        fi
+        pip install -r requirements.txt -r "$channel_requirements"
         enforce_torch_contract || return 1
         # BUILD_OPS=1 emits batchgen.core_engine as an AOT extension. Runtime
         # startup is deliberately AOT-only and must never compile from source.
