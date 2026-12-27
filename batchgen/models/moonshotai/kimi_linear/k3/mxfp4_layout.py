@@ -77,6 +77,126 @@ MXFP4_DTYPE = torch.uint8
 #: REQUIRES RE-CONVERTING (a stale converted_ckpt is reused if present).
 K3_ROUTED_EXPERTS_MARLIN = True
 
+#: The stored layouts `--expert-weight-layout` can resolve to. "marlin" is
+#: task #53's offline marlin tile order; "native" is the checkpoint's own
+#: MXFP4 packing ([n_out, k_in//2] uint8 + [n_out, k_in//32] E8M0), with w2
+#: stored TRANSPOSED ([k_in//2, n_out]) so a TP slice along the intermediate
+#: dim is one contiguous host block for every projection.
+EXPERT_WEIGHT_LAYOUTS = ("native", "marlin")
+
+#: Sidecar file the converter writes next to the converted shards, recording
+#: the stored expert layout. A converted_ckpt WITHOUT it is a legacy task-#53
+#: marlin conversion (every pre-sidecar K3 conversion was marlin).
+#: No .json suffix: the C++ Parameter_Server.Init parses every *.json in
+#: the converted directory as shard metadata and hard-fails on anything
+#: else (verified: marker-check9, json.exception.type_error.302).
+EXPERT_WEIGHT_LAYOUT_SIDECAR = "expert_weight_layout.sidecar"
+
+
+def write_expert_layout_sidecar(converted_dir, layout):
+    """Record ``layout`` in the converted directory (atomic rename)."""
+    import json
+    import os
+    if layout not in EXPERT_WEIGHT_LAYOUTS:
+        raise ValueError(f"unknown expert weight layout {layout!r}")
+    payload = {
+        "layout": layout,
+        # Native stores w2 (down proj) transposed so a TP slice along the
+        # intermediate dim is host-contiguous for every projection.
+        "w2_transposed": layout == "native",
+        "version": 1,
+    }
+    path = os.path.join(converted_dir, EXPERT_WEIGHT_LAYOUT_SIDECAR)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=1)
+    os.replace(tmp, path)
+    return path
+
+
+def read_expert_layout_sidecar(converted_dir):
+    """The stored layout of a converted directory; missing = legacy marlin."""
+    import json
+    import os
+    path = os.path.join(converted_dir, EXPERT_WEIGHT_LAYOUT_SIDECAR)
+    if not os.path.isfile(path):
+        return "marlin"
+    with open(path, encoding="utf-8") as f:
+        payload = json.load(f)
+    layout = payload.get("layout")
+    if layout not in EXPERT_WEIGHT_LAYOUTS:
+        raise ValueError(
+            f"{path}: unknown expert weight layout {layout!r} "
+            f"(known: {EXPERT_WEIGHT_LAYOUTS})")
+    return layout
+
+
+def resolve_moe_decode_impl(requested, device_facts):
+    """Resolve the default by device family and validate explicit native decode."""
+    if requested is not None and requested != "":
+        if str(requested).strip().lower() == "bg_sm100" and not device_facts_are_blackwell(device_facts):
+            raise ValueError("bg_sm100 requires SM100 or SM103 device facts")
+        return requested
+    return "flashinfer_trtllm" if device_facts_are_blackwell(device_facts) else "marlin"
+
+
+def _family_is_blackwell(family):
+    from batchgen.hardware.machine_family import MachineFamily
+    return family is not None and family in (
+        MachineFamily.B200, MachineFamily.B300, MachineFamily.GB300,
+    )
+
+
+def device_facts_are_blackwell(device_facts):
+    """Whether ``device_facts`` classify to a Blackwell machine family."""
+    if device_facts is None:
+        return False
+    from batchgen.hardware.machine_family import classify_machine_family
+    return _family_is_blackwell(classify_machine_family(device_facts))
+
+
+def resolve_expert_weight_layout(requested, *, decode_impl, blackwell):
+    """Resolve ``--expert-weight-layout`` to a stored layout name.
+
+    The layout is a property of the module's serving kernel backends:
+    marlin layout exists only where a marlin kernel backend
+    consumes it. The resident decode implementation is the single
+    determinant — the prefill marlin kernel is a Hopper-only debug knob and
+    Hopper already resolves to marlin through its decode impl, while on
+    Blackwell no marlin kernel may appear in the model forward at all.
+
+    ``requested`` is the launch value (``auto``/``native``/``marlin``;
+    None/"" count as auto). ``decode_impl`` must already be resolved (never
+    the None sentinel). Mismatches are refused by name, never silently
+    repacked at runtime.
+    """
+    choice = (requested or "auto").strip().lower()
+    if choice not in ("auto",) + EXPERT_WEIGHT_LAYOUTS:
+        raise ValueError(
+            f"expert_weight_layout must be one of auto/native/marlin, got "
+            f"{requested!r}")
+    if choice == "auto":
+        return "marlin" if decode_impl == "marlin" else "native"
+    if choice == "marlin" and blackwell:
+        raise ValueError(
+            "expert_weight_layout=marlin on a Blackwell family: the model "
+            "forward runs no marlin kernels there, so a "
+            "marlin store has no consumer. Use native (or auto).")
+    if choice == "native" and decode_impl == "marlin":
+        raise ValueError(
+            "expert_weight_layout=native with the marlin decode impl: the "
+            "offline-marlin contract (task #53) serves marlin kernels from "
+            "a marlin store; runtime repack is not a serving path. Use "
+            "marlin (or auto).")
+    if choice == "marlin" and decode_impl != "marlin":
+        raise ValueError(
+            f"expert_weight_layout=marlin with the {decode_impl} decode impl: "
+            "the shuffled shard build consumes the native layout by pure "
+            "byte movement; a marlin store would reintroduce the "
+            "dequant->requant detour. Use native (or auto).")
+    return choice
+
+
 PACKED_SUFFIX = ".weight_packed"
 SCALE_SUFFIX = ".weight_scale"
 #: Checkpoint names: w1 = gate, w3 = up, w2 = down.
@@ -193,6 +313,42 @@ def routed_expert_module_shapes(moe_intermediate_size: int,
         "w2" + PACKED_SUFFIX: down_packed,
         "w2" + SCALE_SUFFIX: down_scale,
     }
+
+
+#: Ring slot tensors of a TENSOR-PARALLEL streamed prefill: one rank's slice of
+#: one expert in the kernel's shuffled operand layout (gate/up interleaved, down
+#: in kernel orientation), copied from the store by the engine's copy plan.
+ROUTED_EXPERT_TP_OPERANDS = (
+    "gemm1.packed", "gemm1.scale", "gemm2.packed", "gemm2.scale",
+)
+
+
+def routed_expert_tp_module_shapes(moe_intermediate_size: int,
+                                   routed_expert_hidden_size: int,
+                                   tp_size: int) -> Dict[str, List[int]]:
+    """``module_shapes["routed_expert"]`` for a tensor-parallel streamed
+    prefill: per expert, this rank's 1/tp slice of the intermediate dimension
+    (n = F/tp) as the four fused-kernel operands. Bytes per slot are exactly
+    1/tp of the checkpoint expert (``routed_expert_module_shapes``)."""
+    ffn = int(moe_intermediate_size)
+    latent = int(routed_expert_hidden_size)
+    tp = int(tp_size)
+    if tp <= 0 or ffn % tp or (ffn // tp) % MXFP4_GROUP_SIZE:
+        raise K3QuantContractError(
+            f"F={ffn} does not split into {tp} slices of whole "
+            f"{MXFP4_GROUP_SIZE}-element scale groups")
+    n = ffn // tp
+    return {
+        "gemm1.packed": [2 * n, latent // MXFP4_PACK_FACTOR],
+        "gemm1.scale": [2 * n * (latent // MXFP4_GROUP_SIZE)],
+        "gemm2.packed": [latent, n // MXFP4_PACK_FACTOR],
+        "gemm2.scale": [latent * (n // MXFP4_GROUP_SIZE)],
+    }
+
+
+def routed_expert_tp_tensor_dtypes() -> Dict[str, torch.dtype]:
+    """Every tensor-parallel operand slot is uint8, like the checkpoint's."""
+    return {name: torch.uint8 for name in ROUTED_EXPERT_TP_OPERANDS}
 
 
 def routed_expert_tensor_dtypes() -> Dict[str, torch.dtype]:
@@ -343,6 +499,19 @@ def validate_routed_expert_slot(module_key: str,
                 "GEMM takes strides from a reference tensor and assumes every "
                 "expert has an identical layout."
             )
+    if set(expected_shapes) == set(ROUTED_EXPERT_TP_OPERANDS):
+        # Tensor-parallel operand slots: each flat scale blob holds one E8M0
+        # byte per 32 elements of its packed operand.
+        for prefix in ("gemm1", "gemm2"):
+            packed = weights[prefix + ".packed"]
+            scale = weights[prefix + ".scale"]
+            want = packed.shape[0] * packed.shape[1] * MXFP4_PACK_FACTOR // MXFP4_GROUP_SIZE
+            if scale.numel() != want:
+                raise K3QuantContractError(
+                    f"{module_key}.{prefix}: scale holds {scale.numel()} B, "
+                    f"its packed operand needs {want}."
+                )
+        return
     for projection in ROUTED_EXPERT_PROJECTIONS:
         packed = weights[projection + PACKED_SUFFIX]
         scale = weights[projection + SCALE_SUFFIX]

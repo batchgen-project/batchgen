@@ -73,20 +73,38 @@ _K31_ONLY_INDEXER = {
     "batchgen_kernels.attention._C_fused_indexer_k_norm_rope_write_fp8",
     "batchgen_kernels.attention._C_dsa_fast_topk",
 }
-# The default contracts below are Hopper contracts. This separately versioned
-# kernel is selected only by arch_major == 10; test its Blackwell contract too.
+# The default contracts below are Hopper contracts. These separately versioned
+# kernels are selected only by arch_major == 10 (or optional DCP/sampling paths).
 _BLACKWELL_NORM_QUANT = {"batchgen_kernels.attention._C_add_rmsnorm_fp8_quant_ue8m0"}
+_DCP_NVLINK = {"batchgen_kernels.attention._C_dcp_nvlink"}
+_SAMPLING_CUDA_ROUTING = {
+    "batchgen_kernels.moe._C_routing",
+    "batchgen_kernels.moe._C_routing_wgmma",
+}
+_BLACKWELL_KIMI_KERNELS = {
+    "batchgen_kernels.attention._C_attn_res_rmsnorm",
+    "batchgen_kernels.attention._C_strided_gated_rmsnorm",
+    "batchgen_kernels.common._C_situ_and_mul",
+    "batchgen_kernels.conv1d._C_kda_qkv_conv1d",
+    "batchgen_kernels.moe._C_mxfp4_decode_sm100",
+    "batchgen_kernels.moe._C_prefill_nvls_rs",
+}
 _OFF_PATH = {
-    "glm_moe_dsa": _BLACKWELL_NORM_QUANT,
-    "glm_moe_dsa_5_2": _BLACKWELL_NORM_QUANT,
-    "glm_moe_dsa_5_3": _BLACKWELL_NORM_QUANT,
+    "deepseek_v3": _DCP_NVLINK,
+    "deepseek_v4": _DCP_NVLINK,
+    "deepseek_v41": _SAMPLING_CUDA_ROUTING,
+    "glm_moe_dsa": _BLACKWELL_NORM_QUANT | _DCP_NVLINK,
+    "glm_moe_dsa_5_2": _BLACKWELL_NORM_QUANT | _DCP_NVLINK,
+    "glm_moe_dsa_5_3": _BLACKWELL_NORM_QUANT | _DCP_NVLINK,
     # HY4 uses its own projections and no Hadamard transform; these are
     # GLM-only exports of the shared DSA package, as for Kimi-K3.1.
-    "hy_v4_vl": _GLM5_ONLY_INDEXER,
+    "hy_v4_vl": _GLM5_ONLY_INDEXER | _SAMPLING_CUDA_ROUTING,
     "hy_v4_flash": _GLM5_ONLY_INDEXER,
-    "kimi_linear": _GLM5_ONLY_INDEXER | _K31_ONLY_INDEXER,
-    "kimi_k3": _GLM5_ONLY_INDEXER | _K31_ONLY_INDEXER,
-    "kimi_k31": _GLM5_ONLY_INDEXER,
+    "kimi_k25": _DCP_NVLINK,
+    "minimax_m25": _DCP_NVLINK,
+    "kimi_linear": _GLM5_ONLY_INDEXER | _K31_ONLY_INDEXER | _DCP_NVLINK | _BLACKWELL_KIMI_KERNELS,
+    "kimi_k3": _GLM5_ONLY_INDEXER | _K31_ONLY_INDEXER | _DCP_NVLINK | _BLACKWELL_KIMI_KERNELS,
+    "kimi_k31": _GLM5_ONLY_INDEXER | _BLACKWELL_KIMI_KERNELS,
 }
 
 # Shared model-layer modules a model package may import; every other

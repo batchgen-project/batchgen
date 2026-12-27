@@ -147,10 +147,39 @@ def test_the_decode_phase_is_checked_too():
     # The 48B: resident attention, streamed experts.
     ((("dp", "resident"), ("dp", "streamed"), ("dp", "resident"), ("ep", "resident", 8)), 8),
     ((("tp", "resident", 4), ("dp", "streamed"), ("tp", "resident", 4), ("ep", "resident", 8)), 8),
+    # K3 on one 8-GPU node, tensor-parallel streamed prefill MoE (--prefill-moe-tp 8).
+    ((("tp", "resident", 8), ("tp", "streamed", 8), ("tp", "resident", 8), ("ep", "resident", 8)), 8),
+    # K3 on one 8-GPU node, tensor-parallel decode MoE (--decode-moe-tp 8).
+    ((("tp", "resident", 8), ("ep", "streamed", 8), ("tp", "resident", 8), ("tp", "resident", 8)), 8),
 ])
 def test_kimi_table_admits_the_layouts_the_manager_can_declare(declaration, world):
     layout = server_layout_from_declaration(_declaration(*declaration), world)
     check_layout_supported("KimiLinearParallelStrategyManager", _kimi_table(), layout)
+
+
+def test_kimi_table_refuses_streamed_tp_experts_outside_the_tp8_attention_group():
+    layout = server_layout_from_declaration(
+        _declaration(("tp", "resident", 4), ("tp", "streamed", 4),
+                     ("tp", "resident", 4), ("ep", "resident", 8)), 8,
+    )
+    with pytest.raises(UnsupportedLayoutError, match="moe=tp4:streamed"):
+        check_layout_supported("KimiLinearParallelStrategyManager", _kimi_table(), layout)
+
+
+@pytest.mark.parametrize("decode_attn, decode_moe, refused", [
+    # Tensor-parallel decode MoE is declared with head-parallel attention only.
+    (("dp", "resident"), ("tp", "resident", 8), "moe=tp8:resident"),
+    # ... and over the whole world only.
+    (("tp", "resident", 8), ("tp", "resident", 4), "moe=tp4:resident"),
+])
+def test_kimi_table_refuses_the_undeclared_tensor_parallel_moe_neighbours(
+    decode_attn, decode_moe, refused
+):
+    layout = server_layout_from_declaration(
+        _declaration(("tp", "resident", 8), ("ep", "streamed", 8), decode_attn, decode_moe), 8,
+    )
+    with pytest.raises(UnsupportedLayoutError, match=refused):
+        check_layout_supported("KimiLinearParallelStrategyManager", _kimi_table(), layout)
 
 
 def test_kimi_table_refuses_streamed_group_experts_outside_the_tp8_group():
@@ -246,18 +275,21 @@ def _glm_like_layout():
 def test_a_requested_group_size_the_model_resolved_to_is_accepted():
     from batchgen.contracts.parallel_declaration import check_requested_group_sizes
 
+    # A one-rank group is the module run per rank, whatever the scheme word.
     check_requested_group_sizes("M", _glm_like_layout(), {
-        ("prefill", "attention"): 1, ("prefill", "moe"): 1,
-        ("decode", "attention"): None, ("decode", "moe"): 8,
+        ("prefill", "attention", "tp"): 1, ("prefill", "moe", "ep"): 1,
+        ("decode", "attention", "tp"): None, ("decode", "moe", "ep"): 8,
     })
     check_requested_group_sizes("M", _glm_like_layout(), {})
 
 
 @pytest.mark.parametrize("slot, value, flag, resolved", [
-    (("decode", "attention"), 2, "--decode-attention-tp 2", "decode attention=dp:resident"),
-    (("prefill", "attention"), 8, "--prefill-attention-tp 8", "prefill attention=dp:streamed"),
-    (("decode", "moe"), 4, "--decode-moe-ep 4", "decode moe=ep8:resident"),
-    (("prefill", "moe"), 8, "--prefill-moe-ep 8", "prefill moe=dp:streamed"),
+    (("decode", "attention", "tp"), 2, "--decode-attention-tp 2", "decode attention=dp:resident"),
+    (("prefill", "attention", "tp"), 8, "--prefill-attention-tp 8", "prefill attention=dp:streamed"),
+    (("decode", "moe", "ep"), 4, "--decode-moe-ep 4", "decode moe=ep8:resident"),
+    (("prefill", "moe", "ep"), 8, "--prefill-moe-ep 8", "prefill moe=dp:streamed"),
+    # Right width, wrong scheme: the EP8 slot does not honour a TP8 request.
+    (("decode", "moe", "tp"), 8, "--decode-moe-tp 8", "decode moe=ep8:resident"),
 ])
 def test_a_requested_group_size_the_model_did_not_resolve_to_is_refused_by_name(
     slot, value, flag, resolved
@@ -269,6 +301,46 @@ def test_a_requested_group_size_the_model_did_not_resolve_to_is_refused_by_name(
     message = str(error.value)
     assert flag in message and resolved in message
     assert "GLM5ParallelStrategyManager" in message
+
+
+def _tp_moe_decode_layout():
+    return server_layout_from_declaration(
+        _declaration(("dp", "streamed"), ("dp", "streamed"),
+                     ("tp", "resident", 8), ("tp", "resident", 8)), 8,
+    )
+
+
+def test_a_moe_tp_request_is_honoured_by_a_tp_slot_and_an_ep_request_is_not():
+    from batchgen.contracts.parallel_declaration import check_requested_group_sizes
+
+    check_requested_group_sizes("M", _tp_moe_decode_layout(), {
+        ("decode", "attention", "tp"): 8, ("decode", "moe", "tp"): 8,
+    })
+    with pytest.raises(UnsupportedLayoutError, match="--decode-moe-ep 8"):
+        check_requested_group_sizes(
+            "M", _tp_moe_decode_layout(), {("decode", "moe", "ep"): 8})
+
+
+def test_two_schemes_for_one_slot_are_refused_together():
+    from batchgen.contracts.parallel_declaration import check_requested_group_sizes
+
+    with pytest.raises(UnsupportedLayoutError) as error:
+        check_requested_group_sizes("M", _tp_moe_decode_layout(), {
+            ("decode", "moe", "ep"): 8, ("decode", "moe", "tp"): 8,
+        })
+    assert "--decode-moe-ep 8" in str(error.value)
+    assert "--decode-moe-tp 8" in str(error.value)
+
+
+def test_a_request_for_an_undeclared_flag_slot_is_an_error():
+    from batchgen.contracts.parallel_declaration import (
+        ParallelDeclarationError,
+        check_requested_group_sizes,
+    )
+
+    with pytest.raises(ParallelDeclarationError, match="no layout-request flag"):
+        check_requested_group_sizes(
+            "M", _glm_like_layout(), {("decode", "unknown"): 8})
 
 
 # --- Kimi: one attention group for both phases, taken from the flags ------- #
@@ -358,3 +430,129 @@ def test_max_attention_group_size_refuses_a_missing_table_by_name():
 
     with pytest.raises(ParallelDeclarationError, match="SUPPORTED_LAYOUTS"):
         max_supported_attention_group_size(None, 8)
+
+
+# --- K5: no declared table means no start ---------------------------------- #
+def test_a_family_without_a_table_cannot_start_a_server():
+    """K5 is "no declared layout means no start". The resolve path used to skip
+    the check when a family declared nothing, so such a family would have
+    started with every layout silently accepted."""
+    from batchgen.contracts.parallel_declaration import (
+        ParallelDeclarationError,
+        check_planned_server_layout,
+        replicated_prefill_world_ep_decode_layout,
+        require_supported_layouts,
+    )
+
+    # A manager that declares its layout but no implemented table at all.
+    undeclared = type("UndeclaredFamilyManager", (), {
+        "parallel_declaration": lambda self, graph_state=None: None,
+    })()
+    with pytest.raises(ParallelDeclarationError, match="declares no SUPPORTED_LAYOUTS"):
+        require_supported_layouts(undeclared)
+    # And the start-up path refuses it rather than accepting any layout.
+    with pytest.raises(ParallelDeclarationError, match="declares no SUPPORTED_LAYOUTS"):
+        check_planned_server_layout(
+            type(undeclared),
+            replicated_prefill_world_ep_decode_layout(8, decode_moe_fully_resident=True),
+            8,
+        )
+
+
+def test_require_returns_the_table_when_it_is_declared():
+    from batchgen.contracts.parallel_declaration import require_supported_layouts
+
+    manager = type("M", (), {"SUPPORTED_LAYOUTS": _kimi_table()})()
+    assert require_supported_layouts(manager) == _kimi_table()
+
+
+# --- decode context parallel: KV ownership, not a third scheme -------------- #
+def _cp_imports():
+    from batchgen.contracts.parallel_declaration import (
+        KV_CONTEXT_PARALLEL,
+        KV_REPLICATED,
+        ModuleParallelism,
+        PhaseLayout,
+        RESIDENCY_RESIDENT,
+        SCHEME_DP,
+        SCHEME_EP,
+        SCHEME_TP,
+    )
+    return (KV_CONTEXT_PARALLEL, KV_REPLICATED, ModuleParallelism, PhaseLayout,
+            RESIDENCY_RESIDENT, SCHEME_DP, SCHEME_EP, SCHEME_TP)
+
+
+def test_context_parallel_kv_is_a_decode_attention_property():
+    (CP, _REPL, MP, PL, RES, DP, EP, TP) = _cp_imports()
+    attention = MP(TP, RES, 8, kv_shard=CP)
+    moe = MP(EP, RES, 8)
+    decode = PL(PHASE_DECODE, attention, moe, 8)
+    assert decode.attention.render() == "tp8+cp:resident"
+    # the group is unchanged: DCP shards KV over the ranks the attention is
+    # already TP-sharded over, so every width reader keeps one meaning.
+    assert decode.attention.group_size == 8
+    assert decode.attention_groups == ((0, 1, 2, 3, 4, 5, 6, 7),)
+
+
+@pytest.mark.parametrize("phase", [PHASE_PREFILL])
+def test_context_parallel_kv_is_refused_outside_decode(phase):
+    (CP, _REPL, MP, PL, RES, DP, EP, TP) = _cp_imports()
+    with pytest.raises(ParallelDeclarationError, match="context-parallel KV is a decode layout"):
+        PL(phase, MP(TP, RES, 8, kv_shard=CP), MP(EP, RES, 8), 8)
+
+
+def test_context_parallel_kv_needs_a_tp_group_of_at_least_two():
+    (CP, _REPL, MP, PL, RES, DP, EP, TP) = _cp_imports()
+    with pytest.raises(ParallelDeclarationError, match="needs a tp attention group"):
+        MP(DP, RES, 1, kv_shard=CP)
+    with pytest.raises(ParallelDeclarationError, match="at least 2 ranks"):
+        MP(TP, RES, 1, kv_shard=CP)
+
+
+def test_the_moe_slot_carries_no_kv_ownership():
+    """A tp MoE slot (MoE tensor parallel) passes the module-level check, so
+    the phase layout is what refuses KV ownership on a module that has none."""
+    (CP, _REPL, MP, PL, RES, DP, EP, TP) = _cp_imports()
+    with pytest.raises(ParallelDeclarationError, match="moe carries no KV"):
+        PL(PHASE_DECODE, MP(TP, RES, 8), MP(TP, RES, 8, kv_shard=CP), 8)
+
+
+def test_an_undeclared_context_parallel_decode_is_refused_by_name():
+    """A family whose table does not admit context-parallel KV must refuse it,
+    not serve it: the default kv_shards is replicated-only."""
+    (CP, _REPL, MP, PL, RES, DP, EP, TP) = _cp_imports()
+    from batchgen.contracts.parallel_declaration import (
+        UnsupportedLayoutError,
+        check_layout_supported,
+        replicated_prefill_world_ep_decode,
+        replicated_prefill_world_ep_decode_layout,
+        ServerLayout,
+    )
+
+    table = replicated_prefill_world_ep_decode()
+    plain = replicated_prefill_world_ep_decode_layout(8, decode_moe_fully_resident=True)
+    check_layout_supported("Family", table, plain)  # the declared one passes
+    cp_decode = PL(
+        PHASE_DECODE, MP(TP, RES, 8, kv_shard=CP), plain.decode.moe, 8
+    )
+    with pytest.raises(UnsupportedLayoutError, match="is not implemented for Family"):
+        check_layout_supported("Family", table, ServerLayout(plain.prefill, cp_decode))
+
+
+def test_a_table_can_admit_both_kv_ownerships():
+    (CP, REPL, MP, PL, RES, DP, EP, TP) = _cp_imports()
+    from batchgen.contracts.parallel_declaration import (
+        GROUP_DIVISOR,
+        GROUP_WORLD,
+        LayoutSupport,
+        ModuleSupport,
+    )
+
+    entry = LayoutSupport(
+        ModuleSupport(TP, (RES,), GROUP_DIVISOR, kv_shards=(REPL, CP)),
+        ModuleSupport(EP, (RES,), GROUP_WORLD),
+    )
+    assert "+kv(replicated|context_parallel)" in entry.render()
+    for kv in (REPL, CP):
+        layout = PL(PHASE_DECODE, MP(TP, RES, 8, kv_shard=kv), MP(EP, RES, 8), 8)
+        assert entry.admits(layout)

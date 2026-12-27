@@ -30,10 +30,10 @@ ALIAS = "_k3_kda_conv_gpu"
 package = types.ModuleType(ALIAS)
 package.__path__ = [str(PACKAGE_DIR)]
 sys.modules.setdefault(ALIAS, package)
-kda_conv_triton = importlib.import_module(f"{ALIAS}.kda_conv_triton")
 
 
 def _case(cu, dim, seed, init_mask, num_slots=16, width=4):
+    kda_conv_triton = importlib.import_module(f"{ALIAS}.kda_conv_triton")
     from batchgen_kernels.conv1d import causal_conv1d_fwd
 
     gen = torch.Generator(device="cuda").manual_seed(seed)
@@ -83,6 +83,7 @@ def test_token_major_conv_matches_cuda_kernel_bitwise(cu, init_mask, dim):
 def test_padded_slot_leaves_rows_untouched():
     cu = [0, 100, 300, 400]
     dim = 128
+    kda_conv_triton = importlib.import_module(f"{ALIAS}.kda_conv_triton")
     from batchgen_kernels.conv1d import causal_conv1d_fwd
 
     gen = torch.Generator(device="cuda").manual_seed(7)

@@ -34,6 +34,8 @@ import torch
 from batchgen.models.wrappers import AttnWrapperBase
 from batchgen.models.wrappers.expert import ExpertWrapperBase
 
+from .kv_layout import encode_primary_kv
+
 _SKIP_KV_CALLBACK_WARNED = False
 
 
@@ -158,14 +160,19 @@ class KDALayerState:
     """Per-layer view: pools + slot manager + per-step batch context."""
 
     def __init__(self, slot_manager: KDASlotManager, conv_q, conv_k, conv_v,
-                 recurrent_pool):
+                 recurrent_pool, conv_qkv_pool=None, recurrent_pool_with_null=None,
+                 recurrent_layout="kv"):
+        self.recurrent_layout = recurrent_layout
         self.slot_manager = slot_manager
         self.conv_q = conv_q
         self.conv_k = conv_k
         self.conv_v = conv_v
+        self.conv_qkv_pool = conv_qkv_pool
+        self.recurrent_pool_with_null = recurrent_pool_with_null
         self.recurrent_pool = recurrent_pool
         self.cur_batch_ids: List[int] = []
         self.has_initial_state: Optional[torch.Tensor] = None
+        self.cur_decode_slots_plus1: Optional[torch.Tensor] = None
         self.cur_decode_slots: Optional[torch.Tensor] = None
 
     def prepare_prefill(self, seq_ids: List[int]) -> torch.Tensor:
@@ -186,9 +193,9 @@ class KDALayerState:
         # Staged through the manager's persistent int32 slot buffer: fixed
         # address (CUDA-graph static input), refreshed in place each step;
         # no per-layer tensor allocation.
-        self.cur_decode_slots = (
-            self.slot_manager.state_manager.prepare_decode_step(seq_ids)
-        )
+        manager = self.slot_manager.state_manager
+        self.cur_decode_slots = manager.prepare_decode_step(seq_ids)
+        self.cur_decode_slots_plus1 = manager.get_prepared_state_slots_plus1()
 
 
 class KimiLinearKDAWrapper(AttnWrapperBase):
@@ -212,7 +219,7 @@ class KimiLinearKDAWrapper(AttnWrapperBase):
 
     @classmethod
     def init_state_pools(cls, kda_layer_indices, num_slots, num_heads, head_dim,
-                         conv_width, proj_size, device, dtype):
+                         conv_width, proj_size, device, dtype, recurrent_layout="kv", arena=None):
         """Build the unified KDA state pools for every KDA layer (PSM call).
 
         M5.1: a single KDAStateGPUManager owns the storage — recurrent pool
@@ -241,6 +248,7 @@ class KimiLinearKDAWrapper(AttnWrapperBase):
             conv_dim=proj_size,
             conv_width=conv_width,
             conv_dtype=dtype,
+            recurrent_layout=recurrent_layout,
             cuda_graph_max_slots=num_slots,
         )
         wanted_device = torch.device(device)
@@ -268,7 +276,7 @@ class KimiLinearKDAWrapper(AttnWrapperBase):
             cls.state_manager = KDAStateGPUManager(
                 config=config, device=device
             )
-            cls.state_manager.initialize()
+            cls.state_manager.initialize(arena=arena)
         cls.slot_manager = KDASlotManager(cls.state_manager)
         cls.layer_pools = {}
         for physical, i in enumerate(kda_layer_indices):
@@ -277,7 +285,9 @@ class KimiLinearKDAWrapper(AttnWrapperBase):
             )
             recurrent = cls.state_manager.get_layer_recurrent_view(physical)
             cls.layer_pools[i] = KDALayerState(
-                cls.slot_manager, conv_q, conv_k, conv_v, recurrent
+                cls.slot_manager, conv_q, conv_k, conv_v, recurrent,
+                *cls.state_manager.get_layer_pools_with_null(physical),
+                recurrent_layout=cls.state_manager.recurrent_layout,
             )
 
     @classmethod
@@ -339,6 +349,8 @@ class KimiLinearKDAWrapper(AttnWrapperBase):
         return weights_dict
 
     def _forward_prefill(self, hidden_states, **kwargs):
+        if hidden_states.numel() == 0:
+            return hidden_states
         # Prepack (varlen) prefill: hidden_states is [1, total_tokens, H],
         # sequences densely packed with prepack_cu_seqlens.
         if not AttnWrapperBase.current_phase_state().prepack_mode:
@@ -412,6 +424,8 @@ class KimiLinearAttnWrapper(AttnWrapperBase):
         return weights_dict
 
     def _forward_prefill(self, hidden_states, **kwargs):
+        if hidden_states.numel() == 0:
+            return hidden_states
         # Retire the PREVIOUS MLA layer's async KV offloads before this layer
         # allocates: the d2h memcpy must land before the caching allocator can
         # hand its source storage to this layer's K/V (expandable_segments).
@@ -480,6 +494,9 @@ class KimiLinearAttnWrapper(AttnWrapperBase):
         offload_span = (
             profiler.begin_profile_span() if profiler is not None else None
         )
+        layout = self.engine_config.Host_Paged_KV_Config
+        storage_dtype = getattr(torch, layout.storage_dtype or layout.kv_dtype)
+        offload_kv = encode_primary_kv(offload_kv, storage_dtype)
         if AttnWrapperBase.current_phase_state().prefill_pool_batch is not None:
             # One pass over the rows writing BOTH regions: the latent and, on
             # a DSA layer, the index keys of the same tokens at the same Host
@@ -646,6 +663,11 @@ class KimiLinearAttnWrapper(AttnWrapperBase):
         so a loaded segment and a computed one land in the same row.
         """
 
+        if latent.dtype == torch.uint8:
+            raise ValueError(
+                "Kimi-K3.1 fp8-packed primary KV does not support materializing "
+                "host prefix records into the bf16 prefill pool"
+            )
         kwargs = self._pool_prefill_kwargs()
         if not kwargs:
             raise RuntimeError(
@@ -660,7 +682,7 @@ class KimiLinearAttnWrapper(AttnWrapperBase):
         )
 
     def _offload_prepacked_kv(self, offload_kv, cu_seqlens):
-        """Offload compressed MLA KV per-sequence to host paged KV."""
+        """Submit one packed MLA write for all sequences in this layer."""
         if AttnWrapperBase.current_phase_state().prefill_pool_batch is not None:
             self._offload_prefill_pool_rows(offload_kv)
             return
@@ -673,41 +695,20 @@ class KimiLinearAttnWrapper(AttnWrapperBase):
         seq_lengths = AttnWrapperBase.current_phase_state().prepack_seq_lengths
         if seq_lengths is None or len(seq_lengths) != num_sequences:
             seq_lengths = cu_seqlens.diff().tolist()
-        start_idx = 0
-        for seq_idx in range(num_sequences):
-            seq_len = int(seq_lengths[seq_idx])
-            end_idx = start_idx + seq_len
-            if seq_len == 0:
-                continue
-            seq_kv = offload_kv[start_idx:end_idx].unsqueeze(0).unsqueeze(2)
-            task = view.async_offload_layer_kv_to_host(
-                layer_idx=self.layer_idx,
-                sequence_ids=[global_sequence_ids[seq_idx]],
-                k_tensor=seq_kv,
-                v_tensor=None,
-                sequence_lengths=[seq_len],
-            )
-            # The offload is a std::async thread issuing cudaMemcpyAsync on a
-            # d2h stream. Dropping the future is fire-and-forget: decode's
-            # host->GPU load (a different stream, a different thread) then
-            # reads pinned host pages the memcpy has not written yet -- and
-            # pinned memory is not zeroed. Register the task so the worker's
-            # end-of-prefill retire waits on it, and pin the source so the
-            # allocator cannot reuse its storage mid-copy (GLM-5 pattern).
-            AttnWrapperBase.pin_prefill_offload_tensor(seq_kv, self.layer_idx)
-            AttnWrapperBase.track_prefill_offload_task(task, self.layer_idx)
-            # Complete the copy before issuing the next one. Tracking alone
-            # left a residual: with one std::async thread per sequence per MLA
-            # layer (768/rank) the worker view's page table is read on the task
-            # thread with no synchronisation, and the busiest TP ranks still
-            # came back with partially written physical-layer-1 pages (probed
-            # at FlashMLA's input: non-finite prompt K on ranks 0-1 only,
-            # ranks 2-7 clean, surviving a full barrier around the load).
-            # Waiting here is correct by construction and measured no slower
-            # (38K-token prefill 15.0 s vs 16.5 s async): the D2H volume is
-            # ~75 MB per MLA layer per rank at exact-64K, ~0.1 s in total.
-            task.wait()
-            start_idx = end_idx
+        if offload_kv.shape[0] == 0:
+            return
+        # One task walks the primary view's page table. The index keys use
+        # a separate view. Retire both before the next MLA layer or wave end.
+        packed_kv = offload_kv.unsqueeze(1)
+        task = view.async_offload_packed_layer_kv_to_host(
+            layer_idx=self.layer_idx,
+            sequence_ids=global_sequence_ids,
+            k_tensor=packed_kv,
+            v_tensor=None,
+            sequence_lengths=seq_lengths,
+        )
+        AttnWrapperBase.pin_prefill_offload_tensor(packed_kv, self.layer_idx)
+        AttnWrapperBase.track_prefill_offload_task(task, self.layer_idx)
 
     def _offload_prefill_pool_rows(self, offload_kv, index_keys=None):
         """Offload each prefix-pool row's latent at its own Host start.

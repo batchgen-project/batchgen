@@ -47,6 +47,7 @@ from .block_residual import (
     BlockResidualBuffer,
     gather_attn_residual_rows,
     num_block_residual_columns,
+    refresh_attn_res_score_weight,
 )
 from .block_residual import apply_attn_res as _block_residual_apply_attn_res
 from .config import KimiLinearConfig
@@ -189,6 +190,12 @@ class KimiRMSNorm(nn.Module):
         self.variance_epsilon = eps
         self._resident_prefill_token_tile = None
 
+    def cast_rmsnorm_bf16(self, rows):
+        """Normalize FP32 reduce-scatter output with a BF16 input boundary."""
+        from .rmsnorm_triton import triton_cast_rmsnorm_bf16
+
+        return triton_cast_rmsnorm_bf16(rows, self.weight, self.variance_epsilon)
+
     def _norm(self, hidden_states: torch.Tensor) -> torch.Tensor:
         dtype = hidden_states.dtype
         x = hidden_states.float()
@@ -279,9 +286,15 @@ class KimiMLP(nn.Module):
                 # launch instead of two); gate_proj/up_proj keep their weights
                 # as views of the fused slab, so nothing else changes. The slab
                 # is built eagerly (never inside a graph capture).
-                gate_up = F.linear(x, self._fused_gate_up_weight())
-            else:
-                gate_up = torch.cat([self.gate_proj(x), self.up_proj(x)], dim=-1)
+                from batchgen.ops.gemm.small_m_bf16 import small_m_bf16_linear
+
+                orig_shape = x.shape
+                x_2d = x.reshape(-1, orig_shape[-1])
+                gate_up = small_m_bf16_linear(x_2d, self._fused_gate_up_weight())
+                act = self.act_fn(gate_up)
+                out = small_m_bf16_linear(act, self.down_proj.weight)
+                return out.view(*orig_shape[:-1], out.shape[-1])
+            gate_up = torch.cat([self.gate_proj(x), self.up_proj(x)], dim=-1)
             return self.down_proj(self.act_fn(gate_up))
         return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
 
@@ -318,7 +331,11 @@ class KimiMLP(nn.Module):
             span = (
                 profiler.begin_profile_span() if profiler is not None else None
             )
-            dist.all_reduce(output, group=self._tp_group)
+            reduce = getattr(self, "_decode_tp_all_reduce", None)
+            if reduce is None:
+                dist.all_reduce(output, group=self._tp_group)
+            else:
+                output = reduce(output)
             if profiler is not None:
                 profiler.end_profile_span("shared_expert_reduce", span)
         return output
@@ -380,22 +397,8 @@ class KimiMLP(nn.Module):
             out.view(*x.shape[:-1], out.shape[-1])
         )
 
-    def _ffn_into(self, x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
-        """Run this rank's token-tiled FFN shard into caller-owned storage.
-
-        ``out`` may alias ``x``. Each output row depends only on the matching
-        input row, so overwriting a completed tile cannot affect a later tile.
-        This deliberately does not reduce TP partials; callers choose an
-        all-reduce or row reduce-scatter after the local body.
-        """
-        if (
-            out.shape != x.shape
-            or out.dtype != x.dtype
-            or out.device != x.device
-        ):
-            raise ValueError("KimiMLP _ffn_into requires matching tensors")
-
-        num_tokens = x.numel() // x.shape[-1]
+    def _ffn_tile_bounds(self, num_tokens):
+        """Keep GEMM shapes independent of the routed collective stripes."""
         token_tile = _FFN_TOKEN_TILE
         resident_tile = self._resident_prefill_token_tile
         if (
@@ -407,19 +410,74 @@ class KimiMLP(nn.Module):
         if token_tile <= 0:
             raise ValueError("KimiMLP token tile must be positive")
 
-        flat_x = x.reshape(num_tokens, x.shape[-1])
-        flat_out = out.reshape(num_tokens, out.shape[-1])
         n_tiles = max(1, math.ceil(num_tokens / token_tile))
         for i in range(n_tiles):
             start = (i * num_tokens) // n_tiles
             end = ((i + 1) * num_tokens) // n_tiles
-            y = self._ffn(flat_x[start:end])
-            flat_out[start:end].copy_(y)
-            del y
+            yield start, end
+
+    def _prepare_shared_tile(self, tile):
+        if self.config.hidden_act == "situ":
+            if tile.is_cuda and (
+                getattr(self, "_gate_up_fused", None) is not None
+                or not torch.cuda.is_current_stream_capturing()
+            ):
+                from batchgen.ops.gemm.small_m_bf16 import small_m_bf16_linear
+
+                gate_up = small_m_bf16_linear(tile, self._fused_gate_up_weight())
+            else:
+                gate_up = torch.cat([self.gate_proj(tile), self.up_proj(tile)], dim=-1)
+            act = self.act_fn(gate_up)
+            del gate_up
+        else:
+            act = self.act_fn(self.gate_proj(tile)) * self.up_proj(tile)
+        return act
+
+    def _accumulate_shared_tile(self, act, dest):
+        torch.addmm(dest, act, self.down_proj.weight.t(), out=dest)
+
+    def _ffn_into(
+        self, x: torch.Tensor, out: torch.Tensor, *, accumulate: bool = False
+    ) -> torch.Tensor:
+        """Run this rank's token-tiled FFN shard into caller-owned storage.
+
+        ``out`` may alias ``x``. Each output row depends only on the matching
+        input row, so overwriting a completed tile cannot affect a later tile.
+        This deliberately does not reduce TP partials; callers choose an
+        all-reduce or row reduce-scatter after the local body.
+        With accumulate=True the down projection adds directly to each
+        initialized output tile, rounding once at the end of the GEMM.
+        """
+        if (
+            out.shape != x.shape
+            or out.dtype != x.dtype
+            or out.device != x.device
+        ):
+            raise ValueError("KimiMLP _ffn_into requires matching tensors")
+
+        num_tokens = x.numel() // x.shape[-1]
+        flat_x = x.reshape(num_tokens, x.shape[-1])
+        # A reshape that allocates a copy would lose writes to the caller.
+        flat_out = out.view(num_tokens, out.shape[-1])
+        for start, end in self._ffn_tile_bounds(num_tokens):
+            tile = flat_x[start:end]
+            dest = flat_out[start:end]
+            if not accumulate:
+                dest.copy_(self._ffn(tile))
+                continue
+            act = self._prepare_shared_tile(tile)
+            self._accumulate_shared_tile(act, dest)
+            del act
         return out
 
-    def forward_into(self, x: torch.Tensor, out: torch.Tensor) -> torch.Tensor:
-        """Run the FFN into caller storage, then all-reduce TP partials."""
+    def forward_into(
+        self, x: torch.Tensor, out: torch.Tensor, *, accumulate: bool = False
+    ) -> torch.Tensor:
+        """Accumulate into routed output only for a full-width shared expert."""
+        if accumulate:
+            if getattr(self, "_tp_size", 1) != 1:
+                raise ValueError("Cannot accumulate routed output before TP all-reduce")
+            return self._ffn_into(x, out, accumulate=True)
         return self._reduce_tp_output(self._ffn_into(x, out))
 
 
@@ -467,12 +525,27 @@ class KimiMoEGate(nn.Module):
         self.gating_dim = config.hidden_size
         self.weight = nn.Parameter(torch.empty((self.num_experts, self.gating_dim)))
         self.e_score_correction_bias = nn.Parameter(torch.empty(self.num_experts))
+        self._router_weight_fp32 = None
+
+    def refresh_router_weight(self) -> None:
+        weight = self.weight.type(torch.float32)
+        if self._router_weight_fp32 is None:
+            # A dtype no-op can alias the source Parameter.
+            if weight is self.weight:
+                weight = weight.clone()
+            self._router_weight_fp32 = weight
+        else:
+            # Retained decode graphs still read the original buffer address.
+            self._router_weight_fp32.copy_(weight)
 
     def router_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """FP32 router logits for a flat ``[tokens, hidden]`` activation."""
-        return F.linear(
-            hidden_states.type(torch.float32), self.weight.type(torch.float32), None
-        )
+        x_fp32 = hidden_states.type(torch.float32)
+        weight = self._router_weight_fp32
+        if weight is None:
+            # The standalone model can run without a serving phase.
+            weight = self.weight.type(torch.float32)
+        return F.linear(x_fp32, weight, None)
 
     def select_experts(self, logits: torch.Tensor):
         """Top-k selection from FP32 router logits ``[tokens, num_experts]``."""
@@ -1076,7 +1149,7 @@ class KimiDecoderLayer(nn.Module):
         )
         span = profiler.begin_profile_span() if profile else None
         row_group = getattr(self.mlp, "_streamed_sp8_row_group", None)
-        if row_group is None:
+        if row_group is None or getattr(self.mlp, "_tp_size", 1) > 1:
             output = self.mlp(hidden_states)
         else:
             group_size, group_rank, group = row_group
@@ -1259,6 +1332,81 @@ class KimiLinearModel(nn.Module):
         if self.use_attn_residuals:
             self.output_attn_res_norm = KimiRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
             self.output_attn_res_proj = nn.Linear(config.hidden_size, 1, bias=False)
+        self._phase_weights_dirty = True
+        self._phase_weights_signature = None
+
+    def mark_phase_weights_dirty(self) -> None:
+        """Mark derived FP32 phase weights stale so the next refresh recasts them."""
+        self._phase_weights_dirty = True
+        self._phase_weights_signature = None
+
+    def _phase_weights_signature_snapshot(self):
+        """Return an O(layers) fingerprint of every source weight read by
+        ``refresh_phase_weights``, or ``None`` if any derived FP32 cache is absent
+        or any source weight is an inference tensor (which does not track ``_version``)."""
+        sig = []
+        for layer in self.layers:
+            if layer.use_attn_residuals:
+                for proj, norm in (
+                    (layer.self_attention_res_proj, layer.self_attention_res_norm),
+                    (layer.mlp_res_proj, layer.mlp_res_norm),
+                ):
+                    if getattr(norm, "_attn_res_score_weight_fp32", None) is None:
+                        return None
+                    pw, nw = proj.weight, norm.weight
+                    if pw.is_inference() or nw.is_inference():
+                        return None
+                    sig.append((id(pw), pw.data_ptr(), pw._version, id(nw), nw.data_ptr(), nw._version))
+            moe = getattr(layer, "block_sparse_moe", None)
+            if moe is not None:
+                gate = moe.gate
+                if getattr(gate, "_router_weight_fp32", None) is None:
+                    return None
+                gw = gate.weight
+                if gw.is_inference():
+                    return None
+                sig.append((id(gw), gw.data_ptr(), gw._version))
+        if self.use_attn_residuals:
+            if getattr(self.output_attn_res_norm, "_attn_res_score_weight_fp32", None) is None:
+                return None
+            pw = self.output_attn_res_proj.weight
+            nw = self.output_attn_res_norm.weight
+            if pw.is_inference() or nw.is_inference():
+                return None
+            sig.append((id(pw), pw.data_ptr(), pw._version, id(nw), nw.data_ptr(), nw._version))
+        return tuple(sig)
+
+    @torch.inference_mode()
+    def refresh_phase_weights(self) -> None:
+        """Refresh derived FP32 weights after the serving weights are installed.
+
+        Skips recasting and copying immutable resident weights on kept-instance
+        phase switches when ``_phase_weights_dirty`` is False and every source
+        parameter keeps the same ``(id, data_ptr, _version)`` fingerprint.
+        """
+        dirty = getattr(self, "_phase_weights_dirty", True)
+        if not dirty:
+            current_sig = self._phase_weights_signature_snapshot()
+            if (
+                current_sig is not None
+                and current_sig == getattr(self, "_phase_weights_signature", None)
+            ):
+                return
+        for layer in self.layers:
+            if layer.use_attn_residuals:
+                refresh_attn_res_score_weight(
+                    layer.self_attention_res_proj, layer.self_attention_res_norm
+                )
+                refresh_attn_res_score_weight(layer.mlp_res_proj, layer.mlp_res_norm)
+            moe = getattr(layer, "block_sparse_moe", None)
+            if moe is not None:
+                moe.gate.refresh_router_weight()
+        if self.use_attn_residuals:
+            refresh_attn_res_score_weight(
+                self.output_attn_res_proj, self.output_attn_res_norm
+            )
+        self._phase_weights_dirty = False
+        self._phase_weights_signature = self._phase_weights_signature_snapshot()
 
     def forward(
         self,
@@ -1281,16 +1429,25 @@ class KimiLinearModel(nn.Module):
         """
         from batchgen.contracts.spec_algorithm import CapturedHiddenStates
 
-        capture_spec = validate_hidden_capture(len(self.layers), capture_layer_indices, capture_mode,
-                                               capture_spec=capture_spec)
+        capture_spec = validate_hidden_capture(
+            len(self.layers), capture_layer_indices, capture_mode,
+            capture_spec=capture_spec,
+        )
         capture_layer_indices = capture_spec.target_layer_ids
-        if capture_spec.hidden_width is not None and capture_spec.hidden_width != self.config.hidden_size:
+        if (
+            capture_spec.hidden_width is not None
+            and capture_spec.hidden_width != self.config.hidden_size
+        ):
             raise ValueError("capture hidden width differs from target")
         if capture_spec.stream_kind == "attn_res" and not self.use_attn_residuals:
             raise ValueError("attn_res capture requires Block AttnRes")
         if capture_buffers is not None and set(capture_buffers) != set(capture_layer_indices):
             raise ValueError("capture_buffers must cover exactly capture_layer_indices")
-        captures = CapturedHiddenStates(capture_spec=capture_spec) if capture_layer_indices else None
+        captures = (
+            CapturedHiddenStates(capture_spec=capture_spec)
+            if capture_layer_indices
+            else None
+        )
         if inputs_embeds is None:
             inputs_embeds = self.embed_tokens(input_ids)
         hidden_states = inputs_embeds
@@ -1333,8 +1490,13 @@ class KimiLinearModel(nn.Module):
 
             if layer_idx in capture_layer_indices:
                 captures[layer_idx] = capture_kimi_hidden(
-                    hidden_states, block_residual,
-                    next_layer=self.layers[layer_idx + 1] if capture_spec.stream_kind == "attn_res" else None,
+                    hidden_states,
+                    block_residual,
+                    next_layer=(
+                        self.layers[layer_idx + 1]
+                        if capture_spec.stream_kind == "attn_res"
+                        else None
+                    ),
                     stream_kind=capture_spec.stream_kind,
                     buffer=None if capture_buffers is None else capture_buffers[layer_idx],
                 )
@@ -1345,9 +1507,8 @@ class KimiLinearModel(nn.Module):
             ).view(batch_size, seq_len, self.config.hidden_size)
             # The pass is over. `block_residual` is a view of class-state
             # scratch, so unlike the local it replaced it does not die with
-            # this frame — drop both, or the (S, 8, H) buffer stays pinned
-            # (14.00 GiB at S=131,072). The carried path does the same through
-            # BlockResidualCarrier.take().
+            # this frame — drop both, or the (S, 8, H) buffer stays pinned.
+            # The carried path does the same through BlockResidualCarrier.take().
             block_residual = None
             self._release_block_residual()
 

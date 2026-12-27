@@ -30,10 +30,14 @@ kernel                              key -> witnesses
                                     key; the same prefill scorer call.
 ``_transform_selected_positions``   ``index_topk`` width, primary page size,
                                     ``has_valid_tokens``, int64 indices (both
-                                    steps clamp to int64). Eager: width
-                                    ``index_topk``, no valid count. Graph:
-                                    width ``min(index_topk, W * page)`` for
-                                    every aux graph width W, valid count.
+                                    steps clamp to int64), and
+                                    ``has_selected_counts`` (set when the
+                                    decode KV is context parallel: the
+                                    distributed selection's per-rank counts).
+                                    Eager: width ``index_topk``, no valid
+                                    count. Graph: width ``min(index_topk,
+                                    W * page)`` for every aux graph width W,
+                                    valid count.
 ``_prepare_paged_mqa_inputs``       aux page size, ``BLOCK_P = min(256,
 (graph scorer prologue)             next_pow2(W))`` and the class of W (the
                                     table strides and ``max_pages``): one
@@ -67,13 +71,15 @@ from typing import Callable, List, Optional, Tuple
 
 import torch
 
-from batchgen_kernels.triton_prewarm import PrewarmEntry, int_class
 from batchgen.models.moonshotai.kimi_linear.jit_coverage import (
     SITE_DSA_PAGED_MQA,
     SITE_DSA_PAGED_MQA_PREPARE,
     SITE_DSA_PREFILL_SELECT,
+    SITE_DSA_Q_CONCAT_CAST_FP8,
     SITE_DSA_SELECTED_POSITIONS,
+    SITE_PRIMARY_KV_FP8_PACK,
 )
+from batchgen_kernels.triton_prewarm import PrewarmEntry, int_class
 
 # Row counts of the prefill scorer call: "1", "d16" and "any" for the keys'
 # row count (``rows``); the queries' row count ``rows * H`` follows.
@@ -122,10 +128,14 @@ class KimiDsaPrewarmShapes:
     page_size: int
     max_model_len: int
     max_decode_rows: int
+    # The decode KV is context parallel: the selection transform takes the
+    # distributed selection's counts (a constexpr of its kernel).
+    selected_counts: bool = False
 
     @classmethod
     def from_config(cls, config, *, page_size: int, max_model_len: int,
-                    max_decode_rows: int) -> "KimiDsaPrewarmShapes":
+                    max_decode_rows: int,
+                    selected_counts: bool = False) -> "KimiDsaPrewarmShapes":
         """``config`` is a ``KimiLinearConfig`` whose ``dsa()`` is not None.
 
         The indexer is replicated across attention TP
@@ -143,6 +153,7 @@ class KimiDsaPrewarmShapes:
             page_size=int(page_size),
             max_model_len=int(max_model_len),
             max_decode_rows=int(max_decode_rows),
+            selected_counts=bool(selected_counts),
         )
         shapes.validate()
         return shapes
@@ -208,11 +219,16 @@ def graph_score_widths(index_topk: int, page_size: int,
     return sorted(widths)
 
 
-def transform_key(width: int, page_size: int, has_valid: bool) -> tuple:
+def transform_key(width: int, page_size: int, has_valid: bool,
+                  has_counts: bool = False, safe_empty: bool = False) -> tuple:
     """``_transform_selected_positions_kernel``: the constexprs (the top-k
-    width, the primary page size, the two ``has_*`` flags) and the index
-    dtype (int64 on both Kimi steps); the table width is not specialised."""
-    return (int(width), int(page_size), False, bool(has_valid), "int64")
+    width, page size, flags and index dtype). The graph's local selection
+    keeps int32 positions and clamps inside the transform; gathered and
+    eager selections use int64. The table width is not specialised."""
+    local_graph = has_valid and not has_counts
+    return (int(width), int(page_size), False, bool(has_valid),
+            bool(has_counts), bool(local_graph), bool(safe_empty),
+            "int32" if local_graph else "int64")
 
 
 def paged_mqa_batches(max_rows: int) -> List[int]:
@@ -279,11 +295,16 @@ def _run_prefill_select(shapes: KimiDsaPrewarmShapes, rows: int, device,
 
 
 def _run_selected_positions(width: int, page_size: int, has_valid: bool,
-                            device, fn: Optional[Callable] = None) -> None:
+                            device, fn: Optional[Callable] = None,
+                            has_counts: bool = False,
+                            safe_empty: bool = False) -> None:
     """``transform_selected_positions_out`` as ``dsa_decode.
-    sparse_mla_attention`` calls it: int32 page table and lengths, int64
-    selected positions, no slot indices; the graph step adds the valid
-    count. One row, one table column (the width is not specialised)."""
+    sparse_mla_attention`` calls it: int32 page table, lengths and whole
+    sequence lengths, no slot indices; local graph selections use int32
+    positions and in-transform clamping, other selections use int64. The
+    graph step adds the valid count, a context-parallel decode the per-rank
+    selected counts. One row, one table column (the width is not
+    specialised)."""
     if fn is None:
         from batchgen_kernels.attention.dsa.selected_page_table import (
             transform_selected_positions_out as fn,
@@ -291,11 +312,18 @@ def _run_selected_positions(width: int, page_size: int, has_valid: bool,
     fn(
         torch.zeros((1, 1), dtype=torch.int32, device=device),
         torch.zeros((1,), dtype=torch.int32, device=device),
-        torch.zeros((1, int(width)), dtype=torch.int64, device=device),
+        torch.zeros((1, int(width)),
+                    dtype=torch.int32 if has_valid and not has_counts else torch.int64,
+                    device=device),
         torch.empty((1, int(width)), dtype=torch.int32, device=device),
         torch.empty((1,), dtype=torch.int32, device=device),
         page_size=int(page_size),
         num_valid_tokens=_valid_count(1, device) if has_valid else None,
+        selection_seqlens=torch.zeros((1,), dtype=torch.int32, device=device),
+        selected_counts=(torch.zeros((1,), dtype=torch.int32, device=device)
+                         if has_counts else None),
+        clamp_long_indices=has_valid and not has_counts,
+        safe_empty=safe_empty,
     )
 
 
@@ -353,20 +381,76 @@ def prefill_entries(shapes: KimiDsaPrewarmShapes, device) -> List[PrewarmEntry]:
     ]
 
 
+def _run_primary_kv_fp8_pack(rows: int, device, fn: Optional[Callable] = None) -> None:
+    """Compile the fused Triton FP8 packed primary-KV encoder before readiness (K1)."""
+    from batchgen.models.moonshotai.kimi_linear.kv_layout import (
+        MLA_LATENT_DIM,
+        pack_primary_kv_fp8_packed,
+    )
+    if fn is None:
+        fn = pack_primary_kv_fp8_packed
+    latent = torch.zeros((int(rows), MLA_LATENT_DIM), dtype=torch.bfloat16, device=device)
+    fn(latent)
+
+
+# The serving call's query layout: the absorbed query is a contiguous
+# ``[B, H, kv_lora_rank]`` BF16 tensor, ``q_pe`` the rope slice of the
+# ``[B, H, qk_nope + qk_rope]`` query projection (a strided view). The kernel's
+# only keys are the strides' 16-divisibility classes and pointer alignment (the
+# head count is a launch-grid extent), so one head count witnesses every
+# attention TP degree.
+Q_CONCAT_WITNESS_HEADS = 8
+Q_CONCAT_QK_NOPE_HEAD_DIM = 128
+
+
+def _run_q_concat_cast_fp8(rows: int, device, fn: Optional[Callable] = None) -> None:
+    """Compile the fused FP8 query concat+cast before readiness (K1)."""
+    from batchgen.models.moonshotai.kimi_linear.kv_layout import (
+        MLA_KV_LORA_RANK,
+        MLA_KV_ROPE_HEAD_DIM,
+        concat_and_cast_q_fp8_triton,
+    )
+    if fn is None:
+        fn = concat_and_cast_q_fp8_triton
+    heads = Q_CONCAT_WITNESS_HEADS
+    absorbed = torch.zeros(
+        (int(rows), heads, MLA_KV_LORA_RANK), dtype=torch.bfloat16, device=device)
+    q = torch.zeros(
+        (int(rows), heads, Q_CONCAT_QK_NOPE_HEAD_DIM + MLA_KV_ROPE_HEAD_DIM),
+        dtype=torch.bfloat16, device=device)
+    fn(absorbed, q[..., Q_CONCAT_QK_NOPE_HEAD_DIM:])
+
+
 def decode_entries(shapes: KimiDsaPrewarmShapes, device) -> List[PrewarmEntry]:
     """Eager and graph decode: the selection transform, the graph scorer's
     prologue and the DeepGEMM paged scorer."""
     page, topk = shapes.page_size, shapes.index_topk
+    counts = shapes.selected_counts
+    tag = "/counts" if counts else ""
     entries = [PrewarmEntry(
-        f"{SITE_DSA_SELECTED_POSITIONS}/eager/k{topk}",
-        partial(_run_selected_positions, topk, page, False, device),
+        f"{SITE_DSA_SELECTED_POSITIONS}/eager/k{topk}{tag}",
+        partial(_run_selected_positions, topk, page, False, device,
+                has_counts=counts),
     )]
     entries.extend(
-        PrewarmEntry(f"{SITE_DSA_SELECTED_POSITIONS}/graph/k{width}",
+        PrewarmEntry(f"{SITE_DSA_SELECTED_POSITIONS}/graph/k{width}{tag}",
                      partial(_run_selected_positions, width, page, True,
-                             device))
+                             device, has_counts=counts))
         for width in graph_score_widths(topk, page, shapes.max_aux_pages)
     )
+    if not counts:
+        # Compile the empty-row specialization for both serving entry points.
+        entries.append(PrewarmEntry(
+            f"{SITE_DSA_SELECTED_POSITIONS}/eager/k{topk}/safe-empty",
+            partial(_run_selected_positions, topk, page, False, device,
+                    safe_empty=True),
+        ))
+        entries.extend(
+            PrewarmEntry(f"{SITE_DSA_SELECTED_POSITIONS}/graph/k{width}/safe-empty",
+                         partial(_run_selected_positions, width, page, True,
+                                 device, safe_empty=True))
+            for width in graph_score_widths(topk, page, shapes.max_aux_pages)
+        )
     entries.extend(
         PrewarmEntry(f"{SITE_DSA_PAGED_MQA_PREPARE}/w{width}",
                      partial(_run_paged_mqa_prepare, width, page, device))
@@ -376,6 +460,16 @@ def decode_entries(shapes: KimiDsaPrewarmShapes, device) -> List[PrewarmEntry]:
         PrewarmEntry(f"{SITE_DSA_PAGED_MQA}/b{batch}",
                      partial(_run_paged_mqa, shapes, batch, device))
         for batch in paged_mqa_batches(shapes.max_decode_rows)
+    )
+    entries.extend(
+        PrewarmEntry(f"{SITE_PRIMARY_KV_FP8_PACK}/r{rows}",
+                     partial(_run_primary_kv_fp8_pack, rows, device))
+        for rows in (1, 17)
+    )
+    entries.extend(
+        PrewarmEntry(f"{SITE_DSA_Q_CONCAT_CAST_FP8}/r{rows}",
+                     partial(_run_q_concat_cast_fp8, rows, device))
+        for rows in (1, 17)
     )
     return entries
 
@@ -392,6 +486,8 @@ class KimiDsaDeployment:
     page_size: int
     max_model_len: int
     max_decode_rows: int
+    # The planned decode attention slot shards the KV by context parallel.
+    selected_counts: bool = False
 
 
 def planned_kernel_sites(entries) -> Tuple[str, ...]:

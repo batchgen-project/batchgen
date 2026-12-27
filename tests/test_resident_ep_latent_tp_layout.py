@@ -48,7 +48,7 @@ def _load():
     return ns
 
 
-@pytest.mark.parametrize("rows_per_node", [(5, 5), (7, 3), (8, 8), (1, 6)])
+@pytest.mark.parametrize("rows_per_node", [(5, 5), (7, 3), (8, 8), (1, 6), (0, 6)])
 def test_sharded_gather_assembles_the_unsharded_global_latent(rows_per_node):
     ns = _load()
     G, nodes, H, K = 4, 2, 12, 8
@@ -70,8 +70,8 @@ def test_sharded_gather_assembles_the_unsharded_global_latent(rows_per_node):
     # sharded: rank (n, c) applies W[c*cols:(c+1)*cols] to ALL group rows in rank-padded order
     contributions = []
     for n in range(nodes):
-        p2g, g2p = ns["rank_padded_row_map"](x_nodes[n].shape[0], G, ntp, torch.device("cpu"))
-        x_pad = ns["pad_rows_rank_major"](x_nodes[n], p2g)
+        _, g2p = ns["rank_padded_row_map"](x_nodes[n].shape[0], G, ntp, torch.device("cpu"))
+        x_pad = ns["pad_rows_rank_major"](x_nodes[n], g2p, G * ntp)
         assert x_pad.shape == (G * ntp, H)
         assert torch.equal(ns["unpad_rows_rank_major"](x_pad, g2p), x_nodes[n])
         for c in range(G):
@@ -92,17 +92,18 @@ def test_forward_ep_sharded_contract_is_static():
     src = SRC.read_text()
     body = src[src.index("def _forward_ep("):src.index("def build_resident_ep_mxfp4_layers(")]
     assert "assemble_gathered_latent_slices(gathered, world, G, ntp, cols)" in body
-    assert "dist.all_gather_into_tensor(gathered_rows, y_rows, group=self.latent_tp_group)" in body
-    # the norm is applied to this rank's own full-latent rows before the node gather
-    assert body.index("self.norm(y_rows[:T])") < body.index("dist.all_gather_into_tensor(gathered_rows")
+    assert "all_gather_into_tensor" not in body
+    # Combine the whole group in fp32, then normalize before projecting output columns.
+    combine = "self._reduce_sharded_latent(y, ntp).to(torch.bfloat16)"
+    assert body.count(combine) == 1
+    assert body.index(combine) < body.index("self.norm(group_latent)") < body.index("self.up_proj(group_latent)")
     assert "unpad_rows_rank_major(part, group_to_padded)" in body
     tree = ast.parse(src)
     forward = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_forward_ep")
     calls = [n for n in ast.walk(forward) if isinstance(n, ast.Call)
              and isinstance(n.func, ast.Name) and n.func.id == "pad_rows_rank_major"]
     assert len(calls) == 1
-    assert any(k.arg == "group_to_padded" and ast.unparse(k.value) == "group_to_padded"
-               for k in calls[0].keywords)
+    assert len(calls[0].args) == 3 and ast.unparse(calls[0].args[1]) == "group_to_padded"
 
 
 @pytest.mark.parametrize("rows,group_size,ntp", [(0, 4, 2), (1, 4, 1), (5, 4, 3),
@@ -121,9 +122,13 @@ def test_inverse_padding_has_no_boolean_compaction(rows, group_size, ntp):
     maps = ns["rank_padded_row_map"](rows, group_size, ntp, "cpu")
     originals = tuple(t.clone() for t in maps)
     x = torch.arange(rows * 6).reshape(rows, 6)[:, ::2]
-    expected = ns["pad_rows_rank_major"](x, maps[0])
+    padded_rows = group_size * ntp
+    expected = torch.zeros((padded_rows, x.shape[1]), dtype=x.dtype)
+    mask = maps[0] >= 0
+    if mask.any():
+        expected[mask] = x[maps[0][mask]]
     with NoBooleanIndex():
-        actual = ns["pad_rows_rank_major"](x, maps[0], group_to_padded=maps[1])
+        actual = ns["pad_rows_rank_major"](x, maps[1], padded_rows)
         restored = ns["unpad_rows_rank_major"](actual, maps[1])
     assert torch.equal(actual, expected)
     assert torch.equal(restored, x)
@@ -160,7 +165,8 @@ def test_graph_buffer_views_only_pass_declared_fields():
     assert calls
     for call in calls:
         passed = {kw.arg for kw in call.keywords}
-        assert passed == fields, (passed - fields, fields - passed)
+        required = {n.target.id for n in cls.body if isinstance(n, ast.AnnAssign) and n.value is None}
+        assert passed <= fields and required <= passed, (passed - fields, required - passed)
 
 
 @pytest.mark.parametrize("compact,capacity", [(False, None), (True, 32), (True, None)])

@@ -45,7 +45,25 @@ from dataclasses import dataclass
 
 import torch
 
+from batchgen.ops.attention.mla.context_parallel import KVOwnership
+from batchgen.ops.attention.mla.kv_shard import kv_shard_for
 from batchgen.models.wrappers import AttnWrapperBase, phase_state
+from batchgen.contracts.parallel_declaration import (
+    GROUP_ATTENTION,
+    GROUP_DIVISOR,
+    GROUP_WORLD,
+    KV_CONTEXT_PARALLEL,
+    KV_REPLICATED,
+    PHASE_DECODE,
+    PHASE_PREFILL,
+    RESIDENCY_RESIDENT,
+    RESIDENCY_STREAMED,
+    SCHEME_DP,
+    SCHEME_EP,
+    SCHEME_TP,
+    LayoutSupport,
+    ModuleSupport,
+)
 from batchgen.contracts.phase_lifecycle import (
     AdmitContext,
     ExitMode,
@@ -59,8 +77,11 @@ from .block_residual import (
     make_output_block_residual_pre_hook,
 )
 from .config import is_k3_model_type, require_num_routed_experts
+from .planner import dcp_replicate_q_proj
 from .serving_modules import (
+    dense_decode_serving,
     dsa_materialize_pool_segment_index_keys,
+    fuse_dsa_decode_projections,
     fuse_kda_decode_projections,
     kda_decode_serving,
     kda_prefill_serving,
@@ -69,6 +90,8 @@ from .serving_modules import (
     mla_prefill_nope,
     mla_prefill_nope_prepacked,
     moe_forward_serving,
+    prepare_flashinfer_kda_conv_weight,
+    supports_flashinfer_kda_decode,
 )
 from .tp_weight_sharding import (
     shard_mla_tensor,
@@ -78,20 +101,6 @@ from .wrappers import (
     KimiLinearAttnWrapper,
     KimiLinearExpertWrapper,
     KimiLinearKDAWrapper,
-)
-from batchgen.contracts.parallel_declaration import (
-    GROUP_ATTENTION,
-    GROUP_DIVISOR,
-    GROUP_WORLD,
-    LayoutSupport,
-    ModuleSupport,
-    PHASE_DECODE,
-    PHASE_PREFILL,
-    RESIDENCY_RESIDENT,
-    RESIDENCY_STREAMED,
-    SCHEME_DP,
-    SCHEME_EP,
-    SCHEME_TP,
 )
 
 
@@ -112,7 +121,7 @@ def _replace_param(root_module, dotted_name, tensor):
 _KDA_GRAPH_SCRATCH_SLOTS = 1
 
 # Every prefill MoE mode set_prefill_moe_mode accepts.
-PREFILL_MOE_MODES = ("streamed", "resident_ep", "streamed_sp8")
+PREFILL_MOE_MODES = ("streamed", "resident_ep", "streamed_sp8", "streamed_tp")
 
 # Reserved synthetic sequence ids for the startup decode probe's KDA slots.
 # The id only has to be distinct from everything that can hold a slot in the
@@ -224,8 +233,20 @@ class KimiLinearParallelStrategyManager:
     # is replicated at group size 1 and head-parallel over the attention group
     # otherwise; the MoE follows the planner-resolved mode (``streamed``,
     # ``streamed_sp8`` on the TP8 group, ``resident_ep`` over the world).
+    _dp8_prefill = False
+    _dp8_arena = None
+    _dp8_bundle = None
+    _dp8_prefill_kda_state = None
+    _dp8_active: bool = False
+    _decode_bindings = None
+    _decode_kda_manager = None
+
     SUPPORTED_LAYOUTS = {
         PHASE_PREFILL: (
+            LayoutSupport(
+                ModuleSupport(SCHEME_DP, (RESIDENCY_RESIDENT,)),
+                ModuleSupport(SCHEME_EP, (RESIDENCY_STREAMED,), 8),
+            ),
             LayoutSupport(
                 ModuleSupport(SCHEME_DP, (RESIDENCY_RESIDENT, RESIDENCY_STREAMED)),
                 ModuleSupport(SCHEME_DP, (RESIDENCY_STREAMED,)),
@@ -239,8 +260,19 @@ class KimiLinearParallelStrategyManager:
                 ModuleSupport(SCHEME_EP, (RESIDENCY_RESIDENT,), GROUP_WORLD),
             ),
             LayoutSupport(
+                ModuleSupport(SCHEME_TP, (RESIDENCY_RESIDENT,), GROUP_DIVISOR),
+                ModuleSupport(SCHEME_TP, (RESIDENCY_RESIDENT,), GROUP_WORLD),
+            ),
+            LayoutSupport(
                 ModuleSupport(SCHEME_TP, (RESIDENCY_RESIDENT,), 8),
                 ModuleSupport(SCHEME_EP, (RESIDENCY_STREAMED,), GROUP_ATTENTION),
+            ),
+            # Tensor-parallel streamed prefill MoE (--prefill-moe-tp 8): every
+            # rank of the TP8 attention group streams every expert at a 1/8
+            # intermediate slice (copy plan), native FP4 only.
+            LayoutSupport(
+                ModuleSupport(SCHEME_TP, (RESIDENCY_RESIDENT,), 8),
+                ModuleSupport(SCHEME_TP, (RESIDENCY_STREAMED,), GROUP_ATTENTION),
             ),
         ),
         PHASE_DECODE: (
@@ -248,9 +280,24 @@ class KimiLinearParallelStrategyManager:
                 ModuleSupport(SCHEME_DP, (RESIDENCY_RESIDENT,)),
                 ModuleSupport(SCHEME_EP, (RESIDENCY_RESIDENT,), GROUP_WORLD),
             ),
+            # Head-parallel decode attention, its KV replicated over the
+            # group or sharded by decode context parallel
+            # (--decode-attention-cp: each KV page on one rank of the group,
+            # partials merged by log-sum-exp; Blackwell only, refused with the
+            # prefix cache).
             LayoutSupport(
-                ModuleSupport(SCHEME_TP, (RESIDENCY_RESIDENT,), GROUP_DIVISOR),
+                ModuleSupport(SCHEME_TP, (RESIDENCY_RESIDENT,), GROUP_DIVISOR,
+                              kv_shards=(KV_REPLICATED, KV_CONTEXT_PARALLEL)),
                 ModuleSupport(SCHEME_EP, (RESIDENCY_RESIDENT,), GROUP_WORLD),
+            ),
+            # Tensor-parallel decode MoE (--decode-moe-tp <world>): every rank
+            # holds every routed expert at a 1/world intermediate slice, native
+            # FP4 only (planner.check_decode_moe_layout_runnable). Declared with
+            # head-parallel attention only; DP attention with it stays refused.
+            LayoutSupport(
+                ModuleSupport(SCHEME_TP, (RESIDENCY_RESIDENT,), GROUP_DIVISOR,
+                              kv_shards=(KV_REPLICATED, KV_CONTEXT_PARALLEL)),
+                ModuleSupport(SCHEME_TP, (RESIDENCY_RESIDENT,), GROUP_WORLD),
             ),
             LayoutSupport(
                 ModuleSupport(SCHEME_DP, (RESIDENCY_RESIDENT,)),
@@ -367,12 +414,23 @@ class KimiLinearParallelStrategyManager:
         # kda_num_heads across G contiguous ranks (one attn_tp sub-group per
         # block of G ranks); this rank owns heads [rank%G * Hl : +Hl].
         # The group size comes from the layout the planner resolved before
-        # this manager was built; the family runs one group for both phases.
+        # this manager was built. Permanent modules use decode geometry.
         layout = engine_config.Basic_Config.server_layout
         G = int(layout.decode.attention.group_size)
-        if int(layout.prefill.attention.group_size) != G:
+        self._decode_attn_tp_size = G
+        self._prefill_attn_tp_size = int(layout.prefill.attention.group_size)
+        self._dp8_prefill = self._prefill_attn_tp_size != G
+        if self._dp8_prefill and not (
+            self._is_k3 and loaded_model_config.model_type == "kimi_k31"
+            and loaded_model_config.num_dsa_layers
+            and self._prefill_attn_tp_size == 1 and world_size == G == 8
+            and layout.prefill.attention.residency == RESIDENCY_RESIDENT
+            and layout.prefill.moe.scheme == SCHEME_EP
+            and layout.prefill.moe.group_size == 8
+            and layout.prefill.moe.residency == RESIDENCY_STREAMED
+        ):
             raise ValueError(
-                "Kimi-Linear runs one attention group for both phases; the "
+                "Unsupported Kimi-Linear phase layout: "
                 f"planned layout has prefill {layout.prefill.attention.render()} "
                 f"and decode {layout.decode.attention.render()}"
             )
@@ -386,6 +444,35 @@ class KimiLinearParallelStrategyManager:
             f"attention_group_size {G}"
         )
         self._attn_tp_size = G
+        self._decode_custom_allreduce = getattr(
+            engine_config.Basic_Config, "decode_custom_allreduce", False
+        )
+        self._decode_comm_backend = getattr(
+            engine_config.Basic_Config, "decode_comm_backend", None
+        ) or ("custom_ar" if self._decode_custom_allreduce else "nccl")
+        self._decode_tp_comm = None
+        if self._decode_comm_backend in ("custom_ar", "mixed_comm") and (
+            not self._is_k3 or world_size != 8 or G != 8
+        ):
+            flag = (
+                "--decode-comm-backend=mixed_comm"
+                if self._decode_comm_backend == "mixed_comm"
+                else "--decode-custom-allreduce"
+            )
+            raise RuntimeError(
+                f"{flag} requires a Kimi-K3 family model "
+                f"with single-node TP8, got world size {world_size} and decode attention TP{G}"
+            )
+        # Decode context parallel: the planned decode attention slot shards its
+        # KV over this group. One fact, read here from the planned layout, that
+        # both builds the attention modules' KV objects (_decode_kv_ownership)
+        # and reports the built layout (parallel_declaration).
+        self._decode_context_parallel = (
+            layout.decode.attention.kv_shard == KV_CONTEXT_PARALLEL
+        )
+        self._dcp_replicate_q_proj = dcp_replicate_q_proj(
+            getattr(loaded_model_config, "model_type", None), layout.decode.attention
+        )
         self._attn_tp_rank = global_rank % G
         self._attn_tp_group_id = global_rank // G
         self._attn_tp_hl = kda_num_heads // G
@@ -399,8 +486,8 @@ class KimiLinearParallelStrategyManager:
         prefill_moe = layout.prefill.moe
         expert_group = (
             int(prefill_moe.group_size)
-            if (prefill_moe.scheme, prefill_moe.residency)
-            == (SCHEME_EP, RESIDENCY_STREAMED)
+            if prefill_moe.residency == RESIDENCY_STREAMED
+            and prefill_moe.scheme in (SCHEME_EP, SCHEME_TP)
             else 1
         )
         assert world_size % expert_group == 0, (
@@ -475,6 +562,10 @@ class KimiLinearParallelStrategyManager:
         # pointer tables and every decode graph that baked them stay valid.
         self._resident_ep_arena = None
         self._resident_ep_shards = {}
+        # Different resident EP and TP partitions need different fixed views.
+        # Only the active partition owns physical pages.
+        self._resident_mode = None
+        self._parked_resident = {}
         self._streamed_sp8_buffer = None
         # Whether the build TP-shards the LatentMoE projections. Fixed by the
         # planner and the topology, so the server prefill mode below is known
@@ -517,13 +608,13 @@ class KimiLinearParallelStrategyManager:
     def _instances_are_reused(self):
         """Whether the worker's reuse request is honoured for this deployment.
 
-        Honoured only with resident-EP decode. Streamed decode keeps a
-        non-empty routed-expert decode task, which the reuse activation
-        refuses.
+        Honoured only with a resident decode MoE (EP or TP). Streamed decode
+        keeps a non-empty routed-expert decode task, which the reuse
+        activation refuses.
         """
         if not self.reuse_phase_instances:
             return False
-        return self._decode_moe_mode() == "resident_ep"
+        return self._decode_moe_is_resident()
 
     @property
     def decode_experts_resident(self):
@@ -558,12 +649,21 @@ class KimiLinearParallelStrategyManager:
         return bool(self._instances_are_reused and mode in ("graph", "compare"))
 
     def release_decode_routed_experts(self):
-        """Return the resident EP shard's HBM; its addresses stay reserved.
+        """SUSPEND leaves identical resident MoE weights mapped (C1, C6).
 
-        Decode SUSPEND: the resident layers, their pointer tables and the
-        captured decode graphs are kept; only the arena's physical memory is
-        released (``_release_resident_ep_decode``).
+        Both resident slots span the world. The manager owns one rank, one
+        host store and one weight backend for its lifetime, so equal slots
+        imply identical expert ownership, TP slices and byte layout. KV and
+        attention state are handled independently by the worker.
         """
+        layout = self.engine_config.Basic_Config.server_layout
+        if (self.prefill_uses_resident_ep() and self._decode_moe_is_resident()
+                and layout.prefill.moe == layout.decode.moe):
+            logging.info(
+                "[K3_MOE] kept isomorphic resident arena %s (0 B moved)",
+                layout.decode.moe.render(),
+            )
+            return
         self._release_resident_ep_decode()
 
     def _publish_prefill_instance(self):
@@ -613,8 +713,7 @@ class KimiLinearParallelStrategyManager:
         return self._publish_decode_instance()
 
     def _log_phase_activation(self, phase, start, stages):
-        # Every rank: the resident shard is refilled on each switch into
-        # decode, and a slow node is only visible in its own ranks' timings.
+        # Every rank: a slow node is only visible in its own ranks' timings.
         total = time.perf_counter() - start
         memory = ""
         if torch.cuda.is_available():
@@ -695,11 +794,11 @@ class KimiLinearParallelStrategyManager:
         The worker calls it once, at startup, with the mode
         ``default_prefill_moe_mode`` returned; every prefill wave of the
         server runs that mode. ``streamed`` is the legacy replicated pure-DP
-        path. ``resident_ep`` is the R5 control. ``streamed_sp8`` keeps TP8
-        attention but scatters token rows locally across the eight GPUs, runs
-        one grouped all-expert MoE per layer, and gathers rows only inside
-        the node.
+        path. ``streamed_sp8`` exchanges routed latents within the node.
+        TP8 splits replicated token rows while DP8 already owns its rows.
         """
+        if getattr(self, "_dp8_prefill", False) and mode != "streamed_sp8":
+            raise ValueError("DP8 prefill requires streamed_sp8 (ep8:streamed)")
         self._prefill_moe_mode = self._validated_prefill_moe_mode(
             mode, resident_shard_built=self._resident_ep_built
         )
@@ -707,7 +806,9 @@ class KimiLinearParallelStrategyManager:
     def _validated_prefill_moe_mode(self, mode, *, resident_shard_built):
         """Normalize ``mode`` and refuse one this topology cannot run. The rule
         lives with the planner (``planner.validated_prefill_moe_mode``)."""
-        from batchgen.models.moonshotai.kimi_linear.planner import validated_prefill_moe_mode
+        from batchgen.models.moonshotai.kimi_linear.planner import (
+            validated_prefill_moe_mode,
+        )
 
         return validated_prefill_moe_mode(
             mode,
@@ -731,14 +832,24 @@ class KimiLinearParallelStrategyManager:
         by the startup decode configure before the worker installs the mode,
         and ``set_prefill_moe_mode`` re-checks it then.
         """
-        from batchgen.models.moonshotai.kimi_linear.planner import prefill_moe_path
+        from batchgen.models.moonshotai.kimi_linear.planner import (
+            prefill_moe_path,
+        )
 
         return prefill_moe_path(
             self.engine_config.Basic_Config.server_layout.prefill.moe
         )
 
     def prefill_uses_resident_ep(self):
+        # Worker protocol name: both resident schemes use world collectives
+        # and the resident token cap. The layout alone selects shard ownership.
         return self._prefill_moe_mode == "resident_ep"
+
+    def _prefill_layout_mode(self):
+        if self.prefill_uses_resident_ep():
+            slot = self.engine_config.Basic_Config.server_layout.prefill.moe
+            return f"resident_{slot.scheme}"
+        return self._prefill_moe_mode
 
     def release_decode_graph(self):
         """Drop captured decode graphs; they bake GPU KV-pool addresses.
@@ -751,7 +862,17 @@ class KimiLinearParallelStrategyManager:
             self._decode_graph = None
 
     def prefill_uses_streamed_sp8(self):
-        return self._prefill_moe_mode == "streamed_sp8"
+        """Whether prefill streams the routed experts over the attention group
+        (token rows split over the group, one grouped MoE per layer, gather and
+        reduce_scatter inside it). True for both schemes of that group:
+        ``streamed_sp8`` (each rank streams whole experts of its 1/group
+        partition) and ``streamed_tp`` (each rank streams every expert at a
+        1/group intermediate slice); ``_prefill_moe_scheme`` tells them apart."""
+        return self._prefill_moe_mode in ("streamed_sp8", "streamed_tp")
+
+    def _prefill_moe_scheme(self):
+        """"tp" for the tensor-parallel streamed prefill MoE, else "ep"."""
+        return "tp" if self._prefill_moe_mode == "streamed_tp" else "ep"
 
     def gather_prefill_hidden_rows(self, hidden_states, num_global_rows):
         """Gather intermediate residual shards without final-weight waits or host reads."""
@@ -788,7 +909,7 @@ class KimiLinearParallelStrategyManager:
 
         from batchgen.prefix_reuse.probe_guard import run_probe
 
-        if not self.prefill_uses_streamed_sp8():
+        if getattr(self, "_dp8_prefill", False) or not self.prefill_uses_streamed_sp8():
             selected = hidden_states[0, last_token_indices, :]
             if trace is not None:
                 from batchgen.prefix_reuse.epilogue_trace import (
@@ -836,8 +957,7 @@ class KimiLinearParallelStrategyManager:
             selected = hidden_states.new_zeros(
                 (last_token_indices.numel(), hidden_states.shape[-1])
             )
-        # Canary for the s4/s5 gather bug (an int32 row-offset wrap in the
-        # Triton RMSNorm, since fixed): every last-token row this rank owns must
+        # Canary for the gather bug: every last-token row this rank owns must
         # carry a real hidden state, so an all-zero owned row means the gather
         # dropped it. The serving path must not read a device scalar here.
         owned_all_zero = owned & (selected.abs().sum(dim=-1) == 0)
@@ -891,7 +1011,9 @@ class KimiLinearParallelStrategyManager:
 
     def streamed_sp8_requires_global_pass_alignment(self):
         """Whether every node must join each streamed prefill model pass."""
-        return self.prefill_uses_streamed_sp8() and self._hierarchical_gdr
+        return bool(getattr(self, "_dp8_prefill", False)) or (
+            self.prefill_uses_streamed_sp8() and self._hierarchical_gdr
+        )
 
     def run_streamed_sp8_transport_only_prefill(self, num_passes):
         """Join hierarchical weight broadcasts for passes with no local rows."""
@@ -900,6 +1022,8 @@ class KimiLinearParallelStrategyManager:
             raise ValueError("streamed-SP8 transport-only pass count must be >= 0")
         if num_passes == 0:
             return
+        if getattr(self, "_dp8_prefill", False):
+            raise RuntimeError("DP8 requires run_streamed_sp8_empty_prefill_pass with the EP stride")
         if not self.streamed_sp8_requires_global_pass_alignment():
             raise RuntimeError(
                 "streamed-SP8 transport-only prefill is only valid for "
@@ -944,6 +1068,24 @@ class KimiLinearParallelStrategyManager:
                 x_group=empty if resident.latent_tp_size > 1 else None,
             )
 
+    def _dp8_kda_slots(self) -> int:
+        """Planned DP8 prefill KDA state slots (per rank, incl. prefix segments)."""
+        from .planner import K31_DP8_KDA_SLOTS
+
+        gpu_buf = getattr(
+            getattr(self, "engine_config", None), "GPU_Buffer_Config", None
+        )
+        planned = getattr(gpu_buf, "dp8_prefill_kda_slots", None)
+        if planned is None:
+            return K31_DP8_KDA_SLOTS
+        slots = int(planned)
+        if slots < 1:
+            raise ValueError(
+                "GPU_Buffer_Config.dp8_prefill_kda_slots must be positive, "
+                f"got {planned!r}"
+            )
+        return slots
+
     def prefill_sequence_limits(self):
         """Return the persistent KDA-state capacity available to prefill.
 
@@ -956,6 +1098,11 @@ class KimiLinearParallelStrategyManager:
         manager is absent before the first model build, so the configured
         capacity is the available capacity at initial admission.
         """
+        if getattr(self, "_dp8_prefill", False):
+            free = self._dp8_kda_slots()
+            if self._dp8_active:
+                free = self.get_prefill_kda_state_manager().get_stats().num_free_state_items
+            return {"max_sequences_per_rank": max(0, free - self._kda_segment_slots)}
         available = self._kda_pool_slots
         state_manager = getattr(KimiLinearKDAWrapper, "state_manager", None)
         if state_manager is not None:
@@ -976,7 +1123,43 @@ class KimiLinearParallelStrategyManager:
             return {"max_sequences_per_node": available}
         return {"max_sequences_per_rank": available}
 
-    def _set_prefill_memory_tiling(self, enabled, token_tile=512):
+    @staticmethod
+    def _iter_non_expert_modules(root):
+        """Yield modules under ``root``, skipping routed ``experts`` lists.
+
+        Routed-expert containers hold tens of thousands of meta submodules
+        (e.g. 92 x 896 x 4) that never own prefill tiling or KDA segment
+        attributes. Skipping them visits the exact same non-expert set
+        (~500 modules, including DP8-swapped attention/MLP bindings) without
+        the O(E * L) Python walk on every phase switch.
+        """
+        stack = [root]
+        seen = set()
+        while stack:
+            mod = stack.pop()
+            mod_id = id(mod)
+            if mod_id in seen:
+                continue
+            seen.add(mod_id)
+            yield mod
+            children = getattr(mod, "_modules", None)
+            if not children:
+                continue
+            is_moe = hasattr(mod, "experts") and hasattr(mod, "gate")
+            for name, child in children.items():
+                if child is None:
+                    continue
+                if is_moe and name == "experts":
+                    continue
+                stack.append(child)
+
+    def _keep_mixed_comm_mapped_across_prefill(self) -> bool:
+        """Whether the planner proved K3 headroom to keep mixed_comm mapped in prefill."""
+        config = getattr(self, "engine_config", None)
+        batching = getattr(config, "Module_Batching_Config", None)
+        return bool(getattr(batching, "mixed_comm_persistent_across_prefill", False))
+
+    def _set_prefill_memory_tiling(self, enabled, *, token_tile, kda_segment=None):
         """Bound K3 prefill temporaries for resident-EP and streamed-SP8.
 
         ``token_tile`` is the row tile for the norms and the dense/shared
@@ -984,21 +1167,18 @@ class KimiLinearParallelStrategyManager:
         validated even tiler: at exact 64K a 512-row tile issued about
         10,000 launches per layer for the shared expert and ran it 3.6x
         slower than the same GEMMs in isolation, to save about 250 MiB of
-        scratch.  The KDA segment stays at 4,096 in both modes.
+        scratch. Only resident EP/TP needs a tighter KDA bound. Streamed
+        prefill unmaps the resident shard before allocating its buffers.
         """
         if self.model is None:
             return
         tile = int(token_tile) if enabled else None
-        for module in self.model.modules():
+        for module in self._iter_non_expert_modules(self.model):
             if hasattr(module, "_resident_prefill_token_tile"):
                 module._resident_prefill_token_tile = tile
             if hasattr(module, "_resident_prefill_segment_tokens"):
                 module._resident_prefill_segment_tokens = (
-                    # The resident decode shards and streamed-SP8 buffers are
-                    # co-resident during prefill. A 4K KDA segment releases
-                    # another ~1.1 GiB of scratch versus 8K, enough for the
-                    # next layer's normalized q/k rows at exact 64K.
-                    4096 if enabled else None
+                    kda_segment if enabled else None
                 )
         for layer in self.model.model.layers:
             moe = getattr(layer, "block_sparse_moe", None)
@@ -1016,7 +1196,7 @@ class KimiLinearParallelStrategyManager:
                 ResidentEPMXFP4MoELayer,
             )
             ResidentEPMXFP4MoELayer.release_prefill_output()
-        self._set_prefill_memory_tiling(enabled)
+        self._set_prefill_memory_tiling(enabled, token_tile=512, kda_segment=4096)
         if self.model is None:
             return
         for layer in self.model.model.layers:
@@ -1124,6 +1304,60 @@ class KimiLinearParallelStrategyManager:
                 )
             return
 
+    def _expert_store_is_shuffled(self):
+        """True iff the startup pass rewrites the host expert store into
+        trtllm-gen shuffled bytes: an MXFP4 model whose decode-MoE impl is not
+        marlin. The pass itself and every reader of the store (the decode
+        shard build and the streamed prefill) consult this one predicate."""
+        from batchgen.ops.moe.fused_moe_mxfp4_flashinfer import (
+            is_shuffled_native_fp4_impl,
+        )
+
+        from .k3.mxfp4_expert import is_mxfp4_quantized
+        if not is_mxfp4_quantized(self.loaded_model_config):
+            return False
+        batching = self.engine_config.Module_Batching_Config
+        return is_shuffled_native_fp4_impl(
+            getattr(batching, "k3_moe_decode_impl", "marlin"))
+
+    def shuffle_expert_store_if_needed(self, shm_name):
+        """Startup pass: rewrite the SHM MXFP4 expert slots from the raw
+        disk layout to the trtllm-gen shuffled layout for this launch's
+        sharding. Runs once per weights SHM generation; both phases
+        afterwards read shuffled bytes with zero transformation.
+        """
+        cfg = self.loaded_model_config
+        if not self._expert_store_is_shuffled():
+            return None
+        batching = self.engine_config.Module_Batching_Config
+        layout = getattr(batching, "expert_weight_layout", "marlin")
+        if layout != "native":
+            raise RuntimeError(
+                "expert store shuffle requires the raw native disk layout; "
+                f"got expert_weight_layout={layout!r}")
+        from batchgen.ops.moe.expert_store_shuffle import (
+            shuffle_expert_store_inplace,
+        )
+        # From the config, not the model object: the pass runs in startup
+        # before the first phase_enter builds the model. first_k_dense_replace
+        # layers at the front are dense MLP; every later layer is MoE.
+        moe_layers = list(range(
+            int(cfg.first_k_dense_replace), int(cfg.num_hidden_layers)))
+        return shuffle_expert_store_inplace(
+            self.core_engine.get_tensor,
+            moe_layers,
+            require_num_routed_experts(cfg),
+            self.engine_config.Basic_Config.device_torch,
+            self._comm,
+            self.world_size,
+            self.global_rank,
+            # Recorded in the store marker only (the store is always shuffled
+            # whole-expert); read from the resolved layout, its one carrier.
+            moe_layout=(
+                "tp" if self._decode_moe_mode() == "resident_tp" else "ep"),
+            shm_name=shm_name,
+        )
+
     def _release_resident_ep_decode(self):
         """Return the phase-inactive resident shard's HBM before streamed prefill.
 
@@ -1165,6 +1399,9 @@ class KimiLinearParallelStrategyManager:
         if torch.cuda.is_available():
             torch.cuda.synchronize(self.engine_config.Basic_Config.device_torch)
         start = time.perf_counter()
+        # Both MXFP4 backends hold only views of these routed-weight bytes.
+        # Native scalar/activation parameters are small persistent auxiliaries;
+        # retaining its weight pack does not retain a second weight allocation.
         self._resident_ep_arena.unmap()
         self._resident_ep_built = False
         if self.rank == 0:
@@ -1206,6 +1443,9 @@ class KimiLinearParallelStrategyManager:
         for moe in self._resident_ep_moes:
             moe._resident_ep_moe = None
         self._resident_ep_moes = []
+        # A parked partition keeps its reservation but no retired model.
+        for mode, (arena, shards, _) in getattr(self, "_parked_resident", {}).items():
+            self._parked_resident[mode] = (arena, shards, [])
 
     def _set_streamed_sp8_prefill_enabled(self, enabled):
         self._set_prefill_memory_tiling(enabled, token_tile=8192)
@@ -1232,12 +1472,146 @@ class KimiLinearParallelStrategyManager:
                 continue
             yield getattr(attn, "module", attn)
 
+    def get_decode_kda_state_manager(self):
+        if self._decode_kda_manager is not None:
+            return self._decode_kda_manager
+        return KimiLinearKDAWrapper.state_manager
+
+    def get_prefill_kda_state_manager(self):
+        return KimiLinearKDAWrapper.state_manager
+
+    def _bind_dp8_prefill(self):
+        """Park exact decode objects, including live sequence maps and graph views."""
+        from batchgen.cuda_graph.vmm_arena import VmmArena
+
+        from .dp8_weights import build_dp8_prefill_bundle, dp8_arena_bytes
+
+        if self._dp8_active:
+            return
+        dp8_slots = self._dp8_kda_slots()
+        owner = KimiLinearKDAWrapper
+        decode = owner.state_manager
+        cfg = self.loaded_model_config
+        if decode is None or decode.config.num_heads * self._attn_tp_size != cfg.kda_num_heads:
+            raise RuntimeError("DP8 prefill requires the persistent TP8 KDA state pool")
+        indices = list(owner.layer_pools)
+        if indices != [i for i in range(cfg.num_hidden_layers) if cfg.is_kda_layer(i)]:
+            raise RuntimeError("DP8 requires the configured KDA layer order")
+        fields = ("state_manager", "slot_manager", "layer_pools", "_pool_levels")
+        self._decode_kda_manager = decode
+        self._decode_bindings = [(owner, name, getattr(owner, name)) for name in fields]
+        try:
+            if self._dp8_arena is None:
+                arena_bytes = dp8_arena_bytes(self, dp8_slots)
+                self._dp8_arena = VmmArena(
+                    decode.device, arena_bytes,
+                    # The tail chunk is exact at VMM granularity, so larger
+                    # chunks waste zero HBM and reduce driver map/unmap calls.
+                    chunk_bytes=8 << 30,
+                )
+                if self.rank == 0:
+                    user_per_rank = max(0, dp8_slots - self._kda_segment_slots)
+                    logging.info(
+                        "[K3_DP8] allocated DP8 prefill arena: dp8_kda_slots=%d "
+                        "(%d seqs/rank, %d/wave), arena=%.2fGiB",
+                        dp8_slots,
+                        user_per_rank,
+                        user_per_rank * self.world_size,
+                        arena_bytes / (1024 ** 3),
+                    )
+            self._dp8_arena.map()
+            if self._dp8_bundle is None:
+                owner.state_manager = owner._pool_levels = None
+                owner.init_state_pools(
+                    indices, num_slots=dp8_slots, num_heads=cfg.kda_num_heads,
+                    head_dim=cfg.kda_head_dim, conv_width=cfg.kda_conv_size,
+                    proj_size=cfg.kda_num_heads * cfg.kda_head_dim,
+                    recurrent_layout=decode.recurrent_layout, device=decode.device,
+                    dtype=torch.bfloat16, arena=self._dp8_arena,
+                )
+                self._dp8_prefill_kda_state = {name: getattr(owner, name) for name in fields}
+                for obj, name, original in self._decode_bindings:
+                    setattr(obj, name, original)
+                self._dp8_bundle = build_dp8_prefill_bundle(self, self._dp8_arena)
+
+            prefill = self._dp8_prefill_kda_state["state_manager"]
+            scratch = prefill._recurrent_state_backing.view(torch.uint8).view(-1)
+            self._dp8_bundle.refill(self._attn_tp_group, scratch)
+            prefill.reset_after_remap()
+            for name, value in self._dp8_prefill_kda_state.items():
+                setattr(owner, name, value)
+            for obj, name, replacement in self._dp8_bundle.bindings:
+                self._decode_bindings.append((obj, name, getattr(obj, name)))
+                setattr(obj, name, replacement)
+            for moe in self._dp8_moes():
+                self._decode_bindings.append((moe, "attn_tp_size", moe.attn_tp_size))
+                moe.attn_tp_size = 1
+                moe._streamed_sp8_local_rows_pad = None
+            self._dp8_active = True
+        except Exception:
+            self._restore_decode_bindings()
+            if self._dp8_bundle is None:
+                self._retire_dp8_prefill()
+            raise
+
+    def _restore_decode_bindings(self):
+        if self._decode_bindings:
+            for obj, name, original in reversed(self._decode_bindings):
+                setattr(obj, name, original)
+        self._decode_bindings = None
+        self._decode_kda_manager = None
+        arena = self._dp8_arena
+        if arena is not None and arena.is_mapped:
+            if arena.device.type == "cuda":
+                torch.cuda.synchronize(arena.device)
+            arena.unmap()
+        self._dp8_active = False
+
+    def _retire_dp8_prefill(self):
+        self._restore_decode_bindings()
+        self._dp8_bundle = self._dp8_prefill_kda_state = None
+        if self._dp8_arena is not None:
+            self._dp8_arena.close()
+            self._dp8_arena = None
+
+    def _dp8_moes(self):
+        for layer in self.model.model.layers:
+            moe = getattr(layer, "block_sparse_moe", None)
+            if moe is not None and getattr(moe, "experts", None) is not None:
+                yield moe
+
+    def set_streamed_sp8_local_rows_pad(self, local_rows_pad: int | None):
+        """Set the EP-wide maximum local rows for one DP8 forward, or clear it."""
+        if not self._dp8_active:
+            if local_rows_pad is None:
+                return
+            raise RuntimeError("EP row padding requires active DP8 prefill")
+        if local_rows_pad is not None and (type(local_rows_pad) is not int or local_rows_pad < 0):
+            raise ValueError("local_rows_pad must be a non-negative integer")
+        for moe in self._dp8_moes():
+            moe._streamed_sp8_local_rows_pad = local_rows_pad
+
+    @torch.inference_mode()
+    def run_streamed_sp8_empty_prefill_pass(self, local_rows_pad: int):
+        """Participate in every expert load and collective without any local tokens."""
+        if local_rows_pad is None:
+            raise ValueError("empty DP8 pass requires local_rows_pad")
+        self.set_streamed_sp8_local_rows_pad(local_rows_pad)
+        try:
+            empty = torch.empty(
+                (0, self.loaded_model_config.hidden_size), dtype=torch.bfloat16,
+                device=self.engine_config.Basic_Config.device_torch,
+            )
+            for moe in self._dp8_moes():
+                moe(empty)
+        finally:
+            self.set_streamed_sp8_local_rows_pad(None)
+
     def _release_streamed_sp8_prefill(self):
         try:
             if self._streamed_sp8_buffer is not None:
                 self._streamed_sp8_buffer.close()
         finally:
-            self._drop_streamed_full_latent_projections()
             if self.model is not None:
                 for layer in self.model.model.layers:
                     moe = getattr(layer, "block_sparse_moe", None)
@@ -1271,6 +1645,7 @@ class KimiLinearParallelStrategyManager:
                         for name in (
                             "_streamed_sp8_sharded_carry",
                             "_streamed_sp8_global_rows",
+                            "_streamed_sp8_local_rows_pad",
                         ):
                             if hasattr(moe, name):
                                 delattr(moe, name)
@@ -1306,8 +1681,51 @@ class KimiLinearParallelStrategyManager:
                     if hasattr(module, name):
                         delattr(module, name)
             self._streamed_sp8_buffer = None
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
+            # Drop temporary full-latent prefill modules AFTER clearing
+            # moe._streamed_sp8_moe references so all memory returns to CUDA.
+            self._drop_streamed_full_latent_projections()
+            self._restore_decode_bindings()
+
+    def _bind_decode_tp_all_reduce(self, all_reduce):
+        # A model instance can be reused by both phases. Bind the transport at
+        # phase entry so prefill always uses its existing NCCL collective.
+        tp_comm = getattr(self, "_decode_tp_comm", None)
+        mixed = getattr(tp_comm, "mixed_comm", None)
+        fused = None
+        if all_reduce is not None and mixed is not None and mixed.supports_gemm_all_reduce:
+            fused = mixed.gemm_all_reduce
+        embed = getattr(self.model.model, "embed_tokens", None)
+        if embed is not None:
+            embed._decode_tp_all_reduce = all_reduce
+        lm_head = getattr(self.model, "lm_head", None)
+        if lm_head is not None:
+            lm_head._decode_tp_all_gather_fp32 = (
+                tp_comm.all_gather_fp32
+                if (
+                    all_reduce is not None
+                    and tp_comm is not None
+                    and getattr(tp_comm, "supports_moe_dispatch_gather", False)
+                )
+                else None
+            )
+        for module in self._streamed_sp8_attention_modules():
+            module._decode_tp_all_reduce = all_reduce
+            module._decode_tp_gemm_all_reduce = fused if getattr(module, "attn_tp_size", 1) > 1 else None
+        for layer in self.model.model.layers:
+            moe = getattr(layer, "block_sparse_moe", None)
+            if moe is not None:
+                moe._decode_tp_all_reduce = all_reduce
+            mlp = getattr(layer, "mlp", None)
+            if mlp is not None:
+                mlp._decode_tp_all_reduce = all_reduce
+                mlp._decode_tp_gemm_all_reduce = fused if getattr(mlp, "_tp_size", 1) > 1 else None
+                if mlp._decode_tp_gemm_all_reduce is not None and mlp.config.hidden_act == "situ":
+                    if not hasattr(mlp, "_unfused_dense_forward"):
+                        mlp._unfused_dense_forward = mlp.forward
+                        mlp.forward = types.MethodType(dense_decode_serving, mlp)
+                elif hasattr(mlp, "_unfused_dense_forward"):
+                    mlp.forward = mlp._unfused_dense_forward
+                    del mlp._unfused_dense_forward
 
     def prepare_resident_ep_prefill_output(self, num_global):
         """Reserve the reusable global FP32 combine output before expert HBM."""
@@ -1332,9 +1750,15 @@ class KimiLinearParallelStrategyManager:
             output.numel() * output.element_size(),
         )
 
-    def _build_weight_copy_task(self):
+    def _build_weight_copy_task(self, skip_routed_experts: bool = False):
         """Modules the copy engine must stream (host-offloaded), in layer-major
         ascending order.
+
+        ``skip_routed_experts`` leaves ``routed_expert`` empty without walking
+        the experts: a resident MoE phase serves every routed expert from its
+        shard and clears that list anyway, so enumerating ~82K
+        ``routed_expert_{L}_{E}`` names (92 MoE layers x every expert) on each
+        phase switch would be pure waste.
 
         Each module TYPE has its own ring, so what matters is that the list for
         a type is in the order the consumer will request it — the producer
@@ -1372,8 +1796,15 @@ class KimiLinearParallelStrategyManager:
                 moe, "shared_experts", None
             ) is not None:
                 task["shared_expert"].append(f"shared_expert_{layer_idx}")
+            if skip_routed_experts:
+                continue
             for e_idx in range(len(moe.experts)):
-                if self.prefill_uses_streamed_sp8():
+                # EP streams this rank's partition of whole experts; TP
+                # streams every expert (the copy plan lands its slice).
+                if (
+                    self.prefill_uses_streamed_sp8()
+                    and self._prefill_moe_scheme() == "ep"
+                ):
                     per_rank = (
                         len(moe.experts) // self._streamed_expert_group_size
                     )
@@ -1446,17 +1877,43 @@ class KimiLinearParallelStrategyManager:
                 barrier = _group_barrier
 
         start = time.perf_counter()
-        if prewarm_k3_triton_kernels(
-            self.model,
-            self.loaded_model_config,
-            decode_buckets=buckets,
-            part_index=part_index,
-            part_count=part_count,
-            barrier=barrier,
-            rank=self.global_rank,
-            attn_tp_size=int(self._attn_tp_size),
-            dsa_deployment=self._dsa_prewarm_deployment(buckets),
-        ):
+        # The shape inventory reads the standalone Q weight for eager decode
+        # and the packed Q/indexer slab for captured decode.
+        prefill = []
+        extra = {}
+        try:
+            if getattr(self, "_dp8_prefill", False):
+                from .triton_prewarm import dp8_prefill_entries
+
+                # Capture callbacks against full weights and scratch templates.
+                # Inventory small-M GEMMs and graph kernels on the parked TP8
+                # objects in the same process-wide prewarm invocation.
+                extra["prefill_entries"] = dp8_prefill_entries(
+                    self.model, self.loaded_model_config, buckets,
+                )
+                for obj, name, original in self._decode_bindings:
+                    prefill.append((obj, name, getattr(obj, name)))
+                    setattr(obj, name, original)
+            else:
+                self._bind_dsa_query_projections(decode=True)
+            warmed = prewarm_k3_triton_kernels(
+                self.model,
+                self.loaded_model_config,
+                decode_buckets=buckets,
+                part_index=part_index,
+                part_count=part_count,
+                barrier=barrier,
+                rank=self.global_rank,
+                attn_tp_size=int(self._attn_tp_size),
+                dsa_deployment=self._dsa_prewarm_deployment(buckets),
+                **extra,
+            )
+        finally:
+            for obj, name, module in reversed(prefill):
+                setattr(obj, name, module)
+            if not self._dp8_prefill:
+                self._bind_dsa_query_projections(decode=False)
+        if warmed:
             logging.info(
                 "[K3_TRITON_WARMUP] rank=%s total wall=%.1fs",
                 self.global_rank,
@@ -1485,8 +1942,10 @@ class KimiLinearParallelStrategyManager:
         from .dsa_prewarm import KimiDsaDeployment
 
         basic = self.engine_config.Basic_Config
-        manager_config = getattr(AttnWrapperBase.current_phase_state().gpu_paged_kv_manager,
-                                 "config", None)
+        manager_config = getattr(
+            AttnWrapperBase.current_phase_state().gpu_paged_kv_manager,
+            "config", None,
+        )
         page_size = int(
             getattr(manager_config, "page_size_tokens", 0)
             or getattr(getattr(self.engine_config, "Device_Paged_KV_Config",
@@ -1503,7 +1962,8 @@ class KimiLinearParallelStrategyManager:
         )
         return KimiDsaDeployment(page_size=page_size,
                                  max_model_len=max_model_len,
-                                 max_decode_rows=max_rows)
+                                 max_decode_rows=max_rows,
+                                 selected_counts=self._decode_kv_ownership() is not None)
 
     def arm_late_compile_guard(self):
         """Arm the Triton and DeepGEMM late-compile guards for good.
@@ -1537,6 +1997,24 @@ class KimiLinearParallelStrategyManager:
         start = time.perf_counter()
         self._active_phase = "prefill"
         self.loaded_model_config.phase = "prefill"
+        if not self._dp8_prefill:
+            self._bind_dsa_query_projections(decode=False)
+        if getattr(self, "_decode_tp_comm", None) is not None:
+            if not self._dp8_prefill:
+                self._bind_decode_tp_all_reduce(None)
+            _keep_mixed_comm = bool(
+                getattr(
+                    getattr(
+                        getattr(self, "engine_config", None),
+                        "Module_Batching_Config",
+                        None,
+                    ),
+                    "mixed_comm_persistent_across_prefill",
+                    False,
+                )
+            )
+            if not self.prefill_uses_resident_ep() and not _keep_mixed_comm:
+                self._decode_tp_comm.release_for_prefill()
         self.loaded_model_config.ep_size = (
             self.world_size if self.prefill_uses_resident_ep() else 1
         )
@@ -1546,27 +2024,31 @@ class KimiLinearParallelStrategyManager:
         # previous (possibly aborted) pass left parked so the first prefill of
         # this phase starts from the seeded-at-layer-0 state.
         BlockResidualCarrier.reset()
-        self.weight_copy_task = self._build_weight_copy_task()
+        self.model.model.refresh_phase_weights()
+        resident_prefill = self.prefill_uses_resident_ep()
+        # A resident-EP prefill clears routed_expert below: never enumerate it.
+        self.weight_copy_task = (
+            self._build_weight_copy_task(skip_routed_experts=True)
+            if resident_prefill else self._build_weight_copy_task()
+        )
         copy_task_done = time.perf_counter()
-        if self.prefill_uses_resident_ep():
+        if resident_prefill:
             self._release_streamed_sp8_prefill()
             if self._stream_all_modules or self._attn_tp_size <= 1:
                 raise RuntimeError(
                     "resident-EP prefill requires K3's resident TP attention "
                     "layout (attention_group_size>1, stream_all_modules=False)"
                 )
-            self._init_resident_ep_decode()
+            self._activate_resident_moe(self._prefill_layout_mode())
             self._set_resident_ep_prefill_enabled(True)
             self.weight_copy_task["routed_expert"] = []
             if self.rank == 0:
                 logging.info(
-                    "[K3_PREFILL_MOE] resident_ep enabled: rank-owned Marlin "
-                    "experts, EP32 collectives, compact routed scratch"
+                    "[K3_PREFILL_MOE] %s enabled, world=%d",
+                    self._resident_mode, self.world_size,
                 )
         elif self.prefill_uses_streamed_sp8():
-            # The token rows are split over the attention group and the
-            # experts over the expert group; the forward is implemented only
-            # where the two are the same ranks.
+            # EP spans the decode group. DP already owns its input rows.
             if (
                 self._stream_all_modules
                 or self._attn_tp_size <= 1
@@ -1581,21 +2063,33 @@ class KimiLinearParallelStrategyManager:
                 )
             self._set_resident_ep_prefill_enabled(False)
             self._release_resident_ep_decode()
-            self._init_streamed_sp8_prefill()
-            self._set_streamed_sp8_prefill_enabled(True)
+            try:
+                if getattr(self, "_dp8_prefill", False):
+                    self._bind_dp8_prefill()
+                self._init_streamed_sp8_prefill()
+                self._set_streamed_sp8_prefill_enabled(True)
+            except Exception:
+                self._release_streamed_sp8_prefill()
+                raise
             if self.rank == 0:
                 logging.info(
-                    "[K3_PREFILL_MOE] streamed_sp8 enabled: transport=%s, "
-                    "112 experts/shard, no TP8 weight all-gather, "
-                    "node-local latent gather/FP32 reduce-scatter, "
-                    "zero cross-node MoE activation collectives",
+                    "[K3_PREFILL_MOE] %s enabled: transport=%s, %s per rank, "
+                    "streamed routed experts, node-local latent gather/FP32 "
+                    "reduce-scatter, zero cross-node MoE activation collectives",
+                    self._prefill_moe_mode,
                     self._distributed_weight_transport,
+                    "whole experts of a 1/%d partition"
+                    % self._streamed_expert_group_size
+                    if self._prefill_moe_scheme() == "ep"
+                    else "every expert at a 1/%d slice"
+                    % self._streamed_expert_group_size,
                 )
         else:
             self._release_streamed_sp8_prefill()
             self._set_resident_ep_prefill_enabled(False)
         moe_done = time.perf_counter()
-        self._load_prefill_vision()
+        if hasattr(self, "_load_prefill_vision"):
+            self._load_prefill_vision()
         return {
             "copy_task": copy_task_done - start,
             "moe_mode": moe_done - copy_task_done,
@@ -1634,10 +2128,10 @@ class KimiLinearParallelStrategyManager:
         """
         if (
             self._distributed_weight_sharded
-            and self._decode_moe_mode() != "resident_ep"
+            and not self._decode_moe_is_resident()
         ):
             raise RuntimeError(
-                "distributed K3 host weights require resident-EP decode; "
+                "distributed K3 host weights require a resident decode MoE; "
                 "streamed decode would replace the preserved streamed-SP8 "
                 "prefill schedule"
             )
@@ -1697,22 +2191,51 @@ class KimiLinearParallelStrategyManager:
         graphs bake the shard's fixed addresses). Returns stage timings in
         seconds.
         """
+        if (self._dp8_prefill and self._dp8_active
+                and self.get_prefill_kda_state_manager().sequence_state_items):
+            raise RuntimeError("Offload and free live DP8 KDA states before entering decode")
         self.model.vision_tower = None
         self._active_phase = "decode"
         self.loaded_model_config.phase = "decode"
         _t0 = time.perf_counter()
         self._release_streamed_sp8_prefill()
+        if not self._dp8_prefill:
+            self._bind_dsa_query_projections(decode=True)
+        if getattr(self, "_decode_tp_comm", None) is not None:
+            _keep_mixed_comm = bool(
+                getattr(
+                    getattr(
+                        getattr(self, "engine_config", None),
+                        "Module_Batching_Config",
+                        None,
+                    ),
+                    "mixed_comm_persistent_across_prefill",
+                    False,
+                )
+            )
+            mixed = getattr(self._decode_tp_comm, "mixed_comm", None)
+            if not _keep_mixed_comm or (mixed is not None and mixed.mapped is not True):
+                self._decode_tp_comm.restore_for_decode()
+            self._bind_decode_tp_all_reduce(self._decode_tp_comm.all_reduce)
         _t1 = time.perf_counter()
         self._set_resident_ep_prefill_enabled(False)
         phase_state.bind_phase(AttnWrapperBase, phase="decode")
         phase_state.bind_phase(KimiLinearExpertWrapper, phase="decode")
         BlockResidualCarrier.reset()
-        self.weight_copy_task = self._build_weight_copy_task()
+        self.model.model.refresh_phase_weights()
+        resident_decode = self._decode_moe_is_resident()
+        # A resident decode MoE streams no routed expert: never enumerate them.
+        self.weight_copy_task = (
+            self._build_weight_copy_task(skip_routed_experts=True)
+            if resident_decode else self._build_weight_copy_task()
+        )
         _t2 = time.perf_counter()
-        if self._decode_moe_mode() == "resident_ep":
-            self._init_resident_ep_decode()
-            # Resident shards serve every routed expert: decode streams
-            # nothing, so the copy engine gets no decode expert tasks.
+        if resident_decode:
+            # EP or TP: _init_resident_ep_decode builds the shard of the
+            # resolved scheme. Resident shards serve every routed expert:
+            # decode streams nothing, so the copy engine gets no decode
+            # expert tasks.
+            self._activate_resident_moe(self._decode_moe_mode())
             self.weight_copy_task["routed_expert"] = []
         _t3 = time.perf_counter()
         self._init_decode_graph()
@@ -1723,11 +2246,42 @@ class KimiLinearParallelStrategyManager:
             "decode_graph": time.perf_counter() - _t3,
         }
 
+    def _decode_moe_is_resident(self):
+        """Whether the resolved decode MoE slot keeps its experts resident.
+
+        Residency, not the scheme name, is what the decode build, the copy
+        schedule and instance reuse decide on: a resident EP and a resident TP
+        slot both build a shard and stream nothing. Read from the layout (K5).
+        """
+        from batchgen.contracts.parallel_declaration import RESIDENCY_RESIDENT
+
+        return (
+            self.engine_config.Basic_Config.server_layout.decode.moe.residency
+            == RESIDENCY_RESIDENT
+        )
+
     def _decode_moe_mode(self):
-        """Planner-set decode MoE execution mode (config-driven, no env vars):
-        "resident_ep" (M4 P0.3 default) or "streamed" (fallback)."""
-        return getattr(self.engine_config.EP_Config, "decode_moe_mode",
-                       "resident_ep")
+        """The decode MoE mode of the RESOLVED LAYOUT.
+
+        K5: the per-phase layout the planner resolved is the only carrier of a
+        scheme or a width, so the mode is read back from it rather than from a
+        second config string. "resident_ep", "resident_tp", "streamed" and
+        "streamed_sp8" are the named slots; an unmapped slot raises.
+        """
+        from batchgen.models.moonshotai.kimi_linear.planner import (
+            decode_moe_mode_of_layout,
+        )
+
+        layout = getattr(
+            self.engine_config.Basic_Config, "server_layout", None
+        )
+        if layout is None:
+            raise ValueError(
+                "the decode MoE mode comes from the planner-resolved server "
+                "layout, which is missing from Basic_Config: the initializer "
+                "must resolve it before the manager is built (K5)"
+            )
+        return decode_moe_mode_of_layout(layout)
 
     def _decode_graph_mode(self):
         """Planner-set decode CUDA-graph mode (config-driven, no env vars):
@@ -1745,6 +2299,16 @@ class KimiLinearParallelStrategyManager:
         cuda_graph_segments.py for the capture-structure rationale.
         """
         mode = self._decode_graph_mode()
+        kv = getattr(self, "_decode_kv_shard", None)
+        if kv is not None and kv.needs_lse:
+            cfg = self.loaded_model_config
+            batching = self.engine_config.Module_Batching_Config
+            max_rows = max(512, int(batching.MoE_decoding_micro_batch_size))
+            for capture in ((False,) if mode == "off" else (False, True)):
+                kv.prepare_combine_workspace(
+                    max_rows, cfg.num_attention_heads, cfg.kv_lora_rank, torch.bfloat16,
+                    capture=capture,
+                )
         if mode == "off":
             return
         # Install for "eager" too: the adapter then replays nothing (pure
@@ -1761,6 +2325,7 @@ class KimiLinearParallelStrategyManager:
         from .cuda_graph_segments import KimiLinearDecodeGraph
 
         basic = self.engine_config.Basic_Config
+        tp_comm = self._decode_tp_comm
         self._decode_graph = KimiLinearDecodeGraph(
             self.model,
             self.loaded_model_config,
@@ -1771,8 +2336,24 @@ class KimiLinearParallelStrategyManager:
             rank=self.rank,
             deepep_ll=bool(getattr(
                 self.engine_config.Module_Batching_Config, "k3_deepep_ll", False)),
+            capture_context=tp_comm.capture_context if tp_comm else None,
         )
         self._decode_graph.install()
+
+    def _warmup_prefill_varlen(self, device) -> None:
+        from batchgen.ops.attention.varlen_dispatch import varlen_attention_func
+
+        cfg = self.loaded_model_config
+        heads = cfg.num_attention_heads
+        qk_dim = cfg.qk_nope_head_dim + cfg.qk_rope_head_dim
+        q = torch.zeros((1, heads, qk_dim), dtype=torch.bfloat16, device=device)
+        v = torch.zeros((1, heads, cfg.v_head_dim), dtype=torch.bfloat16, device=device)
+        bounds = torch.tensor([0, 1], dtype=torch.int32, device=device)
+        varlen_attention_func(
+            q, q, v, cu_seqlens_q=bounds, cu_seqlens_k=bounds,
+            max_seqlen_q=1, max_seqlen_k=1, softmax_scale=qk_dim ** -0.5,
+            causal=True, sequence_lengths_q=(1,), sequence_lengths_k=(1,),
+        )
 
     def _warmup_flash_mla(self, flash_mla) -> None:
         """Launch the exact K3 decode kernel once before HTTP readiness."""
@@ -1806,6 +2387,62 @@ class KimiLinearParallelStrategyManager:
             causal=True, sequence_lengths_q=(1,), sequence_lengths_k=(1,),
         )
         torch.cuda.synchronize(device)
+
+    def _warmup_fp8_primary_kv(self, storage_dtype: str) -> str:
+        """Warm FP8 primary KV decode and dense prefill varlen kernels."""
+        from .kv_layout import FP8_PRIMARY_KV_DTYPE, MLA_LATENT_DIM
+
+        device = torch.device("cuda", torch.cuda.current_device())
+        layout = self.engine_config.Host_Paged_KV_Config
+        attention = self.engine_config.Basic_Config.server_layout.decode.attention
+        decode_heads = int(self.loaded_model_config.num_attention_heads) // int(
+            attention.group_size
+        )
+        if storage_dtype == FP8_PRIMARY_KV_DTYPE:
+            from batchgen.contracts.parallel_declaration import KV_CONTEXT_PARALLEL
+            from batchgen.ops.attention.mla.trtllm_gen_mla import trtllm_gen_mla_decode
+
+            context_parallel = attention.kv_shard == KV_CONTEXT_PARALLEL
+            top_k = int(self.loaded_model_config.dsa().index_topk)
+            if context_parallel:
+                top_k = (top_k + attention.group_size - 1) // attention.group_size
+            query = torch.zeros(
+                (1, 1, decode_heads, MLA_LATENT_DIM),
+                dtype=torch.float8_e4m3fn, device=device,
+            )
+            blocked_k = torch.zeros(
+                (1, layout.page_size, 1, layout.k_head_dim),
+                dtype=torch.float8_e4m3fn, device=device,
+            )
+            trtllm_gen_mla_decode(
+                query, blocked_k,
+                torch.zeros((1, 1, top_k), dtype=torch.int32, device=device),
+                torch.ones(1, dtype=torch.int32, device=device),
+                kv_lora_rank=512, max_seq_len=top_k,
+                softmax_scale=MLA_LATENT_DIM ** -0.5, sparse_top_k=top_k,
+                return_lse=context_parallel,
+            )
+            backend = "trtllm_gen_mla"
+        else:
+            from .primary_kv_decode import decode_packed_primary_kv
+
+            query = torch.zeros(
+                (1, 1, decode_heads, MLA_LATENT_DIM),
+                dtype=torch.bfloat16, device=device,
+            )
+            blocked_k = torch.zeros(
+                (1, layout.page_size, layout.num_k_heads, layout.k_head_dim),
+                dtype=torch.uint8, device=device,
+            )
+            indices = torch.zeros((1, 1), dtype=torch.int32, device=device)
+            lengths = torch.ones((1,), dtype=torch.int32, device=device)
+            decode_packed_primary_kv(
+                query, blocked_k, indices, indices, lengths, MLA_LATENT_DIM ** -0.5,
+            )
+            backend = "flash_mla"
+        self._warmup_prefill_varlen(device)
+        torch.cuda.synchronize(device)
+        return backend
 
     def _preload_family_runtime_extensions(self) -> tuple:
         """Load Kimi-K3's first-forward CUDA extensions before HTTP readiness."""
@@ -1842,6 +2479,20 @@ class KimiLinearParallelStrategyManager:
             logging.info(
                 f"Rank {self.rank}: [K3_STARTUP] Loaded runtime extension {name}"
             )
+
+        storage_dtype = getattr(
+            getattr(getattr(self, "engine_config", None), "Host_Paged_KV_Config", None),
+            "storage_dtype",
+            None,
+        )
+        if storage_dtype in ("float8_e4m3fn", "uint8"):
+            backend = self._warmup_fp8_primary_kv(storage_dtype)
+            loaded.append(backend)
+            logging.info(
+                "Rank %s: [K3_STARTUP] Loaded and warmed primary KV backend %s",
+                self.rank, backend,
+            )
+            return tuple(loaded)
 
         try:
             import flash_mla
@@ -1893,7 +2544,9 @@ class KimiLinearParallelStrategyManager:
         if not bool(getattr(self.engine_config.Module_Batching_Config, "k3_deepep_ll", False)):
             return False
         import torch.distributed as dist
+
         from batchgen.ops.moe.deepep_ll import get_low_latency_exchange
+
         from .moe_cuda_graph_segments import k3_moe_graph_buckets
         if not dist.is_initialized() or dist.get_world_size() != self.world_size:
             raise RuntimeError("k3_deepep_ll: torch.distributed world != EP world")
@@ -1995,7 +2648,8 @@ class KimiLinearParallelStrategyManager:
           ``KDAStateGPUManager`` under reserved synthetic sequence ids
           (``_KDA_PROBE_SEQ_ID_BASE`` downward) and releases every one of
           them in ``finally``, so the pool's free count and sequence map end
-          exactly as they began after warmup and both measured forwards;
+          exactly as they began (the caller runs this step three times —
+          warm + two measured — and the two measured runs must agree);
         - installs a tiny synthetic paged-KV surface for the NoPE-MLA layers
           at the deployment page size (never a guessed one), holding the MLA
           LATENT geometry (``kv_lora_rank + qk_rope_head_dim`` per token, one
@@ -2157,6 +2811,12 @@ class KimiLinearParallelStrategyManager:
                 raise StartupDecodeProbeError(
                     "startup decode probe requires positive MLA latent geometry"
                 )
+        layout = getattr(self.engine_config, "Host_Paged_KV_Config", None)
+        storage_dtype = getattr(layout, "storage_dtype", None)
+        primary_dtype = hidden_dtype
+        if storage_dtype is not None:
+            latent_dim = layout.k_head_dim
+            primary_dtype = getattr(torch, storage_dtype)
 
         synthetic_sids = [_KDA_PROBE_SEQ_ID_BASE - i for i in range(plan_bsz)]
         if kda_wrappers:
@@ -2192,7 +2852,7 @@ class KimiLinearParallelStrategyManager:
         }
         saved_kda_step_state = [
             (pool, pool.cur_batch_ids, pool.has_initial_state,
-             pool.cur_decode_slots)
+             pool.cur_decode_slots, getattr(pool, "cur_decode_slots_plus1", None))
             for pool in KimiLinearKDAWrapper.layer_pools.values()
         ]
         decode_graph = self._decode_graph
@@ -2283,13 +2943,13 @@ class KimiLinearParallelStrategyManager:
                 self.device = device
                 self.page_size = page_size
                 self.config = types.SimpleNamespace(
-                    page_size_tokens=page_size
+                    page_size_tokens=page_size, kv_dtype=primary_dtype,
                 )
                 self.page_table = _aliased_page_table()
                 # One latent head per token: [L, pages, page_size, 1, latent].
                 self.k_cache = torch.zeros(
                     (num_layers, plan_bsz + 1, page_size, 1, latent_dim),
-                    dtype=hidden_dtype,
+                    dtype=primary_dtype,
                     device=device,
                 )
 
@@ -2327,6 +2987,12 @@ class KimiLinearParallelStrategyManager:
 
             def get_layer_kv_with_page_table(self, layer_idx):
                 return self.k_cache[layer_idx], None, self.page_table
+
+            def decode_write_targets(self, positions, slot_indices):
+                """The manager contract the decode writers read. The probe's
+                aliased pages hold every row's token on this rank, as a
+                replicated store does, so the targets are the inputs."""
+                return positions, slot_indices
 
         class _SyntheticPagedKVAux:
             """Minimal AUXILIARY (index-key) surface for the K3.1 DSA decode.
@@ -2369,6 +3035,11 @@ class KimiLinearParallelStrategyManager:
 
             def get_layer_kv_with_page_table(self, layer_idx):
                 return self.k_cache[layer_idx], None, self.page_table
+
+            def decode_write_targets(self, positions, slot_indices):
+                """As the latent surface: every row's index key is stored on
+                this rank, so the write targets are the inputs."""
+                return positions, slot_indices
 
         try:
             # Force the eager decode path for the probe: the graph adapter's
@@ -2489,13 +3160,32 @@ class KimiLinearParallelStrategyManager:
             ) = saved_ntp
             if allocated_sids and state_manager is not None:
                 state_manager.release_sequence_states(allocated_sids)
-            for pool, cur_ids, has_init, cur_slots in saved_kda_step_state:
+            for pool, cur_ids, has_init, cur_slots, shifted in saved_kda_step_state:
                 pool.cur_batch_ids = cur_ids
                 pool.has_initial_state = has_init
                 pool.cur_decode_slots = cur_slots
+                if hasattr(pool, "cur_decode_slots_plus1") or shifted is not None:
+                    pool.cur_decode_slots_plus1 = shifted
             if decode_graph is not None and saved_graph_mode is not None:
                 decode_graph.set_mode(saved_graph_mode)
             phase_state.restore_saved_state(AttnWrapperBase, saved_attention_state)
+
+    def _resident_moe_tp_group(self, moe_layout):
+        """Process group whose rank order is the resident TP MoE slice order.
+
+        The TP layout slices every expert over (global rank, world size)
+        (``_resident_tp_slice``), so the group spans the world: the attention
+        TP group when it does (single-group decode), else the default world
+        group. ``None`` (EP layout, one rank, no process group) keeps the
+        direct per-rank window copies.
+        """
+        import torch.distributed as dist
+
+        if moe_layout != "tp" or self.world_size <= 1 or not dist.is_initialized():
+            return None
+        if self.world_size == self._attn_tp_size and self._attn_tp_group is not None:
+            return self._attn_tp_group
+        return dist.group.WORLD
 
     def _make_resident_ep_arena(self, nbytes):
         """Reserve one fixed-address virtual range for the resident EP shard.
@@ -2505,14 +3195,16 @@ class KimiLinearParallelStrategyManager:
         """
         from batchgen.cuda_graph.vmm_arena import VmmArena
 
-        # 512 MiB chunks keep the round-up waste under 0.5 GiB of HBM.
+        # The arena rounds only to the allocation granularity (exact tail
+        # chunk), so larger chunks cost zero extra HBM while reducing driver
+        # create/map/release calls on every map/unmap cycle.
         return VmmArena(
             self.engine_config.Basic_Config.device_torch,
             nbytes,
-            chunk_bytes=512 << 20,
+            chunk_bytes=8 << 30,
         )
 
-    def _resident_ep_arena_bytes(self, mxfp4):
+    def _resident_ep_arena_bytes(self, mxfp4, *, decode_impl="marlin", moe_layout="ep"):
         """Bytes the whole resident EP shard takes in the arena."""
         if mxfp4:
             from batchgen.models.moonshotai.kimi_linear.k3.fused_moe_mxfp4_resident import (
@@ -2524,6 +3216,8 @@ class KimiLinearParallelStrategyManager:
                 self.core_engine.get_tensor,
                 self.local_expert_start,
                 self.experts_per_rank,
+                decode_impl=decode_impl, moe_layout=moe_layout,
+                rank=self.global_rank, world_size=self.world_size,
             )
         from batchgen.ops.moe.fused_moe_bf16_resident import resident_ep_arena_bytes
 
@@ -2533,13 +3227,38 @@ class KimiLinearParallelStrategyManager:
             self.loaded_model_config.moe_intermediate_size,
         )
 
-    def _init_resident_ep_decode(self):
+    def _activate_resident_moe(self, mode):
+        """Switch resident partitions without losing graph-bound decode rows."""
+        if self._resident_mode is not None and self._resident_mode != mode:
+            if self._resident_ep_built:
+                self._release_resident_ep_decode()
+            attached = [(moe, moe._resident_ep_moe) for moe in self._resident_ep_moes]
+            self._parked_resident[self._resident_mode] = (
+                self._resident_ep_arena, self._resident_ep_shards, attached,
+            )
+            for moe, _ in attached:
+                moe._resident_ep_moe = None
+            self._resident_ep_arena, self._resident_ep_shards, restored = (
+                self._parked_resident.pop(mode, (None, {}, []))
+            )
+            self._resident_ep_moes = [moe for moe, _ in restored]
+            for moe, resident in restored:
+                moe._resident_ep_moe = resident
+        self._resident_mode = mode
+        kept = self._resident_ep_built
+        self._init_resident_ep_decode(moe_mode=mode)
+        logging.info(
+            "[K3_MOE] %s arena %s", mode,
+            "kept isomorphic (0 B moved)" if kept else "refilled from host",
+        )
+
+    def _init_resident_ep_decode(self, *, moe_mode=None):
         """Make the resident EP shard live on the model (idempotent) and attach
         a resident layer to every MoE block.
 
         The shard lives in a process-lifetime fixed-address arena. The first
-        build creates the arena, carves it into one row per (layer, local
-        expert, projection) and builds the pointer tables over those rows;
+        build creates the arena and carves the resolved backend's weight and
+        scale shapes, then binds pointer tables or the native weight pack;
         every later build (after a decode SUSPEND or RETIRE) maps the arena
         again and refills the same rows in place, so the pointer tables and
         every captured decode graph keep valid addresses. Blocks that still
@@ -2565,9 +3284,28 @@ class KimiLinearParallelStrategyManager:
         from .k3.mxfp4_expert import is_mxfp4_quantized
 
         mxfp4 = is_mxfp4_quantized(cfg)
+        shard_options = {}
+        if mxfp4:
+            from batchgen.ops.moe.fused_moe_mxfp4_flashinfer import (
+                normalize_moe_decode_impl,
+            )
+
+            decode_impl = normalize_moe_decode_impl(getattr(
+                self.engine_config.Module_Batching_Config,
+                "k3_moe_decode_impl", "marlin",
+            ))
+            # Resolve before allocation: sizing and build use the same backend
+            # and the planner's phase layout (K3, K5), including TP slicing.
+            # Both schemes produce partials over the same global latent rows
+            # for the combine, including with TP-sharded latent projections.
+            if (decode_impl == "marlin" and torch.cuda.is_available()
+                    and torch.cuda.get_device_capability(device)[0] == 10):
+                raise RuntimeError("Blackwell resident MXFP4 requires native FP4, not Marlin")
+            moe_layout = "tp" if (moe_mode or self._decode_moe_mode()) == "resident_tp" else "ep"
+            shard_options = dict(decode_impl=decode_impl, moe_layout=moe_layout)
         if self._resident_ep_arena is None:
             self._resident_ep_arena = self._make_resident_ep_arena(
-                self._resident_ep_arena_bytes(mxfp4)
+                self._resident_ep_arena_bytes(mxfp4, **shard_options)
             )
         elif self._resident_ep_arena.is_mapped:
             raise RuntimeError(
@@ -2581,9 +3319,8 @@ class KimiLinearParallelStrategyManager:
         self._resident_ep_arena.map()
 
         if mxfp4:
-            # K3 MXFP4 LatentMoE (M3.1a): repack-once marlin shards + a resident
-            # layer that runs the latent dataflow (down/norm/up seam). The BF16
-            # stacked shard cannot represent it (hidden-space, no latent seam).
+            # Both MXFP4 layouts occupy the same manager-owned arena lifecycle.
+            # The resident layer runs the latent dataflow (down/norm/up seam).
             from batchgen.models.moonshotai.kimi_linear.k3.fused_moe_mxfp4_resident import (
                 build_resident_ep_mxfp4_layers,
             )
@@ -2599,15 +3336,39 @@ class KimiLinearParallelStrategyManager:
                 device,
                 shards=self._resident_ep_shards,
                 arena=self._resident_ep_arena,
+                tp_group=self._resident_moe_tp_group(shard_options["moe_layout"]),
+                **shard_options,
             )
             if self._latent_projections_sharded():
+                from batchgen.distributed.device_communicators.custom_allreduce_adapter import (
+                    DecodeTPCommunicator,
+                )
+
+                combine_comm = self._decode_tp_comm
+                if combine_comm is None:
+                    # All expert ranks contribute to every row. A single TP
+                    # group covers them all in single-group decode; otherwise
+                    # the default world group covers the full expert layout.
+                    group = (
+                        self._attn_tp_group
+                        if self.world_size == self._attn_tp_size
+                        else None
+                    )
+                    combine_comm = DecodeTPCommunicator(group, device)
                 for layer in self.model.model.layers:
                     moe = getattr(layer, "block_sparse_moe", None)
                     resident = getattr(moe, "_resident_ep_moe", None) if moe is not None else None
                     if resident is not None:
                         resident.set_latent_tp(
-                            self._attn_tp_size, self._attn_tp_rank, self._attn_tp_group
+                            self._attn_tp_size, self._attn_tp_rank, combine_comm
                         )
+                        if (
+                            self._decode_tp_comm is not None
+                            and self._decode_tp_comm.supports_moe_dispatch_gather
+                        ):
+                            resident.set_decode_dispatch_comm(
+                                self._decode_tp_comm
+                            )
         else:
             from batchgen.ops.moe.fused_moe_bf16_resident import (
                 build_resident_ep_layers,
@@ -2634,6 +3395,76 @@ class KimiLinearParallelStrategyManager:
         ]
         self._resident_ep_built = True
 
+    def _install_routed_expert_copy_plan(self):
+        """Tell the copy engine which bytes of each host expert land in this
+        rank's tensor-parallel ring slot.
+
+        The host store holds whole experts in the shuffled EP layout; this
+        rank's slice of each is one in-order byte window per kernel operand
+        (traced from the shuffle itself, ``_rank_windows``): gate/up weights
+        and scales one contiguous run inside the up (w3) or gate (w1)
+        container, the down weight and its scales one pitched window. The same
+        plan serves every routed expert of every layer (one geometry).
+        """
+        from batchgen.models.moonshotai.kimi_linear.k3.mxfp4_layout import (
+            MXFP4_GROUP_SIZE,
+            MXFP4_PACK_FACTOR,
+        )
+        from batchgen.ops.moe.fused_moe_mxfp4_flashinfer import _rank_windows
+
+        cfg = self.loaded_model_config
+        N = int(cfg.moe_intermediate_size)
+        K = int(cfg.routed_expert_hidden_size)
+        windows = _rank_windows(
+            N, K, self._streamed_expert_group_rank,
+            self._streamed_expert_group_size,
+            self.engine_config.Basic_Config.device_torch,
+        )
+
+        def split_up_gate(window, part_bytes, packed):
+            # The gate/up operand's byte space is the up (w3) container then
+            # the gate (w1) container; a rank's run lies inside one of them.
+            suffix = ".weight_packed" if packed else ".weight_scale"
+            if window.rows != 1:
+                raise RuntimeError(f"gate/up window {window} is not one run")
+            first = window.base < part_bytes
+            base = window.base if first else window.base - part_bytes
+            if base + window.row_len > part_bytes:
+                raise RuntimeError(
+                    f"gate/up window {window} straddles the up and gate "
+                    "containers")
+            return ("w3" if first else "w1") + suffix, base
+
+        w1_packed_bytes = N * (K // MXFP4_PACK_FACTOR)
+        w1_scale_bytes = N * (K // MXFP4_GROUP_SIZE)
+        entries = []
+        for dst, window, src in (
+            ("gemm1.packed", windows["g1_packed"],
+             split_up_gate(windows["g1_packed"], w1_packed_bytes, True)),
+            ("gemm1.scale", windows["g1_scale"],
+             split_up_gate(windows["g1_scale"], w1_scale_bytes, False)),
+            ("gemm2.packed", windows["g2_packed"], ("w2.weight_packed", windows["g2_packed"].base)),
+            ("gemm2.scale", windows["g2_scale"], ("w2.weight_scale", windows["g2_scale"].base)),
+        ):
+            src_name, base = src
+            entries.append((dst, src_name, int(base), int(window.rows),
+                            int(window.stride), int(window.row_len)))
+        self.core_engine.set_module_copy_plan("routed_expert", entries)
+        logging.info(
+            "[K3_PREFILL_MOE] rank %d: routed-expert copy plan %s",
+            self.global_rank, entries)
+
+    @property
+    def _prefill_grouped_chunk_rows(self):
+        """DP8 uses the planned node-wide stripe width (up to 131K when budgeted).
+        TP prefill uses the planned node-wide chunk."""
+        batching = self.engine_config.Module_Batching_Config
+        configured = int(getattr(batching, "k3_prefill_grouped_chunk_rows", 0) or 0)
+        if getattr(self, "_dp8_prefill", False):
+            cap = int(getattr(batching, "prefill_micro_batch_token_cap", 0) or 0)
+            return max(configured, cap)
+        return configured
+
     def _init_streamed_sp8_prefill(self):
         """Attach one reusable layer-wise all-expert buffer to every K3 MoE."""
         if self._streamed_sp8_buffer is not None:
@@ -2656,18 +3487,23 @@ class KimiLinearParallelStrategyManager:
         # Both bounds come from the planner (the machine profile row on TP8);
         # a missing value is a planning error, never a default.
         batching = self.engine_config.Module_Batching_Config
-        planned_rows = {}
-        for name in (
-            "k3_prefill_grouped_chunk_rows",
-            "k3_prefill_collective_stripe_threshold_rows",
-        ):
-            planned_rows[name] = int(getattr(batching, name, 0) or 0)
-            if planned_rows[name] <= 0:
+        planned_rows = {
+            "k3_prefill_grouped_chunk_rows": self._prefill_grouped_chunk_rows,
+            "k3_prefill_collective_stripe_threshold_rows": int(
+                getattr(batching, "k3_prefill_collective_stripe_threshold_rows", 0) or 0
+            ),
+        }
+        for name, rows in planned_rows.items():
+            if rows <= 0:
                 raise RuntimeError(
                     f"streamed-SP8 prefill requires a planned positive "
                     f"Module_Batching_Config.{name}; the planner did not set it"
                 )
+        scheme = self._prefill_moe_scheme()
+        if scheme == "tp":
+            self._install_routed_expert_copy_plan()
         self._streamed_sp8_buffer = StreamedSP8LayerBuffer(
+            scheme=scheme,
             core_engine=self.core_engine,
             device=self.engine_config.Basic_Config.device_torch,
             tp_group=self._weight_tp_group,
@@ -2683,8 +3519,26 @@ class KimiLinearParallelStrategyManager:
                 if getattr(layer, "block_sparse_moe", None) is not None
                 and getattr(layer.block_sparse_moe, "experts", None) is not None
             ],
+            # The SERVING store state, not the disk layout: with a native-FP4
+            # decode impl the startup pass (shuffle_expert_store_if_needed)
+            # rewrites the host store in place into trtllm-gen shuffled bytes,
+            # so the ring slots the prefill streams carry those bytes and the
+            # prefill must run the same fused FP4 path; only a marlin decode
+            # impl leaves marlin words in the store. Same predicate as the
+            # shuffle pass, so the two can never disagree.
+            expert_weight_layout=(
+                "shuffled"
+                if self._expert_store_is_shuffled()
+                else "marlin"
+            ),
+            moe_top_k=int(getattr(cfg, "num_experts_per_tok", 0) or 0),
+            # The fused prefill runner's AutoTuner ceiling: the grouped path
+            # feeds at most chunk_rows rows per call and the striped path at
+            # most tp_size*stripe_rows <= chunk_rows, so the planned grouped
+            # chunk bound covers both.
+            moe_tune_max_tokens=planned_rows["k3_prefill_grouped_chunk_rows"],
         )
-        row_group = (
+        row_group = None if self._dp8_prefill else (
             self._attn_tp_size,
             self._attn_tp_rank,
             self._attn_tp_group,
@@ -2698,7 +3552,7 @@ class KimiLinearParallelStrategyManager:
                 moe is not None and getattr(moe, "experts", None) is not None
             )
             dense = getattr(layer, "mlp", None)
-            if dense is not None:
+            if dense is not None and getattr(dense, "_tp_size", 1) <= 1:
                 dense._streamed_sp8_row_group = row_group
                 dense._streamed_sp8_profiler = StreamedSP8MXFP4MoELayer
             for norm, profile_name in (
@@ -2716,16 +3570,16 @@ class KimiLinearParallelStrategyManager:
                 norm._streamed_sp8_profile_name = profile_name
                 norm._streamed_sp8_layer_idx = layer_idx
                 if profile_name == "mlp_depth_mix" and streamed_moe:
-                    norm._streamed_sp8_keep_sharded = True
+                    norm._streamed_sp8_keep_sharded = not self._dp8_prefill
             if not streamed_moe:
                 continue
-            moe._streamed_sp8_sharded_carry = True
+            moe._streamed_sp8_sharded_carry = not self._dp8_prefill
             moe._streamed_sp8_moe = StreamedSP8MXFP4MoELayer(
                 layer_idx=layer_idx,
                 buffer=self._streamed_sp8_buffer,
                 down_proj=(
                     self._streamed_full_latent_projection(layer_idx, "routed_expert_down_proj")
-                    if self._latent_projections_sharded()
+                    if not self._dp8_prefill and self._latent_projections_sharded()
                     else moe.routed_expert_down_proj
                 ),
                 norm=(
@@ -2735,7 +3589,7 @@ class KimiLinearParallelStrategyManager:
                 ),
                 up_proj=(
                     self._streamed_full_latent_projection(layer_idx, "routed_expert_up_proj")
-                    if self._latent_projections_sharded()
+                    if not self._dp8_prefill and self._latent_projections_sharded()
                     else moe.routed_expert_up_proj
                 ),
                 chunk_rows=planned_rows["k3_prefill_grouped_chunk_rows"],
@@ -2754,7 +3608,7 @@ class KimiLinearParallelStrategyManager:
             output_norm._streamed_sp8_order_wait = order_wait
             output_norm._streamed_sp8_profiler = StreamedSP8MXFP4MoELayer
             output_norm._streamed_sp8_profile_name = "output_depth_mix"
-            output_norm._streamed_sp8_keep_sharded = True
+            output_norm._streamed_sp8_keep_sharded = not self._dp8_prefill
         # The cross-node broadcast gate opens at the end of each MoE serving
         # branch; whichever TP8 collective follows first (a depth-mix gather
         # or the next attention all-reduce) must observe every cross-node call
@@ -2769,7 +3623,7 @@ class KimiLinearParallelStrategyManager:
             attn = getattr(layer, "self_attn", None)
             if attn is not None:
                 attn = getattr(attn, "module", attn)
-                attn._streamed_sp8_output_row_shard = True
+                attn._streamed_sp8_output_row_shard = not self._dp8_prefill
 
     def set_num_tokens_per_rank(self, num_tokens_per_rank):
         """Worker hook (duck-typed by _sync_decode_moe_rank_counts): per-step
@@ -2808,6 +3662,13 @@ class KimiLinearParallelStrategyManager:
         )
         ResidentEPMXFP4MoELayer.set_rank_token_counts(rank_token_counts)
 
+    def set_rank_token_counts_host(self, rank_token_counts_host):
+        """Forward host-side synchronized rank token counts to resident MXFP4 MoE."""
+        from batchgen.models.moonshotai.kimi_linear.k3.fused_moe_mxfp4_resident import (
+            ResidentEPMXFP4MoELayer,
+        )
+        ResidentEPMXFP4MoELayer.set_rank_token_counts(rank_token_counts_host)
+
     @property
     def attn_tp_size(self):
         """G — the head-parallel (TP-KDA) sub-group size. 1 == pure DP-32. The
@@ -2845,12 +3706,14 @@ class KimiLinearParallelStrategyManager:
         this manager exists; the worker refuses a start whose built manager
         declares another one.
         """
+        from batchgen.models.moonshotai.kimi_linear.planner import (
+            kimi_linear_layout,
+        )
         from batchgen.contracts.parallel_declaration import (
-            DecodeGraphDeclaration,
             GRAPH_MODE_COMPARE,
             GRAPH_MODE_GRAPH,
+            DecodeGraphDeclaration,
         )
-        from batchgen.models.moonshotai.kimi_linear.planner import kimi_linear_layout
 
         graph = getattr(self, "_decode_graph", None)
         graph_mode = getattr(graph, "mode", "eager")
@@ -2867,8 +3730,10 @@ class KimiLinearParallelStrategyManager:
             world_size=self.world_size,
             attention_group_size=self._attn_tp_size,
             stream_all_modules=self._stream_all_modules,
-            prefill_moe_mode=self._prefill_moe_mode,
+            prefill_attention_group_size=self._prefill_attn_tp_size if self._dp8_prefill else self._attn_tp_size,
+            prefill_moe_mode=self._prefill_layout_mode(),
             decode_moe_mode=self._decode_moe_mode(),
+            decode_context_parallel=self._decode_context_parallel,
         ).declaration(decode_graph)
 
     def recurrent_state_owner(self):
@@ -3042,6 +3907,7 @@ class KimiLinearParallelStrategyManager:
         from .model import KimiLinearForCausalLM
 
         self._require_no_held_instances_for_build()
+        self._retire_dp8_prefill()
         start = time.perf_counter()
         cfg = self.loaded_model_config
         device = self.engine_config.Basic_Config.device_torch
@@ -3097,6 +3963,15 @@ class KimiLinearParallelStrategyManager:
         ]
         # M2a: the pools hold this rank's LOCAL heads (Hl == kda_num_heads for
         # G==1). The conv/recurrent kernels only ever see the local shard.
+        kda_modules = [self.model.model.layers[i].self_attn.module for i in kda_indices]
+        use_flashinfer = bool(kda_modules) and all(
+            supports_flashinfer_kda_decode(
+                module, device, torch.float32, torch.bfloat16
+            ) for module in kda_modules
+        )
+        if use_flashinfer:
+            for module in kda_modules:
+                prepare_flashinfer_kda_conv_weight(module)
         KimiLinearKDAWrapper.init_state_pools(
             kda_indices,
             num_slots=self._kda_pool_slots,
@@ -3104,6 +3979,7 @@ class KimiLinearParallelStrategyManager:
             head_dim=cfg.kda_head_dim,
             conv_width=cfg.kda_conv_size,
             proj_size=self._attn_tp_hl * cfg.kda_head_dim,
+            recurrent_layout="vk" if use_flashinfer else "kv",
             device=device,
             dtype=torch.bfloat16,
         )
@@ -3133,9 +4009,10 @@ class KimiLinearParallelStrategyManager:
 
           * model-name -> ckpt-name is a total function (prepend a constant).
             The reverse is not: K3's `skeleton_state_dict_` ALSO holds the 168
-            unprefixed `vision_tower.` / `mm_projector.` tensors (loaded
-            separately on prefill entry), and a strip-on-ingest pass would
-            have to guess which keys are text before it could rewrite them.
+            unprefixed `vision_tower.` / `mm_projector.` tensors (they are in
+            neither the name map nor the skeleton declaration, so the C++ side
+            promotes them), and a strip-on-ingest pass would have to guess which
+            keys are text before it could rewrite them.
           * one lookup per parameter, never two. A "try prefixed, else bare"
             probe would trade a genuinely missing tensor for a silent wrong-name
             hit somewhere in the 1026-name space, which is exactly the class of
@@ -3168,8 +4045,25 @@ class KimiLinearParallelStrategyManager:
             ckpt_key = self._skeleton_ckpt_key(key)
             if ckpt_key in self.skeleton_state_dict:
                 # Materialize on GPU from the shared shm tensor (native dtype).
-                _replace_param(self.model, key,
-                               self.skeleton_state_dict[ckpt_key].to(device))
+                tensor = self.skeleton_state_dict[ckpt_key]
+                if (
+                    self._attn_tp_size > 1
+                    and not self._stream_all_modules
+                    and ".mlp." in key
+                ):
+                    sub_name = key.split(".mlp.", 1)[1]
+                    if sub_name in (
+                        "gate_proj.weight",
+                        "up_proj.weight",
+                        "down_proj.weight",
+                    ):
+                        tensor = shard_shared_expert_tensor(
+                            tensor,
+                            sub_name,
+                            self._attn_tp_size,
+                            self._attn_tp_rank,
+                        )
+                _replace_param(self.model, key, tensor.to(device))
                 n_loaded += 1
             elif param.is_meta:
                 missing.append((key, ckpt_key))
@@ -3191,6 +4085,20 @@ class KimiLinearParallelStrategyManager:
                 f"for a silently wrong one. First failures as "
                 f"(param, checkpoint key): {missing[:8]}"
             )
+        if self._attn_tp_size > 1 and not self._stream_all_modules:
+            for layer in self.model.model.layers:
+                if hasattr(layer, "block_sparse_moe"):
+                    continue
+                mlp = getattr(layer, "mlp", None)
+                if mlp is None or getattr(mlp, "gate_proj", None) is None:
+                    continue
+                local_intermediate = int(mlp.gate_proj.weight.shape[0])
+                mlp.intermediate_size = local_intermediate
+                mlp.gate_proj.out_features = local_intermediate
+                mlp.up_proj.out_features = local_intermediate
+                mlp.down_proj.in_features = local_intermediate
+                mlp._tp_size = self._attn_tp_size
+                mlp._tp_group = self._attn_tp_group
         if self.rank == 0:
             logging.info(f"Skeleton: {n_loaded} tensors loaded from shared storage")
 
@@ -3216,10 +4124,33 @@ class KimiLinearParallelStrategyManager:
                 self._clear_streamed_params(attn)
                 continue
             tensors = self.core_engine.get_tensor(f"attn_{layer_idx}")
+            replicate_q = self._dcp_replicate_q_proj and cfg.is_dsa_layer(layer_idx)
+            if replicate_q:
+                if attn.num_heads % self._attn_tp_size:
+                    raise ValueError("DSA query heads must be divisible by the attention group size")
+                # Prefill needs its contiguous, interleaved TP-local K/V rows.
+                # Decode additionally needs K rows for every query head.
+                kv_shape = (
+                    attn.num_heads * (attn.qk_nope_head_dim + attn.v_head_dim),
+                    attn.kv_lora_rank,
+                )
+                q_shape = (attn.num_heads * attn.q_head_dim, attn.q_lora_rank)
+                for name, shape in (("kv_b_proj.weight", kv_shape), ("q_b_proj.weight", q_shape)):
+                    weight = tensors[name]
+                    if weight.shape != shape or weight.dtype != torch.bfloat16:
+                        raise ValueError(
+                            f"Replicated DSA queries require BF16 {name} of shape {shape}; "
+                            f"got {weight.dtype} {tuple(weight.shape)}"
+                        )
+                keys = tensors["kv_b_proj.weight"].view(attn.num_heads, -1, attn.kv_lora_rank)
+                attn.register_buffer(
+                    "_dcp_w_uk", keys[:, :attn.qk_nope_head_dim].contiguous().to(device),
+                    persistent=False,
+                )
             for name, p in list(attn.named_parameters()):
                 if name in tensors:
                     tensor = tensors[name]
-                    if self._attn_tp_size > 1:
+                    if self._attn_tp_size > 1 and not (replicate_q and name == "q_b_proj.weight"):
                         tensor = shard_mla_tensor(
                             tensor,
                             name,
@@ -3231,13 +4162,12 @@ class KimiLinearParallelStrategyManager:
                     logging.warning(f"attn_{layer_idx}: missing tensor {name}")
             if self._attn_tp_size > 1:
                 local_heads = attn.num_heads // self._attn_tp_size
-                attn.num_heads = local_heads
+                if not replicate_q:
+                    attn.num_heads = local_heads
                 attn.num_key_value_heads = local_heads
                 attn.num_key_value_groups = 1
                 if hasattr(attn, "q_b_proj"):
-                    attn.q_b_proj.out_features = (
-                        local_heads * attn.q_head_dim
-                    )
+                    attn.q_b_proj.out_features = attn.q_b_proj.weight.size(0)
                 if hasattr(attn, "q_proj"):
                     attn.q_proj.out_features = (
                         local_heads * attn.q_head_dim
@@ -3251,6 +4181,24 @@ class KimiLinearParallelStrategyManager:
                     )
                 attn.o_proj.in_features = local_heads * attn.v_head_dim
 
+    def _bind_dsa_query_projections(self, *, decode):
+        """Select the phase's view of the resident query slab before its first forward."""
+        if not self._dcp_replicate_q_proj:
+            return
+        cfg = self.loaded_model_config
+        for idx in range(cfg.num_hidden_layers):
+            if cfg.is_dsa_layer(idx):
+                attn = self.model.model.layers[idx].self_attn.module
+                rows = attn._dsa_decode_qa_sizes[0]
+                weight = attn._dsa_decode_qa_weight[:rows]
+                if not decode:
+                    weight = shard_mla_tensor(
+                        weight, "q_b_proj.weight", self._attn_tp_size, self._attn_tp_rank
+                    )
+                _replace_param(attn.q_b_proj, "weight", weight)
+                attn.q_b_proj.out_features = weight.size(0)
+                attn.num_heads = weight.size(0) // attn.q_head_dim
+
     def _latent_projections_sharded(self):
         return bool(getattr(self, "_latent_tp_sharded", False))
 
@@ -3258,7 +4206,9 @@ class KimiLinearParallelStrategyManager:
         """Whether ``_shard_latent_projections`` shards this deployment
         (``planner.plans_latent_tp_sharding``): known before the model is
         built, so the prefill mode can be chosen first."""
-        from batchgen.models.moonshotai.kimi_linear.planner import plans_latent_tp_sharding
+        from batchgen.models.moonshotai.kimi_linear.planner import (
+            plans_latent_tp_sharding,
+        )
 
         return plans_latent_tp_sharding(
             is_k3=self._is_k3,
@@ -3281,7 +4231,9 @@ class KimiLinearParallelStrategyManager:
         if not (self._is_k3 and want and G > 1 and self._attn_tp_group is not None):
             return
         from .vocab_parallel import (
-            VocabParallelEmbedding, VocabParallelLMHead, vocab_shard_bounds,
+            VocabParallelEmbedding,
+            VocabParallelLMHead,
+            vocab_shard_bounds,
         )
         device = self.engine_config.Basic_Config.device_torch
         embed = self.model.model.embed_tokens
@@ -3322,7 +4274,7 @@ class KimiLinearParallelStrategyManager:
 
     def _shard_latent_projections(self):
         """Keep only this rank's column slice of ``routed_expert_down_proj``
-        (and the matching input rows of ``routed_expert_up_proj``) on the GPU.
+        and output-column slice of ``routed_expert_up_proj`` on the GPU.
 
         Enabled by the planner (``k3_shard_latent_projections``) on TP8 K3.
         The skeleton loader materialized the full tensors; the shm host
@@ -3353,15 +4305,22 @@ class KimiLinearParallelStrategyManager:
             if down is None or up is None:
                 continue
             k_latent = int(down.weight.shape[0])
+            hidden_size = int(down.weight.shape[1])
+            if tuple(up.weight.shape) != (hidden_size, k_latent):
+                raise RuntimeError("latent down/up projections must have reciprocal full shapes")
             if k_latent % G != 0:
                 raise RuntimeError(
                     f"latent width {k_latent} is not divisible by the TP size {G}")
             cols = k_latent // G
+            if hidden_size % G != 0:
+                raise RuntimeError(
+                    f"hidden width {hidden_size} is not divisible by the TP size {G}")
+            h_cols = hidden_size // G
             for name, module, slicer in (
                 ("routed_expert_down_proj", down,
-                 lambda w: w[c * cols:(c + 1) * cols, :]),
+                 lambda w, _c=c, _cols=cols: w[_c * _cols:(_c + 1) * _cols, :]),
                 ("routed_expert_up_proj", up,
-                 lambda w: w[:, c * cols:(c + 1) * cols]),
+                 lambda w, _c=c, _h_cols=h_cols: w[_c * _h_cols:(_c + 1) * _h_cols, :]),
             ):
                 key = f"model.layers.{layer_idx}.block_sparse_moe.{name}.weight"
                 ckpt_key = self._skeleton_ckpt_key(key)
@@ -3375,7 +4334,8 @@ class KimiLinearParallelStrategyManager:
                 _replace_param(module, "weight", slicer(host).contiguous().to(device=device))
                 freed -= module.weight.numel() * module.weight.element_size()
             down.out_features = cols
-            up.in_features = cols
+            up.in_features = k_latent
+            up.out_features = h_cols
             n_layers += 1
         self._latent_tp_sharded = n_layers > 0
         if self._latent_tp_sharded:
@@ -3388,7 +4348,9 @@ class KimiLinearParallelStrategyManager:
     def _streamed_full_latent_projection(self, layer_idx, name):
         """Temporary full-weight module for streamed-SP8 prefill (its rows are
         sharded across the node, so it needs the unsharded projection). Built
-        from the shm host tensor per prefill phase, dropped on release."""
+        from the shm host tensor per prefill phase inside an isolated MemPool
+        (preventing allocator fragmentation across prefill->decode switches),
+        and dropped on release."""
         cache = getattr(self, "_streamed_full_latent", None)
         if cache is None:
             cache = self._streamed_full_latent = {}
@@ -3397,7 +4359,15 @@ class KimiLinearParallelStrategyManager:
             host = self._latent_full_host[(layer_idx, name)]
             device = self.engine_config.Basic_Config.device_torch
             mod = torch.nn.Linear(host.shape[1], host.shape[0], bias=False, device="meta")
-            _replace_param(mod, "weight", host.to(device=device))
+            if torch.cuda.is_available() and hasattr(torch.cuda, "MemPool") and hasattr(torch.cuda, "use_mem_pool"):
+                pool = getattr(self, "_streamed_full_latent_mempool", None)
+                if pool is None:
+                    pool = self._streamed_full_latent_mempool = torch.cuda.MemPool()
+                with torch.cuda.use_mem_pool(pool):
+                    w = host.to(device=device)
+            else:
+                w = host.to(device=device)
+            _replace_param(mod, "weight", w)
             cache[(layer_idx, name)] = mod
         return mod
 
@@ -3405,7 +4375,7 @@ class KimiLinearParallelStrategyManager:
         cache = getattr(self, "_streamed_full_latent", None)
         if cache:
             cache.clear()
-            torch.cuda.empty_cache()
+        self._streamed_full_latent_mempool = None
 
     def _build_attn_tp_group(self):
         """Build the head-parallel (KDA TP) NCCL sub-groups (M2a).
@@ -3490,6 +4460,17 @@ class KimiLinearParallelStrategyManager:
                 if g == self._streamed_expert_group_id:
                     self._weight_tp_group = grp
         self._build_cross_weight_group()
+        if self._decode_comm_backend in ("custom_ar", "mixed_comm"):
+            from batchgen.distributed.device_communicators.custom_allreduce_adapter import (
+                DecodeTPCommunicator,
+            )
+
+            # Register decode collective buffers before any decode graph capture.
+            self._decode_tp_comm = DecodeTPCommunicator(
+                self._attn_tp_group, self.engine_config.Basic_Config.device_torch,
+                backend=self._decode_comm_backend,
+                enable_cake_gemm=(self._decode_comm_backend == "mixed_comm"),
+            )
         # Every family is up; later rebuilds reuse them (see the guard above),
         # and the signature records the topology they belong to.
         self._attn_tp_groups_built = True
@@ -3610,7 +4591,7 @@ class KimiLinearParallelStrategyManager:
             for name, p in list(kda.named_parameters()):
                 if name in tensors:
                     t = tensors[name]
-                    if self._attn_tp_size > 1:
+                    if self._attn_tp_size > 1 or (self._is_k3 and name == "A_log"):
                         t = self._head_shard_kda_tensor(name, t).contiguous()
                     _replace_param(kda, name, t.to(device=device))
                 elif self.rank == 0:
@@ -3661,8 +4642,32 @@ class KimiLinearParallelStrategyManager:
     #  Serving method injection                                           #
     # ------------------------------------------------------------------ #
 
+    def _decode_kv_ownership(self):
+        """Which rank of the decode attention group holds each KV token, from
+        the planned layout: whole KV pages dealt round-robin over the group
+        under context parallel (design v2, section 2); None when the group
+        replicates the KV."""
+        if not self._decode_context_parallel:
+            return None
+        attention = self.engine_config.Basic_Config.server_layout.decode.attention
+        from batchgen.ops.attention.mla import paged_decode
+
+        if not paged_decode.supports_context_parallel():
+            raise ValueError(
+                f"decode attention {attention.render()} (context-parallel KV) "
+                "is implemented on Blackwell only: this device's MLA decode "
+                "returns no LSE the partials can be merged by"
+            )
+        page_size = int(self.engine_config.Device_Paged_KV_Config.page_size)
+        return KVOwnership(int(attention.group_size), page_size)
+
     def _config_attn_modules(self):
         cfg = self.loaded_model_config
+        kv_shard = kv_shard_for(
+            self._decode_kv_ownership(), self._attn_tp_rank, self._attn_tp_group,
+            replicated_query_heads=cfg.num_attention_heads if self._dcp_replicate_q_proj else None,
+        )
+        self._decode_kv_shard = kv_shard
         for layer_idx in range(cfg.num_hidden_layers):
             if cfg.is_kda_layer(layer_idx):
                 continue
@@ -3686,9 +4691,14 @@ class KimiLinearParallelStrategyManager:
                 attn.dsa_materialize_pool_segment_index_keys = types.MethodType(
                     dsa_materialize_pool_segment_index_keys, attn
                 )
+                if not self._stream_all_modules:
+                    packed = fuse_dsa_decode_projections(attn)
+                    if self._dcp_replicate_q_proj and not packed:
+                        raise RuntimeError("Replicated DSA queries require BF16 decode projection slabs")
             attn.attn_tp_size = self._attn_tp_size
             attn.attn_tp_rank = self._attn_tp_rank
             attn.attn_tp_group = self._attn_tp_group
+            attn.kv_shard = kv_shard
             self.model.model.layers[layer_idx].self_attn = KimiLinearAttnWrapper(
                 attn, layer_idx, self.core_engine, self.engine_config,
                 self.model_config, persistent=not self._stream_all_modules,
@@ -3703,10 +4713,7 @@ class KimiLinearParallelStrategyManager:
             kda.kda_prefill_serving = types.MethodType(kda_prefill_serving, kda)
             kda.kda_decode_serving = types.MethodType(kda_decode_serving, kda)
             if self._is_k3 and not self._stream_all_modules:
-                # K3's full-rank KDA gate is eligible for the decode-only
-                # projection fusion.  Prefill continues to use the original
-                # calls; the rebinding shares their storage with the fused
-                # buffer instead of duplicating HBM.
+                # Both phases share the slab and its projection weight views.
                 fuse_kda_decode_projections(kda)
             # M2a: stamp the head-parallel context the serving methods read
             # (attn_tp_size==1 -> the o_proj all_reduce is skipped, unchanged).
@@ -3899,8 +4906,8 @@ class KimiLinearParallelStrategyManager:
         graph that bakes its addresses) is released while the model is still
         reachable, and both instance tuples go with it, so no kept instance
         outlives the model the worker's ``deep_free_model_memory`` then frees.
-        On decode SUSPEND only the resident EP shard's physical memory is
-        released (the arena is unmapped); the resident layers, pointer tables
+        Decode SUSPEND unmaps the resident arena unless prefill needs
+        exactly the same partition; the resident layers, pointer tables
         and captured decode graphs are kept for the next activation, which
         maps and refills the shard in place. KDA state pools are
         manager-owned and survive so the next activation keeps recurrent and
@@ -3914,6 +4921,8 @@ class KimiLinearParallelStrategyManager:
             self.model.vision_tower = None
         if mode is ExitMode.RETIRE:
             self._release_streamed_sp8_prefill()
+            if hasattr(self, "_retire_dp8_prefill"):
+                self._retire_dp8_prefill()
             # The resident EP shard is manager-owned. Its arena stays mapped
             # through any reference drop (VMM memory is not returned by
             # dropping refs, and a captured decode graph keeps the model
@@ -3923,6 +4932,9 @@ class KimiLinearParallelStrategyManager:
             # arena reservation and the shard record stay for the next build.
             # A no-op when nothing is attached.
             self._retire_resident_ep_decode()
+            if self.model is not None and getattr(self, "_decode_tp_comm", None) is not None:
+                self._bind_decode_tp_all_reduce(None)
+            self._decode_kv_shard = None
             self.prefill_instance = None
             self.decode_instance = None
             self._active_phase = None
@@ -3959,7 +4971,6 @@ class KimiLinearParallelStrategyManager:
 
     def prepare_model_attention_for_phase(self, model, phase) -> None:
         return None
-
 
     def prefill_profile_debug_key(self):
         return "k3_prefill_profile"

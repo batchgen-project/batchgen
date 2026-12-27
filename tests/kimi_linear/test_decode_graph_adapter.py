@@ -30,7 +30,11 @@ Run (GPU): python batchgen_kernels/tests/kimi_linear/test_decode_graph_adapter.p
 import sys
 import types
 
+import pytest
 import torch
+
+if not torch.cuda.is_available():
+    pytest.skip("CUDA graph integration requires a CUDA device", allow_module_level=True)
 
 from batchgen.models.moonshotai.kimi_linear.config import KimiLinearConfig
 from batchgen.models.moonshotai.kimi_linear.cuda_graph_segments import (
@@ -620,6 +624,7 @@ def main():
         mgr.get_recurrent_tensors(),
         *mgr.get_conv_tensors(),
         mgr._prepared_state_slots,
+        mgr._prepared_state_slots_plus1,
     )
     report("capture signature carries every persistent KDA tensor",
            sig[2] == tuple(adapter._tensor_signature(t) for t in kda_tensors),

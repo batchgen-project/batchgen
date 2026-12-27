@@ -88,8 +88,14 @@ def _load_as_package(alias: str, directory: Path, module: str):
 def _stub_fla() -> None:
     for name in ("fla", "fla.modules", "fla.ops", "fla.ops.kda"):
         sys.modules.setdefault(name, types.ModuleType(name))
-    sys.modules["fla.modules"].FusedRMSNormGated = type("FusedRMSNormGated", (), {})
-    sys.modules["fla.modules"].ShortConvolution = type("ShortConvolution", (), {})
+    # Residual tests construct the attention modules before replacing them.
+    # Accept constructor arguments but never simulate an FLA forward.
+    class UnusedModule(torch.nn.Module):
+        def __init__(self, *args, **kwargs):
+            super().__init__()
+
+    sys.modules["fla.modules"].FusedRMSNormGated = UnusedModule
+    sys.modules["fla.modules"].ShortConvolution = UnusedModule
     sys.modules["fla.ops.kda"].chunk_kda = lambda *a, **k: None
     sys.modules["fla.ops.kda"].fused_recurrent_kda = lambda *a, **k: None
 
@@ -174,6 +180,8 @@ class _StubLayer:
     SHARED between the drives, so they cancel exactly: any nonzero difference is
     residual bookkeeping and nothing else.
     """
+
+    _record_prefill_finite = KL.KimiDecoderLayer._record_prefill_finite
 
     def __init__(self, layer_idx, params, w_attn, w_ffn):
         self.layer_idx = layer_idx

@@ -39,6 +39,7 @@ KIMI_LINEAR_SERVING = (
     / "serving_modules.py"
 )
 KIMI_LINEAR_GRAPH = KIMI_LINEAR_SERVING.with_name("cuda_graph_segments.py")
+INITIALIZER = KIMI_LINEAR_SERVING.with_name("kimi_initializer.py")
 
 
 def _function(path, function_name, class_name=None):
@@ -320,6 +321,7 @@ def _startup_worker(trace, *, default_mode="streamed_sp8"):
     """A worker whose every collaborator records instead of running."""
     manager = SimpleNamespace(
         set_comm=lambda comm: trace.append(("set_comm", comm)),
+        shuffle_expert_store_if_needed=lambda name: trace.append(("shuffle", name)),
         default_prefill_moe_mode=lambda: default_mode,
         set_prefill_moe_mode=lambda mode: trace.append(("set_prefill_moe_mode", mode)),
         prepare_resident_ep_prefill_output=lambda n: trace.append(("prefill_output", n)),
@@ -339,6 +341,7 @@ def _startup_worker(trace, *, default_mode="streamed_sp8"):
         model=None,
         weight_copy_task=None,
         parallel_manager=manager,
+        shm_name="weights",
         enable_prefix_cache=False,
         _worker_lifecycle_engine=lifecycle,
         _rank_sync_engine=rank_sync,
@@ -358,6 +361,13 @@ def _startup_worker(trace, *, default_mode="streamed_sp8"):
         return True, False
     worker._transition_phase = transition
     worker.set_phase = lambda phase: trace.append(("set_phase", phase))
+    worker.enable_prefix_cache = True
+    worker._phase_runtime.server_layout = SimpleNamespace(
+        prefill=SimpleNamespace(attention=SimpleNamespace(group_size=1))
+    )
+    worker._prefill_engine = SimpleNamespace(
+        _measure_prefill_prefix_kv_budget=lambda attn_group_size=1: trace.append(("measure",))
+    )
     worker._install_prefill_weight_copy_pipeline = lambda k3_prefill_profile: trace.append(
         ("install_h2d", k3_prefill_profile)
     )
@@ -400,6 +410,7 @@ def test_kimi_k3_startup_builds_decode_shards_then_the_prefill_phase():
         # The resident-EP decode MoE collectives run on this communicator, so
         # the manager holds it before configure_decoding, not at first decode.
         ("set_comm", "pynccl"),
+        ("shuffle", "weights"),
         # Resident decode materializes the stacked MXFP4 EP shard, sized for
         # the largest per-rank batch the runtime decode path can admit.
         ("load_decode_model", "pynccl"),
@@ -409,6 +420,7 @@ def test_kimi_k3_startup_builds_decode_shards_then_the_prefill_phase():
         ("phase_enter", "prefill", "streamed_sp8"),
         ("set_phase", "prefill"),
         ("install_h2d", False),
+        ("measure",),
     ]
     assert worker.model == "prefill-model"
     assert worker.weight_copy_task == {"routed_expert": ["e0"]}
@@ -583,23 +595,26 @@ def test_kimi_k3_decode_imports_only_the_validated_flashmla_symbols(
 
 
 def test_kimi_k3_graph_mla_preserves_the_tp_output_reduce():
-    # The TP output reduce lives in the shared `_finish` (o_proj first, the
-    # all-reduce after), and the one dense decode core runs it exactly once —
-    # so the captured spelling, which binds the core, keeps the reduce.
+    # The TP output reduce lives in the shared `_finish` -> `_decode_output_projection`
+    # seam (o_proj first, the all-reduce after), and the one dense decode core runs
+    # `_finish` exactly once — so the captured spelling keeps the reduce.
     finish = _function(KIMI_LINEAR_SERVING, "_finish")
-    calls = [
+    proj_calls = [
         node
         for node in ast.walk(finish)
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Name)
-        and node.func.id == "_reduce_mla_tp_output"
+        and node.func.id == "_decode_output_projection"
     ]
-    assert len(calls) == 1
+    assert len(proj_calls) == 1
+    finish_source = _body_source(finish)
+    assert "module.o_proj" in finish_source and "_reduce_mla_tp_output" in finish_source
 
-    source = _body_source(finish)
-    assert source.index(
-        "F.linear(attn_output, module.o_proj.weight)"
-    ) < source.index("_reduce_mla_tp_output(module, attn_output)")
+    proj_fn = _function(KIMI_LINEAR_SERVING, "_decode_output_projection")
+    proj_source = _body_source(proj_fn)
+    assert proj_source.index("small_m_bf16_linear(x, proj.weight)") < proj_source.index(
+        "reduce(module, output)"
+    )
 
     core = _function(KIMI_LINEAR_SERVING, "mla_decode_nope_core")
     finishes = [
@@ -789,7 +804,7 @@ def test_kimi_decode_graph_is_prewarmed_before_continuous_decode():
         < calls["decoding_continuous"][0]
     )
     gen_source = _body_source(generate)
-    assert "prewarm_decode_jit=self._prewarm_decode_jit" in gen_source
+    assert "prewarm_decode_jit=self._prewarm_decode_wave_jit" in gen_source
 
     decode_engine_path = WORKER.parents[1] / "decode_engine.py"
     cfg_fn = _function(decode_engine_path, "configure_decode_wave_local_rows_and_graphs")
@@ -935,6 +950,7 @@ def test_streamed_sp8_ring_is_allocated_once_and_the_queue_reinstalled(monkeypat
         ("stop_h2d_worker",),
         ("stop_cross_comm",),
         ("uninstall_replica_transport",),
+        ("resume_prefill_buffer",),
         ("reset_weight_stream_profile", False),
         ("expert_profile", False),
         ("sp8_profile", False),

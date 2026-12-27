@@ -197,8 +197,14 @@ def _load_dual_coordinator(monkeypatch, host_kv_config):
     eventlog.native_log_level = lambda *a, **k: 0
     native_loader = types.ModuleType("batchgen.runtime.native_loader")
     native_loader.core_engine = SimpleNamespace()
+    gpu_module = types.ModuleType("batchgen.kv_cache.gpu_paged_kv_manager")
+    gpu_module.GPUPagedKVConfig = SimpleNamespace
+    gpu_module.GPUPagedKVCacheManager = object
+    gpu_module.GPUPagedKVStats = object
+    gpu_module.PrefixGPUShareStats = object
     monkeypatch.setitem(sys.modules, "batchgen.eventlog.process", eventlog)
     monkeypatch.setitem(sys.modules, "batchgen.runtime.native_loader", native_loader)
+    monkeypatch.setitem(sys.modules, "batchgen.kv_cache.gpu_paged_kv_manager", gpu_module)
     monkeypatch.setitem(
         sys.modules, "batchgen.kv_cache.host_kv_mananger_config", host_kv_config)
 

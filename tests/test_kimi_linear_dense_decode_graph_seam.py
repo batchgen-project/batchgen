@@ -15,6 +15,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+
+from batchgen.ops.attention.mla.kv_shard import ReplicatedKV
 import torch.nn as nn
 
 from batchgen.ops.attention.mla import paged_decode, trtllm_gen_mla
@@ -35,7 +37,8 @@ def _blackwell(monkeypatch):
 def test_statics_hold_the_seam_width_and_refresh_the_manager_columns():
     width = paged_decode.block_table_width(3, PAGE)
     assert width == 4
-    statics = cgs._BucketStatics(4, width, torch.device("cpu"), kda_slots=None)
+    statics = cgs._BucketStatics(4, width, torch.device("cpu"), kda_slots=None,
+                                 kv_shard=ReplicatedKV())
     statics.arm_for_capture()
     rows = torch.tensor([[5, 6, 7], [8, 9, -1]], dtype=torch.int32)
     statics.refresh(
@@ -43,6 +46,7 @@ def test_statics_hold_the_seam_width_and_refresh_the_manager_columns():
         torch.tensor([130, 70], dtype=torch.int32),
         torch.tensor([129, 69], dtype=torch.int32),
         rows,
+        write_targets=lambda positions, slots: (positions, slots),
     )
     assert statics.page_table.shape == (4, 4)
     assert torch.equal(statics.page_table[:2, :3], rows)
@@ -69,6 +73,7 @@ class _Attn(nn.Module):
         self.kv_lora_rank = LORA
         self.v_head_dim = VDIM
         self.scaling = 0.07
+        self.kv_shard = ReplicatedKV()  # the strategy manager sets it from the layout
         self.use_output_gate = False
         self.q_proj = nn.Linear(HIDDEN, HEADS * (NOPE + ROPE), bias=False)
         self.kv_a_proj_with_mqa = nn.Linear(HIDDEN, LORA + ROPE, bias=False)
@@ -111,7 +116,7 @@ def test_graph_span_decodes_through_the_seam_on_blackwell(monkeypatch):
 
     statics = cgs._BucketStatics(
         bucket, paged_decode.block_table_width(3, PAGE), torch.device("cpu"),
-        kda_slots=None,
+        kda_slots=None, kv_shard=ReplicatedKV(),
     )
     statics.arm_for_capture()
     hidden = torch.randn(bucket, 1, HIDDEN).bfloat16()

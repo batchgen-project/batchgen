@@ -44,6 +44,8 @@ if str(ROOT) not in sys.path:
 from batchgen.config.model_registry import load_config  # noqa: E402
 from batchgen.models.moonshotai.kimi_linear import (  # noqa: E402
     dsa_prewarm as DP,
+)
+from batchgen.models.moonshotai.kimi_linear import (
     jit_coverage as COV,
 )
 from batchgen.models.moonshotai.kimi_linear import (  # noqa: E402
@@ -77,6 +79,10 @@ LATE_ON_PROBE = {
     "sm90_fp8_mqa_logits",
     "sm90_paged_mqa_logits_metadata",
     "sm90_fp8_paged_mqa_logits",
+    "_pack_fp8_kv_kernel",
+    # Added with the fused FP8 query concat+cast; compiled by its own prewarm
+    # site, not part of the original fresh-cache probe.
+    "_concat_and_cast_q_fp8_kernel",
 }
 
 ATTN_TP = 8
@@ -220,8 +226,10 @@ def test_dsa_entries_join_the_k3_list_only_on_k31(k31_config, k3_config):
                                       max_decode_rows=MAX_ROWS)
     assert TP.dsa_prewarm_entries(k3_config, deployment, "cpu") == []
     planned = TP.dsa_prewarm_entries(k31_config, deployment, "cpu")
-    assert [e.name for e in planned] == [
-        e.name for e in DP.dsa_entries(_shapes(k31_config, 131_072), "cpu")]
+    expected = [
+        e.name for e in DP.dsa_entries(_shapes(k31_config, 131_072), "cpu")
+    ] + ["dsa_prefill_sigmoid_mul", "dsa_fused_decode_triton"]
+    assert [e.name for e in planned] == expected
     with pytest.raises(DP.KimiDsaPrewarmError, match="decode deployment"):
         TP.dsa_prewarm_entries(k31_config, None, "cpu")
 
@@ -295,7 +303,6 @@ def test_prefill_runner_drives_the_real_serving_scorer(k31_config,
     def act_quant(x, block_size=128, **kwargs):
         quant_inputs.append((tuple(x.shape), x.dtype, x.is_contiguous(),
                              kwargs))
-        flat = x.reshape(-1, x.shape[-1])
         return (torch.zeros(x.shape, dtype=torch.float8_e4m3fn),
                 torch.ones(*x.shape[:-1], 1))
 
@@ -347,19 +354,57 @@ def test_runner_kwargs_match_the_serving_signature():
         "max_seqlen", "topk"]
 
 
-@pytest.mark.parametrize("has_valid", [False, True])
-def test_selected_positions_runner_is_the_kimi_step_call(has_valid):
+def test_q_concat_cast_runner_is_the_aux_stream_query_call(k31_config):
     fn = _Recorder()
-    DP._run_selected_positions(2048, PAGE, has_valid, "cpu", fn=fn)
+    DP._run_q_concat_cast_fp8(3, "cpu", fn)
+    (nope, pe), kwargs = fn.calls[0]
+    assert kwargs == {}
+    assert nope.dtype == pe.dtype == torch.bfloat16
+    assert nope.shape == (3, DP.Q_CONCAT_WITNESS_HEADS, 512)
+    assert pe.shape == (3, DP.Q_CONCAT_WITNESS_HEADS, 64)
+    assert nope.is_contiguous() and not pe.is_contiguous() and pe.stride(-1) == 1
+    # Both stride classes the serving call can present are 16-divisible.
+    assert pe.stride(0) % 16 == 0 and pe.stride(1) % 16 == 0
+    names = [e.name for e in DP.decode_entries(_shapes(k31_config), "cpu")
+             if e.name.startswith(COV.SITE_DSA_Q_CONCAT_CAST_FP8)]
+    assert names == [f"{COV.SITE_DSA_Q_CONCAT_CAST_FP8}/r1",
+                     f"{COV.SITE_DSA_Q_CONCAT_CAST_FP8}/r17"]
+
+
+@pytest.mark.parametrize("has_counts", [False, True])
+@pytest.mark.parametrize("has_valid", [False, True])
+def test_selected_positions_runner_is_the_kimi_step_call(has_valid, has_counts):
+    fn = _Recorder()
+    DP._run_selected_positions(2048, PAGE, has_valid, "cpu", fn=fn,
+                               has_counts=has_counts)
     (table, seqlens, topk, physical, lengths), kwargs = fn.calls[0]
     assert table.dtype == seqlens.dtype == torch.int32
-    # Both Kimi steps hand int64 positions (clamp_to_last_token / the
-    # eager torch.full(long)), never slot indices.
-    assert topk.dtype == torch.int64 and topk.shape == (1, 2048)
+    local_graph = has_valid and not has_counts
+    assert topk.dtype == (torch.int32 if local_graph else torch.int64)
+    assert topk.shape == (1, 2048)
     assert physical.dtype == lengths.dtype == torch.int32
-    assert set(kwargs) == {"page_size", "num_valid_tokens"}
+    assert set(kwargs) == {"page_size", "num_valid_tokens", "selection_seqlens",
+                           "selected_counts", "clamp_long_indices", "safe_empty"}
+    assert kwargs["clamp_long_indices"] is local_graph
+    assert kwargs["safe_empty"] is False
     assert kwargs["page_size"] == PAGE
     assert (kwargs["num_valid_tokens"] is not None) == has_valid
+    assert kwargs["selection_seqlens"].dtype == torch.int32
+    # A context-parallel decode hands the distributed selection's counts.
+    assert (kwargs["selected_counts"] is not None) == has_counts
+
+
+def test_a_context_parallel_deployment_prewarms_the_counts_variant(k31_config):
+    plain = DP.KimiDsaDeployment(page_size=PAGE, max_model_len=131_072,
+                                 max_decode_rows=MAX_ROWS)
+    cp = DP.KimiDsaDeployment(page_size=PAGE, max_model_len=131_072,
+                              max_decode_rows=MAX_ROWS, selected_counts=True)
+    names = [e.name for e in TP.dsa_prewarm_entries(k31_config, cp, "cpu")]
+    transform = [n for n in names if n.startswith(COV.SITE_DSA_SELECTED_POSITIONS)]
+    assert transform and all(n.endswith("/counts") for n in transform)
+    plain_names = [e.name for e in TP.dsa_prewarm_entries(k31_config, plain, "cpu")]
+    assert not any(n.endswith("/counts") for n in plain_names)
+    assert len(names) == len([n for n in plain_names if not n.endswith("/safe-empty")])
 
 
 def test_dsa_decode_passes_what_the_transform_runner_models():
@@ -367,6 +412,35 @@ def test_dsa_decode_passes_what_the_transform_runner_models():
     assert "primary_slot_indices" not in source
     assert "torch.minimum(indices.to(torch.long)" in source
     assert "dtype=torch.long, device=hidden_flat.device" in source
+
+
+def test_safe_empty_prewarm_matches_eager_and_graph_specializations(k31_config, monkeypatch):
+    recorder = _Recorder()
+    run = DP._run_selected_positions
+
+    def record(*args, **kwargs):
+        run(*args, **kwargs, fn=recorder)
+
+    monkeypatch.setattr(DP, "_run_selected_positions", record)
+    shapes = _shapes(k31_config)
+    entries = [entry for entry in DP.decode_entries(shapes, "cpu")
+               if entry.name.startswith(COV.SITE_DSA_SELECTED_POSITIONS)]
+    assert len({entry.name for entry in entries}) == len(entries)
+    for entry in entries:
+        entry.run()
+    keys = set()
+    for args, kwargs in recorder.calls:
+        has_valid = kwargs["num_valid_tokens"] is not None
+        keys.add(DP.transform_key(args[2].shape[1], PAGE, has_valid,
+                                  safe_empty=kwargs["safe_empty"]))
+        assert args[2].dtype == (torch.int32 if has_valid else torch.int64)
+        assert kwargs["clamp_long_indices"] is has_valid
+        assert kwargs["selected_counts"] is None
+    for safe_empty in (False, True):
+        assert DP.transform_key(shapes.index_topk, PAGE, False,
+                                safe_empty=safe_empty) in keys
+        for width in DP.graph_score_widths(shapes.index_topk, PAGE, shapes.max_aux_pages):
+            assert DP.transform_key(width, PAGE, True, safe_empty=safe_empty) in keys
 
 
 def test_prepare_runner_is_the_graph_prologue_layout():
@@ -461,8 +535,12 @@ def _psm(config, *, cap, prompt, padding_bsz=MAX_ROWS, buckets=(1, 8, 64),
                 prefill_micro_batch_token_cap=cap),
             Device_Paged_KV_Config=SimpleNamespace(page_size=PAGE)),
         loaded_model_config=config, model="model", padding_bsz=padding_bsz,
-        _attn_tp_size=1, _attn_tp_group=None, _attn_tp_rank=0,
+        _attn_tp_size=1, _attn_tp_group=None, _attn_tp_rank=0, _dp8_prefill=False,
         global_rank=0,
+        # A replicated decode KV layout (context parallel would give an
+        # ownership and the transform's counts variant).
+        _decode_kv_ownership=lambda: None,
+        _bind_dsa_query_projections=lambda *, decode: None,
     )
 
 
@@ -506,8 +584,7 @@ def test_prefill_row_bound_is_the_longest_prompt(k31_config):
             sys.modules[namespace_pkg + ".triton_prewarm"] = saved
     del monkey
     first, second = calls
-    # The o_norm row bound is the serving row-block constant, not a
-    # deployment knob, so the prewarm call carries no prefill token bound.
+    # The strided gated norm uses token count only in its launch grid.
     assert "max_prefill_tokens" not in first
     assert "max_prefill_tokens" not in second
     assert first["attn_tp_size"] == 1
@@ -534,7 +611,7 @@ def test_dsa_deployment_prefers_the_live_page_size(k31_config, k3_config):
 
 
 # --------------------------------------------------------------------------- #
-#  o_norm floor: the site is warmed even without a prefill token cap          #
+#  KDA prewarm geometry and Q/K norm block coverage                           #
 # --------------------------------------------------------------------------- #
 def test_o_norm_minimal_counts_cover_both_alignment_classes():
     from batchgen.models.moonshotai.kimi_linear.triton_prewarm import (
@@ -566,62 +643,179 @@ def test_kda_prefill_entries_always_include_the_o_norm_site():
     assert any(name.startswith("kda_o_norm/") for name in names), names
 
 
-def test_o_norm_coverage_reaches_every_serving_block_count():
-    """Serving cuts the o_norm into fixed row blocks, so the prewarmed token
-    counts must reach every autotune block-count bucket a <=block call can
-    key on, in both row-alignment classes."""
-    from batchgen.models.moonshotai.kimi_linear.serving_modules import (
-        KDA_PREFILL_SEGMENT_TOKENS,
-    )
-    from batchgen.models.moonshotai.kimi_linear.triton_prewarm import (
-        O_NORM_ROWS_PER_BLOCK,
-        o_norm_minimal_token_counts,
-        o_norm_token_counts,
+@pytest.mark.parametrize("heads,stride", [(12, 6288), (96, 49376)])
+def test_prefill_kernel_entries_use_live_projection_and_pool(monkeypatch, heads, stride):
+    from batchgen.models.moonshotai.kimi_linear import (
+        serving_modules as serving,
     )
 
-    for heads in (16, 17, 34):
-        counts = set(o_norm_minimal_token_counts(heads)) | set(
-            o_norm_token_counts(heads, KDA_PREFILL_SEGMENT_TOKENS))
-        covered = {}
-        for tokens in counts:
-            rows = tokens * heads
-            nb = -(-rows // O_NORM_ROWS_PER_BLOCK)
-            covered.setdefault(nb, set()).add(rows % 16 == 0)
-        max_nb = -(-KDA_PREFILL_SEGMENT_TOKENS * heads
-                   // O_NORM_ROWS_PER_BLOCK)
-        for nb in range(1, max_nb + 1):
-            lo = (nb - 1) * O_NORM_ROWS_PER_BLOCK
-            hi = nb * O_NORM_ROWS_PER_BLOCK
-            reachable = {
-                (tokens * heads) % 16 == 0
-                for tokens in range(1, KDA_PREFILL_SEGMENT_TOKENS + 1)
-                if lo < tokens * heads <= hi
-            }
-            assert covered.get(nb, set()) >= reachable, (heads, nb)
+    module = _o_norm_module()
+    module.num_heads = heads
+    width = heads * module.head_dim
+    module.q_conv1d = module.k_conv1d = module.v_conv1d = SimpleNamespace(
+        weight=torch.ones(width, 1, 4))
+    template = object()
+    monkeypatch.setattr(TP, "_scratch_kda_state", lambda live, n: (live, n))
+
+    def project(m, hidden):
+        assert m is module
+        slab = hidden.new_empty((hidden.shape[0], stride))
+        q, k, v, z = slab[:, :4 * width].chunk(4, dim=1)
+        return q, k, v, None, None, z.view(-1, heads, 128)
+
+    monkeypatch.setattr(serving, "_kda_project", project)
+    conv, norm = _Recorder(), _Recorder()
+    monkeypatch.setattr(serving, "_kda_prefill_qkv", conv)
+    monkeypatch.setattr(serving, "_strided_gated_rmsnorm", norm)
+    second = SimpleNamespace(q_proj=module.q_proj)
+    filters = [SimpleNamespace(weight=torch.ones(width, 1, 4)) for _ in range(3)]
+    second.q_conv1d, second.k_conv1d, second.v_conv1d = filters
+    wrapper = SimpleNamespace(module=second)
+    model = SimpleNamespace(model=SimpleNamespace(layers=[
+        None, None, SimpleNamespace(self_attn=wrapper),
+    ]))
+    config = SimpleNamespace(num_hidden_layers=3, is_kda_layer=lambda i: i != 1)
+    entries = TP.kda_prefill_entries(
+        module, template, 65536, other_modules=TP._other_kda_modules(model, config, 0),
+    )
+    wrapper.module = None  # The DP8 phase has been unbound before the callback runs.
+    by_name = {e.name: e for e in entries}
+    for name in (f"kda_qkv_conv/h{heads}", f"kda_o_norm/strided/h{heads}"):
+        assert by_name[name].required
+        by_name[name].run()
+    assert by_name[f"beta_sigmoid/h{heads}"].required
+    for filt in filters:
+        cached_weight = filt._kda_conv_cast[1][0]
+        assert cached_weight.dtype == torch.bfloat16
+        assert serving._conv_weights(filt, torch.bfloat16)[0] is cached_weight
+    assert len(conv.calls) == 4
+    assert conv.calls[0][0][-1] is None
+    for (q, k, v, weights, state, cu, slots, init), _ in conv.calls:
+        assert [x.storage_offset() for x in (q, k, v)] == [0, width, 2 * width]
+        assert all(x.stride() == (stride, 1) for x in (q, k, v))
+        assert all(w.dtype == torch.bfloat16 and b is None for w, b in weights)
+        assert state == (template, 2)
+        assert cu.dtype == slots.dtype == torch.int32
+        if init is not None:
+            assert init.dtype == torch.bool and init.storage_offset() == slots.storage_offset()
+    assert {args[-1].storage_offset() for args, _ in conv.calls[1:]} == {0, 1, 4}
+    ((m, o, z), kw), = norm.calls
+    assert m is module and kw["out"] is o
+    assert z.stride() == (stride, 128, 1) and z.storage_offset() == 3 * width
+    assert o.shape == z.shape == (17, heads, 128)
+    assert o.is_contiguous() and o.dtype == z.dtype == torch.bfloat16
 
 
-def test_serving_o_norm_runs_in_fixed_row_blocks():
-    """_o_norm_segments cuts at the constant, reproduces the uncut call,
-    and the packed KDA prefill o_norm goes through it."""
-    import re
-
-    from batchgen.models.moonshotai.kimi_linear.serving_modules import (
-        _o_norm_segments as seg,
+def test_kda_bounds_reused_per_packed_batch_and_released_after_warmup():
+    from batchgen.models.moonshotai.kimi_linear import (
+        serving_modules as serving,
     )
 
-    src = (KL_DIR / "serving_modules.py").read_text()
-    assert re.search(
-        r"_o_norm_segments\(self\.o_norm,\s*o\.reshape\(", src), (
-        "the packed KDA prefill o_norm call must go through _o_norm_segments")
+    cu = torch.tensor([0, 13, 17], dtype=torch.int32)
+    bounds = serving._kda_long_bounds(cu)
+    assert bounds.dtype == torch.int64 and torch.equal(bounds, cu)
+    assert serving._kda_long_bounds(cu) is bounds
+    TP._clear_plan_caches()
+    assert serving._kda_long_bounds.cache_info().currsize == 0
 
+
+@pytest.mark.parametrize("heads", [12, 96])
+def test_l2norm_prewarm_covers_all_reachable_block_counts(heads):
+    from batchgen.models.moonshotai.kimi_linear import (
+        serving_modules as serving,
+    )
+
+    cap = serving._kda_chunk_segment_tokens(heads, 128)
+    module = _o_norm_module()
+    module.num_heads = heads
+    entries = TP.kda_prefill_entries(module, None, cap)
+    by_name = {e.name: e for e in entries}
+    l2norm_entries = [e for e in entries if e.name.startswith(f"kda_l2norm/h{heads}/t")]
+    assert len(l2norm_entries) > 1
+    assert all(e.required for e in l2norm_entries)
+    counts = [t for e in l2norm_entries for t in e.run.args[-1]]
+
+    def key(tokens):
+        rows = tokens * heads
+        return -(-rows // TP.O_NORM_ROWS_PER_BLOCK), TP.int_class(rows)
+
+    assert {key(t) for t in counts} == {key(t) for t in range(1, cap + 1)}
+    witness_cap = by_name["kda_prefill/cap_tail1"].run.args[-1]
+    classes = TP.planned_kda_call_classes
+    assert classes(TP.KDA_PREFILL_SHAPES, witness_cap, serving._kda_segment_plan) == classes(
+        TP.KDA_PREFILL_SHAPES, cap, serving._kda_segment_plan)
+
+
+def test_prewarm_covers_full_width_dsa_gate(k31_config, monkeypatch):
+    from batchgen.models.moonshotai.kimi_linear import dsa_sparse_prefill as dsa
+
+    gate = _Recorder()
+    monkeypatch.setattr(dsa, "_gate_output", gate)
+    deployment = DP.KimiDsaDeployment(page_size=64, max_model_len=131072, max_decode_rows=128)
+    entries = TP.dsa_prewarm_entries(k31_config, deployment, "cpu")
+    entry = next(e for e in entries if e.name == "dsa_prefill_sigmoid_mul")
+    assert entry.required
+    entry.run()
+    ((x, z), _), = gate.calls
+    assert x.shape == z.shape == (17, 12288)
+    assert x.dtype == z.dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_sparse_prefill_profile_spans(monkeypatch, enabled):
+    from batchgen.models.moonshotai.kimi_linear import dsa_sparse_prefill as dsa
+    from batchgen.models.moonshotai.kimi_linear.k3 import streamed_sp8_mxfp4 as sp8
+
+    profiler = sp8.StreamedSP8MXFP4MoELayer
+    spans = {name: [] for name in profiler._prefill_profile_span_names}
+    monkeypatch.setattr(profiler, "_prefill_profile_named_spans", spans)
+    monkeypatch.setattr(profiler, "_prefill_profile_enabled", enabled)
     calls = []
 
-    def fake_norm(o, z):
-        calls.append(int(o.shape[0]))
-        return o * 2 + z
+    def mark(marks):
+        marks.append(len(calls))
+        calls.append("mark")
 
-    o = torch.arange(150 * 3 * 4, dtype=torch.float32).reshape(150, 3, 4)
-    z = torch.ones_like(o)
-    out = seg(fake_norm, o, z, segment_tokens=64)
-    assert calls == [64, 64, 22]
-    assert torch.equal(out, o * 2 + z)
+    def select(**kwargs):
+        calls.append("topk")
+        return torch.zeros(1, 1, dtype=torch.int32)
+
+    def attend(q_tile, *args, **kwargs):
+        calls.append("mla")
+        return torch.ones(q_tile.shape[0], q_tile.shape[1], 1)
+
+    def project(x):
+        calls.append("o_proj")
+        return x
+
+    monkeypatch.setattr(sp8, "_profile_mark", mark)
+    monkeypatch.setattr(dsa, "index_q_rows", lambda x: x)
+    monkeypatch.setattr(dsa, "_head_gates", lambda: lambda *args: torch.ones(1, 1))
+    monkeypatch.setattr(dsa, "_prefill_index_topk", lambda: select)
+    monkeypatch.setattr(dsa, "sparse_mla_prefill_plan", lambda *a, **k: (8192, 1, "fa3"))
+    monkeypatch.setattr(dsa, "prepare_sparse_mla_prefill_kv", lambda kv, **k: kv)
+    monkeypatch.setattr(dsa, "sparse_mla_prefill_chunk", attend)
+    monkeypatch.setattr(dsa, "_reduce_mla_tp_output", lambda module, x: x)
+    identity = torch.nn.Identity()
+    module = SimpleNamespace(
+        _streamed_sp8_profiler=profiler,
+        indexer=SimpleNamespace(
+            index_head_dim=128, index_n_heads=1, index_topk=1,
+            wq_b=SimpleNamespace(weight=torch.ones(128, 2)),
+            weights_proj=SimpleNamespace(weight=torch.ones(1, 2)),
+        ),
+        num_heads=1, kv_lora_rank=1, q_head_dim=2, qk_nope_head_dim=1,
+        qk_rope_head_dim=1, v_head_dim=1, scaling=1, use_output_gate=False,
+        q_a_layernorm=identity, q_a_proj=identity, q_b_proj=identity,
+        kv_a_proj_with_mqa=identity, kv_a_layernorm=identity,
+        kv_b_proj=SimpleNamespace(weight=torch.ones(2, 1)), o_proj=project,
+    )
+    dsa.dsa_sparse_prefill(module, torch.ones(1, 2), torch.ones(1, 128),
+                           torch.tensor([0, 1], dtype=torch.int32), 1)
+    if enabled:
+        assert calls == ["mark", "topk", "mark", "mark", "mla", "o_proj", "mark"]
+        assert spans["dsa_indexer"] == [(0, 2)]
+        assert spans["dsa_sparse_attn"] == [(3, 6)]
+    else:
+        assert calls == ["topk", "mla", "o_proj"]
+        assert not any(spans.values())

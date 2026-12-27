@@ -392,9 +392,19 @@ def _offload(view, keys_fp8, scales, ids, lengths, layer_idx=3):
 
 
 def test_packed_offload_carries_the_scales():
+    class Wrapper(AttnWrapperBase):
+        pending_prefill_offload_tensors = []
+        pending_prefill_offload_tasks = []
+        pending_prefill_offload_layer_idx = None
+
     view = _AuxView()
     keys_fp8, scales = _keys(7)
-    pinned, tracked = _offload(view, keys_fp8, scales, [11, 12], [3, 4])
+    dsa_prefill.offload_packed_index_keys(
+        aux_view=view, layer_idx=3, keys_fp8=keys_fp8, scales=scales,
+        sequence_ids=[11, 12], sequence_lengths=[3, 4],
+        pin=Wrapper.pin_prefill_offload_tensor,
+        track=Wrapper.track_prefill_offload_task,
+    )
     call = view.calls[0]
     assert call["layer_idx"] == 3
     assert call["sequence_ids"] == [11, 12]
@@ -402,9 +412,15 @@ def test_packed_offload_carries_the_scales():
     assert call["scale_tensor"] is scales
     assert call["v_tensor"] is None
     assert call["sequence_lengths"] == [3, 4]
-    assert [t for t, _ in pinned] == [keys_fp8, scales]
-    assert tracked == [(view.task, 3)]
+    assert Wrapper.pending_prefill_offload_layer_idx == 3
+    assert Wrapper.pending_prefill_offload_tensors == [keys_fp8, scales]
+    assert Wrapper.pending_prefill_offload_tasks == [view.task]
+    assert Wrapper.retire_pending_prefill_offloads_before_layer(3) == 0
+    assert view.task.waited == 0
+    assert Wrapper.retire_pending_prefill_offloads_before_layer(7) == 1
     assert view.task.waited == 1
+    assert not Wrapper.pending_prefill_offload_tensors
+    assert not Wrapper.pending_prefill_offload_tasks
 
 
 def test_offload_refuses_a_missing_aux_view():

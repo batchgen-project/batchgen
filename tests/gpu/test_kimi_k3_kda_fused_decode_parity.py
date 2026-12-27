@@ -14,7 +14,6 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-
 if os.environ.get("K3_GPU_STAGE") == "1" and not torch.cuda.is_available():
     raise RuntimeError(
         "K3_GPU_STAGE=1 but CUDA is unavailable — this staged run must not "
@@ -22,15 +21,16 @@ if os.environ.get("K3_GPU_STAGE") == "1" and not torch.cuda.is_available():
     )
 
 pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="staged for an H200 GPU"
+    not torch.cuda.is_available(), reason="requires CUDA"
 )
 
 
 @pytest.mark.parametrize("version", [1, 2])
 @pytest.mark.parametrize("heads", [3, 6, 12])
 def test_fused_kda_matches_fla_and_preserves_padding(heads: int, version: int):
-    from batchgen_kernels.attention.kda_fused_decode import kda_fused_decode
     from fla.ops.kda.fused_recurrent import fused_recurrent_kda_fwd
+
+    from batchgen_kernels.attention.kda_fused_decode import kda_fused_decode
 
     torch.manual_seed(20260829 + heads)
     device = torch.device("cuda")
@@ -231,3 +231,138 @@ def test_version_two_matches_version_one_at_the_decode_bucket():
     untouched = torch.ones(slots_total, dtype=torch.bool, device=device)
     untouched[slots[slots >= 0].long()] = False
     assert torch.equal(state2[untouched], state0[untouched])
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (10, 0),
+    reason="requires CUDA compute capability 10.0 or newer",
+)
+@pytest.mark.parametrize("lower_bound", [None, -5.0])
+@pytest.mark.parametrize("batch", [1, 8, 16, 32, 64, 128, 256, 360, 512])
+def test_flashinfer_decode_graph_against_aot(batch, lower_bound):
+    api = pytest.importorskip("flashinfer.kda_decode")
+    if not getattr(api, "_FUSED_KDA_DECODE_AVAILABLE", False):
+        pytest.skip("FlashInfer fused KDA decode unavailable")
+    from batchgen_kernels.attention.kda_fused_decode import kda_fused_decode
+
+    torch.manual_seed(49)
+    heads, dim = 12, 128
+    channels = heads * dim
+
+    def rand(*shape, dtype=torch.float32):
+        return torch.randn(shape, device="cuda", dtype=dtype)
+
+    bf16 = torch.bfloat16
+    # QKV, output gate, and beta share the pitched projection output.
+    slab = rand(batch, 4 * channels + dim + 16, dtype=bf16)
+    x = slab[:, :3 * channels]
+    z = slab[:, 3 * channels:4 * channels].view(batch, heads, dim)
+    beta = slab[:, 4 * channels + dim:4 * channels + dim + heads]
+    f = rand(batch, heads, dim, dtype=bf16)
+    weights = [rand(channels, 4) for _ in range(3)]
+    packed = torch.stack([w.T for w in weights])
+    a_log, dt_bias, norm = rand(heads), rand(channels), rand(dim)
+    # The final slot is a bystander on every replay.
+    conv = rand(batch + 2, 3, 3 * channels, dtype=bf16).transpose(1, 2)
+    assert conv.stride() == (9 * channels, 1, 3 * channels)
+    conv[0].zero_()
+    ref_conv = [part.contiguous() for part in conv[1:].chunk(3, dim=1)]
+    ref_state = rand(batch + 1, heads, dim, dim)
+    state = ref_state.new_zeros((batch + 2, heads, dim, dim))
+    # Seed each implementation in its native physical order. A nonsymmetric
+    # history detects a swapped key/value axis on the very first update.
+    state[1:].copy_(ref_state.transpose(-1, -2))
+    untouched = ref_state[-1].clone()
+    indices = torch.zeros(batch, dtype=torch.int32, device="cuda")
+    out = torch.empty_like(f).unsqueeze(0)
+
+    def flashinfer_step():
+        return api.fused_kda_decode(
+            x=x, weight=packed, conv_state=conv, raw_gate=f.unsqueeze(0),
+            raw_beta=beta.unsqueeze(0), A_log=a_log, dt_bias=dt_bias,
+            state_indices=indices, state=state, output_gate=z.unsqueeze(0),
+            norm_weight=norm, lower_bound=lower_bound, norm_eps=1e-5,
+            output=out, backend="auto", state_indices_mode="unique_or_null",
+        )
+
+    # All-null warmup compiles without advancing either live pool.
+    flashinfer_step()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        flashinfer_step()
+
+    for step in range(2):
+        slots = torch.randperm(batch, device="cuda", dtype=torch.int32)
+        if batch > 1 or step == 1:
+            slots[step % batch::4] = -1
+        torch.add(slots, 1, out=indices)
+        graph.replay()
+        ref = kda_fused_decode(
+            x, f.flatten(1), beta, *ref_conv, *weights, None, None, None,
+            a_log, dt_bias, z.flatten(1), norm, ref_state, slots,
+            scale=dim ** -0.5, onorm_eps=1e-5, lower_bound=lower_bound,
+            version=2,
+        )
+        actual = out.view_as(ref).float()
+        reference = ref.float()
+        assert ((actual - reference).norm()
+                <= 1e-2 * reference.norm().clamp_min(1e-30))
+        delta = state[1:].transpose(-1, -2) - ref_state
+        assert delta.norm() <= 2e-3 * ref_state.norm()
+        assert not torch.count_nonzero(actual[slots < 0])
+        assert not torch.count_nonzero(state[0])
+        assert not torch.count_nonzero(conv[0])
+        assert torch.equal(state[-1].transpose(-1, -2), untouched)
+        for part, expected in zip(conv[1:].chunk(3, dim=1), ref_conv):
+            assert torch.equal(part, expected)
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() < (10, 0),
+    reason="requires CUDA compute capability 10.0 or newer",
+)
+@torch.inference_mode()
+def test_prefill_to_decode_matches_across_pool_layouts(monkeypatch):
+    api = pytest.importorskip("flashinfer.kda_decode")
+    if not getattr(api, "_FUSED_KDA_DECODE_AVAILABLE", False):
+        pytest.skip("FlashInfer fused KDA decode unavailable")
+    from fla.ops.kda import chunk_kda
+
+    from batchgen.models.moonshotai.kimi_linear import (
+        serving_modules as serving,
+    )
+    from tests.test_flashinfer_kda_layout import make_module, make_state
+
+    torch.manual_seed(49)
+    heads, dim = 12, 128
+    module = make_module(heads, "cuda")
+    serving.prepare_flashinfer_kda_conv_weight(module)
+    cu = torch.tensor([0, 8, 19], device="cuda", dtype=torch.int32)
+    slots = torch.tensor([2, 0], device="cuda", dtype=torch.int32)
+
+    def rand(*shape):
+        return torch.randn(shape, device="cuda", dtype=torch.bfloat16)
+
+    q, k, v, g = [rand(1, 19, heads, dim) for _ in range(4)]
+    b = rand(1, 19, heads)
+    hidden = rand(2, 1, module.q_proj.in_features)
+    results = []
+    for layout, backend in (("kv", "fused"), ("vk", "flashinfer-auto")):
+        state = make_state(layout, heads, torch.device("cuda", torch.cuda.current_device()))
+        prefill = serving._kda_chunk_segments(
+            chunk_kda, q, k, v, g, b, cu, slots, state.recurrent_pool,
+            serving._kda_kernel_kwargs(module), None, recurrent_layout=layout,
+        )
+        state.cur_decode_slots, state.cur_decode_slots_plus1 = slots, slots + 1
+        monkeypatch.setattr(serving, "_KDA_FUSED_DECODE_STATUS", dict(outcome=None, reason=None))
+        out = serving.kda_decode_serving(module, hidden, state, reduce_output=False)
+        assert serving._KDA_FUSED_DECODE_STATUS["outcome"] == backend
+        recurrent = state.recurrent_pool
+        if layout == "vk":
+            recurrent = recurrent.transpose(-1, -2)
+        results.append((prefill, out.float(), recurrent, state.conv_qkv_pool))
+
+    (p, y, h, conv), (p_vk, y_vk, h_vk, conv_vk) = results
+    assert torch.equal(p_vk, p)
+    assert torch.equal(conv_vk, conv)
+    assert (y_vk - y).norm() <= 0.01 * y.norm()
+    assert (h_vk - h).norm() <= 0.01 * h.norm()

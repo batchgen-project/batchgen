@@ -4,8 +4,8 @@ These tests deliberately do not launch CUDA.  They pin the fixed geometry and
 the rank-major <-> balanced-row mapping that the remote CUDA gate exercises.
 """
 
-import contextlib
 import ast
+import contextlib
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,7 +15,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 import batchgen.models.moonshotai.kimi_linear.moe_cuda_graph_segments as k3_moe_graph
-
+from batchgen.distributed.device_communicators.custom_allreduce_adapter import (
+    DecodeTPCommunicator,
+)
 from batchgen.models.moonshotai.kimi_linear.cuda_graph_segments import (
     KimiLinearDecodeGraph,
 )
@@ -33,7 +35,7 @@ from batchgen.models.moonshotai.kimi_linear.moe_tp_reshard import (
 from batchgen.models.moonshotai.kimi_linear.whole_model_cuda_graph_segments import (
     KimiLinearWholeModelSegment,
 )
-
+from batchgen.models.moonshotai.kimi_linear.k3.fused_moe_mxfp4_resident import ResidentEPMXFP4MoELayer
 
 _WHOLE_MODEL_SOURCE = Path(__file__).parents[1] / (
     "batchgen/models/moonshotai/kimi_linear/whole_model_cuda_graph_segments.py"
@@ -82,7 +84,7 @@ def test_k3_moe_graph_buckets_use_full_tp_group_geometry():
     assert k3_moe_graph_buckets([1, 2, 4, 8, 16, 24, 32], 8) == [8, 16, 24, 32]
 
 
-def test_k3_graph_pool_has_one_local_reduce_scatter_output():
+def test_k3_graph_pool_keeps_fp32_combine_and_unsharded_reduce_scatter_buffers():
     pool = K3MoEGraphBufferPool(
         world_size=16,
         tp_size=8,
@@ -92,7 +94,7 @@ def test_k3_graph_pool_has_one_local_reduce_scatter_output():
         hidden_size=512,
         top_k=16,
         expert_buckets=[8, 16, 24, 32],
-        device=torch.device("cpu"),
+        device=torch.device("cpu"), decode_impl="marlin",
     )
     view = pool.get(24)
 
@@ -103,6 +105,7 @@ def test_k3_graph_pool_has_one_local_reduce_scatter_output():
     assert view.combined.dtype == torch.float32
     assert tuple(view.local_combined.shape) == (3, 128)
     assert view.local_combined.dtype == torch.float32
+    assert view.group_latent is None  # The NCCL path has no return-gather buffer.
     # The route-capacity bound is one route per token per expert at most; it is
     # global_tokens, not global_tokens * top_k, because top-k indices are unique.
     assert view.max_tokens_padded < view.global_tokens * 16
@@ -121,7 +124,7 @@ def test_k3_graph_pool_preallocates_native_gate_kernel_outputs():
         hidden_size=512,
         top_k=16,
         expert_buckets=[8, 16, 24, 32],
-        device=torch.device("cpu"),
+        device=torch.device("cpu"), decode_impl="marlin",
     )
     view = pool.get(24)
 
@@ -215,7 +218,8 @@ class _FakeEPComm:
         out.copy_(src[: out.shape[0]])
 
 
-def _make_cpu_pool(*, hidden, tp_size=4, world_size=4, bucket=8, latent=128):
+def _make_cpu_pool(*, hidden, tp_size=4, world_size=4, bucket=8, latent=128,
+                   decode_impl="marlin"):
     return K3MoEGraphBufferPool(
         world_size=world_size,
         tp_size=tp_size,
@@ -225,11 +229,43 @@ def _make_cpu_pool(*, hidden, tp_size=4, world_size=4, bucket=8, latent=128):
         hidden_size=hidden,
         top_k=16,
         expert_buckets=[bucket],
-        device=torch.device("cpu"),
+        device=torch.device("cpu"), decode_impl=decode_impl,
     )
 
 
-def _make_cpu_forward_segment(monkeypatch, *, tp_rank, shared_ffn, routed_value):
+@pytest.mark.parametrize("decode_impl, allocated", [
+    ("marlin", True), ("flashinfer_trtllm", False),
+])
+def test_the_pool_allocates_marlin_stage_buffers_only_for_marlin(decode_impl, allocated):
+    """The native FP4 kernel dispatches and combines internally, so its pool
+    holds no per-expert stage storage. A tensor-parallel MoE otherwise reserves
+    that storage for every expert, even when the native path never uses it."""
+    pool = K3MoEGraphBufferPool(
+        world_size=4, tp_size=4, num_local_experts=2, intermediate_size=256,
+        latent_size=128, hidden_size=64, top_k=16, expert_buckets=[8],
+        device=torch.device("cpu"), decode_impl=decode_impl,
+    )
+    bufs = pool.get(8)
+    stage = ("dispatched", "intermediate", "expert_output", "expert_counts",
+             "expert_counters", "topk_pos", "expert_starts", "s1_C_ptrs",
+             "s3_C_ptrs", "s1_workspace", "s3_workspace")
+    assert all((getattr(bufs, name) is not None) is allocated for name in stage)
+    for name in ("all_latent", "all_indices", "all_weights", "combined", "local_combined"):
+        assert getattr(bufs, name) is not None
+
+
+def test_deepep_needs_the_marlin_pool():
+    with pytest.raises(ValueError, match="marlin stages"):
+        K3MoEGraphBufferPool(
+            world_size=4, tp_size=4, num_local_experts=2, intermediate_size=256,
+            latent_size=128, hidden_size=64, top_k=16, expert_buckets=[8],
+            device=torch.device("cpu"), decode_impl="flashinfer_trtllm",
+            deepep_group=object(),
+        )
+
+
+def _make_cpu_forward_segment(monkeypatch, *, tp_rank, shared_ffn, routed_value,
+                              latent_sharded, decode_impl):
     """A K3 MoE segment whose kernels/collectives are CPU stand-ins.
 
     Only the graph's own dataflow is real: the routing seam, the buffer views,
@@ -237,11 +273,12 @@ def _make_cpu_forward_segment(monkeypatch, *, tp_rank, shared_ffn, routed_value)
     """
     tp_size, hidden, latent, bucket = 4, 16, 128, 8
     pool = _make_cpu_pool(hidden=hidden, tp_size=tp_size, latent=latent,
-                          bucket=bucket)
+                          bucket=bucket, decode_impl=decode_impl)
     bufs = pool.get(bucket)
 
     segment = K3MoEGraphSegment.__new__(K3MoEGraphSegment)
     segment.pool = pool
+    segment.decode_impl = decode_impl
     segment.device = torch.device("cpu")
     segment.hidden_size = hidden
     segment.latent_size = latent
@@ -258,9 +295,8 @@ def _make_cpu_forward_segment(monkeypatch, *, tp_rank, shared_ffn, routed_value)
     segment.shared_stream = None
     segment.fused_front = None
     segment.fused_gate_kernel = False
-    # unsharded latent (the slice-1 TP-sharded projections have their own tests)
-    segment.latent_sharded = False
-    segment.latent_cols = latent
+    segment.latent_sharded = latent_sharded
+    segment.latent_cols = latent // tp_size if latent_sharded else latent
 
     gate_out = (
         torch.zeros(bufs.local_tokens, 16, dtype=torch.int64),
@@ -270,23 +306,32 @@ def _make_cpu_forward_segment(monkeypatch, *, tp_rank, shared_ffn, routed_value)
         gate=lambda hidden_states: gate_out,
         shared_experts=SimpleNamespace(_ffn=shared_ffn),
     )
-    segment.resident = SimpleNamespace(
+    segment.resident = ResidentEPMXFP4MoELayer(
+        layer_idx=0,
         shard=SimpleNamespace(
             gate_B_ptrs=None, gate_scales_ptrs=None,
             up_B_ptrs=None, up_scales_ptrs=None,
             down_B_ptrs=None, down_scales_ptrs=None,
             s1_fn=lambda *args, **kwargs: None,
             s3_fn=lambda *args, **kwargs: None,
+            run_fused=lambda latent, *_: torch.zeros_like(latent, dtype=torch.float32),
         ),
         comm=_FakeEPComm(),
         down_proj=lambda x: torch.zeros(
-            x.shape[0], latent, dtype=torch.bfloat16
+            x.shape[0], segment.latent_cols, dtype=torch.bfloat16
         ),
         norm=None,
         up_proj=lambda x: torch.full(
-            (x.shape[0], hidden), routed_value, dtype=torch.bfloat16
+            (x.shape[0], hidden // tp_size if latent_sharded else hidden), routed_value, dtype=torch.bfloat16
         ),
+        world_size=tp_size,
+        rank=tp_rank,
+        decode_impl=decode_impl,
     )
+    if latent_sharded:
+        segment.resident.set_latent_tp(
+            tp_size, tp_rank, DecodeTPCommunicator(_TP_GROUP, segment.device)
+        )
 
     monkeypatch.setattr(
         k3_moe_graph, "dispatch_scatter_3d", lambda *args: (args[6], args[8])
@@ -302,11 +347,13 @@ def _make_cpu_forward_segment(monkeypatch, *, tp_rank, shared_ffn, routed_value)
         lambda device: contextlib.nullcontext(),
     )
 
-    def _refuse_all_gather(*args, **kwargs):
-        raise AssertionError("the folded path must not all-gather routed rows")
+    def _gather_columns(out, inp, group):
+        assert latent_sharded and group is _TP_GROUP
+        assert inp.shape == (bucket, hidden // tp_size)
+        out.view(tp_size, bucket, hidden // tp_size).copy_(inp.unsqueeze(0))
 
     monkeypatch.setattr(
-        k3_moe_graph.dist, "all_gather_into_tensor", _refuse_all_gather
+        k3_moe_graph.dist, "all_gather_into_tensor", _gather_columns
     )
     reduces = []
     monkeypatch.setattr(
@@ -319,7 +366,14 @@ def _make_cpu_forward_segment(monkeypatch, *, tp_rank, shared_ffn, routed_value)
 
 
 @pytest.mark.parametrize("tp_rank", [0, 3])
-def test_k3_graph_folds_routed_rows_into_one_tp_all_reduce(monkeypatch, tp_rank):
+@pytest.mark.parametrize(("latent_sharded", "decode_impl"), [
+    (False, "marlin"),
+    (True, "marlin"),
+    (True, "flashinfer_trtllm"),
+])
+def test_k3_graph_reassembles_routed_layout_and_reduces_shared(
+    monkeypatch, tp_rank, latent_sharded, decode_impl
+):
     seen = {}
 
     def shared_ffn(x):
@@ -327,7 +381,8 @@ def test_k3_graph_folds_routed_rows_into_one_tp_all_reduce(monkeypatch, tp_rank)
         return torch.zeros(x.shape[0], x.shape[1], dtype=torch.bfloat16)
 
     segment, bufs, reduces = _make_cpu_forward_segment(
-        monkeypatch, tp_rank=tp_rank, shared_ffn=shared_ffn, routed_value=3.0
+        monkeypatch, tp_rank=tp_rank, shared_ffn=shared_ffn, routed_value=3.0,
+        latent_sharded=latent_sharded, decode_impl=decode_impl,
     )
     bucket = bufs.local_tokens * segment.tp_size
     padded = torch.zeros(bucket, segment.hidden_size, dtype=torch.bfloat16)
@@ -340,15 +395,30 @@ def test_k3_graph_folds_routed_rows_into_one_tp_all_reduce(monkeypatch, tp_rank)
 
     # The unreduced FFN body runs over the whole replicated group batch, ...
     assert seen["padded"] is padded
-    # ... exactly one TP collective carries both halves, ...
+    dispatch = ["group_start"] + ["all_gather"] * 3 + ["group_end"]
+    if latent_sharded:
+        assert segment.resident.comm.calls == dispatch
+        combine, _, group = reduces.pop(0)
+        assert combine is bufs.combined
+        assert combine.dtype == torch.float32
+        assert combine.shape == (bucket, segment.latent_size)
+        assert group is segment.tp_group
+    else:
+        assert segment.resident.comm.calls == dispatch + ["reduce_scatter"]
+
+    # A separate TP collective carries both routed and shared outputs.
     assert len(reduces) == 1
     reduced, before_reduce, group = reduces[0]
     assert group is segment.tp_group
-    assert reduced is moe_output
-    # ... and this rank's routed rows land only in its rank-major slice.
     expected = torch.zeros_like(padded)
-    start = tp_rank * bufs.local_tokens
-    expected[start : start + bufs.local_tokens] = 3.0
+    if latent_sharded:
+        assert torch.equal(before_reduce, expected)
+        assert torch.equal(moe_output, torch.full_like(padded, 3))
+        return
+    else:
+        assert reduced is moe_output
+        start = tp_rank * bufs.local_tokens
+        expected[start : start + bufs.local_tokens] = 3.0
     assert torch.equal(before_reduce, expected)
 
 
@@ -388,6 +458,7 @@ def _make_segment_ctor_inputs(shared):
     )
     resident = SimpleNamespace(
         shard=SimpleNamespace(K_latent=128, N=256, num_local=2),
+        decode_impl="marlin",
         world_size=4,
         rank=1,
         expert_start=0,
@@ -400,7 +471,7 @@ def test_k3_graph_segment_accepts_a_tp_matched_shared_expert():
     shared = SimpleNamespace(_ffn=lambda x: x, _tp_size=4, _tp_group=_TP_GROUP)
     moe, resident, pool = _make_segment_ctor_inputs(shared)
 
-    segment = K3MoEGraphSegment(moe, resident, pool, device=torch.device("cpu"))
+    segment = K3MoEGraphSegment(moe, resident, pool, layer_idx=1, device=torch.device("cpu"))
 
     assert segment.tp_rank == 1
     assert segment.tp_group is _TP_GROUP
@@ -414,7 +485,7 @@ def test_k3_graph_segment_refuses_a_wrapped_shared_expert():
     )
 
     with pytest.raises(RuntimeError, match="_ffn"):
-        K3MoEGraphSegment(moe, resident, pool, device=torch.device("cpu"))
+        K3MoEGraphSegment(moe, resident, pool, layer_idx=1, device=torch.device("cpu"))
 
 
 def test_k3_graph_segment_refuses_a_shared_expert_outside_the_tp_group():
@@ -423,7 +494,7 @@ def test_k3_graph_segment_refuses_a_shared_expert_outside_the_tp_group():
     )
 
     with pytest.raises(RuntimeError, match="TP group"):
-        K3MoEGraphSegment(moe, resident, pool, device=torch.device("cpu"))
+        K3MoEGraphSegment(moe, resident, pool, layer_idx=1, device=torch.device("cpu"))
 
 
 def test_nondivisible_tp_split_round_trips_through_graph_output():
@@ -528,6 +599,26 @@ def test_whole_model_graph_uses_capturable_map_lookup():
         and node.func.attr == "index_select"
     ]
     assert len(index_selects) >= 4
+
+
+def test_whole_model_attention_allreduce_bucket_contract():
+    tree = ast.parse(_WHOLE_MODEL_SOURCE.read_text())
+    forward = next(node for node in ast.walk(tree)
+                   if isinstance(node, ast.FunctionDef) and node.name == "forward")
+    # The whole-model path retired the bucket-specific NVLS override
+    # (8ab9059c9). Neither IPC handle may be selected for any bucket.
+    for handle in ("attn_ar_ipc", "attn_ipc"):
+        stores = [
+            node for node in ast.walk(forward)
+            if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+            and node.id == handle
+        ]
+        assert len(stores) == 1
+        assert any(
+            isinstance(node, ast.Assign) and stores[0] in node.targets
+            and isinstance(node.value, ast.Constant) and node.value.value is None
+            for node in forward.body
+        )
 
 
 def test_k3_whole_graph_kv_staging_is_compact_and_logically_mapped():
@@ -894,3 +985,15 @@ def test_get_capture_stats_reports_whole_model_replay_telemetry():
     assert telemetry["replay_samples"] == 2
     assert telemetry["replay_ms_avg"] == 2.5
     assert telemetry["kv_stage_host_ms_avg"] == 0.5
+
+
+def test_replicated_graph_uses_local_projection_and_push_gather():
+    tree = ast.parse(Path(k3_moe_graph.__file__).read_text())
+    forward = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+                   and node.name == "_forward_replicated_single_node")
+    calls = [node.func for node in ast.walk(forward) if isinstance(node, ast.Call)]
+    names = {func.attr for func in calls if isinstance(func, ast.Attribute)}
+    assert "allgather_add_bf16" in names
+    assert "up_proj_gemv_push_bf16" in names
+    assert "allgather_add_bf16_recv" in names
+    assert not {"up_pull_buffer", "allgather_add_pull_bf16"} & names
