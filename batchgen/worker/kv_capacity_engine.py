@@ -397,12 +397,6 @@ except ImportError:
     KV_REPLICATED = "replicated"
     KV_CONTEXT_PARALLEL = "context_parallel"
 
-from batchgen.kv_cache.dual_host_kv_coordinator import (
-    NoOpAsyncKVTask,
-    invoke_flat_paged_kv_load,
-    load_replicated_host_kv_sharded,
-)
-
 _KV_PREFLIGHT_GLOO_CACHE: Dict[Tuple[int, int], object] = {}
 
 
@@ -2554,12 +2548,17 @@ class KVCapacityEngine:
         _gloo_fn = globals().get("_get_kv_preflight_gloo_group")
         gloo_group = (
             _gloo_fn(ctx.facts.world_size)
-            if probe is None and _gloo_fn is not None
+            if _gloo_fn is not None
             else None
         )
         if gloo_group is not None:
             can_allocate = torch.tensor([local_can_allocate], dtype=torch.int32)
-            dist.all_reduce(can_allocate, op=dist.ReduceOp.MIN, group=gloo_group)
+            if probe is None:
+                dist.all_reduce(can_allocate, op=dist.ReduceOp.MIN, group=gloo_group)
+            elif not bounded_all_reduce(
+                can_allocate, op=dist.ReduceOp.MIN, probe=probe, group=gloo_group,
+            ):
+                raise BoundedCollectiveShutdown("cohort shutdown during boundary KV collective")
         else:
             if probe is not None and str(ctx.facts.device).startswith("cuda"):
                 if not drain_cuda_stream_bounded(ctx.facts.device, probe=probe):
@@ -4258,8 +4257,12 @@ class KVCapacityEngine:
             f"{len(global_sequence_ids)} sequences..."
         )
 
-        _sharded_loader = globals().get("load_replicated_host_kv_sharded")
-        if _sharded_loader is not None and _sharded_loader(
+        from batchgen.kv_cache.dual_host_kv_coordinator import (
+            invoke_flat_paged_kv_load,
+            load_replicated_host_kv_sharded,
+        )
+
+        if load_replicated_host_kv_sharded(
             ctx,
             manager,
             global_sequence_ids,
@@ -5779,13 +5782,19 @@ class KVCapacityEngine:
     ) -> Tuple[List[str], List[int]]:
         """Minimal finalize without extra rebuilds - rebuild done once at end."""
 
-        from batchgen.kv_cache.dual_host_kv_coordinator import DualAsyncKVTask
+        import batchgen.kv_cache.dual_host_kv_coordinator as _dhkv
         from batchgen.kv_cache.dual_kv_cache_coordinator import (
             DualKVCacheCoordinator,
         )
 
         if pending_local_indices and isinstance(gpu_manager, DualKVCacheCoordinator):
-            if not isinstance(async_task, (DualAsyncKVTask, NoOpAsyncKVTask)):
+            _noop_cls = getattr(_dhkv, "NoOpAsyncKVTask", None)
+            _valid_tasks = (
+                (_dhkv.DualAsyncKVTask, _noop_cls)
+                if _noop_cls is not None
+                else (_dhkv.DualAsyncKVTask,)
+            )
+            if not isinstance(async_task, _valid_tasks):
                 raise RuntimeError(
                     "DSA async load finalize requires a completed DualAsyncKVTask"
                 )

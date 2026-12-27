@@ -150,11 +150,6 @@ except ModuleNotFoundError:
             )
         return int(after_pages) - int(before_pages)
 from batchgen.contracts.decode_step import SequenceLifecycleObserver
-from batchgen.kv_cache.dual_host_kv_coordinator import (
-    DualAsyncKVTask,
-    NoOpAsyncKVTask,
-    invoke_flat_paged_kv_load,
-)
 from batchgen.sequence import SequenceStatus
 from batchgen.sequence.lifespan import SeqEvent
 from batchgen.worker.admission.plan import (
@@ -221,6 +216,10 @@ class DeferredAsyncLoad:
                 if self.register_async_load is not None:
                     self.register_async_load(task, self.payload)
         elif self.mode == "single_flat":
+            from batchgen.kv_cache.dual_host_kv_coordinator import (
+                NoOpAsyncKVTask,
+                invoke_flat_paged_kv_load,
+            )
             active_counts = self.payload["active_page_counts"]
             if all(int(c) == 0 for c in active_counts.tolist()):
                 task = NoOpAsyncKVTask(tensors=self.payload)
@@ -250,10 +249,13 @@ class DeferredAsyncLoad:
         _pending_kda, _abort_kda = self.kv._begin_async_kda_restore(
             self.ctx, self.new_load_global
         )
-        if _abort_kda is not None and isinstance(
-            task, (DualAsyncKVTask, NoOpAsyncKVTask)
-        ):
-            task.abort_kda_restore = _abort_kda
+        if _abort_kda is not None:
+            from batchgen.kv_cache.dual_host_kv_coordinator import (
+                DualAsyncKVTask,
+                NoOpAsyncKVTask,
+            )
+            if isinstance(task, (DualAsyncKVTask, NoOpAsyncKVTask)):
+                task.abort_kda_restore = _abort_kda
         self.timing.load_launch_ms = (time.perf_counter() - t_launch) * 1000
         self._launched_task = task
         return task
@@ -643,15 +645,21 @@ class BoundaryExecutor:
             or decisions.host_evicted_uuids
             or (decisions.growth_feasible and decisions.host_growth_uuids)
         ):
+            from batchgen.worker.sync import get_cpu_control_group
+
+            _release_barrier_group = get_cpu_control_group(
+                ctx.facts.world_size, dist_mod=dist
+            )
             if probe is None:
-                _release_barrier_group = get_cpu_control_group(
-                    ctx.facts.world_size, dist_mod=dist
-                )
                 if _release_barrier_group is not None:
                     dist.barrier(group=_release_barrier_group)
                 else:
                     dist.barrier()
-            elif not bounded_barrier(device=ctx.facts.device, probe=probe):
+            elif not bounded_barrier(
+                device="cpu" if _release_barrier_group is not None else ctx.facts.device,
+                probe=probe,
+                group=_release_barrier_group,
+            ):
                 raise BoundedCollectiveShutdown("cohort shutdown during boundary release barrier")
 
         # C. Host KV growth. This intentionally runs after completed/evicted
@@ -708,33 +716,38 @@ class BoundaryExecutor:
                     )
 
             if ctx.facts.world_size > 1:
-                _growth_group = (
-                    get_cpu_control_group(ctx.facts.world_size, dist_mod=dist)
-                    if probe is None
-                    else None
-                )
-                if probe is not None and str(ctx.facts.device).startswith("cuda"):
-                    if not drain_cuda_stream_bounded(ctx.facts.device, probe=probe):
-                        raise BoundedCollectiveShutdown("cohort shutdown before boundary growth consensus")
+                from batchgen.worker.sync import get_cpu_control_group
+
+                _growth_group = get_cpu_control_group(ctx.facts.world_size, dist_mod=dist)
                 if _growth_group is not None:
                     growth_success = torch.tensor(
                         [1 if local_growth_success else 0],
                         dtype=torch.int32,
                     )
+                    if probe is None:
+                        dist.all_reduce(
+                            growth_success, op=dist.ReduceOp.MIN, group=_growth_group
+                        )
+                    elif not bounded_all_reduce(
+                        growth_success,
+                        op=dist.ReduceOp.MIN,
+                        probe=probe,
+                        group=_growth_group,
+                    ):
+                        raise BoundedCollectiveShutdown("cohort shutdown during boundary growth consensus")
                 else:
+                    if probe is not None and str(ctx.facts.device).startswith("cuda"):
+                        if not drain_cuda_stream_bounded(ctx.facts.device, probe=probe):
+                            raise BoundedCollectiveShutdown("cohort shutdown before boundary growth consensus")
                     growth_success = torch.tensor(
                         [1 if local_growth_success else 0],
                         dtype=torch.int32,
                         device=ctx.facts.device,
                     )
-                if _growth_group is not None:
-                    dist.all_reduce(
-                        growth_success, op=dist.ReduceOp.MIN, group=_growth_group
-                    )
-                elif probe is None:
-                    dist.all_reduce(growth_success, op=dist.ReduceOp.MIN)
-                elif not bounded_all_reduce(growth_success, op=dist.ReduceOp.MIN, probe=probe):
-                    raise BoundedCollectiveShutdown("cohort shutdown during boundary growth consensus")
+                    if probe is None:
+                        dist.all_reduce(growth_success, op=dist.ReduceOp.MIN)
+                    elif not bounded_all_reduce(growth_success, op=dist.ReduceOp.MIN, probe=probe):
+                        raise BoundedCollectiveShutdown("cohort shutdown during boundary growth consensus")
                 all_growth_success = bool(int(growth_success.item()))
             else:
                 all_growth_success = local_growth_success

@@ -120,6 +120,9 @@ from batchgen.worker.boundary import (
 )
 from batchgen.worker.bounded_collective import (
     BoundedCollectiveShutdown,
+    bounded_all_gather,
+    bounded_all_gather_object,
+    bounded_all_reduce,
     bounded_broadcast_object_list,
     make_wait_probe,
 )
@@ -589,8 +592,6 @@ class BoundaryPlanner:
         _gloo_group = _get_boundary_gloo_group(ctx.facts.world_size)
         _gloo_obj_kwargs = {"group": _gloo_group} if _gloo_group is not None else {}
         _pure_tp_gloo_ok = (
-            probe is None
-            and
             _G_wire == ctx.facts.world_size
             and _G_wire > 1
             and _gloo_group is not None
@@ -632,7 +633,12 @@ class BoundaryPlanner:
                     torch.zeros(6, dtype=torch.int64)
                     for _ in range(ctx.facts.world_size)
                 ]
-                dist.all_gather(_gathered_list, _local_vec, group=_gloo_group)
+                if probe is None:
+                    dist.all_gather(_gathered_list, _local_vec, group=_gloo_group)
+                elif not bounded_all_gather(
+                    _gathered_list, _local_vec, probe=probe, group=_gloo_group,
+                ):
+                    raise BoundedCollectiveShutdown("cohort shutdown during boundary planning")
                 _rows = [row.tolist() for row in _gathered_list]
             else:
                 _local_vec = torch.tensor(
@@ -658,8 +664,19 @@ class BoundaryPlanner:
                 _pure_tp_matched = True
                 _pure_tp_rows = _rows
             else:
-                all_payloads = [None] * ctx.facts.world_size
-                dist.all_gather_object(all_payloads, local_payload, **_gloo_obj_kwargs)
+                if probe is None:
+                    all_payloads = [None] * ctx.facts.world_size
+                    dist.all_gather_object(all_payloads, local_payload, **_gloo_obj_kwargs)
+                else:
+                    completed, all_payloads = bounded_all_gather_object(
+                        local_payload,
+                        world_size=ctx.facts.world_size,
+                        device=ctx.facts.device,
+                        probe=probe,
+                        group=_gloo_group,
+                    )
+                    if not completed:
+                        raise BoundedCollectiveShutdown("cohort shutdown during boundary planning")
         elif _G_wire > 1 and ctx.facts.world_size >= _G_wire and ctx.facts.world_size % _G_wire == 0:
             _tp_digest = _digest_tp_group_state(
                 local_seq_state, local_candidate_state
@@ -909,7 +926,12 @@ class BoundaryPlanner:
                 _err_flag = torch.tensor(
                     [1 if post_gather_errors else 0], dtype=torch.int32
                 )
-                dist.all_reduce(_err_flag, group=_gloo_group)
+                if probe is None:
+                    dist.all_reduce(_err_flag, group=_gloo_group)
+                elif not bounded_all_reduce(
+                    _err_flag, op=dist.ReduceOp.SUM, probe=probe, group=_gloo_group,
+                ):
+                    raise BoundedCollectiveShutdown("cohort shutdown during boundary error check")
                 _need_err_gather = int(_err_flag.item()) != 0
             elif (
                 callable(getattr(dist, "all_reduce", None))
@@ -1000,7 +1022,12 @@ class BoundaryPlanner:
             _bcast_kwargs = {"group": _bcast_group} if _bcast_group is not None else {}
             dist.broadcast_object_list(decisions_list, src=0, **_bcast_kwargs)
         elif not bounded_broadcast_object_list(
-            decisions_list, src=0, rank=ctx.facts.rank, device=ctx.facts.device, probe=probe,
+            decisions_list,
+            src=0,
+            rank=ctx.facts.rank,
+            device=ctx.facts.device,
+            probe=probe,
+            group=_gloo_group,
         ):
             raise BoundedCollectiveShutdown("cohort shutdown during boundary decision broadcast")
         decisions = decisions_list[0]
