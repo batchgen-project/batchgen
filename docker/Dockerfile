@@ -97,7 +97,7 @@ RUN cd /root/moegen/batchgen_kernels \
     && uv cache clean
 
 # Install BatchGen
-RUN uv pip install -r requirements.txt && uv pip install . -v \
+RUN uv pip install -r requirements.txt -r requirements-cu128.txt && uv pip install . -v \
     && uv cache clean
 
 # Stage the hash-verified tokenizer encodings (GPT-OSS o200k_base); the

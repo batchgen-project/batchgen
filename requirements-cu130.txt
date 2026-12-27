@@ -1,0 +1,14 @@
+# CUDA 13.0 channel: the ABI-bearing wheels. Install together with
+# requirements.txt.
+#
+# Torch, Triton and the nvidia-*-cu13 runtime wheels come with the CUDA 13.0
+# base image and are not pinned here: a pin would make pip reinstall Torch from
+# the default index as a different CUDA build. The installer's ABI gate checks
+# the image's Torch against batchgen/hardware/torch_pins.py before any build.
+# libucx: UCX >= 1.14 (UCP memory-handle API) for the core_engine
+# distributed-weight daemon; the wheel ships headers and libraries.
+libucx-cu13>=1.15
+# The NCCL wheel Torch 2.13.0+cu130 declares; without this pin a transitive
+# dependency upgrades it and leaves Torch's declared requirement unmet. Update
+# it together with the cu130 Torch pin.
+nvidia-nccl-cu13==2.29.7

@@ -22,7 +22,8 @@ Usage: scripts/build_source_runtime.sh [options]
   --skip-kernels   Do not rebuild batchgen_kernels.
   -h, --help       Show this help.
 
-Environment: TORCH_CUDA_CHANNEL (default cu128), BUILD_ARCH (default sm90a),
+Environment: TORCH_CUDA_CHANNEL (default cu128), BUILD_ARCH (default: the visible
+GPUs' architecture, refused if it builds none for them; sm90a without a GPU),
 KERNELS_PARALLEL (extensions built at once, default 24), MAX_JOBS (ninja jobs
 per extension, default 8). Run inside the BatchGen environment.
 EOF
@@ -50,22 +51,24 @@ die() { echo "[build-source-runtime] ERROR: $*" >&2; exit 1; }
 # 1. Torch/CUDA ABI: building against the wrong Torch produces extensions that
 #    import-fail (or worse, load) under the real runtime.
 CHANNEL="${TORCH_CUDA_CHANNEL:-cu128}"
-python - "$CHANNEL" <<'PY' || die "active Python does not have the pinned Torch ABI"
+python - "$CHANNEL" "$ROOT" <<'PY' || die "active Python does not have the pinned Torch ABI"
 import sys
 import torch
 
-channel = sys.argv[1]
-cuda = f"{channel[2:-1]}.{channel[-1]}"
-# Pinned Torch per CUDA channel. Keep in sync with
-# batchgen/runtime/runtime_preflight.py::_TORCH_PINS.
-pins = {"cu128": ("2.9.0",), "cu130": ("2.13.0", "2.14."), "cu132": ("2.15.0",)}
-pin = pins.get(channel)
+channel, root = sys.argv[1:]
+# The pin table is this checkout's batchgen/hardware/torch_pins.py, the same one
+# the runtime preflight and the installer read.
+sys.path.insert(0, root)
+from batchgen.hardware.torch_pins import cuda_version_of, describe_accepted, torch_matches
+
 print(f"[build-source-runtime] python={sys.executable} torch={torch.__version__} cuda={torch.version.cuda}")
-if pin is None:
-    sys.exit(f"unsupported TORCH_CUDA_CHANNEL {channel}; expected one of {sorted(pins)}")
-if not torch.__version__.startswith(pin) or torch.version.cuda != cuda:
-    expected = " or ".join(p + "x" if p.endswith(".") else p for p in pin)
-    sys.exit(f"expected torch {expected} with CUDA {cuda} ({channel})")
+try:
+    matches = torch_matches(channel, torch.__version__)
+    cuda = cuda_version_of(channel)
+except ValueError as exc:
+    sys.exit(str(exc))
+if not matches or torch.version.cuda != cuda:
+    sys.exit(f"expected torch {describe_accepted(channel)} with CUDA {cuda} ({channel})")
 PY
 
 # Optional compile cache: identical sources in another worktree hit the cache
@@ -91,7 +94,12 @@ if [[ $BUILD_CORE -eq 1 ]]; then
     touch "$core_so"
 fi
 if [[ $BUILD_KERNELS -eq 1 ]]; then
-    log "building batchgen_kernels in $ROOT/batchgen_kernels"
+    # An extension built for another architecture imports cleanly and fails
+    # at its first launch, so the architecture follows the visible GPUs.
+    BUILD_ARCH="$(python "$ROOT/batchgen_kernels/_build_arch.py")" \
+        || die "no kernel build architecture for this host (see above)"
+    export BUILD_ARCH
+    log "building batchgen_kernels in $ROOT/batchgen_kernels (BUILD_ARCH=$BUILD_ARCH)"
     # Extensions are independent and mostly single-file, so build them
     # concurrently instead of one nvcc at a time.
     (cd "$ROOT/batchgen_kernels" \

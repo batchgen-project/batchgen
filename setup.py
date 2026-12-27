@@ -42,6 +42,7 @@ sys.path.insert(0, ROOT_DIR)
 
 from torch.utils import cpp_extension
 
+from batchgen.hardware.torch_pins import DEFAULT_CHANNEL, requirements_file
 from op_builder.all_ops import ALL_OPS
 
 RED_START = "\033[31m"
@@ -106,7 +107,10 @@ class CustomBuildPy(build_py):
             shutil.copytree(src, dst)
 
 
-install_requires = fetch_requirements("requirements.txt")
+# A wheel declares the ABI-bearing wheels of the CUDA channel it was built for.
+install_requires = fetch_requirements("requirements.txt") + fetch_requirements(
+    requirements_file(os.environ.get("TORCH_CUDA_CHANNEL", DEFAULT_CHANNEL))
+)
 
 ext_modules = []
 
