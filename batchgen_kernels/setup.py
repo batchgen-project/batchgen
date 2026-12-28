@@ -15,19 +15,34 @@ Environment variables:
                       With `build_ext --parallel N`, N extensions build at once, each
                       with up to MAX_JOBS ninja jobs; lower MAX_JOBS accordingly.
     NVCC_THREADS    — parallelism within a single .cu file (default: 4)
-    BUILD_ARCH      — "sm90a" (default), "sm100", "sm103a", "sm120", or "all". Controls which arch kernels to build
+    BUILD_ARCH      — "sm90a", "sm100", "sm103a", "sm120", or "all". Controls which arch kernels to build.
+                      With GPUs visible it defaults to theirs and a value that builds no
+                      device code for them is refused; "sm90a" without a GPU (_build_arch.py).
     BATCHGEN_KERNELS_DEV — "1" enables JIT fallback at runtime (not build-time)
 """
 
 import copy
 import os
 import shutil
+import sys
 
 from setuptools import setup
 from torch.utils.cpp_extension import BuildExtension, CUDAExtension
 
 _this_dir = os.path.dirname(os.path.abspath(__file__))
 import torch
+
+# BUILD_ARCH follows the visible GPUs (_build_arch.py). Exported so every later
+# reader (_version.py's tag, the gating below) sees the resolved value.
+sys.path.insert(0, _this_dir)
+from _build_arch import BuildArchError, resolve_from_environment  # noqa: E402
+
+try:
+    _build_arch = resolve_from_environment()
+except BuildArchError as _exc:
+    raise SystemExit(f"batchgen_kernels setup: {_exc}") from None
+os.environ["BUILD_ARCH"] = _build_arch
+sys.stdout.write(f"[batchgen_kernels setup] BUILD_ARCH={_build_arch}\n")
 
 # ── Version (single source of truth: _version.py) ──
 
@@ -88,9 +103,9 @@ _cache_tool = _setup_ccache()
 
 
 # ── Architecture build gating ──
-# BUILD_ARCH: "sm90a" (default), "sm100", "sm103a", "sm120", "all"
+# BUILD_ARCH: "sm90a", "sm100", "sm103a", "sm120", "all". Resolved against the
+# visible GPUs (_build_arch.py) before _version.py reads it for the version tag.
 
-_build_arch = os.environ.get("BUILD_ARCH", "sm90a")
 _build_sm90a = _build_arch in ("sm90a", "all")
 _build_sm100 = _build_arch in ("sm100", "all")
 _build_sm103a = _build_arch == "sm103a"
@@ -656,6 +671,19 @@ else:
     print(f"[batchgen_kernels] BUILD_ARCH={_build_arch}: skipping SM90a-only kernels")
 _ext_modules.extend(_sm80_extensions)
 
+# Share the CUDA header resolver with op_builder (single source of truth).
+# Loaded by file path because setup.py runs with batchgen_kernels/ as the
+# working directory, so the package itself is not importable yet.
+import importlib.util as _ilu
+
+_spec = _ilu.spec_from_file_location(
+    "batchgen_kernels_cuda_include", os.path.join(_this_dir, "_cuda_include.py")
+)
+_cuda_include = _ilu.module_from_spec(_spec)
+_spec.loader.exec_module(_cuda_include)
+_CUDA_WHEEL_INCLUDES = _cuda_include.cuda_wheel_include_paths()
+
+
 class IsolatedBuildExtension(BuildExtension):
     """BuildExtension that is safe under `build_ext --parallel N`.
 
@@ -667,6 +695,9 @@ class IsolatedBuildExtension(BuildExtension):
     """
 
     def build_extension(self, ext):
+        for directory in _CUDA_WHEEL_INCLUDES:
+            if directory not in ext.include_dirs:
+                ext.include_dirs.append(directory)
         if not self.parallel:
             return super().build_extension(ext)
         worker = copy.copy(self)

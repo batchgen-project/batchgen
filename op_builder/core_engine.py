@@ -1,4 +1,5 @@
 import os
+import sys
 
 from .builder import CUDAOpBuilder
 
@@ -14,20 +15,38 @@ def _torch_cxx_std() -> str:
 
 
 def _libucx_paths():
-    """Locate the pip-installed ``libucx-cu12`` wheel's headers/libs.
+    """Locate the pip-installed ``libucx`` wheel's headers/libs.
 
     The core_engine's distributed-weight daemon uses the UCP memory-handle API
-    (``UCP_OP_ATTR_FIELD_MEMH``), which needs UCX >= 1.14. The ``libucx-cu12``
-    wheel (declared in requirements.txt) ships a modern UCX (headers + libs) as
-    a portable manylinux package, and the runtime loads UCX from that wheel.
-    Building against any other UCX is refused. Returns ``(include_dir, lib_dir)``.
+    (``UCP_OP_ATTR_FIELD_MEMH``), which needs UCX >= 1.14. The libucx wheel of
+    this CUDA channel ships a modern UCX (headers + libs) as a portable
+    manylinux package, and the runtime loads UCX from that wheel. Building
+    against any other UCX is refused. Returns ``(include_dir, lib_dir)``.
+
+    The wheel NAME depends on the channel (libucx-cu12 on CUDA 12, libucx-cu13
+    on CUDA 13), so the error names the right one instead of always asking for
+    the cu12 wheel on a CUDA 13 image.
     """
     try:
         import libucx
     except ImportError as exc:
+        channel = os.environ.get("TORCH_CUDA_CHANNEL")
+        try:
+            sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            from batchgen.hardware.torch_pins import (
+                DEFAULT_CHANNEL,
+                libucx_package,
+                requirements_file,
+            )
+
+            channel = channel or DEFAULT_CHANNEL
+            wheel, req = libucx_package(channel), requirements_file(channel)
+        except Exception:  # the table is unreachable: name the channel only
+            wheel = "libucx-cu12 (CUDA 12) or libucx-cu13 (CUDA 13)"
+            req = "requirements-<channel>.txt"
         raise RuntimeError(
-            "core_engine needs the libucx-cu12 wheel; run "
-            "`pip install -r requirements.txt` before building"
+            f"core_engine needs the {wheel} wheel; run "
+            f"`pip install -r requirements.txt -r {req}` before building"
         ) from exc
     base = os.path.dirname(os.path.abspath(libucx.__file__))
     inc = os.path.join(base, "include")
