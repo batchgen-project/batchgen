@@ -56,7 +56,8 @@ def is_fused_gate_available() -> bool:
             "fused_gate_forward",
             "fused_router_forward",
         ))
-    except (ImportError, RuntimeError):
+    except (ImportError, RuntimeError) as exc:
+        logger.warning("fused gate extension unavailable: %s", exc)
         return False
 
 
@@ -309,7 +310,8 @@ def has_gate_sigmoid_topk_mxfp8_bf16() -> bool:
         return False
     try:
         return hasattr(_get_ext(), "gate_sigmoid_topk_mxfp8_bf16")
-    except (ImportError, RuntimeError):
+    except (ImportError, RuntimeError) as exc:
+        logger.warning("fused gate extension unavailable: %s", exc)
         return False
 
 
@@ -378,7 +380,8 @@ def has_fast_moe_decode_ops() -> bool:
             and hasattr(ext, "rmsnorm_slice_pdl")
             and hasattr(ext, "situ_and_mul_pdl")
         )
-    except (ImportError, RuntimeError):
+    except (ImportError, RuntimeError) as exc:
+        logger.warning("fused gate extension unavailable: %s", exc)
         return False
 
 
@@ -496,7 +499,8 @@ def has_fused_sigmoid_mul_pdl() -> bool:
         return False
     try:
         return hasattr(_get_ext(), "fused_sigmoid_mul_pdl")
-    except (ImportError, RuntimeError):
+    except (ImportError, RuntimeError) as exc:
+        logger.warning("fused gate extension unavailable: %s", exc)
         return False
 
 
@@ -505,7 +509,8 @@ def has_extract_strided_bf16_pdl() -> bool:
         return False
     try:
         return hasattr(_get_ext(), "extract_strided_bf16_pdl")
-    except (ImportError, RuntimeError):
+    except (ImportError, RuntimeError) as exc:
+        logger.warning("fused gate extension unavailable: %s", exc)
         return False
 
 
@@ -542,7 +547,8 @@ def has_sampling_validate_and_mask() -> bool:
         return False
     try:
         return hasattr(_get_ext(), "sampling_validate_and_mask")
-    except (ImportError, RuntimeError):
+    except (ImportError, RuntimeError) as exc:
+        logger.warning("fused gate extension unavailable: %s", exc)
         return False
 
 
@@ -555,7 +561,8 @@ def has_sampling_splitv_softmax_validate() -> bool:
         return False
     try:
         return hasattr(_get_ext(), "sampling_splitv_softmax_validate")
-    except (ImportError, RuntimeError):
+    except (ImportError, RuntimeError) as exc:
+        logger.warning("fused gate extension unavailable: %s", exc)
         return False
 
 
@@ -568,7 +575,8 @@ def has_sampling_splitv_softmax_draw() -> bool:
         return False
     try:
         return hasattr(_get_ext(), "sampling_splitv_softmax_draw")
-    except (ImportError, RuntimeError):
+    except (ImportError, RuntimeError) as exc:
+        logger.warning("fused gate extension unavailable: %s", exc)
         return False
 
 
@@ -581,7 +589,8 @@ def has_assemble_gathered_logits_bf16() -> bool:
         return False
     try:
         return hasattr(_get_ext(), "assemble_gathered_logits_bf16")
-    except (ImportError, RuntimeError):
+    except (ImportError, RuntimeError) as exc:
+        logger.warning("fused gate extension unavailable: %s", exc)
         return False
 
 

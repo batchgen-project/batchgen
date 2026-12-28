@@ -6,9 +6,13 @@ kernel for BF16 plus a general BF16/FP16/FP32 path. AOT-only in production.
 
 from __future__ import annotations
 
+import logging
+
 import torch
 
 from batchgen_kernels import load_extension
+
+logger = logging.getLogger(__name__)
 
 _ext = None
 _ext_tried = False
@@ -24,7 +28,8 @@ def _get_ext():
                 "batchgen_kernels.common._C_situ_and_mul",
                 allow_dev_jit=False,
             )
-        except ImportError:
+        except ImportError as exc:
+            logger.warning("batchgen_kernels.common._C_situ_and_mul unavailable: %s", exc)
             _ext = None
     return _ext
 
