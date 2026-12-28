@@ -408,7 +408,8 @@ class BoundaryPlanner:
             )
 
         try:
-            kda_manager = ctx.sched.trajectories.kda_state_manager()
+            kda_mgr_fn = getattr(ctx.sched.trajectories, "kda_state_manager", None)
+            kda_manager = kda_mgr_fn() if callable(kda_mgr_fn) else None
             local_free_state_slots = (
                 int(kda_manager.get_stats().num_free_state_items)
                 if kda_manager is not None
@@ -975,7 +976,7 @@ class BoundaryPlanner:
         )
         if worker_view is None:
             worker_view = getattr(ctx.core_engine, "host_paged_kv_worker_view", None)
-        single_node_host_stats = ctx.facts.rank_ctx.num_nodes == 1
+        single_node_host_stats = getattr(ctx.facts.rank_ctx, "num_nodes", 1) == 1
         per_node_host_stats = (
             None
             if single_node_host_stats
@@ -986,6 +987,11 @@ class BoundaryPlanner:
 
         if ctx.facts.rank == 0:
             try:
+                _compute_kwargs = (
+                    {"per_rank_free_state_slots": per_rank_free_state_slots}
+                    if per_rank_free_state_slots
+                    else {}
+                )
                 decisions = _compute_decisions(ctx, kv, resolved_max_rank_bsz,
                     decode_uuids, global_seq_state, global_candidate_info,
                     per_rank_free, per_rank_total, chunk_size,
@@ -994,7 +1000,7 @@ class BoundaryPlanner:
                     )
                     if single_node_host_stats
                     else per_node_host_stats,
-                    per_rank_free_state_slots=per_rank_free_state_slots,
+                    **_compute_kwargs,
                 )
             except Exception as exc:
                 # Rank 0 owns the pure planner, but a malformed gathered state
