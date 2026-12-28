@@ -108,6 +108,7 @@ from typing import Dict, List, Optional
 
 import torch
 
+from batchgen.ops.attention.mla.kv_shard import KVShardStep
 from batchgen.ops.attention.mla.paged_decode import block_table_width
 from batchgen.cuda_graph.graph_manager import (
     BatchSizeBucketing,
@@ -186,6 +187,8 @@ def _mla_decode_graph_safe(
     num_valid_tokens,
     page_size_tokens,
     mla_schedule=None,
+    kv_step=None,
+    reduce_output=True,
 ):
     """The captured binding of `serving_modules.mla_decode_nope_core`.
 
@@ -206,14 +209,17 @@ def _mla_decode_graph_safe(
         hidden_states: (bucket, 1, hidden) post-input_layernorm activations.
         layer_idx: absolute layer index (paged-KV layer key).
         page_table: (bucket, max_pages) int32 static page table.
-        slot_indices: (bucket,) int32 page-table row per batch row.
-        token_indices: (bucket,) int32 absolute write position per batch row.
+        slot_indices: (bucket,) int32 page-table row each batch row WRITES
+            (-1: another rank of a context-parallel group stores the token).
+        token_indices: (bucket,) int32 this rank's write position per row.
         cache_seqlens: (bucket,) int32 context length including the new token.
         num_valid_tokens: (1,) int32 unpadded row count.
         page_size_tokens: tokens per KV page.
         mla_schedule: the step's ``paged_decode.DecodeSchedule`` shared by
             every MLA layer (whole-model graph), or None for a standalone
             per-layer capture, which then records its own inside the seam.
+        kv_step: the statics' ``KVShardStep`` (this rank's local lengths),
+            or None, which derives it from ``cache_seqlens`` in the core.
 
     Returns:
         (attn_output (bucket, 1, hidden), k_tensor (bucket, 1, 1, kv_dim)).
@@ -251,6 +257,8 @@ def _mla_decode_graph_safe(
         cache_seqlens=cache_seqlens,
         bind_kv_write=bind_kv_write,
         mla_schedule=mla_schedule,
+        kv_step=kv_step,
+        **({"reduce_output": False} if not reduce_output else {}),
     )
 
 
@@ -262,16 +270,32 @@ class _BucketStatics:
     """
 
     def __init__(self, bucket: int, max_pages: int, device, kda_slots, *,
-                 block_residual_columns: int = 0, hidden_size: int = 0,
-                 dtype=None, max_aux_pages: int = 0):
+                 kda_slots_plus1=None, block_residual_columns: int = 0, hidden_size: int = 0,
+                 dtype=None, max_aux_pages: int = 0, kv_shard=None):
         """``max_pages`` is the static table's column count: the decode
         seam's ``block_table_width`` of the manager's graph table, which may
         exceed the manager's own width (the extra columns stay page 0 and no
-        length reaches them)."""
+        length reaches them).
+
+        ``kv_shard`` is the decode attention group's KV object
+        (``batchgen.ops.attention.mla.kv_shard``). ``cache_seqlens`` hold the
+        whole sequences' lengths; the tables and the write targets are this
+        rank's. Under context parallel the step's local lengths and present
+        mask (``kv_step``) are static buffers refreshed with the batch, so
+        every MLA layer of the graph reads one copy; under replicated KV
+        ``kv_step`` is the lengths buffer itself and adds nothing."""
+        if kv_shard is None:
+            raise ValueError(
+                "decode graph statics need the decode attention group's KV "
+                "object (attn.kv_shard), set from the planned layout"
+            )
         self.bucket = bucket
+        self.kv_shard = kv_shard
         self.cache_seqlens = torch.ones(
             bucket, dtype=torch.int32, device=device
         )
+        # This rank's write position of each row's new token (its local
+        # position under context parallel).
         self.token_indices = torch.zeros(
             bucket, dtype=torch.int32, device=device
         )
@@ -279,6 +303,20 @@ class _BucketStatics:
         self.slot_indices = torch.arange(
             bucket, dtype=torch.int32, device=device
         )
+        # The rows this rank WRITES: ``slot_indices``, except -1 for a row
+        # whose new token another rank of the group stores (the paged write
+        # kernels skip slot < 0). Reads keep ``slot_indices``.
+        self.write_slot_indices = torch.arange(
+            bucket, dtype=torch.int32, device=device
+        )
+        if kv_shard.needs_lse:
+            self._local_seqlens = torch.ones(bucket, dtype=torch.int32, device=device)
+            self._present = torch.ones(
+                kv_shard.group_size, bucket, dtype=torch.bool, device=device
+            )
+            self.kv_step = KVShardStep(self._local_seqlens, self._present)
+        else:
+            self.kv_step = KVShardStep(self.cache_seqlens, None)
         self.num_valid_tokens = torch.zeros(
             1, dtype=torch.int32, device=device
         )
@@ -294,13 +332,23 @@ class _BucketStatics:
         )
         # View of KDAStateGPUManager's persistent slot buffer (M5.1) — bound,
         # not allocated.
+        self.kda_output = None
+        self.kda_slots_plus1 = kda_slots_plus1
         self.kda_slots = kda_slots
         self.block_residual = None
         if block_residual_columns:
-            self.block_residual = torch.empty(
-                bucket, block_residual_columns, hidden_size,
-                dtype=dtype, device=device,
-            )
+            if bucket >= 128:
+                # Bank-major storage makes each column slice contiguous on
+                # boundary writes and improves L2 coalescing across rows.
+                self.block_residual = torch.empty(
+                    block_residual_columns, bucket, hidden_size,
+                    dtype=dtype, device=device,
+                ).transpose(0, 1)
+            else:
+                self.block_residual = torch.empty(
+                    bucket, block_residual_columns, hidden_size,
+                    dtype=dtype, device=device,
+                )
 
     def arm_for_capture(self) -> None:
         """Neutral contents for warmup + capture: no KV writes (num_valid=0),
@@ -309,16 +357,32 @@ class _BucketStatics:
         self.num_valid_tokens.zero_()
         self.cache_seqlens.fill_(1)
         self.token_indices.zero_()
+        self.write_slot_indices.copy_(self.slot_indices)
         self.page_table.zero_()
         if self.aux_page_table is not None:
             self.aux_page_table.zero_()
         if self.block_residual is not None:
             self.block_residual.zero_()
+        self._refresh_kv_step()
+
+    def _refresh_kv_step(self) -> None:
+        """This rank's local lengths and the present mask from the whole
+        lengths (context parallel only; replicated KV reads the lengths)."""
+        if not self.kv_shard.needs_lse:
+            return
+        step = self.kv_shard.step(self.cache_seqlens)
+        self._local_seqlens.copy_(step.local_seqlens)
+        self._present.copy_(step.present)
 
     def refresh(self, bsz: int, cache_seqlens, token_indices, page_rows,
-                aux_page_rows=None) -> None:
+                aux_page_rows=None, write_targets=None) -> None:
         """Bind this step's batch into the static buffers (rows >= bsz are
-        padding: KV-write-skipped, page 0, seqlen 1)."""
+        padding: KV-write-skipped, page 0, seqlen 1).
+
+        ``token_indices`` are the new tokens' GLOBAL positions;
+        ``write_targets(positions, slots) -> (positions, slots)`` (the KV
+        manager's ``decode_write_targets``) turns them into this rank's
+        write positions and write slots. Required when ``bsz > 0``."""
         if self.aux_page_table is None and aux_page_rows is not None:
             raise RuntimeError(
                 "decode graph statics: this step gave auxiliary rows but the "
@@ -329,20 +393,34 @@ class _BucketStatics:
                 "decode graph statics: the auxiliary page table is allocated "
                 "but this step gave no auxiliary rows"
             )
+        if bsz > 0 and write_targets is None:
+            raise RuntimeError(
+                "decode graph statics: a non-empty step needs the KV manager's "
+                "write targets"
+            )
         self.num_valid_tokens.fill_(bsz)
         if bsz < self.bucket:
             self.cache_seqlens[bsz:].fill_(1)
             self.token_indices[bsz:].zero_()
+            self.write_slot_indices[bsz:].copy_(self.slot_indices[bsz:])
             self.page_table[bsz:].zero_()
             if self.aux_page_table is not None:
                 self.aux_page_table[bsz:].zero_()
         self.cache_seqlens[:bsz].copy_(cache_seqlens, non_blocking=True)
-        self.token_indices[:bsz].copy_(token_indices, non_blocking=True)
+        if bsz > 0:
+            tok_view = self.token_indices[:bsz]
+            slot_view = self.slot_indices[:bsz]
+            tok_view.copy_(token_indices, non_blocking=True)
+            write_tokens, write_slots = write_targets(tok_view, slot_view)
+            if write_tokens is not tok_view:
+                tok_view.copy_(write_tokens, non_blocking=True)
+            self.write_slot_indices[:bsz].copy_(write_slots, non_blocking=True)
         self.page_table[:bsz, : page_rows.shape[1]].copy_(
             page_rows, non_blocking=True
         )
         if self.aux_page_table is not None and bsz > 0:
             self.aux_page_table[:bsz].copy_(aux_page_rows, non_blocking=True)
+        self._refresh_kv_step()
 
 
 class KimiLinearSpanSegment:
@@ -410,6 +488,14 @@ class KimiLinearSpanSegment:
             0 if self.is_kda
             else self.attn.kv_lora_rank + self.attn.qk_rope_head_dim
         )
+        self.kv_dtype = dtype
+        if self.is_dsa:
+            config = getattr(layer.self_attn, "engine_config", None)
+            layout = getattr(config, "Host_Paged_KV_Config", None)
+            storage_dtype = getattr(layout, "storage_dtype", None)
+            if storage_dtype is not None:
+                self.kv_dim = layout.k_head_dim
+                self.kv_dtype = getattr(torch, storage_dtype)
 
     # -- CapturableSegment ------------------------------------------------
 
@@ -427,7 +513,7 @@ class KimiLinearSpanSegment:
         }
         if not self.is_kda:
             specs["k_tensor"] = TensorSpec(
-                ("batch_size", 1, 1, self.kv_dim), self.dtype
+                ("batch_size", 1, 1, self.kv_dim), self.kv_dtype
             )
         if self.is_dsa:
             specs["index_k"] = TensorSpec(
@@ -441,7 +527,13 @@ class KimiLinearSpanSegment:
         before warmup+capture, so the bindings are what the graph bakes in)."""
         self._buf = self._statics[bucket_size]
         if self.is_kda:
+            if (getattr(self.kda_state, "recurrent_layout", "kv") == "vk"
+                    and self._buf.kda_output is None):
+                self._buf.kda_output = self.kda_state.conv_q.new_empty(
+                    (1, bucket_size, self.attn.num_heads, self.attn.head_dim)
+                )
             self.kda_state.cur_decode_slots = self._buf.kda_slots
+            self.kda_state.cur_decode_slots_plus1 = self._buf.kda_slots_plus1
 
     def forward(
         self,
@@ -449,6 +541,15 @@ class KimiLinearSpanSegment:
         *,
         mla_schedule=None,
         kda_cu_seqlens=None,
+        mqa_prologue=None,
+        pending_add=None,
+        pending_gathered_add=None,
+        pending_ag_add=None,
+        attn_reduce_ipc=None,
+        attn_ar_ipc=None,
+        k_out=None,
+        index_k_out=None,
+        index_scales_out=None,
     ) -> Dict[str, torch.Tensor]:
         """The captured span: the ONE shared layer body under the graph
         operator set (graph-safe attention; ``layer.mlp`` on a fold-FFN span,
@@ -456,16 +557,50 @@ class KimiLinearSpanSegment:
         out-of-place prefix merges; the boundary snapshot written in place
         into the bucket-owned static buffer)."""
         attention = self._graph_attention
-        if mla_schedule is not None or kda_cu_seqlens is not None:
+        if (
+            mla_schedule is not None
+            or kda_cu_seqlens is not None
+            or mqa_prologue is not None
+            or k_out is not None
+            or index_k_out is not None
+            or index_scales_out is not None
+            or attn_reduce_ipc is not None
+            or attn_ar_ipc is not None
+        ):
 
             def attention(normed):
-                return self._graph_attention(
-                    normed, mla_schedule, kda_cu_seqlens,
+                attn_out, kv_outputs = self._graph_attention(
+                    normed,
+                    mla_schedule,
+                    kda_cu_seqlens,
+                    mqa_prologue,
+                    k_out=k_out,
+                    index_k_out=index_k_out,
+                    index_scales_out=index_scales_out,
+                    **({"reduce_output": False} if (
+                        attn_reduce_ipc is not None or attn_ar_ipc is not None
+                    ) else {}),
                 )
+                if attn_ar_ipc is not None and attn_reduce_ipc is None:
+                    hidden_2d = attn_out.reshape(-1, attn_out.shape[-1])
+                    out_2d = torch.empty_like(hidden_2d)
+                    attn_ar_ipc.all_reduce_bf16(hidden_2d, out_2d, max_ctas=0)
+                    attn_out = out_2d.view_as(attn_out)
+                return attn_out, kv_outputs
 
         ffn = self.layer.mlp if self.fold_ffn else None
         if self.use_block_residual:
             buf = self._buf.block_residual
+            fused_attn_reduce_res_norm = None
+            if attn_reduce_ipc is not None:
+                from .block_residual import apply_attn_res_rmsnorm_nvls
+
+                def fused_attn_reduce_res_norm(partial, prefix, bank):
+                    return apply_attn_res_rmsnorm_nvls(
+                        attn_reduce_ipc.ar_attn_res_rmsnorm, (partial,),
+                        prefix, bank, self.layer.mlp_res_proj,
+                        self.layer.mlp_res_norm, self.layer.post_attention_layernorm,
+                    )
 
             def append_boundary(flat_prefix, active):
                 # The captured path writes the current layer's pre-mix prefix
@@ -476,12 +611,20 @@ class KimiLinearSpanSegment:
                 buf[:, self.num_blocks_before].copy_(flat_prefix)
                 return buf[:, : self.num_blocks_after]
 
+            def boundary_write_target():
+                return buf[:, self.num_blocks_before], buf[:, : self.num_blocks_after]
+
             out = run_kimi_block_residual_layer_body(
                 layer=self.layer,
                 ops=KimiLayerBodyOps(
                     attn=attention,
                     ffn=ffn,
                     append_boundary=append_boundary,
+                    pending_add=pending_add,
+                    pending_gathered_add=pending_gathered_add,
+                    pending_ag_add=pending_ag_add,
+                    fused_attn_reduce_res_norm=fused_attn_reduce_res_norm,
+                    boundary_write_target=boundary_write_target,
                 ),
                 hidden_states=hidden_states,
                 block_residual=buf[:, : self.num_blocks_before],
@@ -491,6 +634,12 @@ class KimiLinearSpanSegment:
             out.pop("block_residual")
             return out
 
+        if any(value is not None for value in (
+            pending_add, pending_gathered_add, pending_ag_add, attn_reduce_ipc,
+        )):
+            raise ValueError(
+                "pending residuals and fused reduction require block-residual spans"
+            )
         return run_kimi_layer_body(
             layer=self.layer,
             ops=KimiLayerBodyOps(attn=attention, ffn=ffn),
@@ -502,6 +651,12 @@ class KimiLinearSpanSegment:
         normed,
         mla_schedule=None,
         kda_cu_seqlens=None,
+        mqa_prologue=None,
+        *,
+        k_out=None,
+        index_k_out=None,
+        index_scales_out=None,
+        reduce_output=True,
     ):
         """``(attn_out, kv_outputs)``: the attention output and the cache rows
         this step produced for the Host append (``k_tensor``; plus
@@ -513,6 +668,8 @@ class KimiLinearSpanSegment:
                 normed,
                 self.kda_state,
                 cu_seqlens=kda_cu_seqlens,
+                output_buffer=buf.kda_output,
+                **({"reduce_output": False} if not reduce_output else {}),
             )
             return attn_out, {}
         if self.is_dsa:
@@ -535,6 +692,7 @@ class KimiLinearSpanSegment:
                 layer_idx=self.layer_idx,
                 page_table=buf.page_table,
                 slot_indices=buf.slot_indices,
+                write_slot_indices=buf.write_slot_indices,
                 token_indices=buf.token_indices,
                 cache_seqlens=buf.cache_seqlens,
                 num_valid_tokens=buf.num_valid_tokens,
@@ -544,6 +702,12 @@ class KimiLinearSpanSegment:
                 aux_page_table=buf.aux_page_table,
                 aux_page_size=self.aux_page_size_tokens,
                 max_seqlen=self.max_aux_context,
+                kv_step=buf.kv_step,
+                mqa_prologue=mqa_prologue,
+                k_out=k_out,
+                index_k_out=index_k_out,
+                index_scales_out=index_scales_out,
+                **({"reduce_output": False} if not reduce_output else {}),
             )
             return step.attn_output, {
                 "k_tensor": step.k_tensor,
@@ -556,12 +720,14 @@ class KimiLinearSpanSegment:
                 normed,
                 layer_idx=self.layer_idx,
                 page_table=buf.page_table,
-                slot_indices=buf.slot_indices,
+                slot_indices=buf.write_slot_indices,
                 token_indices=buf.token_indices,
                 cache_seqlens=buf.cache_seqlens,
                 num_valid_tokens=buf.num_valid_tokens,
                 page_size_tokens=self.page_size_tokens,
                 mla_schedule=mla_schedule,
+                kv_step=buf.kv_step,
+                **({"reduce_output": False} if not reduce_output else {}),
             )
         return attn_out, {"k_tensor": k_tensor}
 
@@ -609,6 +775,7 @@ class KimiLinearDecodeGraph:
         compare_every: Optional[int] = None,
         rank: int = 0,
         deepep_ll: bool = False,
+        capture_context=None,
     ):
         self.model = model
         self.model_config = model_config
@@ -620,7 +787,10 @@ class KimiLinearDecodeGraph:
         self.bucketing = BatchSizeBucketing(
             list(buckets or DEFAULT_DECODE_GRAPH_BUCKETS)
         )
-        self.manager = CUDAGraphManager(self.bucketing, device=device)
+        self._capture_context = capture_context
+        self.manager = CUDAGraphManager(
+            self.bucketing, device=device, capture_context=capture_context,
+        )
         # fla autotune needs more warmup than the manager's default (2/1).
         self.manager.WARMUP_ITERATIONS = WARMUP_ITERATIONS
         self.manager.WARMUP_ITERATIONS_SUBSEQUENT = WARMUP_ITERATIONS
@@ -849,9 +1019,14 @@ class KimiLinearDecodeGraph:
         states to the outer CausalLM, which applied ``lm_head``; this driver
         call keeps that exact pair, so the step's logits are unchanged.
         Returns ``[local_bsz, 1, vocab]`` logits.
+
+        KV/index-key staging runs AFTER ``lm_head`` is enqueued so rank 0 does
+        not delay the TP8 LM-head AllGather behind its host-KV staging clones.
         """
-        hidden_states = self._run_whole_model(input_ids)
-        return self.model.lm_head(hidden_states)
+        hidden_states = self._run_whole_model(input_ids, stage_kv=False)
+        logits = self.model.lm_head(hidden_states)
+        self._stage_whole_kv()
+        return logits
 
     def end_decode_step(self) -> None:
         """Disarm the step (the retired model-forward hook's ``finally``)."""
@@ -992,6 +1167,7 @@ class KimiLinearDecodeGraph:
         from batchgen.models.moonshotai.kimi_linear.k3.fused_moe_mxfp4_resident import (
             ResidentEPMXFP4MoELayer,
         )
+
         from .moe_cuda_graph_segments import (
             K3MoEGraphBufferPool,
             K3MoEGraphSegment,
@@ -1042,16 +1218,24 @@ class KimiLinearDecodeGraph:
             self._fallback("K3 MoE layers have inconsistent graph topology")
             return False
 
-        moe_buckets = k3_moe_graph_buckets(self.bucketing.bucket_sizes, tp_size)
+        _, first_moe, first_resident = moe_layers[0]
+        shard = first_resident.shard
+        replicated_single_node = (
+            ep_world_size == tp_size
+            and first_resident.decode_impl != "marlin"
+            and not self.deepep_ll
+        )
+        self._moe_unpadded_single_node = replicated_single_node
+        moe_buckets = k3_moe_graph_buckets(
+            self.bucketing.bucket_sizes, tp_size, unpadded=replicated_single_node
+        )
         self.moe_bucketing = BatchSizeBucketing(moe_buckets)
         self.moe_manager = CUDAGraphManager(
-            self.moe_bucketing, device=self.device
+            self.moe_bucketing, device=self.device, capture_context=self._capture_context,
         )
         self.moe_manager.WARMUP_ITERATIONS = WARMUP_ITERATIONS
         self.moe_manager.WARMUP_ITERATIONS_SUBSEQUENT = WARMUP_ITERATIONS
 
-        _, first_moe, first_resident = moe_layers[0]
-        shard = first_resident.shard
         deepep_group = None
         if self.deepep_ll:
             import torch.distributed as dist
@@ -1067,6 +1251,12 @@ class KimiLinearDecodeGraph:
                     f"{dist.get_world_size() if dist.is_initialized() else None} "
                     f"!= EP world {ep_world_size}")
             deepep_group = dist.group.WORLD
+        shared_mod = getattr(first_moe, "shared_experts", None)
+        shared_inter = (
+            int(shared_mod.gate_proj.weight.shape[0])
+            if shared_mod is not None and getattr(shared_mod, "gate_proj", None) is not None
+            else 0
+        )
         self.moe_pool = K3MoEGraphBufferPool(
             world_size=first_resident.world_size,
             tp_size=tp_size,
@@ -1077,7 +1267,10 @@ class KimiLinearDecodeGraph:
             top_k=first_moe.top_k,
             expert_buckets=moe_buckets,
             device=self.device,
+            decode_impl=first_resident.decode_impl,
             deepep_group=deepep_group,
+            replicated_single_node=replicated_single_node,
+            shared_intermediate_size=shared_inter,
         )
         if deepep_group is not None:
             # Construct the NVSHMEM buffer now (a 16-rank handshake, ~11 s)
@@ -1101,7 +1294,7 @@ class KimiLinearDecodeGraph:
 
         for layer_idx, moe, resident in moe_layers:
             segment = K3MoEGraphSegment(
-                moe, resident, self.moe_pool, device=self.device
+                moe, resident, self.moe_pool, device=self.device, layer_idx=layer_idx
             )
             name = self._moe_name(layer_idx)
             self.moe_segments[layer_idx] = segment
@@ -1134,13 +1327,28 @@ class KimiLinearDecodeGraph:
             ResidentEPMXFP4MoELayer,
         )
 
-        ntp = int(
-            getattr(ResidentEPMXFP4MoELayer, "num_tokens_per_rank", 0) or 0
-        )
-        if ntp <= 0:
-            return None
-        tp_size = int(next(iter(self.moe_segments.values())).tp_size)
-        group_size = tp_size * ntp
+        if getattr(self, "_moe_unpadded_single_node", False):
+            group_size = int(
+                getattr(ResidentEPMXFP4MoELayer, "max_group_tokens", 0) or 0
+            )
+            if group_size <= 0:
+                group_size = int(getattr(self, "_bsz", 0) or 0)
+            if group_size <= 0:
+                ntp = int(
+                    getattr(ResidentEPMXFP4MoELayer, "num_tokens_per_rank", 0) or 0
+                )
+                if ntp <= 0:
+                    return None
+                tp_size = int(next(iter(self.moe_segments.values())).tp_size)
+                group_size = tp_size * ntp
+        else:
+            ntp = int(
+                getattr(ResidentEPMXFP4MoELayer, "num_tokens_per_rank", 0) or 0
+            )
+            if ntp <= 0:
+                return None
+            tp_size = int(next(iter(self.moe_segments.values())).tp_size)
+            group_size = tp_size * ntp
         try:
             return self.moe_bucketing.get_padded_size(group_size)
         except ValueError:
@@ -1185,7 +1393,7 @@ class KimiLinearDecodeGraph:
         tp_rank = int(first_moe.tp_rank)
         dtype = self.segments[0].dtype
         self.whole_manager = CUDAGraphManager(
-            self.bucketing, device=self.device
+            self.bucketing, device=self.device, capture_context=self._capture_context,
         )
         self.whole_manager.WARMUP_ITERATIONS = WARMUP_ITERATIONS
         self.whole_manager.WARMUP_ITERATIONS_SUBSEQUENT = WARMUP_ITERATIONS
@@ -1281,15 +1489,18 @@ class KimiLinearDecodeGraph:
         # only a subset of the transformer.
         if mode == "graph" and self._whole_model_ladder_available():
             ladder = {"whole_model": self._whole_model_ladder()}
-            for bucket in ladder["whole_model"]:
+            # Capture descending (largest bucket first) into the shared graph
+            # pool so the peak-sized bucket allocates pool blocks once and every
+            # smaller bucket reuses them.
+            for bucket in reversed(ladder["whole_model"]):
                 self._capture_whole_bucket(bucket)
         else:
             ladder = {"attention": list(self.bucketing.bucket_sizes)}
-            for bucket in ladder["attention"]:
+            for bucket in reversed(ladder["attention"]):
                 self._capture_bucket(bucket)
             if self._moe_built:
                 ladder["moe"] = list(self.moe_bucketing.bucket_sizes)
-                for bucket in ladder["moe"]:
+                for bucket in reversed(ladder["moe"]):
                     self._capture_moe_bucket(bucket)
         self._ladder_captured = True
         logger.info(
@@ -1465,9 +1676,12 @@ class KimiLinearDecodeGraph:
             moe_bucket = self._moe_group_bucket_for_step()
             if moe_bucket is not None and moe_bucket in self._moe_captured:
                 self._require_moe_shards_resident()
-                self._moe_ntp = moe_bucket // next(
-                    iter(self.moe_segments.values())
-                ).tp_size
+                if getattr(self, "_moe_unpadded_single_node", False):
+                    self._moe_ntp = moe_bucket
+                else:
+                    self._moe_ntp = moe_bucket // next(
+                        iter(self.moe_segments.values())
+                    ).tp_size
                 self._moe_group_bucket = moe_bucket
                 self._moe_bucket = moe_bucket
                 self._moe_step_active = True
@@ -1541,11 +1755,16 @@ class KimiLinearDecodeGraph:
             t["kv_stage_host_ms_avg"], t["kv_stage_samples"],
         )
 
-    def _run_whole_model(self, input_ids: torch.Tensor) -> torch.Tensor:
-        """Replay the captured transformer body and stage MLA KV once."""
+    def _run_whole_model(self, input_ids: torch.Tensor, *, stage_kv: bool = True) -> torch.Tensor:
+        """Replay the captured transformer body and optionally stage MLA KV."""
         if self.whole_manager is None or self.whole_segment is None:
             raise RuntimeError("K3 whole-model graph is active but not built")
         statics = self._statics[self._whole_bucket]
+        # Ensure any previous step's side-stream KV staging finished before
+        # graph.replay() overwrites _kv_key_buffer / index_key_buffer.
+        kv_done = getattr(self, "_kv_stage_done_event", None)
+        if kv_done is not None:
+            torch.cuda.current_stream(self.device).wait_event(kv_done)
         self._collect_whole_replay_sample()
         # Only bracket a replay when the previous pair has been consumed; the
         # events are reused, so re-recording a pending pair would drop it.
@@ -1562,19 +1781,53 @@ class KimiLinearDecodeGraph:
         if timed:
             end_event.record()
             self._whole_replay_pending = True
+        if self.device.type == "cuda" and AttnWrapperBase.current_phase_state().kv_append_callback is not None:
+            ev = getattr(self, "_whole_graph_done_event", None)
+            if ev is None:
+                ev = self._whole_graph_done_event = torch.cuda.Event()
+            ev.record(torch.cuda.current_stream(self.device))
         self._whole_replays += 1
 
         # The outer CausalLM applies lm_head after this method returns. Keep
         # only real local rows; the graph is globally bucketed so all ranks
         # execute identical collective shapes.
         hidden_states = graph_out["hidden_states"][: self._bsz]
+        if stage_kv:
+            self._stage_whole_kv()
+        self._maybe_log_whole_telemetry()
+        return hidden_states
+
+    def _stage_whole_kv(self) -> None:
         callback = AttnWrapperBase.current_phase_state().kv_append_callback
-        kv_buffer = self.whole_segment._kv_key_buffer
-        if callback is not None and kv_buffer is not None and self._bsz > 0:
-            # One device clone for the compact MLA stack, then one lightweight
-            # callback per MLA layer.  The graph buffer is physically dense,
-            # while the callback still receives the logical engine layer id.
-            stage_start = time.perf_counter()
+        kv_buffer = self.whole_segment._kv_key_buffer if self.whole_segment is not None else None
+        if callback is None or kv_buffer is None or self._bsz <= 0:
+            return
+        # Run the compact MLA + index-key clones on a side stream waiting on
+        # _whole_graph_done_event so they overlap lm_head + sampling instead of
+        # serializing on the compute stream.
+        stage_start = time.perf_counter()
+        if self.device.type == "cuda":
+            kv_stream = getattr(self, "_kv_stage_stream", None)
+            if kv_stream is None:
+                kv_stream = self._kv_stage_stream = torch.cuda.Stream(device=self.device)
+            ev = getattr(self, "_whole_graph_done_event", None)
+            if ev is not None:
+                kv_stream.wait_event(ev)
+            else:
+                kv_stream.wait_stream(torch.cuda.current_stream(self.device))
+            with torch.cuda.stream(kv_stream):
+                staged = kv_buffer[:, : self._bsz].clone()
+                for logical_layer_idx in self.whole_segment._primary_kv_layers:
+                    physical_layer_idx = self.whole_segment._logical_to_physical_kv[
+                        logical_layer_idx
+                    ]
+                    callback(logical_layer_idx, staged[physical_layer_idx], None)
+                self._append_whole_index_keys()
+            done_ev = getattr(self, "_kv_stage_done_event", None)
+            if done_ev is None:
+                done_ev = self._kv_stage_done_event = torch.cuda.Event()
+            done_ev.record(kv_stream)
+        else:
             staged = kv_buffer[:, : self._bsz].clone()
             for logical_layer_idx in self.whole_segment._primary_kv_layers:
                 physical_layer_idx = self.whole_segment._logical_to_physical_kv[
@@ -1582,14 +1835,10 @@ class KimiLinearDecodeGraph:
                 ]
                 callback(logical_layer_idx, staged[physical_layer_idx], None)
             self._append_whole_index_keys()
-            # Host cost of issuing the staging work, not its device time: the
-            # clone and the callbacks are asynchronous and must stay that way.
-            self._whole_kv_stage_host_ms += (
-                time.perf_counter() - stage_start
-            ) * 1e3
-            self._whole_kv_stage_samples += 1
-        self._maybe_log_whole_telemetry()
-        return hidden_states
+        self._whole_kv_stage_host_ms += (
+            time.perf_counter() - stage_start
+        ) * 1e3
+        self._whole_kv_stage_samples += 1
 
     def _run_layer(self, layer_idx: int, hidden_states: torch.Tensor):
         segment = self.segments[layer_idx]
@@ -1730,22 +1979,42 @@ class KimiLinearDecodeGraph:
     def _bucket_statics(self, bucket: int) -> _BucketStatics:
         statics = self._statics.get(bucket)
         if statics is None:
-            slots = KimiLinearKDAWrapper.state_manager.prepare_decode_step(
-                [GRAPH_SCRATCH_SEQ_ID] * bucket
+            manager = KimiLinearKDAWrapper.state_manager
+            slots = manager.prepare_decode_step(
+                [GRAPH_SCRATCH_SEQ_ID] * bucket, live_count=0
             )
             statics = _BucketStatics(
                 bucket,
                 self._static_pages,
                 self.device,
                 slots,
+                kda_slots_plus1=manager.get_prepared_state_slots_plus1(),
                 block_residual_columns=self._block_residual_columns,
                 hidden_size=self.model_config.hidden_size,
                 dtype=(self.segments[0].dtype
                        if self._uses_block_residual else None),
                 max_aux_pages=self._max_aux_pages,
+                kv_shard=self._decode_kv_shard(),
             )
             self._statics[bucket] = statics
         return statics
+
+    def _decode_kv_shard(self):
+        """The decode attention group's KV object, which the strategy manager
+        puts on every MLA attention module from the planned layout (one
+        object for all of them)."""
+        for layer in self.model.model.layers:
+            if layer.is_linear_attn:
+                continue
+            attn = getattr(layer.self_attn, "module", layer.self_attn)
+            kv_shard = getattr(attn, "kv_shard", None)
+            if kv_shard is None:
+                raise RuntimeError(
+                    "decode graph: an MLA attention module carries no kv_shard; "
+                    "the strategy manager sets it from the planned layout"
+                )
+            return kv_shard
+        raise RuntimeError("decode graph: the model has no MLA attention layer")
 
     def _capture_bucket(self, bucket: int) -> None:
         """Warm up + capture all spans for one bucket (first use of it)."""
@@ -1753,7 +2022,7 @@ class KimiLinearDecodeGraph:
         # Point every row at the scratch slot and disable the KV write, so the
         # warmup iterations cannot touch a live sequence's state.
         KimiLinearKDAWrapper.state_manager.prepare_decode_step(
-            [GRAPH_SCRATCH_SEQ_ID] * bucket
+            [GRAPH_SCRATCH_SEQ_ID] * bucket, live_count=0
         )
         statics.arm_for_capture()
 
@@ -1801,18 +2070,16 @@ class KimiLinearDecodeGraph:
             raise RuntimeError("K3 whole-model graph manager is not initialized")
         statics = self._bucket_statics(bucket)
         KimiLinearKDAWrapper.state_manager.prepare_decode_step(
-            [GRAPH_SCRATCH_SEQ_ID] * bucket
+            [GRAPH_SCRATCH_SEQ_ID] * bucket, live_count=0
         )
         statics.arm_for_capture()
         self._collective_capture_barrier(self.device)
         start = time.perf_counter()
         free_before, _ = torch.cuda.mem_get_info(self.device)
-        # Buckets capture lazily one at a time, so the manager's "first bucket"
-        # warmup (3 eager forwards, ~1 s: fla autotune + JIT) would repeat for
-        # every bucket; after the first whole-model capture one eager forward
-        # is enough (r35b: 6 in-wall captures at ~2.4 s each).
+        # The first eager pass can discover a winner. Prepare its per-bucket
+        # routing metadata and body workspace on the second pass, before capture.
         self.whole_manager.WARMUP_ITERATIONS = (
-            WARMUP_ITERATIONS if not self._whole_captured else 1
+            WARMUP_ITERATIONS if not self._whole_captured else 2
         )
         self.whole_manager.warmup_and_capture_buckets([bucket])
         torch.cuda.synchronize(self.device)
@@ -1846,7 +2113,9 @@ class KimiLinearDecodeGraph:
         self._statics = {}
         self.segments = {}
         self._built = False
-        self.manager = CUDAGraphManager(self.bucketing, device=self.device)
+        self.manager = CUDAGraphManager(
+            self.bucketing, device=self.device, capture_context=self._capture_context,
+        )
         self.manager.WARMUP_ITERATIONS = WARMUP_ITERATIONS
         self.manager.WARMUP_ITERATIONS_SUBSEQUENT = WARMUP_ITERATIONS
 
@@ -1917,9 +2186,10 @@ class KimiLinearDecodeGraph:
             recurrent = state_manager.get_recurrent_tensors()
             conv = state_manager.get_conv_tensors()
             prepared = state_manager._prepared_state_slots
+            shifted = state_manager._prepared_state_slots_plus1
             kda_state = tuple(
                 self._tensor_signature(t)
-                for t in (recurrent, *conv, prepared)
+                for t in (recurrent, *conv, prepared, shifted)
             )
         aux_state = ()
         if self._has_dsa:
@@ -1937,6 +2207,7 @@ class KimiLinearDecodeGraph:
             self._tensor_signature(storage),
             self._tensor_signature(k_cache),
             kda_state,
+            getattr(state_manager, "recurrent_layout", "kv"),
             int(kv_manager.config.page_size_tokens),
             aux_state,
         )
@@ -1995,16 +2266,28 @@ class KimiLinearDecodeGraph:
 
     def _append_whole_index_keys(self) -> None:
         """The whole-model graph's staged index keys, one aux append per DSA
-        layer (logical engine layer ids, like the latent)."""
+        layer (logical engine layer ids, like the latent).
+
+        Snapshot the entire [num_dsa_layers, bsz, ...] staging slab in two
+        contiguous clones instead of 2*num_dsa_layers per-layer eager clones.
+        """
         segment = self.whole_segment
         if segment is None or not segment.index_key_layers:
             return
+        callback = AttnWrapperBase.current_phase_state().kv_append_callback_aux
+        if callback is None:
+            if AttnWrapperBase.current_phase_state().kv_append_callback is not None:
+                raise RuntimeError(
+                    f"Kimi-K3.1 DSA layer {segment.index_key_layers[0]}: a latent Host append "
+                    "callback is bound but no auxiliary one is"
+                )
+            return
+        if self._bsz <= 0:
+            return
+        all_k = segment.index_key_buffer[:, : self._bsz].clone()
+        all_scales = segment.index_scale_buffer[:, : self._bsz].clone()
         for position, layer_idx in enumerate(segment.index_key_layers):
-            self._append_index_keys(
-                layer_idx,
-                segment.index_key_buffer[position],
-                segment.index_scale_buffer[position],
-            )
+            callback(layer_idx, all_k[position], None, all_scales[position])
 
     # ------------------------------------------------------------------ #
     #  Per-step static refresh                                            #
@@ -2062,7 +2345,7 @@ class KimiLinearDecodeGraph:
         padded_ids = list(seq_ids)
         if bucket > bsz:
             padded_ids += [GRAPH_SCRATCH_SEQ_ID] * (bucket - bsz)
-        state_manager.prepare_decode_step(padded_ids)
+        state_manager.prepare_decode_step(padded_ids, live_count=bsz)
 
         if bsz == 0:
             # Empty DP rank: no batch tensors on the wrapper; every row is
@@ -2082,6 +2365,7 @@ class KimiLinearDecodeGraph:
             bsz, cache_seqlens, token_indices, page_table[:bsz, : self._max_pages],
             None if aux_page_table is None
             else aux_page_table[:bsz, : self._max_aux_pages],
+            write_targets=AttnWrapperBase.current_phase_state().gpu_paged_kv_manager.decode_write_targets,
         )
 
         if self._compare_step:
@@ -2098,14 +2382,27 @@ class KimiLinearDecodeGraph:
         """Row-wise copy of this batch's KDA state so the eager reference can
         run without advancing the live pools."""
         idx = self._slot_index_long
-        clone = KDALayerState(
-            None,
-            state.conv_q.index_select(0, idx),
-            state.conv_k.index_select(0, idx),
-            state.conv_v.index_select(0, idx),
-            state.recurrent_pool.index_select(0, idx),
-        )
+        layout = getattr(state, "recurrent_layout", "kv")
+        if state.conv_qkv_pool is not None and state.recurrent_pool_with_null is not None:
+            # Keep slot zero private and remap live rows into contiguous slots.
+            rows = torch.cat((idx.new_zeros(1), idx + 1))
+            if layout == "vk":
+                history_first = state.conv_qkv_pool.transpose(1, 2)
+                conv = history_first.index_select(0, rows).transpose(1, 2)
+            else:
+                conv = state.conv_qkv_pool.index_select(0, rows)
+            recurrent = state.recurrent_pool_with_null.index_select(0, rows)
+            clone = KDALayerState(None, *conv[1:].chunk(3, dim=1), recurrent[1:],
+                                  conv, recurrent, recurrent_layout=layout)
+        elif layout == "kv":
+            clone = KDALayerState(
+                None, state.conv_q.index_select(0, idx), state.conv_k.index_select(0, idx),
+                state.conv_v.index_select(0, idx), state.recurrent_pool.index_select(0, idx),
+            )
+        else:
+            raise RuntimeError("vk KDA comparison requires null-aware backing pools")
         clone.cur_decode_slots = self._compare_arange
+        clone.cur_decode_slots_plus1 = self._compare_arange + 1
         return clone
 
     def _eager_span(self, segment, hidden_states) -> Dict[str, torch.Tensor]:

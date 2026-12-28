@@ -63,3 +63,28 @@ def test_lm_head_keeps_the_linear_call_contract(monkeypatch):
     head = vp.VocabParallelLMHead(shards[1].clone(), V, G, tp_group=None)
     assert head.out_features == V and head.in_features == H and head.bias is None
     torch.testing.assert_close(head(h), ref)
+
+
+@pytest.mark.parametrize("rows,packed", [(128, True), (360, True), (512, True), (614, True), (615, False)])
+def test_lm_head_packed_gather_payload_boundary(monkeypatch, rows, packed):
+    from unittest.mock import Mock
+
+    cols = 20480
+    local = torch.arange(cols, dtype=torch.float32).remainder(17).bfloat16().repeat(rows, 1)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    monkeypatch.setattr(vp.F, "linear", lambda *args: local)
+    # The local slab, including values crossing BF16 pairs, must be unchanged.
+    def gather(out, value, group=None):
+        out.view(8, rows, cols).copy_(value.view(rows, cols).unsqueeze(0).expand(8, -1, -1))
+
+    ordinary = Mock(side_effect=gather)
+    def packed_gather(value, out):
+        gather(out.view(torch.bfloat16), value.view(torch.bfloat16))
+    fast = Mock(side_effect=packed_gather)
+    monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", ordinary)
+    head = vp.VocabParallelLMHead(torch.empty(cols, 1, dtype=torch.bfloat16), cols * 8, 8, None)
+    head._decode_tp_all_gather_fp32 = fast
+    result = head(torch.empty(rows, 1, dtype=torch.bfloat16))
+    assert torch.equal(result, local.repeat(1, 8))
+    assert fast.call_count == int(packed)
+    assert ordinary.call_count == int(not packed)

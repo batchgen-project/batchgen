@@ -32,7 +32,8 @@ mode is ``streamed_sp8``; resident-EP prefill stays a batch-level override.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
+from fractions import Fraction
 from types import MappingProxyType
 from typing import Mapping
 
@@ -59,7 +60,19 @@ class K3Geometry:
     mla_layers: int = 24
     mla_latent_width: int = 576  # kv_lora_rank 512 + rope 64, BF16
     hidden_size: int = 7168
-    kda_slot_bytes: int = int(53.57 * _MIB)  # TP8 conv + recurrent state per sequence per rank
+    # Historical budget measurements include one index per slot. Use the
+    # indexed and null row costs below for the current allocator.
+    kda_slot_bytes: int = 69 * (96 // 8) * 128 * (128 * 4 + 3 * (4 - 1) * 2) + 4
+
+    @property
+    def kda_null_slot_bytes(self) -> int:
+        """Recurrent and convolution storage without a public slot index."""
+        return self.kda_slot_bytes - 4
+
+    @property
+    def kda_indexed_slot_bytes(self) -> int:
+        """Live state row with both zero-based and one-based int32 indices."""
+        return self.kda_slot_bytes + 4
 
     @property
     def kv_bytes_per_token(self) -> int:
@@ -77,6 +90,20 @@ class K3Geometry:
 
 K3_GEOMETRY = K3Geometry()
 
+
+def dcp_query_weight_bytes(*, layers=K3_GEOMETRY.mla_layers, heads=96, q_head_dim=192,
+                           q_lora_rank=1536, nope_dim=128, kv_lora_rank=512) -> int:
+    """Extra resident BF16 weight bytes per rank, relative to head-sharded DSA."""
+    if heads % K3_PROFILE_ATTENTION_GROUP_SIZE:
+        raise ValueError("Replicated DSA queries require complete TP head groups")
+    local_heads = heads // K3_PROFILE_ATTENTION_GROUP_SIZE
+    # Prefill's local query projection aliases the decode slab. Its interleaved
+    # K/V shard stays resident beside the separate contiguous all-head K matrix.
+    extra_q = (heads - local_heads) * q_head_dim * q_lora_rank
+    all_head_k = heads * nope_dim * kv_lora_rank
+    return layers * (extra_q + all_head_k) * 2
+
+
 #: Device memory one node row of a streamed K3 prefill pass needs on top of
 #: what is in use when the pass starts, per rank. MEASURED 2026-11-19 on a
 #: 4-node H200 group (Kimi-K3.1-Pro): a 262,144-row pass raised the reserved
@@ -89,6 +116,38 @@ K3_PREFILL_ACTIVATION_BYTES_PER_ROW = (112.1e9 - 46.1e9) / 262_144
 #: Device memory left unplanned beside a cap-sized pass: allocator
 #: fragmentation and the parts of a pass that do not grow with its rows.
 K3_STREAMED_PREFILL_HEADROOM_GIB = 4.0
+
+
+#: ``torch.ops._C_custom_ar.meta_size()`` of the serving vLLM build: the
+#: synchronization Signal block at the head of the transport's meta buffer.
+CUSTOM_AR_META_SIZE_BYTES = 4_864
+
+
+def decode_custom_allreduce_device_gib() -> float:
+    """Per-rank device GiB the default-ON decode TP-sum transport holds.
+
+    Exact identity (custom_allreduce_adapter.custom_allreduce_device_bytes)
+    over the measured meta size; the adapter recomputes the same figure from
+    the live vLLM build at decode configure and logs it, so a serving vLLM
+    whose meta size drifted from this constant is visible in the lifetime log.
+    """
+    from batchgen.distributed.device_communicators.custom_allreduce_adapter import (
+        custom_allreduce_device_bytes,
+    )
+
+    return custom_allreduce_device_bytes(CUSTOM_AR_META_SIZE_BYTES) / _GIB
+
+
+def decode_mixed_comm_device_gib() -> float:
+    """Per-rank decode-time VMM GiB held by the 3-handler FlashInfer mixed_comm transport.
+
+    Physical VMM backing is released on prefill entry and restored on decode entry.
+    """
+    from batchgen.distributed.device_communicators.mixed_comm_adapter import (
+        MIXED_COMM_TP8_3HANDLER_VMM_BYTES,
+    )
+
+    return MIXED_COMM_TP8_3HANDLER_VMM_BYTES / _GIB
 
 
 def streamed_prefill_workspace_bytes(token_cap: int) -> int:
@@ -178,10 +237,44 @@ class K3DecodeBudget:
     graph_reserve_gib: float
     full_length_tokens: int
     source: str
+    # Transport storage already included in the measured/derived non-slot base.
+    transport_gib: float = 0.0
+
+    def for_launch(self, *, total_bytes: int, memory_fraction: float | None,
+                   transport: str | None, resident_query_bytes: int = 0) -> K3DecodeBudget:
+        transport_gib = self.transport_gib
+        if transport == "nccl":
+            transport_gib = 0.0
+        elif transport == "custom_ar":
+            transport_gib = decode_custom_allreduce_device_gib()
+        elif transport == "mixed_comm":
+            transport_gib = decode_mixed_comm_device_gib()
+        elif transport is not None:
+            raise ValueError(f"Unknown decode collective backend {transport!r}")
+        fraction = self.gpu_memory_frac if memory_fraction is None else memory_fraction
+        if not 0 < fraction <= 1:
+            raise ValueError("decode memory fraction must be in (0, 1]")
+        extra_gib = resident_query_bytes / _GIB
+        return replace(
+            self, device_total_gib=total_bytes / _GIB, gpu_memory_frac=fraction,
+            non_slot_base_gib=(self.non_slot_base_gib - self.transport_gib
+                               + transport_gib + extra_gib),
+            prefill_non_expert_gib=self.prefill_non_expert_gib + extra_gib,
+            transport_gib=transport_gib,
+        )
 
     @property
     def budget_gib(self) -> float:
         return self.device_total_gib * self.gpu_memory_frac
+
+
+# Packed FP8 primary MLA KV (656 B/token/layer across 24 MLA layers).
+K3_FP8_PACKED_KV_BYTES_PER_TOKEN = 24 * 656
+
+# Per-GPU HBM delta of keeping routed_expert_down_proj [3584, 7168] and
+# routed_expert_up_proj [7168, 3584] replicated instead of TP8-sharded across
+# 92 MoE layers: 92 * 2 * (3584 - 448) * 7168 * 2 = 8,272,216,064 B.
+K3_REPLICATED_LATENT_DELTA_BYTES = 92 * 2 * (3584 - 448) * 7168 * 2
 
 
 def solve_kda_user_slots(
@@ -189,24 +282,53 @@ def solve_kda_user_slots(
     *,
     extra_physical_slots: int,
     geometry: K3Geometry = K3_GEOMETRY,
-) -> float:
-    """Sequences the decode budget sustains to full length.
+    kv_bytes_per_token: int | None = None,
+    local_context_tokens: int | None = None,
+) -> Fraction:
+    """User slots funded beside resident weights, graph and non-user state.
 
-    Slots and GPU KV compete for the memory above the non-slot base. A slot
-    is held from prefill until completion, so the count is solved at FULL
-    length: ``S * (slot + kv(full_length)) = budget - base - graph reserve -
-    extra physical slots``. Returns the real-valued solution; a row takes a
-    TP-size multiple at or below it.
+    The local context includes the last allocated KV page on the binding rank.
+    The profile reference is BF16 replicated KV at its full-length target.
     """
-    slot_gib = geometry.kda_slot_bytes / _GIB
-    kv_gib = geometry.kv_bytes_per_token * budget.full_length_tokens / _GIB
-    free_gib = (
-        budget.budget_gib
-        - budget.non_slot_base_gib
-        - budget.graph_reserve_gib
-        - extra_physical_slots * slot_gib
+    context = budget.full_length_tokens if local_context_tokens is None else local_context_tokens
+    kv_bpt = geometry.kv_bytes_per_token if kv_bytes_per_token is None else kv_bytes_per_token
+    if context < 1 or kv_bpt < 1 or extra_physical_slots < 0:
+        raise ValueError("KDA sizing needs positive KV geometry and nonnegative reserved slots")
+    fixed_bytes = round((budget.non_slot_base_gib + budget.graph_reserve_gib) * _GIB)
+    available = (
+        int(budget.budget_gib * _GIB) - fixed_bytes
+        - geometry.kda_null_slot_bytes
+        - extra_physical_slots * geometry.kda_indexed_slot_bytes
     )
-    return free_gib / (slot_gib + kv_gib)
+    return Fraction(available, geometry.kda_indexed_slot_bytes + context * kv_bpt)
+
+
+def single_node_replicated_latent_fits(
+    profile: "K3EngineProfile",
+    *,
+    kv_bytes_per_token: int,
+    extra_physical_slots: int = 17,
+) -> bool:
+    """Whether single-node B300 sustains ``profile.kda_user_slots`` with
+    replicated ``routed_expert_{down,up}_proj`` (eliminating the MoE dispatch
+    all-gather and merging the routed latent + shared-expert reductions into
+    one BF16 all-reduce).
+    """
+    if profile.family != MachineFamily.B300 or profile.num_nodes != 1:
+        return False
+    replicated_budget = replace(
+        profile.decode_budget,
+        non_slot_base_gib=(
+            profile.decode_budget.non_slot_base_gib
+            + K3_REPLICATED_LATENT_DELTA_BYTES / _GIB
+        ),
+    )
+    solved = solve_kda_user_slots(
+        replicated_budget,
+        extra_physical_slots=extra_physical_slots,
+        kv_bytes_per_token=int(kv_bytes_per_token),
+    )
+    return solved >= float(profile.kda_user_slots)
 
 
 @dataclass(frozen=True)
@@ -217,7 +339,8 @@ class K3EngineProfile:
     num_nodes: int
     shard_latent_projections: bool
     shard_vocab_parallel: bool
-    #: Per-node decode admission cap (= user-visible KDA state slots).
+    #: Measured per-node admission cap, or the replicated BF16 reference
+    #: for a kv-solve profile. Such profiles solve again for each launch.
     kda_user_slots: int
     #: How ``kda_user_slots`` was chosen: "kv-solve" (``solve_kda_user_slots``
     #: on ``decode_budget``) or "measured: ..." / "inherited: ...".
@@ -253,6 +376,19 @@ def k3_profile_knob_names() -> tuple[str, ...]:
 
 #: The streamed cap the Blackwell rows ran under the retired memory tiers.
 _INHERITED_STREAMED_CAP = 524_288
+_SM103_GROUPED_CHUNK_ROWS = 65_536
+_SM103_GROUPED_SOURCE = "SM103: 64K node rows per grouped GEMM"
+# Single-node EP8 starts overlap at 8K TP-rounded node rows. At the
+# streamed cap each half-wave contains 32K local rows, gathered into
+# 256K node rows and split into four 64K fused calls per rank.
+_B300_W8_STRIPE_THRESHOLD_ROWS = 8_192
+# Multi-node Blackwell profiles retain the original padding allowance.
+# Up to TP-1 extra rows above the aligned cap occupy one more TP group.
+_BLACKWELL_STRIPE_THRESHOLD_ROWS = _INHERITED_STREAMED_CAP + K3_PROFILE_ATTENTION_GROUP_SIZE
+_BLACKWELL_STRIPE_SOURCE = (
+    "Derived from the inherited Blackwell streamed token cap plus one "
+    "TP group for row alignment. The admission cap stays unchanged."
+)
 #: H200 streamed cap: far above the weight-stream crossover of the family
 #: (compute hides the stream), and a size whose pass fits beside a prefix
 #: pool. A larger pass buys no speed once compute is saturated.
@@ -489,33 +625,61 @@ _H200_W32 = K3EngineProfile(
 # = 0.1578 GiB, so S = 57.56 / 0.1578 = 364.8; the largest TP-size multiple
 # below it is 360. A K3.1 run at frac 0.95 peaked at 254.65 GiB in use
 # (2026-11-10), so the 0.95 budget leaves ~13 GiB of the device untouched.
-# Every prefill knob keeps the value this machine ran under the retired
-# memory tiers; streamed waves of 448K tokens prefilled without running out
-# of memory (2026-11-10).
+# The streamed token cap keeps the value validated under the prior memory
+# model; streamed waves prefilled without running out of memory. The base
+# measurement predates the custom AR decode TP-sum transport (default-ON);
+# its exact per-rank device bytes are added to the non-slot base below.
+#: The decode-configure base measurement ran under the NCCL-only transport;
+#: the default-ON custom AR transport adds its exact per-rank device bytes
+#: on top for the layout that runs it (W8).
+_SINGLE_NODE_NCCL_NON_SLOT_BASE_GIB = 208.13 - 273 * K3_GEOMETRY.kda_slot_bytes / _GIB
+
+_SINGLE_NODE_DECODE_BUDGET = K3DecodeBudget(
+    transport_gib=decode_custom_allreduce_device_gib(),
+    device_total_gib=267.68,
+    gpu_memory_frac=0.95,
+    non_slot_base_gib=(
+        _SINGLE_NODE_NCCL_NON_SLOT_BASE_GIB + decode_custom_allreduce_device_gib()
+    ),
+    prefill_non_expert_gib=39.96,  # reference prefill residency with 273 physical slots
+    graph_reserve_gib=2.0,
+    full_length_tokens=4096,
+    source=(
+        "MEASURED decode configure under the NCCL transport "
+        "(see the row comment) plus DERIVED custom AR device bytes "
+        "(decode_custom_allreduce_device_gib: the default-ON decode "
+        "TP-sum transport allocates them at decode configure); "
+        "prefill non-expert ESTIMATED as the reference first-iteration "
+        "use plus the extra KDA slots of this row"
+    ),
+)
+
+_SINGLE_NODE_REFERENCE_SLOTS = (
+    solve_kda_user_slots(_SINGLE_NODE_DECODE_BUDGET, extra_physical_slots=17)
+    // K3_PROFILE_ATTENTION_GROUP_SIZE * K3_PROFILE_ATTENTION_GROUP_SIZE
+)
+
 _B300_W8 = K3EngineProfile(
     family=MachineFamily.B300,
     num_nodes=1,
     shard_latent_projections=True,
     shard_vocab_parallel=True,
-    kda_user_slots=360,
+    kda_user_slots=_SINGLE_NODE_REFERENCE_SLOTS,
     kda_slots_basis="kv-solve",
     prefill_micro_batch_token_cap=_INHERITED_STREAMED_CAP,
     resident_ep_prefill_token_cap=_H200_RESIDENT_CAP,
     resident_prefill_chunk_rows=_H200_RESIDENT_CHUNK_ROWS,
-    prefill_grouped_chunk_rows=_H200_GROUPED_CHUNK_ROWS,
-    prefill_collective_stripe_threshold_rows=_H200_STRIPE_THRESHOLD_ROWS,
-    prefix_pool_workspace_bytes=_H200_PREFIX_POOL_BYTES,
-    decode_budget=K3DecodeBudget(
-        device_total_gib=267.68,
-        gpu_memory_frac=0.95,
-        non_slot_base_gib=208.13 - 273 * 53.57 / 1024,
-        prefill_non_expert_gib=39.96 + (360 + 17 - 273) * 53.57 / 1024,
-        graph_reserve_gib=2.0,
-        full_length_tokens=4096,
-        source=(
-            "MEASURED 2026-11-09 decode configure (see the row comment); "
-            "prefill non-expert ESTIMATED as the measured H200 first-iteration "
-            "use plus the extra KDA slots of this row"
+    prefill_grouped_chunk_rows=_SM103_GROUPED_CHUNK_ROWS,
+    prefill_collective_stripe_threshold_rows=_B300_W8_STRIPE_THRESHOLD_ROWS,
+    prefix_pool_workspace_bytes=streamed_prefill_workspace_bytes(
+        _INHERITED_STREAMED_CAP
+    ),
+    decode_budget=replace(
+        _SINGLE_NODE_DECODE_BUDGET,
+        prefill_non_expert_gib=(
+            _SINGLE_NODE_DECODE_BUDGET.prefill_non_expert_gib
+            + (K3_GEOMETRY.kda_null_slot_bytes + 4 * (_SINGLE_NODE_REFERENCE_SLOTS + 17)) / _GIB
+            + (_SINGLE_NODE_REFERENCE_SLOTS + 17 - 273) * K3_GEOMETRY.kda_slot_bytes / _GIB
         ),
     ),
     sources=MappingProxyType({
@@ -530,16 +694,112 @@ _B300_W8 = K3EngineProfile(
         ),
         "resident_ep_prefill_token_cap": _INHERITED_H200,
         "resident_prefill_chunk_rows": _INHERITED_H200,
-        "prefill_grouped_chunk_rows": _INHERITED_H200,
-        "prefill_collective_stripe_threshold_rows": _INHERITED_H200,
-        "prefix_pool_workspace_bytes": _INHERITED_H200,
-    }),
-    derivation_exceptions=MappingProxyType({
+        "prefill_grouped_chunk_rows": _SM103_GROUPED_SOURCE,
+        "prefill_collective_stripe_threshold_rows": (
+            "Single-node EP8 overlap policy: two balanced stripes from "
+            "8192 node rows."
+        ),
         "prefix_pool_workspace_bytes": (
-            "tracked: smaller than one cap-sized pass at the measured bytes "
-            "per row (streamed_prefill_workspace_bytes); the H200 rows were "
-            "re-derived after a pool-served wave ran out of memory, this "
-            "machine keeps its value until measured there"
+            "derived: streamed_prefill_workspace_bytes(524_288) so the "
+            "prefix pool leaves headroom for a cap-sized pooled prefill wave"
+        ),
+    }),
+)
+
+# B300, 2 nodes x 8 (world 16). Attention stays TP8; only the resident
+# expert shard is halved. Adjust the measured single-node non-slot base by
+# the shard difference, as H200 W32 does from W16. The rest of the per-rank
+# decode footprint, including collectives, is provisional on two-node B300.
+_B300_W16_DECODE_BUDGET = replace(
+    _B300_W8.decode_budget,
+    transport_gib=0.0,
+    device_total_gib=275_040 / 1024,
+    # From the NCCL-transport base: --decode-custom-allreduce is refused by
+    # name at world 16, so its device bytes are not part of this rank's base.
+    non_slot_base_gib=_SINGLE_NODE_NCCL_NON_SLOT_BASE_GIB - (
+        K3_GEOMETRY.resident_shard_bytes(8) - K3_GEOMETRY.resident_shard_bytes(16)
+    ) / _GIB,
+    source=(
+        "MEASURED: B300 device total = gate-verified 275,040 MiB / 1024; "
+        "memory fraction = 0.95 as on single-node B300. "
+        "DERIVED: non-slot base = measured B300 W8 NCCL-transport base minus "
+        "(resident_shard_bytes(8) - resident_shard_bytes(16)) / GiB "
+        "(the custom AR transport is refused at world 16, so its device "
+        "bytes are excluded), "
+        "as in the H200 W16-to-W32 adjustment; non-expert decode residency "
+        "including collectives is inherited-provisional from B300 W8. "
+        "INHERITED-PROVISIONAL: graph reserve and full-length target from "
+        "B300 W8 and two-node H200. Prefill non-expert = B300 W8 estimate "
+        "(two-node H200 first-iteration use adjusted for KDA slots) plus "
+        "(B300 W16 user slots - B300 W8 user slots) * kda_slot_bytes / GiB."
+    ),
+)
+# kv-solve on the provisional W16 budget oversubscribed slots and OOMed
+# during two-node startup when combined with the bucket ladder and decode KV
+# pool. Until a dedicated two-node residency measurement feeds a calibrated
+# budget, take the W8 slot count by dominance: every W8 consumer coexists
+# with the full 1-node expert shard, while W16 halves that shard per rank,
+# giving strictly more headroom at W16.
+_B300_W16_KDA_USER_SLOTS = _B300_W8.kda_user_slots
+
+_INHERITED_B300_W8 = (
+    "inherited-provisional from the single-node b300 row; the two-node "
+    "h200 row and its four-node counterpart keep this per-rank setting "
+    "when the EP world changes"
+)
+
+_B300_W16 = K3EngineProfile(
+    family=MachineFamily.B300,
+    num_nodes=2,
+    shard_latent_projections=_B300_W8.shard_latent_projections,
+    shard_vocab_parallel=_B300_W8.shard_vocab_parallel,
+    kda_user_slots=_B300_W16_KDA_USER_SLOTS,
+    kda_slots_basis=(
+        "measured: dominance over the W8 lifetime - that count's whole "
+        "consumer set coexisted on this GPU with twice the expert shard "
+        "(the first two-node lifetime refuted kv-solve on the provisional "
+        "budget; see batchgen-k31-b300x16-planner-profile)"
+    ),
+    prefill_micro_batch_token_cap=_B300_W8.prefill_micro_batch_token_cap,
+    resident_ep_prefill_token_cap=_B300_W8.resident_ep_prefill_token_cap,
+    resident_prefill_chunk_rows=_B300_W8.resident_prefill_chunk_rows,
+    prefill_grouped_chunk_rows=_B300_W8.prefill_grouped_chunk_rows,
+    prefill_collective_stripe_threshold_rows=_BLACKWELL_STRIPE_THRESHOLD_ROWS,
+    prefix_pool_workspace_bytes=streamed_prefill_workspace_bytes(
+        _B300_W8.prefill_micro_batch_token_cap
+    ),
+    decode_budget=replace(
+        _B300_W16_DECODE_BUDGET,
+        prefill_non_expert_gib=_B300_W8.decode_budget.prefill_non_expert_gib + (
+            (_B300_W16_KDA_USER_SLOTS - _B300_W8.kda_user_slots)
+            * K3_GEOMETRY.kda_indexed_slot_bytes / _GIB
+        ),
+    ),
+    sources=MappingProxyType({
+        "shard_latent_projections": (
+            "inherited-provisional: keep the measured B300 W8 TP8 latent "
+            "projection sharding, as on two-node H200; MLA KV latents "
+            "remain replicated per rank (K3Geometry.kv_bytes_per_token)"
+        ),
+        "shard_vocab_parallel": (
+            "inherited-provisional: keep the measured B300 W8 vocab-parallel "
+            "layout, as on two-node H200"
+        ),
+        "kda_user_slots": (
+            "derived: floor(solve_kda_user_slots(decode_budget, "
+            "extra_physical_slots=1 + 16) / TP8) * TP8; provisional "
+            "on the inherited decode overhead (see decode_budget.source)"
+        ),
+        "prefill_micro_batch_token_cap": _INHERITED_B300_W8,
+        "resident_ep_prefill_token_cap": _INHERITED_B300_W8,
+        "resident_prefill_chunk_rows": _INHERITED_B300_W8,
+        "prefill_grouped_chunk_rows": _INHERITED_B300_W8,
+        "prefill_collective_stripe_threshold_rows": _BLACKWELL_STRIPE_SOURCE,
+        "prefix_pool_workspace_bytes": (
+            "derived: int(streamed cap * activation bytes per row + "
+            "headroom bytes) via streamed_prefill_workspace_bytes, as on "
+            "two-node H200; activation cost and headroom inherited-provisional "
+            "on B300"
         ),
     }),
 )
@@ -558,8 +818,8 @@ _GB300_W8 = K3EngineProfile(
     prefill_micro_batch_token_cap=_INHERITED_STREAMED_CAP,
     resident_ep_prefill_token_cap=_H200_RESIDENT_CAP,
     resident_prefill_chunk_rows=_H200_RESIDENT_CHUNK_ROWS,
-    prefill_grouped_chunk_rows=_H200_GROUPED_CHUNK_ROWS,
-    prefill_collective_stripe_threshold_rows=_H200_STRIPE_THRESHOLD_ROWS,
+    prefill_grouped_chunk_rows=_SM103_GROUPED_CHUNK_ROWS,
+    prefill_collective_stripe_threshold_rows=_BLACKWELL_STRIPE_THRESHOLD_ROWS,
     prefix_pool_workspace_bytes=_H200_PREFIX_POOL_BYTES,
     decode_budget=K3DecodeBudget(
         device_total_gib=277.5,
@@ -571,7 +831,12 @@ _GB300_W8 = K3EngineProfile(
         source="ESTIMATED: the B300 single-node base (same EP8 shard and layout)",
     ),
     sources=MappingProxyType({
-        name: _INHERITED_H200
+        name: (
+            _BLACKWELL_STRIPE_SOURCE
+            if name == "prefill_collective_stripe_threshold_rows"
+            else _SM103_GROUPED_SOURCE if name == "prefill_grouped_chunk_rows"
+            else _INHERITED_H200
+        )
         for name in (
             "shard_latent_projections",
             "shard_vocab_parallel",
@@ -596,7 +861,7 @@ _GB300_W8 = K3EngineProfile(
 
 K3_PROFILES: Mapping[tuple[MachineFamily, int], K3EngineProfile] = MappingProxyType({
     (row.family, row.world_size): row
-    for row in (_H20_W32, _H200_W16, _H200_W32, _B300_W8, _GB300_W8)
+    for row in (_H20_W32, _H200_W16, _H200_W32, _B300_W8, _B300_W16, _GB300_W8)
 })
 
 

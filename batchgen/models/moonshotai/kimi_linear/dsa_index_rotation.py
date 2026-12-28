@@ -62,6 +62,7 @@ INDEX_ROPE_TABLE_DIM = 64
 K31_INDEX_CACHE_PAGE_SPLIT = True
 
 _TABLE_CACHE: Dict[Tuple[str, Optional[int]], Tuple[torch.Tensor, torch.Tensor]] = {}
+_POS_CACHE: Dict[Tuple[str, Optional[int], int], torch.Tensor] = {}
 
 
 def check_index_head_dim(index_head_dim: int) -> None:
@@ -124,8 +125,20 @@ def identity_rope_tables(device) -> Tuple[torch.Tensor, torch.Tensor]:
 
 
 def identity_positions(num_rows: int, device) -> torch.Tensor:
-    """All-zero int64 positions: every row reads identity table row 0."""
-    return torch.zeros(int(num_rows), dtype=torch.int64, device=device)
+    """All-zero int64 positions: every row reads identity table row 0.
+
+    Cached per (device, num_rows) outside inference mode so CUDA graph capture
+    reuses the same address instead of emitting a FillFunctor<long> per layer.
+    """
+    device = torch.device(device)
+    n = int(num_rows)
+    key = (device.type, device.index, n)
+    pos = _POS_CACHE.get(key)
+    if pos is None:
+        with torch.inference_mode(False):
+            pos = torch.zeros(n, dtype=torch.int64, device=device)
+        _POS_CACHE[key] = pos
+    return pos
 
 
 def decode_writer_rotation_args(num_rows: int, device) -> Dict[str, object]:

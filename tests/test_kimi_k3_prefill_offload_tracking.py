@@ -83,7 +83,7 @@ def test_offload_prepacked_kv_tracks_pins_and_completes_every_task():
         calls = []
         log = []
 
-        def async_offload_layer_kv_to_host(self, **kw):
+        def async_offload_packed_layer_kv_to_host(self, **kw):
             self.calls.append(kw)
             self.log.append(("issue", ("task", kw["layer_idx"], tuple(kw["sequence_ids"]))))
             return _Task(kw["layer_idx"], tuple(kw["sequence_ids"]), self.log)
@@ -105,29 +105,34 @@ def test_offload_prepacked_kv_tracks_pins_and_completes_every_task():
     cu_seqlens = torch.tensor([0, 2, 5, 6])
     offload(_Self(), offload_kv, cu_seqlens)
 
-    assert len(_Engine.host_paged_kv_worker_view.calls) == 3
-    # every issued task is registered for the end-of-prefill retire
-    assert [t for t, _ in _RecordingAWB.tracked] == [
-        ("task", 7, (30,)), ("task", 7, (32,)), ("task", 7, (34,))]
+    assert len(_Engine.host_paged_kv_worker_view.calls) == 1
+    call_kw = _Engine.host_paged_kv_worker_view.calls[0]
+    assert call_kw["layer_idx"] == 7
+    assert call_kw["sequence_ids"] == [30, 32, 34]
+    assert call_kw["sequence_lengths"] == [2, 3, 1]
+    assert call_kw["v_tensor"] is None
+    # The single packed task is registered for retirement before the next MLA
+    # layer or end-of-prefill.
+    assert [t for t, _ in _RecordingAWB.tracked] == [("task", 7, (30, 32, 34))]
     assert all(li == 7 for _, li in _RecordingAWB.tracked)
-    # every source view is pinned so the allocator cannot reuse its storage
-    assert len(_RecordingAWB.pinned) == 3
-    assert all(li == 7 for _, li in _RecordingAWB.pinned)
-    assert all(t.data_ptr() >= offload_kv.data_ptr()
-               for t, _ in _RecordingAWB.pinned)
-    # every task is completed before the next one is issued: the async
-    # window is what corrupted physical-layer-1 host KV on the busiest ranks
-    assert all(t.waited for t, _ in _RecordingAWB.tracked)
-    log = _Engine.host_paged_kv_worker_view.log
-    assert [k for k, _ in log] == ["issue", "wait"] * 3, log
+    # The packed view is pinned so the allocator cannot reuse its storage while
+    # the async memcpy runs.
+    assert len(_RecordingAWB.pinned) == 1
+    assert _RecordingAWB.pinned[0][1] == 7
+    assert _RecordingAWB.pinned[0][0].data_ptr() == offload_kv.data_ptr()
+    # Deferred wait: retirement happens at the next MLA layer's entry or
+    # end-of-prefill rather than blocking synchronously inside the layer.
+    assert not _RecordingAWB.tracked[0][0].waited
 
 
 def test_forward_prefill_retires_previous_layer_offloads_first():
-    """The first statement of `_forward_prefill` must retire the prior MLA
-    layer's offloads, mirroring GLM-5: the d2h memcpy must land before this
+    """The first non-empty statement of `_forward_prefill` must retire the prior
+    MLA layer's offloads, mirroring GLM-5: the d2h memcpy must land before this
     layer's K/V allocation can be handed the same storage."""
     fn = _method_source("KimiLinearAttnWrapper", "_forward_prefill")
     first = fn.body[0]
+    if isinstance(first, ast.If) and "numel() == 0" in ast.unparse(first.test):
+        first = fn.body[1]
     assert isinstance(first, ast.Expr) and isinstance(first.value, ast.Call)
     call = first.value
     assert (isinstance(call.func, ast.Attribute)

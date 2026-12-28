@@ -23,8 +23,12 @@ Run (GPU): python batchgen_kernels/tests/kimi_linear/test_fused_moe_std.py
 
 import sys
 
+import pytest
 import torch
 import torch.nn.functional as F
+
+if not torch.cuda.is_available():
+    pytest.skip("fused MoE correctness requires a CUDA device", allow_module_level=True)
 
 from batchgen_kernels.triton.fused_moe_bf16 import fused_moe_bf16
 

@@ -24,11 +24,13 @@ import json
 from pathlib import Path
 
 from batchgen.config.model_config import BaseModelConfig
+from batchgen.config.model_identity import register_executor_cost_profile_spec
 from batchgen.config.model_registry import register_config
 
 # Loading this family's config (the model registry's auto-import) also
 # registers its JIT coverage declarations.
 from . import jit_coverage  # noqa: F401
+from .kv_layout import MLA_KV_LORA_RANK, MLA_KV_ROPE_HEAD_DIM, MLA_LATENT_DIM
 
 
 # HF config.json key -> BatchGen canonical dataclass field name.
@@ -112,12 +114,12 @@ class KimiLinearConfig(BaseModelConfig):
     attention_type: str = "mla"
     num_attention_heads: int = 32
     num_key_value_heads: int = 32
-    kv_lora_rank: Optional[int] = 512
+    kv_lora_rank: Optional[int] = MLA_KV_LORA_RANK
     q_lora_rank: Optional[int] = None       # testbed: None (direct q_proj); K3: 1536
     qk_nope_head_dim: Optional[int] = 128
-    qk_rope_head_dim: Optional[int] = 64
+    qk_rope_head_dim: Optional[int] = MLA_KV_ROPE_HEAD_DIM
     v_head_dim: Optional[int] = 128
-    compressed_kv_dim: Optional[int] = 576  # kv_lora_rank + qk_rope_head_dim
+    compressed_kv_dim: Optional[int] = MLA_LATENT_DIM
     mla_use_nope: bool = True               # NoPE: rope subdim carried but zeroed
     mla_use_output_gate: bool = False       # K3: True (sigmoid output gate on MLA)
 
@@ -341,3 +343,47 @@ class KimiLinearConfig(BaseModelConfig):
     @property
     def num_kv_heads(self) -> int:
         return self.num_key_value_heads
+
+
+# Kimi-K3.1-Pro DP8 prefill on one 8-rank sm_10x node: every rank is its own
+# prefill executor (group 1) while the eight ranks form one decode group. A
+# STRUCTURAL PRIOR, not a regression fit (``fitted=False``):
+#
+# * Calibrated DSA indexer quadratic term (``0.02`` per 1e9 causal attention
+#   pairs, i.e. 2,000 token-equivalents per 1e9 pairs): while most layers are
+#   linear-time KDA and DSA attends over a fixed top-k, the 24 DSA layers run
+#   an O(L^2) FP8 indexer score GEMM + ReLU/top-k scan over the full prompt.
+#   Negligible at short prompts (<0.5% at 4K), ~6.6% of linear cost at 64K so
+#   longer 64K+ prompts balance across DP ranks and cut straggler handoff skew.
+# * Computed tokens are the unit: 1.0 per 100K computed tokens, so the packer
+#   balances computed tokens first, exactly as it would without a profile.
+# * Each item row costs 512 token-equivalents (0.512 per 100 rows): a sequence
+#   carries fixed work no token count shows -- its recurrent state slot, its
+#   sampling row and its Host KV offload -- so a rank with many short prompts
+#   is not scored as idle next to one long prompt.
+# * Each chunk costs 8,192 token-equivalents: a micro-batch pass carries the
+#   streamed expert exchange and its weight schedule once, whatever its row
+#   count.
+# * No intercept: only score differences between ranks reach a decision.
+#
+# The packer consumes only the ranking these scores induce, so a fit may
+# rescale all four terms together without changing a placement; it must
+# replace this entry before the predicted seconds are read as seconds.
+register_executor_cost_profile_spec(
+    {
+        "model": "kimi-k3.1-pro",
+        "machine": "sm10x",
+        "group_size": 1,
+        "world_size": 8,
+        "fitted_world_size": 8,
+        "compute_capability": (10, None),
+        # The sm_10x data-centre parts this deployment runs on.
+        "memory_gib": (150.0, 320.0),
+        "intercept": 0.0,
+        "per_1e5_computed_tokens": 1.0,
+        "per_1e9_attention_pairs": 0.02,
+        "per_100_item_rows": 0.512,
+        "per_chunk": 0.08192,
+        "fitted": False,
+    }
+)

@@ -812,6 +812,43 @@ class KimiK3Tokenizer(BaseTokenizer):
             ids = [i for i in ids if i not in KIMI_K3_ALL_SPECIAL_IDS]
         return self._tokenizer.model.decode(ids)
 
+    def batch_decode(
+        self,
+        sequences: List[List[int]],
+        skip_special_tokens: bool = False,
+        **kwargs: Any,
+    ) -> List[str]:
+        """Batch-decode token-id sequences via tiktoken's multi-threaded decoder."""
+        cleanup = kwargs.pop("clean_up_tokenization_spaces", False)
+        if cleanup:
+            raise ValueError(
+                "Kimi-K3 batch_decode() cannot honour clean_up_tokenization_spaces="
+                "True: the checkpoint sets it false and K3's "
+                "clean_up_tokenization() is the identity function. Pass False."
+            )
+        if kwargs:
+            raise TypeError(
+                f"Kimi-K3 batch_decode() got unsupported keyword arguments "
+                f"{sorted(kwargs)}. Supported: skip_special_tokens, "
+                f"clean_up_tokenization_spaces."
+            )
+        if not sequences:
+            return []
+        if skip_special_tokens:
+            batch_ids = [
+                [i for i in ([seq] if isinstance(seq, int) else seq) if i not in KIMI_K3_ALL_SPECIAL_IDS]
+                for seq in sequences
+            ]
+        else:
+            batch_ids = [
+                [seq] if isinstance(seq, int) else list(seq)
+                for seq in sequences
+            ]
+        return self._tokenizer.model.decode_batch(
+            batch_ids,
+            num_threads=min(8, len(batch_ids)),
+        )
+
     def __call__(
         self,
         texts: Union[str, List[str]],

@@ -21,7 +21,7 @@ physical rows as the latent cache.
   prefill stores are the bytes the decode writer's epilogue would have stored.
 * :func:`offload_packed_index_keys` — one packed asynchronous Host write per
   layer WITH the scales the page-split region requires, pinned, tracked by
-  the worker's end-of-prefill retire, and waited on before returning.
+  the wrapper until the next MLA layer or the end of prefill.
 """
 
 from __future__ import annotations
@@ -142,6 +142,3 @@ def offload_packed_index_keys(
     pin(keys_fp8, layer_idx)
     pin(scales, layer_idx)
     track(task, layer_idx)
-    # Same as the latent offload next to it: complete this copy before the
-    # next layer issues its own.
-    task.wait()

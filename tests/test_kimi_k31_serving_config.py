@@ -280,3 +280,52 @@ def test_the_name_pattern_shortcut_resolves_the_k31_id_to_k31():
     """
     assert _detect_model_type_from_identifier(K31_MODEL_ID) == "kimi_k31"
     assert _detect_model_type_from_identifier("moonshotai/Kimi-K3") == "kimi_k3"
+
+
+@pytest.mark.parametrize("dtype", ["bf16", "fp8_e4m3"])
+def test_initializer_uses_launch_capacity(k31_config_json, dtype, monkeypatch):
+    from types import SimpleNamespace
+
+    from batchgen.ops.attention.mla import paged_decode, sparse_dispatch
+    from batchgen.hardware.machine_family import DeviceFacts
+    from batchgen.models.moonshotai.kimi_linear import kimi_initializer
+
+    cfg = KimiLinearConfig.from_json(str(k31_config_json))
+    facts = DeviceFacts((10, 3), 148, int(267.68 * 1024**3), "x86_64")
+    monkeypatch.setattr(kimi_initializer, "load_config", lambda name: cfg)
+    monkeypatch.setattr(kimi_initializer, "detect_device_facts", lambda device: facts)
+    monkeypatch.setattr(paged_decode, "graph_capturable", lambda: True)
+    monkeypatch.setattr(sparse_dispatch, "graph_capturable", lambda: True)
+    args = SimpleNamespace(
+        huggingface_ckpt_name=K31_MODEL_ID, kv_dtype=dtype, world_size=8,
+        prefill_attention_tp=8, decode_attention_tp=8, decode_attention_cp=True,
+        num_kda_slots=512,
+        planned_row_context=2048, gpu_memory_frac=0.90,
+        padding_length=8192, max_decoding_length=128, device=0, rank=0,
+        local_rank=0, global_rank=0, host_kv_cache_size=1,
+        global_host_kv_cache_size_gb=8, shm_name=None, tensor_meta_shm_name=None,
+    )
+    initializer = kimi_initializer.KimiLinearInitializer(args)
+    config = initializer.engine_config
+    assert config.Basic_Config.decode_graph_buckets[-6:] == [360, 400, 432, 464, 480, 512]
+    assert config.GPU_Buffer_Config.kda_state_slots == 512 + 17
+    args.planned_row_context = 65536
+    with pytest.raises(ValueError, match="exceeds capacity"):
+        kimi_initializer.KimiLinearInitializer(args)
+
+    if dtype == "fp8_e4m3":
+        # The launcher's declared DP8 prefill must coexist with DCP even
+        # when no explicit slot count is passed. Use the B300 launch budget.
+        args.prefill_attention_tp = 1
+        args.num_kda_slots = None
+        args.gpu_memory_frac = 0.955
+        args.decode_comm_backend = "mixed_comm"
+        for context, users in ((None, 768), (32768, 480)):
+            args.planned_row_context = context
+            initialized = kimi_initializer.KimiLinearInitializer(args)
+            config = initialized.engine_config
+            assert initialized.primary_kv_decode_heads == 96
+            assert config.Basic_Config.server_layout.prefill.attention.render() == "dp:resident"
+            assert config.Basic_Config.decode_graph_buckets[-1] == users
+            assert config.Module_Batching_Config.MoE_decoding_micro_batch_size == users
+            assert config.GPU_Buffer_Config.kda_state_slots == users + 17

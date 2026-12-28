@@ -10,7 +10,7 @@ Under test: ``batchgen/models/moonshotai/kimi_linear/triton_prewarm.py``.
   * the shape table witnesses every ``(T, N, NT, varlen)`` integer class that
     the serving sweep (``_kda_segment_plan`` as ``_kda_chunk_segments`` uses
     it) can hand to ``chunk_kda``, checked against random micro-batches at
-    both serving segment caps;
+    all serving segment caps;
   * the rank partition covers every entry exactly once;
   * the late-compile guard's states, the recorder's parsing of a Triton 3.5
     hook payload, its compile/load split and its hook chaining;
@@ -37,7 +37,7 @@ import pytest
 
 _ROOT = Path(__file__).resolve().parents[2]
 _KL_DIR = _ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear"
-_SERVING_CAPS = (4096, 16384)
+_SERVING_CAPS = (4096, 16384, 65536)
 
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
@@ -124,6 +124,10 @@ def test_table_witnesses_every_reachable_class(cap):
                                           CHUNK)
     # 15 varlen classes plus 7 batch-1 classes are reachable in total.
     assert len(planned) == 22
+    # Startup still uses the norm cap for non-resident prefill.
+    assert planned == TP.planned_kda_call_classes(
+        TP.KDA_PREFILL_SHAPES, SERVING["KDA_PREFILL_SEGMENT_TOKENS"], PLAN, CHUNK
+    )
     rng = random.Random(20261101 + cap)
     ranges = ((1, 4), (1, 200), (1, 3000), (cap - 100, cap + 100),
               (1, 2 * cap))

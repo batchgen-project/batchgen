@@ -77,6 +77,8 @@ from .mxfp4_layout import (
     routed_expert_module_shapes,
     routed_expert_tensor_dtypes,
     routed_expert_tensor_names,
+    routed_expert_tp_module_shapes,
+    routed_expert_tp_tensor_dtypes,
     validate_quantization_config,
 )
 from . import mxfp4_layout
@@ -285,6 +287,25 @@ def _k3_dims(cfg) -> Dict[str, int]:
     dims["compressed_kv"] = dims["kv_lora"] + dims["rope"]          # 576
     dims["shared_ffn"] = int(cfg.n_shared_experts) * dims["moe_ffn"]  # 6144
     return dims
+
+
+def k3_routed_expert_tp_slot(cfg, tp_size: int) -> Tuple[
+    Dict[str, List[int]], Dict[str, torch.dtype], int,
+]:
+    """The routed-expert ring slot of a tensor-parallel streamed prefill.
+
+    Returns ``(module_shapes, tensor_dtypes, slots_per_layer)``: per expert,
+    this rank's ``1/tp_size`` slice as the four fused-kernel operands, and one
+    slot per checkpoint expert, because every rank streams its slice of every
+    expert. Read from the same dims as :func:`k3_module_shapes`, so the TP slot
+    and the checkpoint expert cannot disagree on F or the latent width.
+    """
+    dims = _k3_dims(cfg)
+    return (
+        routed_expert_tp_module_shapes(dims["moe_ffn"], dims["latent"], tp_size),
+        routed_expert_tp_tensor_dtypes(),
+        dims["experts"],
+    )
 
 
 def k3_dsa_block(cfg) -> Optional[Dict[str, Any]]:
@@ -932,7 +953,25 @@ def reconcile_k3_checkpoint(cache_dir: str, cfg, use_shard_headers: bool = True,
     spec = k3_reconcile_spec(cfg, **spec_kwargs)
     if converted_ckpt_dir is not None and os.path.isdir(converted_ckpt_dir):
         checkpoint = read_converted_ckpt_headers(converted_ckpt_dir)
-        if mxfp4_layout.K3_ROUTED_EXPERTS_MARLIN:
+        stored_layout = mxfp4_layout.read_expert_layout_sidecar(converted_ckpt_dir)
+        if stored_layout == "native":
+            for name, entry in spec.name_map.items():
+                if not entry["module_key"].startswith("routed_expert_"):
+                    continue
+                actual = checkpoint.tensors.get(name)
+                key = entry["tensor_key"]
+                if actual is not None and key.endswith(".weight_packed") and actual.dtype != torch.uint8:
+                    raise ValueError(
+                        f"{converted_ckpt_dir}: {name} has dtype {actual.dtype}, "
+                        "but expert_weight_layout.sidecar declares layout='native' "
+                        "(raw uint8 MXFP4 weights required)."
+                    )
+            shapes = spec.module_shapes["routed_expert"]
+            n_out, half_k = shapes["w2.weight_packed"]
+            k = half_k * 2
+            shapes["w2.weight_packed"] = [half_k, n_out]
+            shapes["w2.weight_scale"] = [k // 32, n_out]
+        elif mxfp4_layout.K3_ROUTED_EXPERTS_MARLIN:
             for name, entry in spec.name_map.items():
                 if not entry["module_key"].startswith("routed_expert_"):
                     continue

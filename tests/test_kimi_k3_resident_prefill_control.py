@@ -6,6 +6,7 @@ import threading
 import time
 from pathlib import Path
 from types import MethodType, SimpleNamespace
+from typing import Optional
 
 import pytest
 
@@ -426,7 +427,23 @@ def test_streamed_sp8_builds_rank_local_112_expert_schedule():
     assert tasks[-1] == "routed_expert_0_447"
 
 
-def _sp8_schedule_manager(*, hierarchical_gdr, cross_source=False):
+def test_tensor_parallel_streamed_prefill_streams_every_expert():
+    # Under the TP scheme each rank's ring receives its slice of EVERY expert
+    # (the copy plan picks the bytes), so the schedule is not partitioned.
+    path = (
+        ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear"
+        / "Parallel_Strategy_Manager.py"
+    )
+    manager = _sp8_schedule_manager(hierarchical_gdr=False, scheme="tp")
+    build = _isolated_method(
+        path, "KimiLinearParallelStrategyManager", "_build_weight_copy_task",
+    ).__get__(manager)
+    tasks = build()["routed_expert"]
+    assert len(tasks) == 896
+    assert tasks[0] == "routed_expert_0_0" and tasks[-1] == "routed_expert_0_895"
+
+
+def _sp8_schedule_manager(*, hierarchical_gdr, cross_source=False, scheme="ep"):
     """A TP8 rank-3 manager stub for ``_build_weight_copy_task``."""
     manager = type("Manager", (), {})()
     manager._stream_all_modules = False
@@ -438,6 +455,7 @@ def _sp8_schedule_manager(*, hierarchical_gdr, cross_source=False):
     manager._cross_weight_source = cross_source
     manager._cross_seam = False
     manager.prefill_uses_streamed_sp8 = lambda: True
+    manager._prefill_moe_scheme = lambda: scheme
     moe = type("MoE", (), {
         "experts": [object()] * 896,
         "shared_experts": None,
@@ -773,13 +791,13 @@ def test_streamed_sp8_init_attaches_order_wait_and_profiler():
     assert "norm._streamed_sp8_profiler = StreamedSP8MXFP4MoELayer" in source
     assert "norm._streamed_sp8_profile_name = profile_name" in source
     assert "norm._streamed_sp8_layer_idx = layer_idx" in source
-    assert "norm._streamed_sp8_keep_sharded = True" in source
-    assert "moe._streamed_sp8_sharded_carry = True" in source
+    assert "norm._streamed_sp8_keep_sharded = not self._dp8_prefill" in source
+    assert "moe._streamed_sp8_sharded_carry = not self._dp8_prefill" in source
     assert "output_norm._streamed_sp8_row_group = row_group" in source
     assert "output_norm._streamed_sp8_order_wait = order_wait" in source
     assert "output_norm._streamed_sp8_profile_name = 'output_depth_mix'" in source
-    assert "output_norm._streamed_sp8_keep_sharded = True" in source
-    assert "attn._streamed_sp8_output_row_shard = True" in source
+    assert "output_norm._streamed_sp8_keep_sharded = not self._dp8_prefill" in source
+    assert "attn._streamed_sp8_output_row_shard = not self._dp8_prefill" in source
 
 
 def test_mla_attention_is_stamped_with_tp_rank_for_row_reduce_scatter():
@@ -847,7 +865,7 @@ def test_worker_uses_model_prefill_last_token_gather_seam():
     # the seam is pinned there and the driver is pinned to drive the pass.
     engine_path = ROOT / "batchgen" / "worker" / "prefill_engine.py"
     wrapper = _function(engine_path, "PrefillEngine", "_prefill_model_pass")
-    assert _called_at(wrapper, "_run_prefill_model_pass")
+    assert "self._run_prefill_model_pass" in ast.unparse(wrapper)
     model_pass = ast.unparse(
         _function(engine_path, "PrefillEngine", "_run_prefill_model_pass")
     )
@@ -950,6 +968,7 @@ def test_streamed_sp8_release_removes_the_attention_order_wait():
         "_drop_streamed_full_latent_projections",
         {"torch": fake_torch},
     ).__get__(manager)
+    manager._restore_decode_bindings = lambda: None
     release = _isolated_method(
         path,
         "KimiLinearParallelStrategyManager",
@@ -1043,6 +1062,7 @@ def test_streamed_sp8_release_cleans_callbacks_when_close_raises():
         "_drop_streamed_full_latent_projections",
         {"torch": fake_torch},
     ).__get__(manager)
+    manager._restore_decode_bindings = lambda: None
     release = _isolated_method(
         path,
         "KimiLinearParallelStrategyManager",
@@ -1117,24 +1137,13 @@ def test_distributed_k3_inherits_the_base_planner_prefill_ring_depth():
         _function(path, "KimiLinearInitializer", "__init__")
     )
 
-    # The routed-expert ring is bounded by the base planner's depth-8 slot
-    # budget. Sizing it to a whole 112-expert TP8 shard here would reserve ~12
-    # GiB of ring per rank for an ingress that now releases each bounded batch
-    # as soon as its copies land. The one exception is the engine-bound
-    # cross-node seam, whose frame is the whole shard: it sizes the ring to
-    # two frames, and only under that gate.
-    tree = ast.parse(source)
-    sizing = [
-        node for node in ast.walk(tree)
-        if isinstance(node, ast.Assign)
-        and "num_prefill_module_buffer" in ast.unparse(node.targets[0])
-    ]
-    assert len(sizing) == 1
-    guard = next(
-        node for node in ast.walk(tree)
-        if isinstance(node, ast.If) and sizing[0] in ast.walk(node)
+    # The initializer selects slot shapes and validates transport capacity.
+    # Neither TP nor hierarchical transport may overwrite planner depths.
+    assert not any(
+        isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store)
+        and "num_prefill_module_buffer" in ast.unparse(node)
+        for node in ast.walk(ast.parse(source))
     )
-    assert "hierarchical_gdr" in ast.unparse(guard.test)
 
 
 def test_streamed_sp8_sharded_carry_preserves_shared_all_reduce():
@@ -1643,6 +1652,8 @@ def _mock_sp8_buffer(
     )
     buffer._pending = None
     buffer._next_layer = {3: 4}
+    buffer._release_held_slots = lambda: None
+    buffer.release = lambda: None
     buffer._prefetch_stream = prefetch_stream
     buffer._local_free = _FakeEvent(trace)
     buffer._acquire_local_shard = acquire or record_call("acquire")
@@ -1670,6 +1681,11 @@ def _mock_sp8_buffer(
     method_names = list(method_names)
     if "load" in method_names and "_load_layer_bytes" not in method_names:
         method_names.insert(method_names.index("load"), "_load_layer_bytes")
+    if (
+        any(n in method_names for n in ("_load_layer_bytes", "begin_prefetch_next", "close"))
+        and "_wait_pending" not in method_names
+    ):
+        method_names.append("_wait_pending")
     for name in method_names:
         setattr(
             buffer,
@@ -1930,9 +1946,9 @@ def test_distributed_weight_sharding_rejects_streamed_decode_on_every_rank():
         manager = type("Manager", (), {})()
         manager._distributed_weight_sharded = True
         manager._cross_weight_source = cross_source
-        manager._decode_moe_mode = lambda: "streamed"
+        manager._decode_moe_is_resident = lambda: False
         manager._stream_all_modules = False
-        with pytest.raises(RuntimeError, match="require resident-EP decode"):
+        with pytest.raises(RuntimeError, match="require a resident decode MoE"):
             configure.__get__(manager)()
 
 
@@ -2092,12 +2108,33 @@ def _mock_sp8_moe_layer(
         tp_size=tp_size,
         expert_start=expert_start,
         experts_per_rank=num_local,
+        moe_top_k=SP8_TOP_K,
     )
     layer.down_proj = lambda t: torch.zeros((t.shape[0], latent))
     layer.norm = lambda t: log("norm", t)
     layer.up_proj = lambda t: log("up", torch.zeros((t.shape[0], hidden)))
     layer.chunk_rows = 2
     layer.post_chunk_rows = 3
+    layer.collective_stripe_threshold_rows = 4096
+    layer._can_pack_routes = lambda shard, gate: False
+    layer._prepare_routes = _isolated_method(
+        path,
+        "StreamedSP8MXFP4MoELayer",
+        "_prepare_routes",
+        {"torch": torch},
+    ).__get__(layer)
+    layer._up_into = _isolated_method(
+        path,
+        "StreamedSP8MXFP4MoELayer",
+        "_up_into",
+        {"torch": torch},
+    ).__get__(layer)
+    layer._finish_shared = _isolated_method(
+        path,
+        "StreamedSP8MXFP4MoELayer",
+        "_finish_shared",
+        {"torch": torch},
+    ).__get__(layer)
     layer.forward = _isolated_method(
         path,
         "StreamedSP8MXFP4MoELayer",
@@ -2106,6 +2143,7 @@ def _mock_sp8_moe_layer(
             "torch": torch,
             "time": time,
             "dist": fake_dist,
+            "Optional": Optional,
             "ResidentEPMXFP4MoELayer": FakeHelper,
             "compact_dispatch_route_stats_by_chunk": _isolated_function(
                 ROOT / "batchgen" / "models" / "moonshotai" / "kimi_linear" / "k3" / "fused_moe_mxfp4_resident.py",
@@ -3007,6 +3045,7 @@ def test_streamed_sp8_make_shard_exposes_only_the_rank_expert_range():
     shapes = routed_expert_module_shapes(intermediate, latent)
     buffer = type("Buffer", (), {})()
     buffer.experts_per_rank = num_local
+    buffer.expert_weight_layout = "marlin"
     buffer.intermediate_size = intermediate
     buffer.latent_size = latent
     buffer.compute = {
@@ -3079,9 +3118,11 @@ def test_streamed_sp8_buffers_hold_only_this_rank_expert_shard():
     allocate = ast.unparse(
         _function(path, "StreamedSP8LayerBuffer", "_allocate")
     )
-    # BOTH roles are 112 experts. A ``self.num_experts`` allocation here is the
-    # regression this path exists to prevent.
-    assert allocate.count("(self.experts_per_rank, *shape)") == 2
+    # BOTH roles are 112 experts via the shared helper. A ``self.num_experts``
+    # allocation here is the regression this path exists to prevent.
+    assert "(self.experts_per_rank, *shape)" in allocate
+    assert "self.local = {k: allocate(v)" in allocate
+    assert "self.compute = {k: allocate(v)" in allocate
     assert "self.num_experts" not in allocate
 
     init = ast.unparse(_function(path, "StreamedSP8LayerBuffer", "__init__"))
@@ -3199,6 +3240,9 @@ def _sp8_ingress_buffer(
     buffer = type("Buffer", (), {})()
     buffer.device = "cuda:0"
     buffer.shapes = {name: (2,) for name in SIX_TENSORS}
+    buffer.buffer_shapes = buffer.shapes
+    buffer.fused_gate_up = False
+    buffer._held_slots = None
     buffer.local = {
         name: _FakeShardTensor(name, trace) for name in SIX_TENSORS
     }
@@ -3229,6 +3273,8 @@ def _sp8_ingress_buffer(
         free_weights_buffer=lambda name: trace.append(("free_weights", name)),
     )
     for name in (
+        "_release_held_slots",
+        "_copy_slot_into_local",
         "_acquire_local_shard",
         "_assemble_compute_shard",
     ):
@@ -3403,7 +3449,7 @@ def test_streamed_sp8_node_empty_check_happens_after_the_load():
     )
     source = ast.unparse(function)
     assert source.index("shard = buffer.load") < source.index(
-        "if num_rows == 0"
+        "if ntp == 0"
     )
     # A per-rank ``T == 0`` early return would desynchronize the node-local
     # gathers and the reduce-scatter below it.
@@ -3702,7 +3748,7 @@ def test_prefill_sync_happens_before_decoder_layers():
     assert min(sync_lines) < min(pass_lines)
 
     wrapper = _function(engine_path, "PrefillEngine", "_prefill_model_pass")
-    assert _called_at(wrapper, "_run_prefill_model_pass")
+    assert "self._run_prefill_model_pass" in ast.unparse(wrapper)
     model_pass = _function(engine_path, "PrefillEngine", "_run_prefill_model_pass")
     layer_loops = [
         node.lineno
@@ -4002,8 +4048,14 @@ def test_resident_prefill_sets_dense_and_shared_ffn_tiles():
     layer = type("Layer", (), {"mlp": dense, "block_sparse_moe": moe})()
     manager.model = type("Model", (), {
         "model": type("Inner", (), {"layers": [layer]})(),
+        "_modules": {"norm": norm, "kda": kda},
         "modules": lambda self: [norm, kda],
     })()
+    manager._iter_non_expert_modules = _isolated_method(
+        path,
+        "KimiLinearParallelStrategyManager",
+        "_iter_non_expert_modules",
+    )
     manager._set_prefill_memory_tiling = _isolated_method(
         path,
         "KimiLinearParallelStrategyManager",
@@ -4061,8 +4113,14 @@ def test_streamed_prefill_keeps_ffn_and_norm_on_even_tile():
     layer = type("Layer", (), {"mlp": dense, "block_sparse_moe": moe})()
     manager.model = type("Model", (), {
         "model": type("Inner", (), {"layers": [layer]})(),
+        "_modules": {"norm": norm, "kda": kda},
         "modules": lambda self: [norm, kda],
     })()
+    manager._iter_non_expert_modules = _isolated_method(
+        path,
+        "KimiLinearParallelStrategyManager",
+        "_iter_non_expert_modules",
+    )
     manager._set_prefill_memory_tiling = _isolated_method(
         path,
         "KimiLinearParallelStrategyManager",
@@ -4078,7 +4136,7 @@ def test_streamed_prefill_keeps_ffn_and_norm_on_even_tile():
     assert dense._resident_prefill_token_tile == 8192
     assert shared._resident_prefill_token_tile == 8192
     assert norm._resident_prefill_token_tile == 8192
-    assert kda._resident_prefill_segment_tokens == 4096
+    assert kda._resident_prefill_segment_tokens is None
     assert moe._streamed_sp8_prefill_enabled is True
 
     method(False)
@@ -4286,19 +4344,19 @@ def test_worker_runs_missing_weight_passes_outside_the_local_row_guard():
     generate = _function(path, "BatchGenWorker", "generate")
     guards = _call_guards(generate)
 
-    driver_guards = guards["run_streamed_sp8_transport_only_prefill"]
-    assert len(driver_guards) == 1
-    assert any(
-        "transport_only_passes" in test for test in driver_guards[0]
+    driver_guards = guards["_run_prefill_padding_passes"]
+    assert driver_guards
+    assert all(
+        not any("local_prefill_indices" in test for test in g)
+        for g in driver_guards
     )
-    assert not any(
-        "local_prefill_indices" in test for test in driver_guards[0]
-    )
+    padding = _function(path, "BatchGenWorker", "_run_prefill_padding_passes")
+    assert "run_streamed_sp8_transport_only_prefill" in ast.unparse(padding)
 
     wanted = {
         "_run_prefill_wave_config",
         "_prefill_pass_alignment",
-        "run_streamed_sp8_transport_only_prefill",
+        "_run_prefill_padding_passes",
         "unregister_fp8_weights",
     }
     call_lines = {}
@@ -4310,12 +4368,12 @@ def test_worker_runs_missing_weight_passes_outside_the_local_row_guard():
             if isinstance(node.func, ast.Attribute)
             else node.func.id if isinstance(node.func, ast.Name) else None
         )
-        if name in wanted:
+        if name in wanted and name not in call_lines:
             call_lines[name] = node.lineno
     assert (
         call_lines["_run_prefill_wave_config"]
         < call_lines["_prefill_pass_alignment"]
-        < call_lines["run_streamed_sp8_transport_only_prefill"]
+        < call_lines["_run_prefill_padding_passes"]
         < call_lines["unregister_fp8_weights"]
     )
 
@@ -4464,8 +4522,8 @@ def test_streamed_sp8_installer_has_one_install_path():
         ("any(weight_copy_task.values())",)
     ]
     # Only the ring layout depends on re-entry: resident decode keeps a
-    # streamed-SP8 ring in its prefill layout.
-    assert guards["reset_prefill_buffer"] == [("not sp8_reentry",)]
+    # streamed-SP8 ring in its prefill layout and resumes it on re-entry.
+    assert guards["reset_prefill_buffer"] == [("else: sp8_reentry",)]
     assert "reseed" not in ast.unparse(function)
 
     # A re-entry that finds a different schedule must fail loudly rather than

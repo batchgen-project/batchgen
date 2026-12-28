@@ -459,3 +459,47 @@ def test_chunked_equals_unchunked_cuda(M, inter, num_tokens):
         "inter={} num_tokens={} max|delta|={}".format(
             inter, num_tokens,
             (resident_got.float() - ref.float()).abs().max()))
+
+
+def test_phase_binding_runs_dense_and_dsa_then_restores(M):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from torch import nn
+
+    from batchgen.models.moonshotai.kimi_linear import serving_modules as serving
+    from batchgen.models.moonshotai.kimi_linear.Parallel_Strategy_Manager import (
+        KimiLinearParallelStrategyManager as Strategy,
+    )
+
+    config = SimpleNamespace(hidden_size=64, intermediate_size=128, hidden_act="situ",
+                             activation_situ_beta=4.0, activation_situ_linear_beta=25.0)
+    mlp = M.KimiMLP(config).bfloat16()
+    mlp._tp_size = 8
+    attention = SimpleNamespace(o_proj=nn.Linear(128, 64, bias=False).bfloat16(),
+                                attn_tp_size=8, use_output_gate=False)
+    layers = [SimpleNamespace(self_attn=SimpleNamespace(module=attention), mlp=mlp)]
+    mixed = SimpleNamespace(supports_gemm_all_reduce=True,
+                            gemm_all_reduce=Mock(side_effect=lambda a, w: (a @ w.T) * 2))
+    manager = Strategy.__new__(Strategy)
+    manager.model = SimpleNamespace(model=SimpleNamespace(layers=layers))
+    manager._decode_tp_comm = SimpleNamespace(mixed_comm=mixed)
+    reduce = Mock(side_effect=lambda y: y * 2)
+    original = mlp.forward
+    manager._bind_decode_tp_all_reduce(reduce)
+    manager._bind_decode_tp_all_reduce(reduce)
+    x = torch.randn(3, 1, 64).bfloat16()
+    out = mlp(x)
+    torch.testing.assert_close(out, mlp._ffn(x) * 2)
+    assert mixed.gemm_all_reduce.call_count == 1 and not reduce.called
+    attn = torch.randn(3, 1, 4, 16).bfloat16()
+    weights = torch.randn(4, 32, 16).bfloat16()
+    y = serving._finish(attention, attn, weights, x[:, 0])
+    ref = torch.einsum("bqhc,hdc->bqhd", attn, weights).reshape(3, 128)
+    torch.testing.assert_close(y, attention.o_proj(ref) * 2)
+    assert mixed.gemm_all_reduce.call_count == 2 and not reduce.called
+    manager._bind_decode_tp_all_reduce(None)
+    assert mlp.forward == original and attention._decode_tp_gemm_all_reduce is None
+    mixed.supports_gemm_all_reduce = False
+    manager._bind_decode_tp_all_reduce(reduce)
+    torch.testing.assert_close(mlp(x), out)
+    assert reduce.call_count == 1 and mixed.gemm_all_reduce.call_count == 2

@@ -86,7 +86,8 @@ def test_both_scorers_end_in_the_declared_fast_topk_extension():
     assert [m for m, _ in _imports(graph)] == [
         "batchgen_kernels.attention.dsa.paged_mqa_scorer"]
     scorer = _tree(DSA / "paged_mqa_scorer.py")
-    assert ("batchgen_kernels.attention.dsa.fast_topk_cuda", ["fast_topk_2048_out"]) in [
+    assert ("batchgen_kernels.attention.dsa.fast_topk_cuda",
+            ["fast_topk_2048_out", "fast_topk_2048_transform_out"]) in [
         (n.module, [a.name for a in n.names])
         for n in scorer.body if isinstance(n, ast.ImportFrom)
     ]
@@ -95,6 +96,20 @@ def test_both_scorers_end_in_the_declared_fast_topk_extension():
         _imports(prefill))
     fast_topk = _tree(DSA / "fast_topk_cuda.py")
     assert dsa_runtime.FAST_TOPK_EXTENSION in _string_constants(fast_topk)
+
+
+def test_the_dcp_selection_and_combine_end_in_the_declared_nvlink_extension():
+    """Decode context parallel reaches the IPC workspace through the shard
+    layout (``kv_shard``); its native module is the declared extension."""
+    kv_shard = _tree(ROOT / "batchgen" / "ops" / "attention" / "mla" / "kv_shard.py")
+    assert ("batchgen_kernels.attention.dcp_nvlink",
+            ["DcpNvlinkWorkspace", "NvlinkUnavailable"]) in [
+        (n.module, [a.name for a in n.names])
+        for n in ast.walk(kv_shard) if isinstance(n, ast.ImportFrom)
+    ]
+    workspace = _tree(KERNELS / "attention" / "dcp_nvlink.py")
+    assert dsa_runtime.DCP_NVLINK_EXTENSION in _string_constants(workspace)
+    assert dsa_runtime.DCP_NVLINK_EXTENSION in dsa_runtime.K31_DSA_AOT_EXTENSIONS
 
 
 def test_the_third_party_callables_the_dsa_paths_call_are_declared():
@@ -116,13 +131,15 @@ def test_the_third_party_callables_the_dsa_paths_call_are_declared():
     decode = _function(seam_tree, "_trtllm_sparse_decode")
     assert "trtllm_gen_mla.trtllm_gen_mla_decode" in ast.unparse(decode)
     shared = _function(_tree(SEAM.parent / "trtllm_gen_mla.py"), "trtllm_gen_mla_decode")
-    prefill_seam = _function(seam_tree, "_flashmla_sparse_prefill")
     assert _imports(shared) == [
         ("flashinfer.mla", ["trtllm_batch_decode_with_kv_cache_mla"])]
-    assert _imports(prefill_seam) == [("flash_mla", ["flash_mla_sparse_fwd"])]
+    # Blackwell prefill runs the same trtllm-gen launch, with no import of
+    # its own (the pinned FlashMLA has no SM103 image).
+    prefill_seam = _function(seam_tree, "_trtllm_sparse_prefill")
+    assert _imports(prefill_seam) == []
+    assert "trtllm_gen_mla.trtllm_gen_mla_decode" in ast.unparse(prefill_seam)
     assert sparse_dispatch.SITE_SYMBOLS["blackwell"] == {
         "flashinfer.mla": ("trtllm_batch_decode_with_kv_cache_mla",),
-        "flash_mla": ("flash_mla_sparse_fwd",),
     }
     assert "flash_attn_interface" not in dsa_runtime.K31_DSA_SITE_SYMBOLS
 
@@ -180,14 +197,15 @@ def _unconditionally_built_lists() -> set:
 
 
 def _default_build_arch() -> str:
-    tree = _tree(KERNELS / "setup.py")
+    """The kernel build's default architecture: ``DEFAULT_BUILD_ARCH`` of
+    ``batchgen_kernels/_build_arch.py``, which ``setup.py`` resolves BUILD_ARCH
+    through (the value a build host without a GPU gets)."""
+    tree = _tree(KERNELS / "_build_arch.py")
     for node in tree.body:
         if (isinstance(node, ast.Assign) and len(node.targets) == 1
-                and getattr(node.targets[0], "id", None) == "_build_arch"):
-            call = node.value
-            assert ast.unparse(call.args[0]) == "'BUILD_ARCH'"
-            return call.args[1].value
-    raise AssertionError("_build_arch not found in setup.py")
+                and getattr(node.targets[0], "id", None) == "DEFAULT_BUILD_ARCH"):
+            return node.value.value
+    raise AssertionError("DEFAULT_BUILD_ARCH not found in _build_arch.py")
 
 
 @pytest.mark.parametrize("extension", dsa_runtime.K31_DSA_AOT_EXTENSIONS)
@@ -213,12 +231,16 @@ def test_every_declared_extension_is_in_the_jit_registry(extension):
 
 def test_the_k31_contract_covers_the_model_declared_dsa_extensions():
     """The model package declares what its DSA path loads
-    (``kimi_linear/dsa_runtime.py``); the startup contract must check all of
-    it, or a partial build passes preflight and fails at the first DSA layer."""
+    (``kimi_linear/dsa_runtime.py``); the startup contract must check the
+    page-split indexer extensions, while ``preload_dsa_runtime`` enforces
+    every declared DSA extension including ``_C_dcp_nvlink`` before readiness."""
     from batchgen.runtime import runtime_preflight
 
     extensions = runtime_preflight._CONTRACTS["kimi_k31"].extensions
-    for name in dsa_runtime.K31_DSA_AOT_EXTENSIONS:
+    for name in (
+        dsa_runtime.FUSED_INDEX_K_WRITER_EXTENSION,
+        dsa_runtime.FAST_TOPK_EXTENSION,
+    ):
         assert name in extensions
     assert "deep_gemm" in dsa_runtime.K31_DSA_SITE_SYMBOLS
     assert "flash_attn_interface" in runtime_preflight._CONTRACTS["kimi_k31"].modules
@@ -226,11 +248,14 @@ def test_the_k31_contract_covers_the_model_declared_dsa_extensions():
 
 def test_the_blackwell_k31_contract_carries_the_dsa_runtime():
     """On 10.x the K3.1 contract swaps FA3 for the Blackwell sparse kernels
-    but keeps every DSA extension and DeepGEMM."""
+    but keeps the DSA indexer extensions and DeepGEMM."""
     from batchgen.runtime import runtime_preflight
 
     contract = runtime_preflight._contract_for_capability("kimi_k31", (10, 3))
-    for name in dsa_runtime.K31_DSA_AOT_EXTENSIONS:
+    for name in (
+        dsa_runtime.FUSED_INDEX_K_WRITER_EXTENSION,
+        dsa_runtime.FAST_TOPK_EXTENSION,
+    ):
         assert name in contract.extensions
     assert contract.require_deepgemm
     assert set(contract.modules) == {"flash_mla", "flashinfer", "libucx"}
@@ -356,3 +381,27 @@ def test_the_manager_adds_nothing_for_a_dense_model(monkeypatch, config):
         loaded_model_config=config,
         _preload_family_runtime_extensions=lambda: (),
     )) == ()
+
+
+def test_a_library_that_cannot_take_the_call_is_refused_at_preload():
+    """Preload binds the declared call shape against the installed function."""
+
+    def pinned(q, kv, indices, sm_scale, d_v=512):
+        return None
+
+    def older(q, kv, indices, sm_scale):
+        return None
+
+    shapes = {("fake_mla", "sparse_fwd"): (4, ("d_v",))}
+    for function, refused in ((pinned, False), (older, True)):
+        def importer(name, function=function):
+            module = _site_module()
+            if name == "fake_mla":
+                module.sparse_fwd = function
+            return module
+
+        if refused:
+            with pytest.raises(dsa_runtime.DsaRuntimeError, match="fake_mla.sparse_fwd"):
+                dsa_runtime.preload_dsa_runtime(importer, ATTN, call_shapes=shapes)
+        else:
+            dsa_runtime.preload_dsa_runtime(importer, ATTN, call_shapes=shapes)

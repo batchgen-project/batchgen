@@ -37,6 +37,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+
+from batchgen.ops.attention.mla.kv_shard import ReplicatedKV
 import torch.nn as nn
 
 from batchgen.ops.attention.mla import paged_decode
@@ -62,6 +64,7 @@ class _Attn(nn.Module):
         self.kv_lora_rank = LORA
         self.v_head_dim = VDIM
         self.scaling = 0.07
+        self.kv_shard = ReplicatedKV()  # the strategy manager sets it from the layout
         self.use_output_gate = use_output_gate
         if q_lora_rank is not None:
             self.q_a_proj = nn.Linear(HIDDEN, q_lora_rank, bias=False)
@@ -81,23 +84,30 @@ class _Attn(nn.Module):
 
 
 def _reference_decode(query, blocked_k, block_table, cache_seqlens, head_dim_v,
-                      softmax_scale, schedule=None):
+                      softmax_scale, schedule=None, return_lse=False):
     """Deterministic CPU stand-in for the capability-selected dense decode.
 
     Reads the cache THROUGH the block table it is handed, so a binding that
-    feeds a wrong table or a wrong write placement changes the result.
+    feeds a wrong table or a wrong write placement changes the result. With
+    ``return_lse`` also the natural-log LSE ``[B, 1, H]`` float32, as the
+    Blackwell launch returns it.
     """
     bsz = query.shape[0]
-    rows = []
+    rows, lses = [], []
     for b in range(bsz):
         n = int(cache_seqlens[b])
         idx = torch.arange(n)
         pages = block_table[b, idx // PAGE].long()
         keys = blocked_k[pages, idx % PAGE, 0, :].float()        # [n, kv_dim]
         q = query[b, 0].float()                                   # [H, kv_dim]
-        weights = torch.softmax(q @ keys.t() * softmax_scale, dim=-1)
+        logits = q @ keys.t() * softmax_scale
+        weights = torch.softmax(logits, dim=-1)
         rows.append((weights @ keys[:, :head_dim_v]).to(query.dtype))
-    return torch.stack(rows).unsqueeze(1)                         # [B,1,H,c]
+        lses.append(torch.logsumexp(logits, dim=-1))
+    out = torch.stack(rows).unsqueeze(1)                          # [B,1,H,c]
+    if not return_lse:
+        return out
+    return out, torch.stack(lses).unsqueeze(1).float()
 
 
 def _write_reference(blocked_k, k_tokens, page_table, positions, valid):
@@ -234,10 +244,10 @@ def test_eager_binding_keeps_the_batch_slice_table_window(monkeypatch):
     seen = {}
 
     def spy_decode(query, blocked_k, block_table, cache_seqlens, head_dim_v,
-                   softmax_scale, schedule=None):
+                   softmax_scale, schedule=None, return_lse=False):
         seen["table"] = block_table
         return _reference_decode(query, blocked_k, block_table, cache_seqlens,
-                                 head_dim_v, softmax_scale)
+                                 head_dim_v, softmax_scale, return_lse=return_lse)
 
     monkeypatch.setattr(paged_decode, "mla_paged_decode", spy_decode)
     attn = _Attn()

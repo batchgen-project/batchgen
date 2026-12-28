@@ -49,7 +49,6 @@ from collections import Counter
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Callable, List, Optional, Sequence, Tuple
 
 import torch
@@ -69,7 +68,6 @@ from batchgen_kernels.triton_prewarm import (  # noqa: F401 - re-exported
     parse_hook_payload,
     partition,
 )
-
 
 logger = logging.getLogger(__name__)
 
@@ -114,9 +112,8 @@ class KDAPrefillShape:
     ``lengths`` holds one ``(a, b)`` pair per sequence, meaning
     ``a * segment_tokens + b`` tokens, so an entry that must cross the segment
     cap does so whichever cap the prefill mode selects. The fixed lengths
-    assume a cap of at least 1,024 tokens (the serving caps are 4,096 and
-    16,384); a smaller cap would segment them and change the class they
-    witness.
+    assume a cap of at least 1,024 tokens. A smaller cap would segment
+    them and change the class they witness.
 
     ``slot_offset`` > 0 hands the conv kernel a slot-id view that starts
     ``slot_offset`` int32 elements into its storage. That is the pointer
@@ -146,6 +143,11 @@ def _over_cap(extra: int) -> Tuple[Tuple[int, int], ...]:
     return ((1, int(extra)),)
 
 
+# These two witnesses also cover the persistent kernel's distinct single
+# (cu_seqlens=None) and packed (int32 offsets) CuTe DSL specializations.
+_KDA_SINGLE = KDAPrefillShape("t17", _tokens(17))
+_KDA_PACKED = KDAPrefillShape("n2_t3", _tokens(1, 2))
+
 # Every reachable (T, N, NT, varlen) integer class of a ``chunk_kda`` call, one
 # witness each. T is the call's token count, N its sequence count, NT its total
 # chunk count (sum of ceil(len / 64)); each is classed "1", "d16" (divisible by
@@ -156,13 +158,13 @@ def _over_cap(extra: int) -> Tuple[Tuple[int, int], ...]:
 KDA_PREFILL_SHAPES = (
     # Single varlen call (total <= segment cap).        (T, N, NT)
     KDAPrefillShape("t1", _tokens(1)),                    # (1, 1, 1)
-    KDAPrefillShape("t17", _tokens(17)),                  # (any, 1, 1)
+    _KDA_SINGLE,                                          # (any, 1, 1)
     KDAPrefillShape("t1000", _tokens(1000)),              # (any, 1, d16)
     KDAPrefillShape("t65", _tokens(65)),                  # (any, 1, any)
     KDAPrefillShape("t64", _tokens(64)),                  # (d16, 1, 1)
     KDAPrefillShape("t1024", _tokens(1024)),              # (d16, 1, d16)
     KDAPrefillShape("t128", _tokens(128)),                # (d16, 1, any)
-    KDAPrefillShape("n2_t3", _tokens(1, 2)),              # (any, any, any)
+    _KDA_PACKED,                                          # (any, any, any)
     KDAPrefillShape("n2_t961", _tokens(960, 1)),          # (any, any, d16)
     KDAPrefillShape("n2_t16", _tokens(8, 8)),             # (d16, any, any)
     KDAPrefillShape("n2_t1024", _tokens(960, 64)),        # (d16, any, d16)
@@ -289,26 +291,22 @@ def run_prewarm(entries, *, log_tag: str = LOG_TAG, **kwargs):
 
 
 def _scratch_kda_state(template, num_slots: int):
-    """Zeroed pools with the live layer's dtypes and per-slot layout.
+    """Use the live slot strides and null-row convention on private storage."""
+    channels, history = template.conv_q.shape[1:]
+    layout = getattr(template, "recurrent_layout", "kv")
+    if layout == "vk":
+        conv = template.conv_q.new_zeros((num_slots + 1, history, 3 * channels)).transpose(1, 2)
+    else:
+        conv = template.conv_q.new_zeros((num_slots + 1, 3 * channels, history))
+    recurrent = template.recurrent_pool.new_zeros(
+        (num_slots + 1, *template.recurrent_pool.shape[1:])
+    )
+    q, k, v = conv[1:].split(channels, dim=1)
+    from .wrappers import KDALayerState
 
-    The live per-layer pools are contiguous slices of the state manager's
-    tensors, so a contiguous pool with the same trailing shape presents the
-    same strides to every kernel, and no live slot is read or written.
-    """
-
-    def like(pool):
-        return torch.zeros(
-            (int(num_slots), *pool.shape[1:]), dtype=pool.dtype,
-            device=pool.device,
-        )
-
-    return SimpleNamespace(
-        conv_q=like(template.conv_q),
-        conv_k=like(template.conv_k),
-        conv_v=like(template.conv_v),
-        recurrent_pool=like(template.recurrent_pool),
-        cur_decode_slots=None,
-        has_initial_state=None,
+    return KDALayerState(
+        None, q, k, v, recurrent[1:], conv, recurrent,
+        recurrent_layout=layout,
     )
 
 
@@ -327,8 +325,7 @@ def _run_kda_prefill(module, template, shape: KDAPrefillShape,
     slot_ids = torch.arange(
         num_slots, dtype=torch.int32, device=device
     )[shape.slot_offset:]
-    has_initial_state = torch.zeros(len(lengths), dtype=torch.bool,
-                                    device=device)
+    has_initial_state = torch.zeros(num_slots, dtype=torch.bool, device=device)[shape.slot_offset:]
     hidden = torch.zeros(cu[-1], weight.shape[1], dtype=dtype, device=device)
     module.kda_prefill_serving(
         hidden, cu_seqlens, slot_ids, has_initial_state, state,
@@ -342,22 +339,20 @@ def _run_kda_decode(module, template, rows: int) -> None:
     state.cur_decode_slots = torch.arange(
         rows, dtype=torch.int32, device=weight.device
     )
+    state.cur_decode_slots_plus1 = state.cur_decode_slots + 1
     hidden = torch.zeros(rows, 1, weight.shape[1], dtype=weight.dtype,
                          device=weight.device)
     module.kda_decode_serving(hidden, state, reduce_output=False)
 
 
-# fla's gated norm sizes its constexpr block count as ceil(rows / this), with
-# rows = tokens x heads of the whole prefill micro-batch.
+# FLA's L2 norm and gated norm both size NB as ceil(tokens * heads / this).
+# Prefill uses the former for Q and K. Decode can still reach the latter.
 O_NORM_ROWS_PER_BLOCK = 2048 * 32
 
 
 @dataclass(frozen=True)
 class GatedNormSite:
-    """One caller of fla's ``layer_norm_gated_fwd`` on the serving path:
-    the normalised width (a constexpr of the kernel) and the rows it
-    normalises per token (the input is ``[tokens, rows_per_token, width]``
-    flattened to ``tokens * rows_per_token`` rows)."""
+    """A gated norm's per-head width and local heads per token."""
 
     name: str
     width: int
@@ -365,15 +360,7 @@ class GatedNormSite:
 
 
 def gated_norm_sites(config, attn_tp_size: int) -> List[GatedNormSite]:
-    """Every ``layer_norm_gated_fwd`` caller of a Kimi-Linear model.
-
-    The only one is the KDA output norm (``FusedRMSNormGated(head_dim)``,
-    applied to ``o.reshape(tokens, num_heads, head_dim)`` on prefill and
-    decode). KDA heads are sharded over attention TP. The MLA/DSA layers
-    gate with a plain sigmoid and normalise with ``KimiRMSNorm`` /
-    ``LayerNorm`` (``row_kernel_entries``, torch), and the latent MoE norm is
-    a ``KimiRMSNorm``: none of them reaches the gated kernel.
-    """
+    """The KDA output norm is shared across the local attention heads."""
     if not getattr(config, "linear_attn_config", None):
         return []
     heads = int(config.kda_num_heads)
@@ -386,18 +373,7 @@ def gated_norm_sites(config, attn_tp_size: int) -> List[GatedNormSite]:
 
 
 def o_norm_minimal_token_counts(heads: int) -> List[int]:
-    """The smallest token counts that cover the o_norm kernel's runtime-int
-    classes: one flattened row count (``tokens * heads``) divisible by 16 and
-    one that is not (reachable only when ``heads`` itself is not a multiple
-    of 16), plus a one-token call for the smallest grid.
-
-    This is the floor the site always gets, alongside the block-count
-    coverage ``o_norm_token_counts`` derives from the serving row-block
-    constant: a site that never runs here compiles inside the first request
-    (observed 2026-11-16, k3a3/k3a4 leg1: the uncut packed range reached a
-    block-count key the prewarm never ran, and the first batch compiled
-    nine binaries plus its autotune record).
-    """
+    """Cover a single token and both reachable flattened row alignments."""
     heads = int(heads)
     aligned = 16 // math.gcd(heads, 16)
     return sorted({1, aligned, aligned + 1})
@@ -421,64 +397,194 @@ def o_norm_token_counts(heads: int, max_tokens: int) -> List[int]:
     return sorted(counts)
 
 
-def _run_o_norm(o_norm, heads: int, head_dim: int, tokens_list, dtype,
-                device) -> None:
-    for tokens in tokens_list:
-        o = torch.empty(tokens, heads, head_dim, dtype=dtype, device=device)
-        o_norm(o, torch.empty_like(o))
-        del o
+def _other_kda_modules(model, config, first_index):
+    # Capture the live phase's modules now. By the time the entries run,
+    # the wrappers may already have been rebound to the decode shards.
+    modules = []
+    for i in range(first_index + 1, int(config.num_hidden_layers)):
+        if config.is_kda_layer(i):
+            wrapper = model.model.layers[i].self_attn
+            modules.append(getattr(wrapper, "module", wrapper))
+    return tuple(modules)
+
+
+def _run_kda_qkv_conv(module, template, other_modules):
+    from .serving_modules import _conv_weights, _kda_prefill_qkv, _kda_project
+
+    # One layer exercises all launch keys, but each layer owns distinct
+    # FP32 checkpoint filters. Populate every cast before the first wave.
+    for layer in other_modules:
+        for conv in (layer.q_conv1d, layer.k_conv1d, layer.v_conv1d):
+            _conv_weights(conv, layer.q_proj.weight.dtype)
+    weight = module.q_proj.weight
+    hidden = weight.new_zeros((17, weight.shape[1]))
+    q, k, v, *_ = _kda_project(module, hidden)
+    filters = tuple(_conv_weights(conv, q.dtype) for conv in (
+        module.q_conv1d, module.k_conv1d, module.v_conv1d
+    ))
+    state = _scratch_kda_state(template, 2)
+    cu = torch.tensor([0, 1, 17], dtype=torch.int32, device=q.device)
+    slots = torch.arange(2, dtype=torch.int32, device=q.device)
+    # The bool and int32 pointers have different alignment classes when
+    # sliced by a prefix-pool level. Offset four aligns only the slot ids.
+    _kda_prefill_qkv(q, k, v, filters, state, cu, slots, None)
+    for offset in (0, 1, 4):
+        ids = slots.new_zeros(2 + offset)[offset:]
+        ids.copy_(slots)
+        init = torch.ones(2 + offset, device=q.device, dtype=torch.bool)[offset:]
+        _kda_prefill_qkv(q, k, v, filters, state, cu, ids, init)
+
+
+def _run_strided_o_norm(module):
+    from .serving_modules import _kda_project, _strided_gated_rmsnorm
+
+    weight = module.q_proj.weight
+    # Use the real projection for the padded slab stride and gate offset.
+    *_, z = _kda_project(module, weight.new_zeros((17, weight.shape[1])))
+    o = z.new_zeros(z.shape)
+    _strided_gated_rmsnorm(module, o, z, out=o)
+
+
+def _run_kda_l2norm(module, counts):
+    from fla.modules.l2norm import l2norm_fwd
+
+    # FLA flattens token and head axes and specializes on NB even when
+    # the chunk kernel only specializes on the integer class of T.
+    x = module.q_proj.weight.new_zeros((1, max(counts), module.num_heads, module.head_dim))
+    for tokens in counts:
+        l2norm_fwd(x[:, :tokens])
 
 
 def kda_prefill_entries(module, template, segment_tokens: int,
-                        shapes=KDA_PREFILL_SHAPES) -> List[PrewarmEntry]:
+                        shapes=KDA_PREFILL_SHAPES, *, other_modules=()) -> List[PrewarmEntry]:
+    from .serving_modules import _KDA_CHUNK_SIZE, _flashinfer_kda_prefill_backend
+
+    heads = int(module.num_heads)
+    weight = module.q_proj.weight
     entries = [
+        PrewarmEntry(f"kda_qkv_conv/h{heads}",
+                     partial(_run_kda_qkv_conv, module, template, other_modules), required=True),
+        PrewarmEntry(f"kda_o_norm/strided/h{heads}", partial(_run_strided_o_norm, module),
+                     required=True),
+    ]
+    flashinfer = _flashinfer_kda_prefill_backend(weight.device) is not None
+    if flashinfer:
+        # Exercise the real projection, state layout and dispatch on each
+        # rank, even with a reduced Triton shape inventory. Keep the other
+        # shapes for the surrounding convolution and norm kernels.
+        # FlashInfer 0.7.3 specializes on full 32-token chunks and on
+        # inter-CTA state handoff. Equal long chains just over one per SM
+        # trigger splitting. Keep each witness in one call even at TP8.
+        sms = torch.cuda.get_device_properties(weight.device).multi_processor_count
+        kernel_heads = (heads + 7) // 8 * 8
+        chains = sms // kernel_heads + 1
+        witnesses = (
+            _KDA_SINGLE, _KDA_PACKED,
+            KDAPrefillShape("flashinfer_single_full", _tokens(32)),
+            KDAPrefillShape("flashinfer_packed_full", _tokens(32, 32)),
+            KDAPrefillShape("flashinfer_split_full", _tokens(*([1024] * chains))),
+            KDAPrefillShape("flashinfer_split_tail", _tokens(*([1023] * chains))),
+        )
+        for shape in witnesses:
+            cap = sum(shape.resolve(segment_tokens))
+            entries.append(PrewarmEntry(
+                f"kda_prefill/{shape.name}",
+                partial(_run_kda_prefill, module, template, shape, cap), required=True,
+            ))
+        shapes = [shape for shape in shapes if shape not in witnesses]
+    else:
+        counts = sorted(set(o_norm_minimal_token_counts(heads))
+                        | set(o_norm_token_counts(heads, segment_tokens)))
+        # Emit one entry per L2-norm token count so multi-rank prewarm shards
+        # the NB autotune sweep evenly across all ranks instead of stranding one
+        # rank at the collective barrier for >600s on a cold Triton cache.
+        entries.extend(
+            PrewarmEntry(
+                f"kda_l2norm/h{heads}/t{int(tokens)}",
+                partial(_run_kda_l2norm, module, (int(tokens),)),
+                required=True,
+            )
+            for tokens in counts
+        )
+    # A 16-chunk segment witnesses the same T, NT and tail classes as any
+    # serving cap aligned to 16 chunks. Avoid seven full-width 64K sweeps
+    # and their stitched outputs at startup. L2 norm's NB keys are above.
+    witness_cap = min(int(segment_tokens), 16 * _KDA_CHUNK_SIZE)
+    entries.extend(
         PrewarmEntry(
             f"kda_prefill/{shape.name}",
-            partial(_run_kda_prefill, module, template, shape,
-                    int(segment_tokens)),
+            partial(_run_kda_prefill, module, template, shape, witness_cap),
+            required=True,
         )
         for shape in shapes
-    ]
-    weight = module.q_proj.weight
-    entries.extend(beta_sigmoid_entries(module.num_heads, weight.dtype,
-                                        weight.device))
-    heads, head_dim = int(module.num_heads), int(module.head_dim)
-    # Serving runs the gated output norm in fixed row blocks of
-    # KDA_PREFILL_SEGMENT_TOKENS (serving_modules._o_norm_segments), so the
-    # reachable autotune keys are exactly those of 1..that-constant tokens;
-    # warm every block-count bucket in both row-alignment classes, plus the
-    # one-token floor for the smallest grid.
-    from .serving_modules import KDA_PREFILL_SEGMENT_TOKENS
-
-    tokens_list = sorted(
-        set(o_norm_minimal_token_counts(heads))
-        | set(o_norm_token_counts(heads, KDA_PREFILL_SEGMENT_TOKENS))
     )
-    entries.append(PrewarmEntry(
-        f"kda_o_norm/seg{int(KDA_PREFILL_SEGMENT_TOKENS)}",
-        partial(_run_o_norm, module.o_norm, heads, head_dim, tokens_list,
-                weight.dtype, weight.device),
-    ))
+    if not flashinfer:
+        entries.extend(beta_sigmoid_entries(heads, weight.dtype, weight.device))
     return entries
 
 
 def kda_decode_entries(module, template, buckets) -> List[PrewarmEntry]:
     return [
         PrewarmEntry(f"kda_decode/b{int(rows)}",
-                     partial(_run_kda_decode, module, template, int(rows)))
+                     partial(_run_kda_decode, module, template, int(rows)),
+                     required=getattr(template, "recurrent_layout", "kv") == "vk")
         for rows in sorted({int(b) for b in buckets if int(b) > 0})
     ]
 
 
-def _run_attn_residual(proj, norm, bank_rows: int) -> None:
-    from .attn_residual_triton import mix_attn_residual_triton
+def _run_attn_residual(proj, norm, bank_rows: int, ln_module=None) -> None:
+    from .attn_residual_triton import (
+        mix_attn_residual_rmsnorm_add_triton,
+        mix_attn_residual_rmsnorm_gathered_add_triton,
+        mix_attn_residual_rmsnorm_triton,
+        mix_attn_residual_triton,
+    )
 
     weight = proj.weight
     hidden = weight.shape[1]
-    prefix = torch.zeros((1, hidden), dtype=weight.dtype, device=weight.device)
-    bank = torch.zeros((1, bank_rows, hidden), dtype=weight.dtype,
-                       device=weight.device)
+    device = weight.device
+    dtype = weight.dtype
+    prefix = torch.zeros((1, hidden), dtype=dtype, device=device)
+    full_bank = torch.zeros((1, bank_rows + 1, hidden), dtype=dtype, device=device)
+    bank = full_bank[:, :bank_rows]
     mix_attn_residual_triton(prefix, bank, proj, norm)
+    if ln_module is not None:
+        ln_w = getattr(ln_module, "weight", None)
+        ln_eps = getattr(ln_module, "variance_epsilon", getattr(ln_module, "eps", 1e-6))
+        if isinstance(ln_w, torch.Tensor):
+            eps_f = float(ln_eps)
+            mix_attn_residual_rmsnorm_triton(
+                prefix, bank, proj, norm, ln_w, eps_f
+            )
+            add_src = torch.zeros((1, hidden), dtype=dtype, device=device)
+            idx = torch.zeros((1,), dtype=torch.int64, device=device)
+            valid = torch.ones((1,), dtype=torch.int32, device=device)
+            mix_attn_residual_rmsnorm_add_triton(
+                prefix, add_src, bank, proj, norm, ln_w, eps_f,
+                write_prefix_out=True,
+            )
+            mix_attn_residual_rmsnorm_add_triton(
+                prefix, add_src, bank, proj, norm, ln_w, eps_f,
+                prefix_out=full_bank[:, bank_rows],
+                write_prefix_out=True,
+            )
+            mix_attn_residual_rmsnorm_add_triton(
+                prefix, add_src, bank, proj, norm, ln_w, eps_f,
+                write_prefix_out=False,
+            )
+            mix_attn_residual_rmsnorm_gathered_add_triton(
+                prefix, add_src, idx, valid, bank, proj, norm, ln_w, eps_f,
+                write_prefix_out=True,
+            )
+            mix_attn_residual_rmsnorm_gathered_add_triton(
+                prefix, add_src, idx, valid, bank, proj, norm, ln_w, eps_f,
+                prefix_out=full_bank[:, bank_rows],
+                write_prefix_out=True,
+            )
+            mix_attn_residual_rmsnorm_gathered_add_triton(
+                prefix, add_src, idx, valid, bank, proj, norm, ln_w, eps_f,
+                write_prefix_out=False,
+            )
 
 
 def attn_residual_entries(model) -> List[PrewarmEntry]:
@@ -489,10 +595,18 @@ def attn_residual_entries(model) -> List[PrewarmEntry]:
     norm = getattr(layers[0], "self_attention_res_norm", None)
     if proj is None or norm is None:
         return []
+    ln_module = getattr(layers[0], "input_layernorm", None)
+    block_size = getattr(layers[0], "attn_res_block_size", None)
+    if block_size:
+        from .block_residual import num_block_residual_columns
+        max_cols = num_block_residual_columns(len(layers), int(block_size))
+        bank_rows_list = tuple(range(1, max_cols + 1))
+    else:
+        bank_rows_list = ATTN_RESIDUAL_BANK_ROWS
     return [
         PrewarmEntry(f"attn_residual/rows{rows}",
-                     partial(_run_attn_residual, proj, norm, rows))
-        for rows in ATTN_RESIDUAL_BANK_ROWS
+                     partial(_run_attn_residual, proj, norm, rows, ln_module))
+        for rows in bank_rows_list
     ]
 
 
@@ -501,11 +615,71 @@ def _run_rows(fn, width: int, dtype, device) -> None:
         fn(torch.zeros(rows, width, dtype=dtype, device=device))
 
 
+def _run_situ_strided_fp32_to_bf16(
+    width: int, beta: float, linear_beta, total_cols: int, offset: int,
+    out_dtype, device,
+) -> None:
+    from .situ_triton import situ_and_mul_triton, situ_triton_available
+
+    if not situ_triton_available():
+        return
+    for rows in ROW_COUNTS:
+        slab = torch.zeros((rows, total_cols), dtype=torch.float32, device=device)
+        out = torch.empty((rows, width), dtype=out_dtype, device=device)
+        situ_and_mul_triton(slab[:, offset : offset + 2 * width], beta, linear_beta, out=out)
+
+
 def _run_situ_gated(situ_gated, n: int, dtype, device) -> None:
     for rows in ROW_COUNTS:
         gate_up = torch.zeros(rows, 2 * n, dtype=dtype, device=device)
         out = torch.empty(rows, n, dtype=dtype, device=device)
         situ_gated(gate_up, out)
+
+
+def _run_moe_dispatch_pack(
+    latent_size: int, top_k: int, num_experts: int, device
+) -> None:
+    from .moe_dispatch_pack_triton import (
+        pack_moe_dispatch_triton,
+        supports_moe_dispatch_pack,
+        unpack_moe_dispatch_triton,
+    )
+
+    tp_size = 8
+    world_size = 8
+    if not supports_moe_dispatch_pack(latent_size, top_k, tp_size, world_size):
+        return
+    lt = 2
+    gt = world_size * lt
+    latent_cols = latent_size // tp_size
+    packed_cols = latent_size // 2 + 2 * top_k
+    fused_f32 = torch.zeros(
+        (gt, num_experts + latent_cols), dtype=torch.float32, device=device
+    )[:, num_experts:]
+    x_bf16 = torch.zeros((lt, latent_size), dtype=torch.bfloat16, device=device)
+    idx = torch.zeros((lt, top_k), dtype=torch.int32, device=device)
+    w = torch.zeros((lt, top_k), dtype=torch.float32, device=device)
+    packed_in = torch.empty((lt, packed_cols), dtype=torch.float32, device=device)
+    packed_out = torch.zeros((gt, packed_cols), dtype=torch.float32, device=device)
+    all_lat = torch.empty((gt, latent_size), dtype=torch.bfloat16, device=device)
+    all_idx = torch.empty((gt, top_k), dtype=torch.int32, device=device)
+    all_w = torch.empty((gt, top_k), dtype=torch.float32, device=device)
+    pack_moe_dispatch_triton(
+        fused_f32, idx, w, packed_in,
+        latent_size=latent_size, top_k=top_k, tp_size=tp_size,
+        from_fused_sharded=True,
+    )
+    pack_moe_dispatch_triton(
+        x_bf16, idx, w, packed_in,
+        latent_size=latent_size, top_k=top_k, tp_size=tp_size,
+        from_fused_sharded=False,
+    )
+    for sharded in (True, False):
+        unpack_moe_dispatch_triton(
+            packed_out, all_lat, all_idx, all_w,
+            local_tokens=lt, world_size=world_size, tp_size=tp_size,
+            latent_size=latent_size, top_k=top_k, latent_sharded=sharded,
+        )
 
 
 def _run_row_gathers(hidden: int, dtype, device) -> None:
@@ -519,7 +693,9 @@ def _run_row_gathers(hidden: int, dtype, device) -> None:
         add_gathered_rows_masked(src, src, idx, valid)
 
 
-def _run_beta_sigmoid(beta_sigmoid_fwd, heads: int, dtype, device) -> None:
+def _run_beta_sigmoid(heads: int, dtype, device) -> None:
+    from fla.ops.common.gate import fused_beta_sigmoid_fwd
+
     # KDA prefill applies the beta sigmoid to ``beta[lo:hi]`` of a contiguous
     # (tokens, heads) tensor, so the input address is 16-byte aligned only for
     # some level offsets ``lo``; the element count is tokens * heads.
@@ -528,19 +704,14 @@ def _run_beta_sigmoid(beta_sigmoid_fwd, heads: int, dtype, device) -> None:
             count = tokens * heads
             storage = torch.zeros(count + element_offset, dtype=dtype,
                                   device=device)
-            beta_sigmoid_fwd(storage[element_offset:])
+            fused_beta_sigmoid_fwd(storage[element_offset:])
 
 
 def beta_sigmoid_entries(heads: int, dtype, device) -> List[PrewarmEntry]:
-    try:
-        from fla.ops.common.gate import fused_beta_sigmoid_fwd
-    except ImportError as exc:
-        logger.debug("%s beta sigmoid not prewarmed: %s", LOG_TAG, exc)
-        return []
     return [PrewarmEntry(
         f"beta_sigmoid/h{int(heads)}",
-        partial(_run_beta_sigmoid, fused_beta_sigmoid_fwd, int(heads), dtype,
-                device),
+        partial(_run_beta_sigmoid, int(heads), dtype, device),
+        required=True,
     )]
 
 
@@ -654,6 +825,32 @@ def row_kernel_entries(model, config, act_dtype, device) -> List[PrewarmEntry]:
         )
         for (width, linear_beta), act in sorted(situs.items())
     )
+    latent_size_cfg = int(getattr(config, "routed_expert_hidden_size", 0) or 0)
+    if latent_size_cfg in norms and act_dtype == torch.bfloat16:
+        cast_norm = norms[latent_size_cfg].cast_rmsnorm_bf16
+        entries.append(PrewarmEntry(
+            f"cast_rmsnorm/h{latent_size_cfg}",
+            partial(_run_rows, cast_norm, latent_size_cfg, torch.float32, device),
+            required=True,
+        ))
+    num_experts_cfg = int(getattr(config, "num_routed_experts", 0) or 0)
+    if latent_size_cfg > 0 and num_experts_cfg > 0:
+        for (width, linear_beta), act in sorted(situs.items()):
+            offset = num_experts_cfg + latent_size_cfg
+            total_cols = offset + 2 * width
+            entries.append(PrewarmEntry(
+                f"situ_fp32_bf16/d{width}" + ("_lb" if linear_beta else ""),
+                partial(
+                    _run_situ_strided_fp32_to_bf16,
+                    width,
+                    float(act.beta),
+                    act.linear_beta,
+                    total_cols,
+                    offset,
+                    act_dtype,
+                    device,
+                ),
+            ))
 
     routed = getattr(config, "moe_intermediate_size", None)
     if routed and getattr(config, "routed_expert_hidden_size", None):
@@ -684,6 +881,20 @@ def row_kernel_entries(model, config, act_dtype, device) -> List[PrewarmEntry]:
             f"row_gather/h{hidden_size}",
             partial(_run_row_gathers, hidden_size, act_dtype, device),
         ))
+    latent_size = int(getattr(config, "routed_expert_hidden_size", 0) or 0)
+    top_k = int(getattr(config, "num_experts_per_tok", 0) or 0)
+    num_experts = int(getattr(config, "num_routed_experts", 0) or 0)
+    if latent_size > 0 and top_k > 0 and num_experts > 0:
+        from .moe_dispatch_pack_triton import moe_dispatch_pack_triton_available
+
+        if moe_dispatch_pack_triton_available():
+            entries.append(PrewarmEntry(
+                f"moe_dispatch_pack/l{latent_size}_k{top_k}",
+                partial(
+                    _run_moe_dispatch_pack,
+                    latent_size, top_k, num_experts, device,
+                ),
+            ))
     return entries
 
 
@@ -700,6 +911,14 @@ def _check_o_norm_site(module, sites) -> None:
             f"{live[1]} heads, the config gives width {site.width} over "
             f"{site.rows_per_token} heads per attention-TP rank"
         )
+
+
+def _run_dsa_prefill_gate(config, device):
+    from .dsa_sparse_prefill import _gate_output
+
+    width = config.num_attention_heads * config.v_head_dim
+    x = torch.zeros(17, width, dtype=torch.bfloat16, device=device)
+    _gate_output(x, torch.zeros_like(x))
 
 
 def dsa_prewarm_entries(config, dsa_deployment, device) -> List[PrewarmEntry]:
@@ -719,8 +938,128 @@ def dsa_prewarm_entries(config, dsa_deployment, device) -> List[PrewarmEntry]:
         page_size=dsa_deployment.page_size,
         max_model_len=dsa_deployment.max_model_len,
         max_decode_rows=dsa_deployment.max_decode_rows,
+        selected_counts=dsa_deployment.selected_counts,
     )
-    return dsa_prewarm.dsa_entries(shapes, device)
+    entries = dsa_prewarm.dsa_entries(shapes, device)
+
+    def _run_dsa_fused_triton():
+        from batchgen_kernels.attention.dsa.selected_page_table import (
+            transform_selected_positions_out,
+        )
+
+        from .kv_layout import (
+            MLA_KV_FP8_TOKEN_BYTES,
+            MLA_LATENT_DIM,
+            fuse_q_fp8_and_head_gates_triton,
+            fused_sigmoid_mul_triton,
+            rmsnorm_pack_fp8_kv_and_write_paged_triton,
+            use_flat_fp8_primary_kv,
+        )
+        from .rmsnorm_triton import triton_rmsnorm, triton_rmsnorm_available
+
+        q_lora = int(getattr(config, "q_lora_rank", 1536) or 1536)
+        n_heads = int(shapes.index_n_heads)
+        h_dim = int(shapes.index_head_dim)
+        q_idx_dim = n_heads * h_dim
+        ln_w = torch.ones(512, dtype=torch.bfloat16, device=device)
+        qa_ln_w = torch.ones(q_lora, dtype=torch.bfloat16, device=device)
+        flat = use_flat_fp8_primary_kv(sm_major=torch.cuda.get_device_capability(device)[0])
+        kv_width = MLA_LATENT_DIM if flat else MLA_KV_FP8_TOKEN_BYTES
+        kv_dtype = torch.float8_e4m3fn if flat else torch.uint8
+        k_cache = torch.zeros(
+            2, int(dsa_deployment.page_size), 1, kv_width,
+            dtype=kv_dtype, device=device,
+        )
+        slab_cols = q_lora + MLA_LATENT_DIM + 1536 + h_dim + n_heads
+        slab_cols = ((slab_cols + 15) // 16) * 16
+        for rows in ROW_COUNTS:
+            slab = torch.zeros(rows, slab_cols, dtype=torch.bfloat16, device=device)
+            if triton_rmsnorm_available():
+                triton_rmsnorm(slab[:, :q_lora], qa_ln_w, 1e-6)
+            raw_kv = slab[:, q_lora : q_lora + MLA_LATENT_DIM]
+            k_out = torch.empty(
+                rows, 1, 1, kv_width, dtype=kv_dtype, device=device
+            )
+            pt = torch.zeros(rows, 16, dtype=torch.int32, device=device)
+            slots = torch.arange(rows, dtype=torch.int32, device=device)
+            toks = torch.zeros(rows, dtype=torch.int32, device=device)
+            nv = torch.tensor([rows], dtype=torch.int32, device=device)
+            # Eager writes omit the graph's valid-row count. Table strides
+            # specialize at 1, at multiples of 16, and at other integers.
+            for table_width in (1, 2, 16):
+                write_table = torch.zeros(rows, table_width, dtype=torch.int32, device=device)
+                for valid_tokens in (nv, None):
+                    rmsnorm_pack_fp8_kv_and_write_paged_triton(
+                        raw_kv, ln_w, 1e-6,
+                        k_cache=k_cache, page_table=write_table, slot_indices=slots,
+                        token_indices=toks, page_size_tokens=int(dsa_deployment.page_size),
+                        num_valid_tokens=valid_tokens, k_out=k_out,
+                    )
+            q_slab = torch.zeros(rows, 2304 + q_idx_dim, dtype=torch.bfloat16, device=device)
+            q_idx_raw = q_slab[:, 2304 : 2304 + q_idx_dim]
+            wp_off = q_lora + MLA_LATENT_DIM + 1536 + h_dim
+            wp_raw = slab[:, wp_off : wp_off + n_heads]
+            q_fp8 = torch.empty(
+                rows, 1, n_heads, h_dim,
+                dtype=torch.float8_e4m3fn, device=device,
+            )
+            gates = torch.empty(
+                rows, n_heads, dtype=torch.float32, device=device
+            )
+            fuse_q_fp8_and_head_gates_triton(
+                q_idx_raw, wp_raw,
+                num_heads=n_heads,
+                head_dim=h_dim,
+                gate_scale=1.0 / 64.0,
+                q_fp8_out=q_fp8, head_gates_out=gates,
+            )
+            g_off = q_lora + MLA_LATENT_DIM
+            g_raw = slab[:, g_off : g_off + 1536]
+            attn_o = torch.zeros(rows, 1536, dtype=torch.bfloat16, device=device)
+            fused_sigmoid_mul_triton(attn_o, g_raw)
+            seqlens = torch.ones(rows, dtype=torch.int32, device=device)
+            topk_idx = torch.zeros(
+                rows, int(shapes.index_topk), dtype=torch.int32, device=device
+            )
+            phys = torch.empty_like(topk_idx)
+            lens = torch.empty(rows, dtype=torch.int32, device=device)
+            transform_selected_positions_out(
+                pt, seqlens, topk_idx, phys, lens,
+                page_size=int(dsa_deployment.page_size),
+                num_valid_tokens=nv, selection_seqlens=seqlens,
+                clamp_long_indices=True,
+            )
+
+    entries.append(PrewarmEntry(
+        "dsa_prefill_sigmoid_mul",
+        partial(_run_dsa_prefill_gate, config, device),
+        required=True,
+    ))
+    entries.append(PrewarmEntry("dsa_fused_decode_triton", _run_dsa_fused_triton))
+    return entries
+
+
+def dp8_prefill_entries(model, config, buckets):
+    """Capture full-width prefill sites before restoring TP8 for decode warmup.
+
+    MLA writes use the same latent width and DSA uses the same replicated
+    indexer for both phases. The common inventory covers the indexer once.
+    """
+    from .serving_modules import _kda_chunk_segment_tokens
+    from .wrappers import KimiLinearKDAWrapper
+
+    idx = next(i for i in range(config.num_hidden_layers) if config.is_kda_layer(i))
+    module = model.model.layers[idx].self_attn.module
+    template = KimiLinearKDAWrapper.layer_pools[idx]
+    _check_o_norm_site(module, gated_norm_sites(config, 1))
+    cap = _kda_chunk_segment_tokens(module.num_heads, module.head_dim)
+    weight = module.q_proj.weight
+    entries = kda_prefill_entries(
+        module, template, cap, other_modules=_other_kda_modules(model, config, idx),
+    )
+    entries.extend(row_kernel_entries(model, config, weight.dtype, weight.device))
+    entries.extend(mla_kv_write_entries(model, config, buckets, weight.device))
+    return [PrewarmEntry(f"dp8/{e.name}", e.run, required=True) for e in entries]
 
 
 def build_prewarm_entries(model, config, decode_buckets,
@@ -730,12 +1069,9 @@ def build_prewarm_entries(model, config, decode_buckets,
 
     ``attn_tp_size`` checks the live KDA module against ``gated_norm_sites``.
     ``dsa_deployment`` (``dsa_prewarm.KimiDsaDeployment``) is required on
-    Kimi-K3.1. The o_norm coverage needs no deployment bound: serving runs
-    the norm in fixed ``KDA_PREFILL_SEGMENT_TOKENS`` row blocks
-    (``serving_modules._o_norm_segments``), so its reachable autotune keys
-    derive from that constant alone.
+    Kimi-K3.1. The strided output norm uses T only in its launch grid.
     """
-    from .serving_modules import KDA_PREFILL_SEGMENT_TOKENS
+    from .serving_modules import _kda_chunk_segment_tokens
     from .wrappers import KimiLinearKDAWrapper
 
     entries: List[PrewarmEntry] = []
@@ -752,6 +1088,8 @@ def build_prewarm_entries(model, config, decode_buckets,
         weight = getattr(getattr(module, "q_proj", None), "weight", None)
         template = KimiLinearKDAWrapper.layer_pools.get(kda_index)
         if template is None or not _resident(weight):
+            if getattr(template, "recurrent_layout", "kv") == "vk":
+                raise RuntimeError("vk KDA prewarm requires resident projection weights")
             logger.warning(
                 "%s KDA layer %d has no resident weights or state pools; "
                 "KDA kernels are not prewarmed", LOG_TAG, kda_index,
@@ -765,10 +1103,12 @@ def build_prewarm_entries(model, config, decode_buckets,
             # serving default the wrapper falls back to.
             segment_tokens = (
                 getattr(wrapper, "_resident_prefill_segment_tokens", None)
-                or KDA_PREFILL_SEGMENT_TOKENS
+                or _kda_chunk_segment_tokens(module.num_heads, module.head_dim)
             )
             entries.extend(kda_prefill_entries(
-                module, template, segment_tokens))
+                module, template, segment_tokens,
+                other_modules=_other_kda_modules(model, config, kda_index),
+            ))
             entries.extend(kda_decode_entries(module, template,
                                               decode_buckets))
     if device is None:
@@ -787,20 +1127,40 @@ def build_prewarm_entries(model, config, decode_buckets,
 
 
 def _clear_plan_caches() -> None:
-    """Drop the warmup's cu_seqlens from the one-entry plan caches."""
-    from . import kda_conv_triton, serving_modules
+    """Release the last warmup batch's segmentation metadata."""
+    from . import serving_modules
 
     serving_modules._KDA_SEGMENT_PLAN_CACHE.clear()
-    kda_conv_triton._PLAN_CACHE.clear()
+    serving_modules._kda_long_bounds.cache_clear()
 
 
 _PREWARM_DONE = False
 
 
+def latent_up_projection_shapes(model):
+    """Use the live projection layout, including resident output-column shards."""
+    shapes = set()
+    for layer in getattr(getattr(model, "model", None), "layers", ()):
+        wrapper = getattr(layer, "block_sparse_moe", None)
+        moe = getattr(wrapper, "module", wrapper)
+        resident = getattr(moe, "_resident_ep_moe", None)
+        up = (resident.up_proj if resident is not None
+              else getattr(moe, "routed_expert_up_proj", None))
+        weight = getattr(up, "weight", None)
+        if not isinstance(weight, torch.Tensor):
+            continue
+        if resident is not None and int(resident.latent_tp_size) > 1:
+            expected = (int(moe.hidden_dim) // int(resident.latent_tp_size), int(resident.shard.K_latent))
+            if tuple(weight.shape) != expected:
+                raise RuntimeError("latent up-projection prewarm requires output-column shards")
+        shapes.add((int(weight.shape[0]), int(weight.shape[1])))
+    return shapes
+
+
 def prewarm_k3_triton_kernels(model, config, *, decode_buckets,
                               part_index=0,
                               part_count=1, barrier=None, rank=0,
-                              attn_tp_size=None, dsa_deployment=None) -> bool:
+                              attn_tp_size=None, dsa_deployment=None, prefill_entries=()) -> bool:
     """Compile every planned K3 Triton key (and, on K3.1, the DSA indexer's
     Triton and DeepGEMM keys), then arm the late-compile guard.
 
@@ -818,6 +1178,7 @@ def prewarm_k3_triton_kernels(model, config, *, decode_buckets,
             model, config, decode_buckets,
             attn_tp_size=attn_tp_size, dsa_deployment=dsa_deployment,
         )
+        entries.extend(prefill_entries)
         run_prewarm(
             entries, recorder=active, part_index=part_index,
             part_count=part_count, barrier=barrier, rank=rank,
@@ -829,6 +1190,143 @@ def prewarm_k3_triton_kernels(model, config, *, decode_buckets,
     from .serving_modules import log_kda_fused_decode_startup_coverage
 
     log_kda_fused_decode_startup_coverage(rank=rank)
+    try:
+        from batchgen_kernels.attention.attn_res_rmsnorm import (
+            attn_res_rmsnorm_cuda_available,
+        )
+
+        if rank == 0:
+            logger.info(
+                "%s rank=%s attn_res_rmsnorm_cuda available=%s",
+                LOG_TAG, rank, attn_res_rmsnorm_cuda_available(),
+            )
+    except Exception:
+        pass
+    # Validate the live layout outside the optional backend availability probe.
+    latent_up_shapes = latent_up_projection_shapes(model)
+    # Pre-compile small-M BF16 GEMM backends in-process for
+    # every small decode bucket (<= 256) before CUDA graph capture / readiness.
+    try:
+        from batchgen.ops.gemm.small_m_bf16 import (
+            prewarm_small_m_bf16,
+            small_m_bf16_available,
+        )
+
+        _dev = torch.device("cuda", torch.cuda.current_device())
+        if small_m_bf16_available(_dev):
+            small_ms = sorted({int(b) for b in decode_buckets if 0 < int(b) <= 256})
+            if small_ms:
+                from .serving_modules import _use_kda_decode_overlap
+
+                layers = getattr(getattr(model, "model", None), "layers", ())
+                nk_shapes = set(latent_up_shapes)
+                mnk_shapes = set()
+                _lm_head = getattr(model, "lm_head", None)
+                _lw = getattr(_lm_head, "weight", None)
+                if isinstance(_lw, torch.Tensor) and _lw.ndim == 2:
+                    nk_shapes.add((int(_lw.shape[0]), int(_lw.shape[1])))
+                for _layer in layers:
+                    _attn_w = getattr(_layer, "self_attn", None)
+                    _attn = getattr(_attn_w, "module", _attn_w)
+                    if _attn is not None:
+                        for _fused_attr in (
+                            "_dsa_decode_front_weight",
+                            "_dsa_decode_qa_weight",
+                        ):
+                            _fused = getattr(_attn, _fused_attr, None)
+                            if isinstance(_fused, torch.Tensor) and _fused.ndim == 2:
+                                nk_shapes.add(tuple(map(int, _fused.shape)))
+                        # Overlap uses three small GEMMs. The serial path
+                        # uses the whole slab followed by a strided f_b GEMM
+                        # exercised by the kda_decode entry for this bucket.
+                        _kda_fused = getattr(
+                            _attn, "_kda_decode_fused_weight", None
+                        )
+                        if (
+                            isinstance(_kda_fused, torch.Tensor)
+                            and _kda_fused.ndim == 2
+                        ):
+                            _rows, _k = map(int, _kda_fused.shape)
+                            _main = int(_attn._kda_decode_main_rows)
+                            _fa_w = getattr(
+                                getattr(_attn, "f_a_proj", None), "weight", None)
+                            _fb_w = getattr(
+                                getattr(_attn, "f_b_proj", None), "weight", None)
+                            for _m in small_ms:
+                                if _use_kda_decode_overlap(_m):
+                                    mnk_shapes.add((_m, _main, _k))
+                                    for _w in (_fa_w, _fb_w):
+                                        if isinstance(_w, torch.Tensor) and _w.ndim == 2:
+                                            mnk_shapes.add(
+                                                (_m, int(_w.shape[0]), int(_w.shape[1]))
+                                            )
+                                else:
+                                    mnk_shapes.add((_m, _rows, _k))
+                        for _attr in (
+                            "o_proj", "q_a_proj", "q_b_proj",
+                            "kv_a_proj_with_mqa", "g_proj", "q_proj",
+                        ):
+                            _m = getattr(_attn, _attr, None)
+                            _w = getattr(_m, "weight", None)
+                            if isinstance(_w, torch.Tensor) and _w.ndim == 2:
+                                nk_shapes.add((int(_w.shape[0]), int(_w.shape[1])))
+                    _moe_w = getattr(_layer, "block_sparse_moe", None)
+                    _moe = getattr(_moe_w, "module", _moe_w)
+                    if _moe is not None:
+                        _sh_w = getattr(_moe, "shared_experts", None)
+                        _sh = getattr(_sh_w, "module", _sh_w)
+                        _sd = getattr(_sh, "down_proj", None) if _sh is not None else None
+                        _w = getattr(_sd, "weight", None)
+                        if isinstance(_w, torch.Tensor) and _w.ndim == 2:
+                            nk_shapes.add((int(_w.shape[0]), int(_w.shape[1])))
+                        _gate_w = getattr(getattr(_moe, "gate", None), "weight", None)
+                        _down_w = getattr(getattr(_moe, "routed_expert_down_proj", None), "weight", None)
+                        _sg_w = getattr(getattr(_sh, "gate_proj", None), "weight", None) if _sh is not None else None
+                        if (
+                            isinstance(_gate_w, torch.Tensor)
+                            and isinstance(_down_w, torch.Tensor)
+                            and isinstance(_sg_w, torch.Tensor)
+                        ):
+                            nk_shapes.add((
+                                int(_gate_w.shape[0]) + int(_down_w.shape[0]) + 2 * int(_sg_w.shape[0]),
+                                int(_gate_w.shape[1]),
+                            ))
+                        for _up_attr in ("routed_expert_up_proj", "up_proj"):
+                            _up = getattr(_moe, _up_attr, None)
+                            _uw = getattr(_up, "weight", None)
+                            if isinstance(_uw, torch.Tensor) and _uw.ndim == 2:
+                                nk_shapes.add((int(_uw.shape[0]), int(_uw.shape[1])))
+                    _mlp_w = getattr(_layer, "mlp", None)
+                    _mlp = getattr(_mlp_w, "module", _mlp_w)
+                    if _mlp is not None:
+                        _gw = getattr(getattr(_mlp, "gate_proj", None), "weight", None)
+                        _dw = getattr(getattr(_mlp, "down_proj", None), "weight", None)
+                        if isinstance(_gw, torch.Tensor) and _gw.ndim == 2:
+                            nk_shapes.add((2 * int(_gw.shape[0]), int(_gw.shape[1])))
+                        if isinstance(_dw, torch.Tensor) and _dw.ndim == 2:
+                            nk_shapes.add((int(_dw.shape[0]), int(_dw.shape[1])))
+                _pg = (
+                    torch.distributed.group.WORLD
+                    if torch.distributed.is_available()
+                    and torch.distributed.is_initialized()
+                    and torch.distributed.get_world_size() > 1
+                    else None
+                )
+                _warmed = prewarm_small_m_bf16(
+                    [(m, n, k) for m in small_ms for (n, k) in sorted(nk_shapes)]
+                    + sorted(mnk_shapes),
+                    _dev,
+                    process_group=_pg,
+                )
+                if rank == 0:
+                    logger.info(
+                        "%s rank=%s small_m_bf16 prewarmed %d (M,N,K) shapes",
+                        LOG_TAG, rank, _warmed,
+                    )
+    except Exception as _exc:
+        logger.warning(
+            "%s rank=%s small_m_bf16 prewarm skipped: %s", LOG_TAG, rank, _exc
+        )
     torch.cuda.empty_cache()
     if active is not None:
         for kernel, (compiled, loaded) in sorted(active.per_kernel().items()):

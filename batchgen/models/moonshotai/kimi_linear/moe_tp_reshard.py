@@ -61,6 +61,40 @@ def scatter_rows(x: torch.Tensor, group_size: int, group_rank: int) -> torch.Ten
     return x[s:e]
 
 
+def all_gather_columns(
+    local: torch.Tensor, group_size: int, group, *, out=None, gathered=None,
+) -> torch.Tensor:
+    """Gather equal output-column shards, restoring token-major hidden rows.
+
+    Caller-owned scratch may be supplied during graph capture. It must not
+    alias the output: rank-major receive order differs from token-major order.
+    """
+    import torch.distributed as dist
+
+    if local.ndim != 2 or group_size <= 0:
+        raise ValueError("column gather requires a matrix and a positive TP size")
+    rows, cols = local.shape
+    if gathered is None:
+        gathered = local.new_empty((group_size * rows, cols))
+    if out is None:
+        out = local.new_empty((rows, group_size * cols))
+    if (gathered.numel() != group_size * local.numel()
+            or out.shape != (rows, group_size * cols)
+            or not gathered.is_contiguous() or not out.is_contiguous()
+            or gathered.dtype != local.dtype or out.dtype != local.dtype
+            or gathered.device != local.device or out.device != local.device):
+        raise ValueError("column gather scratch/output geometry, dtype or device mismatch")
+    if rows and gathered.data_ptr() == out.data_ptr():
+        raise ValueError("column gather scratch must not alias output")
+    dist.all_gather_into_tensor(
+        gathered.view(group_size * rows, cols), local.contiguous(), group=group,
+    )
+    out.view(rows, group_size, cols).copy_(
+        gathered.view(group_size, rows, cols).transpose(0, 1)
+    )
+    return out
+
+
 def reduce_scatter_rows(
     partial: torch.Tensor,
     group_size: int,

@@ -36,18 +36,21 @@ from typing import Dict, Iterable, Mapping, Optional
 
 import torch
 
-from .row_gather_triton import (
-    warn_row_gather_fallback_once as _warn_row_gather_fallback_once,
-    add_gathered_rows_masked,
-    gather_rows_masked,
-    row_gather_triton_available as _row_gather_available,
-)
-
 from batchgen.ops.attention.mla.paged_decode import DecodeSchedule, decode_schedule
 from batchgen.cuda_graph.graph_manager import TensorSpec
-from .moe_tp_reshard import balanced_row_split
-from .layer_body import capture_kimi_hidden, validate_hidden_capture
 
+from .layer_body import capture_kimi_hidden, validate_hidden_capture
+from .moe_tp_reshard import balanced_row_split
+from .row_gather_triton import (
+    add_gathered_rows_masked,
+    gather_rows_masked,
+)
+from .row_gather_triton import (
+    row_gather_triton_available as _row_gather_available,
+)
+from .row_gather_triton import (
+    warn_row_gather_fallback_once as _warn_row_gather_fallback_once,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -104,11 +107,18 @@ class KimiLinearWholeModelSegment:
         self.dtype = dtype
         self.max_bucket_size = int(max_bucket_size)
         self.num_layers = len(self.layer_segments)
-        self.capture_spec = validate_hidden_capture(self.num_layers, capture_layer_indices, capture_mode,
-                                                    capture_spec=capture_spec)
+        self.capture_spec = validate_hidden_capture(
+            self.num_layers,
+            capture_layer_indices,
+            capture_mode,
+            capture_spec=capture_spec,
+        )
         self.capture_layer_indices = self.capture_spec.target_layer_ids
         self.capture_mode = self.capture_spec.stream_kind
-        if self.capture_spec.hidden_width is not None and self.capture_spec.hidden_width != self.hidden_size:
+        if (
+            self.capture_spec.hidden_width is not None
+            and self.capture_spec.hidden_width != self.hidden_size
+        ):
             raise ValueError("graph capture hidden width differs from capture spec")
         self._capture_buffers: Dict[int, Dict[int, torch.Tensor]] = {}
 
@@ -119,6 +129,10 @@ class KimiLinearWholeModelSegment:
             )
 
         self._bucket_maps: Dict[int, _WholeBucketMaps] = {}
+        self._replicated_single_node = bool(self.moe_segments) and all(
+            bool(getattr(m, "replicated_single_node", False))
+            for m in self.moe_segments.values()
+        )
         # The graph keeps the model's logical layer numbering, but only MLA
         # layers produce a paged-KV row.  Keep that mapping local to the graph
         # so the post-replay staging copy does not clone 69 never-written KDA
@@ -164,10 +178,12 @@ class KimiLinearWholeModelSegment:
         self._kda_cu_seqlens: Dict[int, torch.Tensor] = {}
         self._no_v_cache = True
         self._primary_kv_dim = 0
+        self._primary_kv_dtype = self.dtype
         for segment in self.layer_segments:
             if not bool(getattr(segment, "is_kda", False)):
                 self._primary_kv_dim = int(getattr(segment, "kv_dim", 0))
                 if self._primary_kv_dim > 0:
+                    self._primary_kv_dtype = getattr(segment, "kv_dtype", self.dtype)
                     break
 
     # ------------------------------------------------------------------ #
@@ -184,8 +200,13 @@ class KimiLinearWholeModelSegment:
             next_layer = model.layers[layer_idx + 1]
             columns = layer_idx // model.config.attn_res_block_size + 1
             bank = self.statics[bucket].block_residual[:, :columns]
-        return capture_kimi_hidden(hidden, bank, next_layer=next_layer, stream_kind=self.capture_mode,
-                                   buffer=self._capture_buffers[bucket][layer_idx])
+        return capture_kimi_hidden(
+            hidden,
+            bank,
+            next_layer=next_layer,
+            stream_kind=self.capture_mode,
+            buffer=self._capture_buffers[bucket][layer_idx],
+        )
 
     def get_static_input_specs(self, bucket_size: int) -> Dict[str, TensorSpec]:
         return {
@@ -214,12 +235,16 @@ class KimiLinearWholeModelSegment:
             raise ValueError(
                 f"whole-model bucket {bucket} is outside 1..{self.max_bucket_size}"
             )
-        if bucket not in self._bucket_maps:
+        if not getattr(self, "_replicated_single_node", False) and bucket not in self._bucket_maps:
             self._bucket_maps[bucket] = self._make_bucket_maps(bucket)
         self._get_kda_cu_seqlens(bucket)
-        if self.capture_layer_indices and bucket not in self._capture_buffers:
+        if getattr(self, "capture_layer_indices", ()) and bucket not in self._capture_buffers:
             self._capture_buffers[bucket] = {
-                i: torch.empty((bucket, 1, self.hidden_size), dtype=self.dtype, device=self.device)
+                i: torch.empty(
+                    (bucket, 1, self.hidden_size),
+                    dtype=self.dtype,
+                    device=self.device,
+                )
                 for i in self.capture_layer_indices
             }
 
@@ -261,7 +286,7 @@ class KimiLinearWholeModelSegment:
                 1,
                 1,
                 self._primary_kv_dim,
-                dtype=self.dtype,
+                dtype=self._primary_kv_dtype,
                 device=self.device,
             )
             self._kv_buffers = [
@@ -316,10 +341,12 @@ class KimiLinearWholeModelSegment:
         num_valid_tokens: torch.Tensor,
     ) -> Dict[str, torch.Tensor]:
         bucket = int(input_ids.shape[0])
-        maps = self._bucket_maps[bucket]
-        selector = num_valid_tokens.reshape(()).to(torch.long).clamp(
-            min=0, max=bucket
-        )
+        replicated_single = bool(getattr(self, "_replicated_single_node", False))
+        if not replicated_single:
+            maps = self._bucket_maps[bucket]
+            selector = num_valid_tokens.reshape(()).to(torch.long).clamp(
+                min=0, max=bucket
+            )
 
         hidden_states = self.model.model.embed_tokens(input_ids)
         valid = (
@@ -333,39 +360,99 @@ class KimiLinearWholeModelSegment:
             hidden_states.dtype
         )
 
-        mla_schedule = self._get_mla_schedule(bucket)
+        mla_schedule = (
+            None if self._primary_kv_dtype in (torch.uint8, torch.float8_e4m3fn)
+            else self._get_mla_schedule(bucket)
+        )
         kda_cu_seqlens = self._get_kda_cu_seqlens(bucket)
-        # The balanced-split row maps depend only on ``selector`` (fixed for
-        # the step), so look them up once instead of once per MoE layer:
-        # 5 index_selects + 2 bool->dtype casts x 92 layers of graph nodes.
-        # CUDA graph capture rejects scalar-tensor advanced indexing
-        # (aten::index) on this PyTorch/CUDA stack; ``index_select`` is
-        # equivalent for the one-row lookup and remains graph-capturable.
-        selector_row = selector.reshape(1)
-        padded_map = maps.padded_indices.index_select(0, selector_row).squeeze(0)
-        padded_valid = maps.padded_valid.index_select(0, selector_row).squeeze(0)
-        local_count = maps.local_counts.index_select(0, selector_row)
-        original_map = maps.original_indices.index_select(0, selector_row).squeeze(0)
-        original_valid = maps.original_valid.index_select(0, selector_row).squeeze(0)
-        local_start = self.tp_rank * maps.local_bucket
-        # Fused masked row gathers (one Triton launch each) on CUDA; the
-        # index_select / mask / add form elsewhere.
-        fused_rows = hidden_states.is_cuda and _row_gather_available()
-        if hidden_states.is_cuda and not fused_rows:
-            _warn_row_gather_fallback_once()
-        if fused_rows:
-            padded_valid_i32 = padded_valid.to(torch.int32)
-            original_valid_i32 = original_valid.to(torch.int32)
-        else:
-            padded_valid_col = padded_valid.to(hidden_states.dtype).unsqueeze(-1)
-            original_valid_col = original_valid.to(hidden_states.dtype).unsqueeze(-1)
+        mqa_prologue = self._build_mqa_prologue(bucket)
+        if not replicated_single:
+            # The balanced-split row maps depend only on ``selector`` (fixed for
+            # the step), so look them up once instead of once per MoE layer:
+            # 5 index_selects + 2 bool->dtype casts x 92 layers of graph nodes.
+            # CUDA graph capture rejects scalar-tensor advanced indexing
+            # (aten::index) on this PyTorch/CUDA stack; ``index_select`` is
+            # equivalent for the one-row lookup and remains graph-capturable.
+            selector_row = selector.reshape(1)
+            padded_map = maps.padded_indices.index_select(0, selector_row).squeeze(0)
+            padded_valid = maps.padded_valid.index_select(0, selector_row).squeeze(0)
+            local_count = maps.local_counts.index_select(0, selector_row)
+            original_map = maps.original_indices.index_select(0, selector_row).squeeze(0)
+            original_valid = maps.original_valid.index_select(0, selector_row).squeeze(0)
+            local_start = self.tp_rank * maps.local_bucket
+            # Fused masked row gathers (one Triton launch each) on CUDA; the
+            # index_select / mask / add form elsewhere.
+            fused_rows = hidden_states.is_cuda and _row_gather_available()
+            if hidden_states.is_cuda and not fused_rows:
+                _warn_row_gather_fallback_once()
+            if fused_rows:
+                padded_valid_i32 = padded_valid.to(torch.int32)
+                original_valid_i32 = original_valid.to(torch.int32)
+            else:
+                padded_valid_col = padded_valid.to(hidden_states.dtype).unsqueeze(-1)
+                original_valid_col = original_valid.to(hidden_states.dtype).unsqueeze(-1)
+
+        use_attn_res = bool(getattr(self.model.model, "use_attn_residuals", False))
+        pending_add = None
+        pending_gathered_add = None
+        pending_ag_add = None
+        attn_ipc = None
+        attn_ar_ipc = None
+        deferred_shared_stream = None
 
         for layer_idx, layer_segment in enumerate(self.layer_segments):
-            outputs = layer_segment.forward(
-                hidden_states,
-                mla_schedule=mla_schedule,
-                kda_cu_seqlens=kda_cu_seqlens,
-            )
+            kv_targets = {}
+            if attn_ar_ipc is not None:
+                kv_targets["attn_ar_ipc"] = attn_ar_ipc
+            if attn_ipc is not None:
+                kv_targets["attn_reduce_ipc"] = attn_ipc
+            if not bool(getattr(layer_segment, "is_kda", False)):
+                if self._kv_key_buffer is not None:
+                    phys = self._logical_to_physical_kv[int(layer_idx)]
+                    if phys >= 0:
+                        kv_targets["k_out"] = self._kv_key_buffer[phys, :bucket]
+                pos = self._index_key_position.get(int(layer_idx))
+                if pos is not None and self.index_key_buffer is not None:
+                    kv_targets["index_k_out"] = self.index_key_buffer[pos, :bucket]
+                    kv_targets["index_scales_out"] = self.index_scale_buffer[pos, :bucket]
+            if pending_ag_add is not None:
+                outputs = layer_segment.forward(
+                    hidden_states,
+                    mla_schedule=mla_schedule,
+                    kda_cu_seqlens=kda_cu_seqlens,
+                    mqa_prologue=mqa_prologue,
+                    pending_ag_add=pending_ag_add,
+                    **kv_targets,
+                )
+                pending_ag_add = None
+            elif pending_add is not None:
+                outputs = layer_segment.forward(
+                    hidden_states,
+                    mla_schedule=mla_schedule,
+                    kda_cu_seqlens=kda_cu_seqlens,
+                    mqa_prologue=mqa_prologue,
+                    pending_add=pending_add,
+                    **kv_targets,
+                )
+                pending_add = None
+            elif pending_gathered_add is not None:
+                outputs = layer_segment.forward(
+                    hidden_states,
+                    mla_schedule=mla_schedule,
+                    kda_cu_seqlens=kda_cu_seqlens,
+                    mqa_prologue=mqa_prologue,
+                    pending_gathered_add=pending_gathered_add,
+                    **kv_targets,
+                )
+                pending_gathered_add = None
+            else:
+                outputs = layer_segment.forward(
+                    hidden_states,
+                    mla_schedule=mla_schedule,
+                    kda_cu_seqlens=kda_cu_seqlens,
+                    mqa_prologue=mqa_prologue,
+                    **kv_targets,
+                )
             k_tensor = outputs.get("k_tensor")
             if k_tensor is not None and self._kv_key_buffer is not None:
                 self._copy_primary_kv(layer_idx, k_tensor)
@@ -376,7 +463,7 @@ class KimiLinearWholeModelSegment:
 
             if bool(getattr(layer_segment, "fold_ffn", False)):
                 hidden_states = outputs["hidden"]
-                if layer_idx in self.capture_layer_indices:
+                if layer_idx in getattr(self, "capture_layer_indices", ()):
                     self._capture_hidden(hidden_states, bucket, layer_idx)
                 continue
 
@@ -387,6 +474,58 @@ class KimiLinearWholeModelSegment:
                 )
 
             hidden_2d = outputs["normed"].reshape(bucket, self.hidden_size)
+            residual = outputs["residual"]
+            capture_this_layer = layer_idx in getattr(self, "capture_layer_indices", ())
+            if replicated_single:
+                defer_gather = (
+                    not capture_this_layer
+                    and attn_ipc is not None
+                    and bool(getattr(moe, "latent_sharded", False))
+                    and bool(getattr(getattr(moe, "moe_ipc", None), "has_nvls_multicast", False))
+                )
+                defer_shared = (
+                    not capture_this_layer
+                    and not defer_gather
+                    and getattr(moe, "shared_stream", None) is not None
+                    and bool(getattr(moe, "latent_sharded", False))
+                    and bool(getattr(getattr(moe, "moe_ipc", None), "has_nvls_multicast", False))
+                )
+                moe_kwargs = {}
+                if defer_gather:
+                    moe_kwargs["defer_output_gather"] = True
+                if defer_shared:
+                    moe_kwargs["defer_shared_wait"] = True
+                    deferred_shared_stream = moe.shared_stream
+                moe_res = moe.forward(
+                    padded=hidden_2d,
+                    local=hidden_2d,
+                    num_valid_tokens=num_valid_tokens,
+                    **moe_kwargs,
+                )
+                if defer_gather:
+                    hidden_states = residual
+                    pending_ag_add = (moe_res["up_local"], moe_res["shared_ar_out"], moe.moe_ipc)
+                    continue
+                moe_output = moe_res["moe_output"]
+                moe_shared = moe_res.get("moe_shared_output")
+                if use_attn_res and not capture_this_layer:
+                    hidden_states = residual
+                    pending_add = (
+                        (moe_shared, moe_output)
+                        if moe_shared is not None
+                        else moe_output
+                    )
+                else:
+                    eff_moe = (
+                        moe_shared + moe_output
+                        if moe_shared is not None
+                        else moe_output
+                    )
+                    hidden_states = residual + eff_moe.view_as(residual)
+                    if capture_this_layer:
+                        self._capture_hidden(hidden_states, bucket, layer_idx)
+                continue
+
             # K3's resident EP input uses rank-major TP-group rows.  The maps
             # implement the same balanced split as the eager path, including
             # underfilled/non-divisible batches, entirely on device.
@@ -409,8 +548,14 @@ class KimiLinearWholeModelSegment:
                 local=local,
                 num_valid_tokens=local_count,
             )["moe_output"]
-            residual = outputs["residual"]
-            if fused_rows:
+            if fused_rows and use_attn_res and not capture_this_layer:
+                # Defer the gathered residual add into the next layer's fused
+                # depth-mix + input_layernorm (or the final output depth-mix +
+                # norm after the last layer), eliminating 92 standalone
+                # add_gathered_rows_masked launches and their HBM round-trips.
+                hidden_states = residual
+                pending_gathered_add = (moe_output, original_map, original_valid_i32)
+            elif fused_rows:
                 hidden_states = add_gathered_rows_masked(
                     residual.reshape(bucket, self.hidden_size), moe_output,
                     original_map, original_valid_i32,
@@ -419,27 +564,117 @@ class KimiLinearWholeModelSegment:
                 reassembled = moe_output.index_select(0, original_map)
                 reassembled = reassembled * original_valid_col
                 hidden_states = residual + reassembled.view_as(residual)
-
-            if layer_idx in self.capture_layer_indices:
+            if capture_this_layer:
                 self._capture_hidden(hidden_states, bucket, layer_idx)
 
-        if bool(getattr(self.model.model, "use_attn_residuals", False)):
+        if deferred_shared_stream is not None:
+            torch.cuda.current_stream(hidden_states.device).wait_stream(deferred_shared_stream)
+
+        if use_attn_res:
             statics = self.statics[bucket]
-            mixed = self.model.model._apply_output_attn_res(
-                hidden_states.reshape(-1, self.hidden_size),
-                statics.block_residual,
-            )
-            hidden_states = mixed.view_as(hidden_states)
-        hidden_states = self.model.model.norm(hidden_states)
+            if pending_ag_add is not None:
+                from .block_residual import apply_attn_res_rmsnorm_nvls
+
+                up_local, shared_ar_out, ipc = pending_ag_add
+                normed, _ = apply_attn_res_rmsnorm_nvls(
+                    ipc.allgather_add_attn_res_rmsnorm, (up_local, shared_ar_out),
+                    hidden_states.reshape(-1, self.hidden_size), statics.block_residual,
+                    self.model.model.output_attn_res_proj,
+                    self.model.model.output_attn_res_norm, self.model.model.norm,
+                    write_prefix_out=False,
+                )
+            elif pending_add is not None:
+                from .block_residual import apply_attn_res_rmsnorm_add
+
+                if isinstance(pending_add, tuple):
+                    add_src = pending_add[0].reshape(-1, self.hidden_size)
+                    add_src2 = pending_add[1].reshape(-1, self.hidden_size)
+                else:
+                    add_src = pending_add.reshape(-1, self.hidden_size)
+                    add_src2 = None
+                normed, _ = apply_attn_res_rmsnorm_add(
+                    hidden_states.reshape(-1, self.hidden_size),
+                    add_src,
+                    statics.block_residual,
+                    self.model.model.output_attn_res_proj,
+                    self.model.model.output_attn_res_norm,
+                    self.model.model.norm,
+                    add_src2=add_src2,
+                    write_prefix_out=False,
+                )
+            elif pending_gathered_add is not None:
+                from .block_residual import apply_attn_res_rmsnorm_gathered_add
+
+                add_src, add_idx, add_valid = pending_gathered_add
+                normed, _ = apply_attn_res_rmsnorm_gathered_add(
+                    hidden_states.reshape(-1, self.hidden_size),
+                    add_src,
+                    add_idx,
+                    add_valid,
+                    statics.block_residual,
+                    self.model.model.output_attn_res_proj,
+                    self.model.model.output_attn_res_norm,
+                    self.model.model.norm,
+                    write_prefix_out=False,
+                )
+            else:
+                from .block_residual import apply_attn_res_rmsnorm
+
+                normed = apply_attn_res_rmsnorm(
+                    hidden_states.reshape(-1, self.hidden_size),
+                    statics.block_residual,
+                    self.model.model.output_attn_res_proj,
+                    self.model.model.output_attn_res_norm,
+                    self.model.model.norm,
+                )
+            hidden_states = normed.view_as(hidden_states)
+        else:
+            hidden_states = self.model.model.norm(hidden_states)
         hidden_states = hidden_states * valid.view(bucket, 1, 1).to(
             hidden_states.dtype
         )
         result = {"hidden_states": hidden_states}
-        for layer_idx in self.capture_layer_indices:
+        for layer_idx in getattr(self, "capture_layer_indices", ()):
             captured = self._capture_buffers[bucket][layer_idx]
             captured.mul_(valid.view(bucket, 1, 1).to(captured.dtype))
             result[f"hidden_layer_{layer_idx}"] = captured
         return result
+
+    def _build_mqa_prologue(self, bucket: int):
+        """Hoist the DSA paged-MQA step prologue ONCE per step across all 24 DSA layers."""
+        if not self.index_key_layers:
+            return None
+        first_dsa = next(
+            (s for s in self.layer_segments if bool(getattr(s, "is_dsa", False))),
+            None,
+        )
+        if first_dsa is None:
+            return None
+        statics = self.statics[bucket]
+        aux_page_table = statics.aux_page_table
+        if aux_page_table is None:
+            return None
+        from batchgen_kernels.attention.dsa.paged_mqa_scorer import (
+            paged_mqa_step_prologue_out,
+        )
+
+        device = aux_page_table.device
+        block_table = torch.empty(
+            bucket, aux_page_table.shape[1], dtype=torch.int32, device=device
+        )
+        context_lens = torch.empty(bucket, 1, dtype=torch.int32, device=device)
+        deep_gemm_context_lens = torch.empty(bucket, 1, dtype=torch.int32, device=device)
+        schedule_meta = paged_mqa_step_prologue_out(
+            aux_page_table=aux_page_table,
+            aux_slot_indices=statics.slot_indices,
+            cache_seqlens=statics.kv_step.local_seqlens,
+            block_table=block_table,
+            context_lens=context_lens,
+            deep_gemm_context_lens=deep_gemm_context_lens,
+            page_size=int(first_dsa.aux_page_size_tokens),
+            num_valid_tokens=statics.num_valid_tokens,
+        )
+        return (block_table, context_lens, deep_gemm_context_lens, schedule_meta)
 
     def _get_mla_schedule(self, bucket: int) -> DecodeSchedule:
         """Return the one dense MLA decode schedule for this graph bucket.
@@ -504,7 +739,9 @@ class KimiLinearWholeModelSegment:
                 f"K3 whole graph KV tensor mismatch: got {tuple(k_tensor.shape)}, "
                 f"expected (*, 1, 1, {self._primary_kv_dim})"
             )
-        self._kv_key_buffer[physical_layer_idx, : k_tensor.shape[0]].copy_(k_tensor)
+        target = self._kv_key_buffer[physical_layer_idx, : k_tensor.shape[0]]
+        if k_tensor.data_ptr() != target.data_ptr():
+            target.copy_(k_tensor)
 
     def _copy_index_keys(
         self, layer_idx: int, index_k: torch.Tensor, index_scales: torch.Tensor
@@ -515,8 +752,12 @@ class KimiLinearWholeModelSegment:
                 f"whole graph has no index-key staging for layer {layer_idx}"
             )
         rows = index_k.shape[0]
-        self.index_key_buffer[position, :rows].copy_(index_k)
-        self.index_scale_buffer[position, :rows].copy_(index_scales)
+        target_k = self.index_key_buffer[position, :rows]
+        if index_k.data_ptr() != target_k.data_ptr():
+            target_k.copy_(index_k)
+        target_s = self.index_scale_buffer[position, :rows]
+        if index_scales.data_ptr() != target_s.data_ptr():
+            target_s.copy_(index_scales)
 
     # ------------------------------------------------------------------ #
     # TP row-map construction                                             #

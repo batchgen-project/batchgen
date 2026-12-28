@@ -40,13 +40,25 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from batchgen.ops.attention.mla.kv_shard import ReplicatedKV
+
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from batchgen.models.moonshotai.kimi_linear import (  # noqa: E402
+    cuda_graph_segments as cgs,
+)
+from batchgen.models.moonshotai.kimi_linear import (
+    dsa_decode,
+)
+from batchgen.models.moonshotai.kimi_linear import (
+    dsa_index_rotation as rot,
+)
+from batchgen.models.wrappers import AttnWrapperBase  # noqa: E402
 from tests.kimi_k31_dsa_refs import (  # noqa: E402
     QUANT,
-    install_sparse_attention_ref,
     head_gates_ref,
+    install_sparse_attention_ref,
 )
 from tests.test_kimi_k31_dsa_decode import (  # noqa: E402
     D_IDX,
@@ -62,14 +74,6 @@ from tests.test_kimi_k31_dsa_decode import (  # noqa: E402
     paged_scorer_ref,
     transform_ref,
 )
-
-from batchgen.models.moonshotai.kimi_linear import (  # noqa: E402
-    cuda_graph_segments as cgs,
-    dsa_decode,
-    dsa_index_rotation as rot,
-)
-from batchgen.models.wrappers import AttnWrapperBase  # noqa: E402
-
 
 # --------------------------------------------------------------------------- #
 #  Graph-only kernel references                                               #
@@ -153,7 +157,8 @@ def _statics(primary, aux, seq_ids, lengths, bucket):
     / seqlen 1 / write-skipped."""
     bsz = len(lengths)
     max_pages, max_aux = primary.page_table.shape[1], aux.page_table.shape[1]
-    statics = cgs._BucketStatics(bucket, max_pages, "cpu", None, max_aux_pages=max_aux)
+    statics = cgs._BucketStatics(bucket, max_pages, "cpu", None, max_aux_pages=max_aux,
+                                 kv_shard=ReplicatedKV())
     aux_rows = torch.stack([
         aux.page_table[aux._gpu_page_table_manager.seq_id_to_slot[s]] for s in seq_ids
     ])
@@ -163,8 +168,14 @@ def _statics(primary, aux, seq_ids, lengths, bucket):
         torch.tensor([n - 1 for n in lengths], dtype=torch.int32),
         primary.page_table[:bsz],
         aux_rows,
+        write_targets=_replicated_write_targets,
     )
     return statics
+
+
+def _replicated_write_targets(positions, slots):
+    # Replicated KV: every rank writes every token where it is.
+    return positions, slots
 
 
 def _graph_step(module, primary, aux, statics, hidden):
@@ -174,6 +185,7 @@ def _graph_step(module, primary, aux, statics, hidden):
             layer_idx=1,
             page_table=statics.page_table,
             slot_indices=statics.slot_indices,
+            write_slot_indices=statics.write_slot_indices,
             token_indices=statics.token_indices,
             cache_seqlens=statics.cache_seqlens,
             num_valid_tokens=statics.num_valid_tokens,
@@ -205,6 +217,52 @@ def _setup(lengths, bucket, *, perm=None, seed=11, hidden_seed=3):
 #  The graph step == the eager step                                           #
 # --------------------------------------------------------------------------- #
 
+@pytest.mark.parametrize("prepared", ["none", "split", "combined"])
+def test_fp8_sparse_query_bytes_without_concat(monkeypatch, prepared):
+    kv = ReplicatedKV()
+    module = SimpleNamespace(kv_shard=kv, scaling=1.0)
+    lengths = torch.ones(2, dtype=torch.int32)
+    table = torch.zeros(2, 1, dtype=torch.int32)
+    selection = dsa_decode.KVShardSelection(table, None, None)
+    dtype = torch.float8_e4m3fn
+    generator = torch.Generator().manual_seed(7)
+    source = torch.randn(2, 1, 16, 576, generator=generator).bfloat16()
+    q_pe, absorbed_q = source.split([64, 512], dim=-1)
+    combined = torch.cat([absorbed_q, q_pe], dim=-1).to(dtype)
+    nope_ref, pe_ref = combined.split([512, 64], dim=-1)
+    kwargs = {}
+    if prepared == "split":
+        kwargs.update(precomputed_q_pe=pe_ref.contiguous(),
+                      precomputed_q_nope=nope_ref.contiguous())
+    elif prepared == "combined":
+        kwargs["precomputed_query"] = combined
+
+    def decode(pe, nope, *args, **call_kwargs):
+        assert call_kwargs["lengths_are_safe"] is True
+        if prepared == "combined":
+            assert call_kwargs["precomputed_query"] is combined
+            assert pe is q_pe and nope is absorbed_q
+            return combined[..., :512]
+        assert "precomputed_query" not in call_kwargs
+        for actual, expected in ((pe, pe_ref), (nope, nope_ref)):
+            # Fresh queries gather in BF16; the sparse seam owns the FP8 cast.
+            assert actual.dtype == (torch.bfloat16 if prepared == "none" else dtype)
+            assert actual.is_contiguous()
+            assert torch.equal(actual.to(dtype).view(torch.uint8), expected.view(torch.uint8))
+        if prepared == "split":
+            assert pe is kwargs["precomputed_q_pe"] and nope is kwargs["precomputed_q_nope"]
+        return nope
+
+    monkeypatch.setattr(torch, "cat", lambda *a, **kw: pytest.fail("unexpected query concat"))
+    monkeypatch.setattr(dsa_decode, "_selected_positions", lambda: transform_ref)
+    monkeypatch.setattr(dsa_decode, "sparse_mla_decode", decode)
+    out = dsa_decode.sparse_mla_attention(
+        module, q_pe, absorbed_q, torch.empty(0, dtype=dtype), table, lengths,
+        selection, PAGE, kv.step(lengths), **kwargs,
+    )
+    assert torch.equal(out.to(dtype).view(torch.uint8), nope_ref.view(torch.uint8))
+
+
 def test_on_a_batch_with_long_rows_the_graph_step_is_the_eager_step(refs):
     """Same rows, same shapes (bucket == batch): bit-identical, caches included."""
     lengths = [20, 5, 23]
@@ -223,6 +281,57 @@ def test_on_a_batch_with_long_rows_the_graph_step_is_the_eager_step(refs):
     # both caches hold exactly the same bytes afterwards
     assert torch.equal(g_primary.blocked, primary.blocked)
     assert torch.equal(g_aux.blocked, aux.blocked)
+
+
+@pytest.mark.parametrize("lengths", [[5, 3], [20, 5]])
+def test_packed_primary_eager_and_graph_share_the_flashmla_reader(refs, monkeypatch, lengths):
+    module, primary, aux, seq_ids, hidden = _setup(lengths, bucket=3)
+    module.kv_lora_rank = 512
+    primary.blocked = torch.zeros(*primary.blocked.shape[:-1], 656, dtype=torch.uint8)
+    primary.config.kv_dtype = torch.uint8
+    g_primary, g_aux = _clone_caches(primary, aux)
+    statics = _statics(g_primary, g_aux, seq_ids, lengths, bucket=3)
+    latent = torch.arange(576, dtype=torch.float32).bfloat16().view(1, 1, 576)
+
+    def project(module, rows):
+        batch = rows.shape[0]
+        return (
+            torch.zeros(batch, module.q_lora_rank),
+            torch.zeros(batch, module.num_heads, module.qk_nope_head_dim),
+            torch.zeros(batch, module.num_heads, 64),
+            latent.expand(batch, -1, -1),
+        )
+
+    monkeypatch.setattr(dsa_decode, "_project", project)
+    def absorb(module, q, *, out=None):
+        value = torch.zeros(q.shape[0], module.num_heads, module.kv_lora_rank)
+        return (value if out is None else out.copy_(value)), None
+
+    monkeypatch.setattr(dsa_decode, "_absorb", absorb)
+    monkeypatch.setattr(dsa_decode, "_finish", lambda module, out, weights, rows: rows)
+    monkeypatch.setattr(dsa_decode, "sparse_mla_decode", lambda *a, **k: pytest.fail("bf16 reader used"))
+
+    flash_mla = sys.modules["flash_mla"]
+    calls = []
+
+    def flash_call(q, k, table, lens, d_v, *metadata, is_fp8_kvcache, indices, **kwargs):
+        assert is_fp8_kvcache and k.dtype == torch.uint8 and k.shape[-1] == 656
+        assert indices.dtype == torch.int32 and indices.shape[-1] == 64
+        calls.append((k, indices.clone()))
+        return torch.zeros(*q.shape[:-1], d_v), torch.zeros(q.shape[0], q.shape[2], 1)
+
+    monkeypatch.setattr(flash_mla, "get_mla_metadata", lambda *a, **k: (None, None))
+    monkeypatch.setattr(flash_mla, "flash_mla_with_kvcache", flash_call)
+    graph = _graph_step(module, g_primary, g_aux, statics, hidden)
+    eager = _eager_step(module, primary, aux, seq_ids, lengths, hidden[:2])
+
+    assert calls[0][0] is g_primary.blocked and calls[1][0] is primary.blocked
+    assert torch.equal(calls[0][1][:2], calls[1][1])
+    assert (calls[0][1][2] == -1).all()
+    assert torch.equal(graph.k_tensor[:2], eager.k_tensor)
+    assert torch.equal(g_primary.blocked, primary.blocked)
+    assert eager.k_tensor.shape == (2, 1, 1, 656)
+    assert eager.k_tensor.dtype == torch.uint8
 
 
 def test_padding_rows_do_not_change_the_real_rows(refs):
@@ -299,7 +408,8 @@ def test_a_capacity_below_index_topk_scores_at_the_capacity_and_is_dense(refs, m
     with torch.no_grad():
         graph = dsa_decode.dsa_decode_graph_safe(
             module, hidden, layer_idx=1, page_table=statics.page_table,
-            slot_indices=statics.slot_indices, token_indices=statics.token_indices,
+            slot_indices=statics.slot_indices, write_slot_indices=statics.write_slot_indices,
+            token_indices=statics.token_indices,
             cache_seqlens=statics.cache_seqlens, num_valid_tokens=statics.num_valid_tokens,
             page_size_tokens=PAGE, blocked_k=g_primary.blocked, aux_blocked_k=g_aux.blocked,
             aux_page_table=statics.aux_page_table, aux_page_size=PAGE, max_seqlen=6)
@@ -321,12 +431,13 @@ def test_graph_score_width():
 # --------------------------------------------------------------------------- #
 
 def test_statics_carry_the_aux_table_in_batch_order_and_pad_it():
-    statics = cgs._BucketStatics(4, 3, "cpu", None, max_aux_pages=5)
+    statics = cgs._BucketStatics(4, 3, "cpu", None, max_aux_pages=5, kv_shard=ReplicatedKV())
     assert statics.aux_page_table.shape == (4, 5)
     aux_rows = torch.arange(10, dtype=torch.int32).view(2, 5)
     statics.refresh(2, torch.tensor([3, 4], dtype=torch.int32),
                     torch.tensor([2, 3], dtype=torch.int32),
-                    torch.ones(2, 3, dtype=torch.int32), aux_rows)
+                    torch.ones(2, 3, dtype=torch.int32), aux_rows,
+                    write_targets=_replicated_write_targets)
     assert torch.equal(statics.aux_page_table[:2], aux_rows)
     assert int(statics.aux_page_table[2:].abs().sum()) == 0
     statics.arm_for_capture()
@@ -334,8 +445,8 @@ def test_statics_carry_the_aux_table_in_batch_order_and_pad_it():
 
 
 def test_statics_refuse_a_mismatched_aux_binding():
-    with_aux = cgs._BucketStatics(2, 3, "cpu", None, max_aux_pages=5)
-    without = cgs._BucketStatics(2, 3, "cpu", None)
+    with_aux = cgs._BucketStatics(2, 3, "cpu", None, max_aux_pages=5, kv_shard=ReplicatedKV())
+    without = cgs._BucketStatics(2, 3, "cpu", None, kv_shard=ReplicatedKV())
     assert without.aux_page_table is None
     args = (1, torch.ones(1, dtype=torch.int32), torch.zeros(1, dtype=torch.int32),
             torch.ones(1, 3, dtype=torch.int32))
@@ -356,10 +467,12 @@ def test_statics_refuse_a_mismatched_aux_binding():
 # --------------------------------------------------------------------------- #
 
 def _decoder_layer():
+    from batchgen.ops.attention.mla.kv_shard import ReplicatedKV
     from batchgen.models.moonshotai.kimi_linear.model import KimiDecoderLayer
 
     layer = KimiDecoderLayer(_config(), 1).eval()
     layer.self_attn.load_state_dict(_module().state_dict())
+    layer.self_attn.kv_shard = ReplicatedKV()  # the strategy manager sets it from the layout
     g = torch.Generator().manual_seed(5)
     with torch.no_grad():
         for name, p in layer.named_parameters():
@@ -372,8 +485,19 @@ def _decoder_layer():
     return layer
 
 
-def test_the_span_segment_declares_the_dsa_outputs_and_needs_aux_geometry():
+@pytest.mark.parametrize("sm_major, width, dtype", [
+    (None, LATENT, torch.float32), (9, 656, torch.uint8), (10, 576, torch.float8_e4m3fn),
+])
+def test_the_span_segment_declares_the_dsa_outputs_and_needs_aux_geometry(sm_major, width, dtype):
+    from batchgen.models.moonshotai.kimi_linear.kv_layout import (
+        primary_kv_layout,
+    )
+
     layer = _decoder_layer()
+    if sm_major is not None:
+        layer.self_attn.engine_config = SimpleNamespace(
+            Host_Paged_KV_Config=primary_kv_layout("fp8_e4m3", is_k3=True, sm_major=sm_major),
+        )
     with pytest.raises(ValueError, match="auxiliary cache geometry"):
         cgs.KimiLinearSpanSegment(layer, 1, {}, PAGE, torch.float32)
     seg = cgs.KimiLinearSpanSegment(layer, 1, {}, PAGE, torch.float32,
@@ -383,7 +507,8 @@ def test_the_span_segment_declares_the_dsa_outputs_and_needs_aux_geometry():
     assert specs["index_k"].dtype is torch.float8_e4m3fn
     assert specs["index_k"].shape == ("batch_size", 1, 1, D_IDX)
     assert specs["index_scales"].dtype is torch.float32
-    assert specs["k_tensor"].shape == ("batch_size", 1, 1, LATENT)
+    assert specs["k_tensor"].shape == ("batch_size", 1, 1, width)
+    assert specs["k_tensor"].dtype == dtype
 
 
 def test_the_span_segment_runs_the_dsa_step_not_the_dense_inline(refs, monkeypatch):
@@ -511,13 +636,16 @@ def test_the_kv_signature_moves_with_the_aux_cache(monkeypatch):
 #  The whole-model graph                                                      #
 # --------------------------------------------------------------------------- #
 
-def test_the_whole_model_graph_stages_and_appends_each_dsa_layers_index_keys(monkeypatch):
+@pytest.mark.parametrize(("kv_dim", "kv_dtype"), [(LATENT, torch.float32), (656, torch.uint8)])
+def test_the_whole_model_graph_stages_and_appends_each_dsa_layers_index_keys(monkeypatch, kv_dim, kv_dtype):
     from batchgen.models.moonshotai.kimi_linear.whole_model_cuda_graph_segments import (
         KimiLinearWholeModelSegment,
     )
 
-    segs = [SimpleNamespace(is_kda=True), SimpleNamespace(is_kda=False, is_dsa=True, kv_dim=LATENT),
-            SimpleNamespace(is_kda=True), SimpleNamespace(is_kda=False, is_dsa=True, kv_dim=LATENT)]
+    segs = [
+        SimpleNamespace(is_kda=True),
+        SimpleNamespace(is_kda=False, is_dsa=True, kv_dim=kv_dim, kv_dtype=kv_dtype),
+    ] * 2
     model = SimpleNamespace(model=SimpleNamespace(layers=[None] * 4))
     whole = KimiLinearWholeModelSegment(
         model=model, layer_segments=segs, moe_segments={}, statics={}, tp_size=1, tp_rank=0,
@@ -527,6 +655,8 @@ def test_the_whole_model_graph_stages_and_appends_each_dsa_layers_index_keys(mon
     whole.moe_segments = {}
     whole._make_bucket_maps = lambda bucket: None
     whole.setup_static_buffers(4)
+    assert whole._kv_key_buffer.shape == (2, 4, 1, 1, kv_dim)
+    assert whole._kv_key_buffer.dtype == kv_dtype
     assert whole.index_key_buffer.shape == (2, 4, 1, 1, D_IDX)
     assert whole.index_key_buffer.dtype is torch.float8_e4m3fn
     assert whole.index_scale_buffer.shape == (2, 4)
@@ -547,3 +677,84 @@ def test_the_whole_model_graph_stages_and_appends_each_dsa_layers_index_keys(mon
     assert [c[0] for c in calls] == [1, 3]
     assert torch.equal(calls[1][3], torch.full((2,), 5.0))
     assert calls[1][1].shape == (2, 1, 1, D_IDX)
+
+
+def test_context_parallel_statics_carry_local_lengths_and_owner_writes():
+    """Under decode context parallel the statics hold this rank's local
+    lengths and present mask (refreshed with the batch, read by every MLA
+    layer), the write positions are local, and a row whose new token another
+    rank stores writes nothing (write slot -1) while its read slot stays."""
+    from batchgen.ops.attention.mla.context_parallel import KVOwnership
+    from batchgen.ops.attention.mla.kv_shard import (
+        ContextParallelKV,
+        local_positions,
+        owner_of,
+    )
+
+    own = KVOwnership(4, 2)
+    rank = 1
+    kv = ContextParallelKV(own, rank, group=None)  # no collective is reached here
+    statics = cgs._BucketStatics(4, 3, "cpu", None, kv_shard=kv)
+
+    def targets(positions, slots):
+        mine = owner_of(own, positions) == rank
+        return (local_positions(own, positions).to(positions.dtype),
+                torch.where(mine, slots, torch.full_like(slots, -1)))
+
+    lengths = torch.tensor([3, 9, 4], dtype=torch.int32)   # new tokens at 2, 8, 3
+    statics.refresh(3, lengths, lengths - 1, torch.ones(3, 3, dtype=torch.int32),
+                    write_targets=targets)
+    # position 2 -> run 1 -> rank 1, local 0; 8 -> run 4 -> rank 0 (local 2
+    # on its owner, never written here); 3 -> run 1 -> rank 1, local 1
+    assert statics.write_slot_indices.tolist() == [0, -1, 2, 3]
+    assert statics.slot_indices.tolist() == [0, 1, 2, 3]
+    assert statics.token_indices[:3].tolist() == [0, 2, 1]
+    expected = [own.local_length(int(n), rank) for n in lengths] + [own.local_length(1, rank)]
+    assert statics.kv_step.local_seqlens.tolist() == expected
+    assert statics.kv_step.present[:, 1].tolist() == [
+        own.local_length(9, g) > 0 for g in range(4)]
+    # the step object is the statics' own buffers: a captured graph reads them
+    before = statics.kv_step.local_seqlens.data_ptr()
+    statics.arm_for_capture()
+    assert statics.kv_step.local_seqlens.data_ptr() == before
+    assert statics.write_slot_indices.tolist() == [0, 1, 2, 3]
+
+
+def test_sparse_attention_consumes_precomputed_physical_without_transform(monkeypatch):
+    from unittest.mock import Mock
+
+    kv = ReplicatedKV()
+    module = SimpleNamespace(kv_shard=kv, scaling=1.0)
+    cache_lengths = torch.tensor([4096, 0], dtype=torch.int32)
+    table = torch.tensor([[1, 3], [0, -1]], dtype=torch.int32)
+    logical = torch.empty(2, 2048, dtype=torch.int32)
+    selection = dsa_decode.KVShardSelection(logical, None, None)
+    physical = torch.full_like(logical, -1)
+    physical[0, :2] = torch.tensor([64, 193], dtype=torch.int32)
+    physical[1, 0] = 0
+    lengths = torch.tensor([2048, 1], dtype=torch.int32)
+    query = torch.zeros(2, 1, 16, 576, dtype=torch.bfloat16)
+    absorbed, pe = query.split([512, 64], -1)
+    transform = Mock(side_effect=AssertionError("unexpected transform"))
+    monkeypatch.setattr(dsa_decode, "_selected_positions", transform)
+    def decode(q_pe, q_nope, blocked_k, ids, lens, scale, **kwargs):
+        assert ids is physical and lens is lengths
+        assert kwargs["lengths_are_safe"] is True
+        return q_nope
+    monkeypatch.setattr(dsa_decode, "sparse_mla_decode", decode)
+    kwargs = dict(precomputed_physical=physical, precomputed_lengths=lengths)
+    dsa_decode.sparse_mla_attention(
+        module, pe, absorbed, torch.empty(0, dtype=torch.float8_e4m3fn), table,
+        cache_lengths, selection, 64, kv.step(cache_lengths), **kwargs,
+    )
+    transform.assert_not_called()
+    with pytest.raises(ValueError, match="supplied together"):
+        dsa_decode.sparse_mla_attention(
+            module, pe, absorbed, torch.empty(0, dtype=torch.float8_e4m3fn), table,
+            cache_lengths, selection, 64, kv.step(cache_lengths), precomputed_physical=physical,
+        )
+    with pytest.raises(ValueError, match="flat FP8"):
+        dsa_decode.sparse_mla_attention(
+            module, pe, absorbed, torch.empty(0, dtype=torch.bfloat16), table,
+            cache_lengths, selection, 64, kv.step(cache_lengths), **kwargs,
+        )

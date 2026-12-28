@@ -41,6 +41,7 @@ _STUBBED = {
     "activate_decoding",
     "release_decode_routed_experts",
     "_release_streamed_sp8_prefill",
+    "_retire_dp8_prefill",
     "_retire_resident_ep_decode",
 }
 
@@ -230,11 +231,14 @@ def test_retire_releases_the_model_attachments_and_both_instances(key):
     psm.decode_instance = (model, {})
     psm._resident_ep_built = True
     psm._active_phase = "decode"
+    psm._decode_kv_shard = object()
     assert psm.phase_exit(key, ExitMode.RETIRE) is None
     assert calls == [
         ("_release_streamed_sp8_prefill", (), {}),
+        ("_retire_dp8_prefill", (), {}),
         ("_retire_resident_ep_decode", (), {}),
     ]
+    assert psm._decode_kv_shard is None
     assert psm.prefill_instance is None and psm.decode_instance is None
     assert psm.model is None and psm.weight_copy_task == {}
     assert not psm.holds_instance("prefill")

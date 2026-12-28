@@ -36,6 +36,9 @@ write_fp8``                           graph steps)
                                       prefill scorer (``fast_topk_2048_out``)
 ``deep_gemm``                         ``fp8_paged_mqa_logits`` (+ metadata) on
                                       decode, ``fp8_mqa_logits`` on prefill
+``_C_dcp_nvlink``                     decode context parallel: the sharded
+                                      top-k merge and the LSE combine
+                                      (``DcpNvlinkWorkspace``)
 sparse attention modules              ``sparse_dispatch.site_symbols()`` for
                                       the device: FA3 ``qv`` on Hopper;
                                       flashinfer trtllm-gen sparse MLA
@@ -53,6 +56,7 @@ in ``jit_coverage.K31_DSA_JIT_KERNELS``).
 from __future__ import annotations
 
 import importlib
+import inspect
 from typing import Callable, Dict, Optional, Tuple
 
 #: The fused LayerNorm + identity-RoPE + e4m3 quantize + page-split write of a
@@ -64,11 +68,17 @@ FUSED_INDEX_K_WRITER_EXTENSION = (
 #: ``fast_topk_2048_out`` (``dsa.fast_topk_cuda``), the top-k of both scorers.
 FAST_TOPK_EXTENSION = "batchgen_kernels.attention._C_dsa_fast_topk"
 
+#: The decode context-parallel NVLink workspace (``attention.dcp_nvlink``):
+#: the distributed top-k merge of the indexer's shard candidates and the
+#: partial-attention combine (``kv_shard.ContextParallelKV``).
+DCP_NVLINK_EXTENSION = "batchgen_kernels.attention._C_dcp_nvlink"
+
 #: Every AOT extension the Kimi-K3.1 DSA serving path loads, in addition to
 #: everything the Kimi-K3 contract already requires.
 K31_DSA_AOT_EXTENSIONS: Tuple[str, ...] = (
     FUSED_INDEX_K_WRITER_EXTENSION,
     FAST_TOPK_EXTENSION,
+    DCP_NVLINK_EXTENSION,
 )
 
 #: Third-party modules the DSA indexer calls, and the callables it needs. The
@@ -130,6 +140,7 @@ def require_servable_indexer(dsa) -> None:
 def preload_dsa_runtime(
     import_module: Callable[[str], object] = importlib.import_module,
     attention_symbols: Optional[Dict[str, Tuple[str, ...]]] = None,
+    call_shapes: Optional[Dict[Tuple[str, str], Tuple[int, Tuple[str, ...]]]] = None,
 ) -> Tuple[str, ...]:
     """Import every DSA extension and check every third-party symbol.
 
@@ -145,9 +156,14 @@ def preload_dsa_runtime(
     naming the first missing piece.
     """
     if attention_symbols is None:
-        from batchgen.ops.attention.mla.sparse_dispatch import site_symbols
+        from batchgen.ops.attention.mla.sparse_dispatch import (
+            site_call_shapes,
+            site_symbols,
+        )
 
         attention_symbols = site_symbols()
+        if call_shapes is None:
+            call_shapes = site_call_shapes()
     resolved = []
     for name in K31_DSA_AOT_EXTENSIONS:
         try:
@@ -173,4 +189,16 @@ def preload_dsa_runtime(
                 "the installed package does not provide"
             )
         resolved.append(module_name)
+    for (module_name, symbol), (positional, keywords) in (call_shapes or {}).items():
+        function = getattr(import_module(module_name), symbol)
+        try:
+            inspect.signature(function).bind(
+                *([None] * positional), **{name: None for name in keywords}
+            )
+        except (TypeError, ValueError) as exc:
+            raise DsaRuntimeError(
+                f"Kimi-K3.1 DSA calls {module_name}.{symbol} with {positional} "
+                f"positional arguments and {list(keywords)}, which the installed "
+                f"package does not accept ({exc}); install the pinned version"
+            ) from exc
     return tuple(resolved)

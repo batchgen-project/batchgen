@@ -629,13 +629,14 @@ def test_pool_budget_is_the_group_minimum(monkeypatch):
     )
     assert wave is not None
     assert wave.total_pages == 16
-    # The pool is built in the prefill phase; the group's 16 pages are each the
+    # The pool is built in the prefill phase; each allocated page uses the
     # PSM's expanded 192/128-style page (320 B here), not the Host latent page.
     worker._construct_prefill_pool(wave)
-    assert wave.pool.num_pages == 16
+    required = wave.plan.peak_pool_pages + wave.scratch_pages
+    assert wave.pool.num_pages == required < wave.total_pages
     assert wave.pool.page_bytes == K3_PAGE_BYTES
-    assert wave.pool.k.shape == (2, 16, PAGE_TOKENS, 2, 6)
-    assert wave.pool.v.shape == (2, 16, PAGE_TOKENS, 2, 4)
+    assert wave.pool.k.shape == (2, required, PAGE_TOKENS, 2, 6)
+    assert wave.pool.v.shape == (2, required, PAGE_TOKENS, 2, 4)
     # Every chunk token lives in the pool, so the chunk is capped by the pages
     # left over for the segments those tails read: (16 - 2) // 2 pages.
     assert wave.plan.chunk_tokens == 28 < TOKEN_CAP
@@ -662,7 +663,7 @@ def test_host_geometry_still_sizes_a_model_without_a_psm_layout(monkeypatch):
     assert wave.total_pages == 20
     worker._construct_prefill_pool(wave)
     assert wave.pool.page_bytes == host_page_bytes
-    assert wave.pool.num_pages == 20
+    assert wave.pool.num_pages == wave.plan.peak_pool_pages + wave.scratch_pages
     assert wave.pool.k.shape[-2:] == (1, 8)
     assert wave.plan.chunk_tokens == 36
 
@@ -1324,16 +1325,16 @@ def test_wave_planning_is_reached_outside_the_leader_gate():
         and isinstance(node.func, ast.Name)
         and node.func.id == "plan_prefill_pool_wave"
     ]
-    assert len(calls) == 1
-    node = calls[0]
-    while node in parents:
-        node = parents[node]
-        if isinstance(node, ast.If):
-            test = ast.unparse(node.test)
-            assert "owns_host_kv" not in test, (
-                f"the pool wave is planned under {test!r}, so only the serve "
-                "group's leader would reach its budget reduction"
-            )
+    assert calls
+    for node in calls:
+        while node in parents:
+            node = parents[node]
+            if isinstance(node, ast.If):
+                test = ast.unparse(node.test)
+                assert "owns_host_kv" not in test, (
+                    f"the pool wave is planned under {test!r}, so only the serve "
+                    "group's leader would reach its budget reduction"
+                )
 
 
 def test_pool_collectives_are_not_rank_conditional():

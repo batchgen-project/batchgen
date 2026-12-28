@@ -47,24 +47,45 @@ Import-light on purpose (torch only, no relative imports): a test can
 file-path load this module without importing ``batchgen`` or ``fla``.
 """
 
+import logging
 from typing import Optional
 
 import torch
 import torch.nn as nn
 
+logger = logging.getLogger(__name__)
 
 # ============================================================================
 #  Depth mixer (memory-lean)
 # ============================================================================
 
 
-def attn_res_score_weight(proj: nn.Linear, norm) -> torch.Tensor:
-    """Rank-1 key-projection fold: ``norm.weight * proj.weight``, fp32.
+def fold_attn_res_weight(proj: nn.Linear, norm) -> torch.Tensor:
+    """Fold the current rank-1 key projection in FP32.
 
-    The reference does this fold itself; the key normalization and the score
-    dot therefore collapse into one weighted sum over the hidden axis.
+    Serving folds at phase entry, after the parameter server's final weights
+    are installed. Binding the skeleton can precede installation and would
+    leave a stale fold. Refresh on every entry, including after weight reloads.
     """
-    return norm.weight.float() * proj.weight.squeeze(0).float()
+    return (norm.weight.float() * proj.weight.squeeze(0).float()).contiguous()
+
+
+def refresh_attn_res_score_weight(proj: nn.Linear, norm) -> None:
+    folded = fold_attn_res_weight(proj, norm)
+    cached = getattr(norm, "_attn_res_score_weight_fp32", None)
+    if cached is None:
+        norm._attn_res_score_weight_fp32 = folded
+    else:
+        # Retained decode graphs still read the original buffer address.
+        cached.copy_(folded)
+
+
+def attn_res_score_weight(proj: nn.Linear, norm) -> torch.Tensor:
+    cached = getattr(norm, "_attn_res_score_weight_fp32", None)
+    if cached is None:
+        # Standalone mixers and synthetic Triton prewarm have no phase owner.
+        return fold_attn_res_weight(proj, norm)
+    return cached
 
 
 def _apply_attn_res_eager(prefix_sum: torch.Tensor,
@@ -269,6 +290,408 @@ def apply_attn_res(prefix_sum: torch.Tensor,
     return output
 
 
+def _rmsnorm_weight_and_eps(ln_module):
+    """Extract (weight, eps) from a plain RMSNorm module, or None if custom/hooked."""
+    if getattr(ln_module, "_forward_hooks", None):
+        return None
+    pre_hooks = getattr(ln_module, "_forward_pre_hooks", None)
+    if pre_hooks:
+        # The output block-residual pre-hook is a no-op whenever the explicit
+        # threading / CUDA-graph path is active (carrier is empty).
+        if BlockResidualCarrier.peek() is not None or not all(
+            getattr(hook, "_is_output_block_residual_pre_hook", False)
+            for hook in pre_hooks.values()
+        ):
+            return None
+    weight = getattr(ln_module, "weight", None)
+    if not isinstance(weight, torch.Tensor) or weight.ndim != 1:
+        return None
+    eps = getattr(ln_module, "variance_epsilon", None)
+    if eps is None:
+        eps = getattr(ln_module, "eps", None)
+    if eps is None:
+        return None
+    return weight, float(eps)
+
+
+def apply_attn_res_rmsnorm_nvls(
+    collective, inputs, prefix, block_residual, proj, res_norm, ln_module,
+    *, prefix_out=None, write_prefix_out=True,
+):
+    """Bind phase-owned score weights to an NVLS residual collective.
+
+    ``inputs`` contains either the AR partial or the AG slice and addend.
+    The caller selects this only for the replicated whole-model graph.
+    """
+    ln_params = _rmsnorm_weight_and_eps(ln_module)
+    if ln_params is None:
+        raise ValueError("NVLS attention residual requires RMSNorm weights and epsilon")
+    ln_weight, ln_eps = ln_params
+    cw = attn_res_score_weight(proj, res_norm)
+    if cw.dtype != torch.float32:
+        raise ValueError("NVLS attention residual score weight must be FP32")
+    norm_out = torch.empty(
+        (block_residual.shape[0], block_residual.shape[2]),
+        dtype=block_residual.dtype, device=block_residual.device,
+    )
+    return collective(
+        *inputs, prefix, block_residual, cw, ln_weight,
+        float(res_norm.variance_epsilon), float(ln_eps), norm_out,
+        prefix_out=prefix_out, write_prefix_out=write_prefix_out,
+    )
+
+
+def apply_attn_res_rmsnorm(
+    prefix_sum: torch.Tensor,
+    block_residual: torch.Tensor,
+    proj: nn.Linear,
+    res_norm,
+    ln_module,
+    chunk_size: int = 1024,
+) -> torch.Tensor:
+    """Apply K3 depth mixer followed by RMSNorm, fused into one Triton kernel on CUDA."""
+    row_group = getattr(res_norm, "_streamed_sp8_row_group", None)
+    profiler = getattr(res_norm, "_streamed_sp8_profiler", None)
+    profiler_active = profiler is not None and bool(
+        getattr(profiler, "_prefill_profile_enabled", False)
+    )
+    if (
+        row_group is None
+        and prefix_sum.is_cuda
+        and not torch.is_grad_enabled()
+    ):
+        ln_params = _rmsnorm_weight_and_eps(ln_module)
+        if ln_params is not None:
+            ln_weight, ln_eps = ln_params
+            try:
+                from batchgen_kernels.attention.attn_res_rmsnorm import (
+                    attn_res_rmsnorm_cuda,
+                    supports_attn_res_rmsnorm_cuda,
+                )
+            except ImportError as exc:
+                logger.warning("CUDA attn_res_rmsnorm kernel unavailable: %s", exc)
+                supports_attn_res_rmsnorm_cuda = None
+                attn_res_rmsnorm_cuda = None
+            if supports_attn_res_rmsnorm_cuda is not None:
+                cw = attn_res_score_weight(proj, res_norm)
+                if supports_attn_res_rmsnorm_cuda(prefix_sum, block_residual, cw, ln_weight):
+                    span = profiler.begin_profile_span() if profiler_active else None
+                    out = attn_res_rmsnorm_cuda(
+                        prefix_sum,
+                        block_residual,
+                        cw,
+                        ln_weight,
+                        float(res_norm.variance_epsilon),
+                        float(ln_eps),
+                        add_mode=0,
+                    )
+                    if profiler_active:
+                        profiler.end_profile_span(
+                            getattr(res_norm, "_streamed_sp8_profile_name", "depth_mix"),
+                            span,
+                        )
+                    return out
+            from .attn_residual_triton import (
+                mix_attn_residual_rmsnorm_triton,
+                supports_attn_residual_triton,
+            )
+
+            if (
+                supports_attn_residual_triton(prefix_sum, block_residual)
+                and ln_weight.device == prefix_sum.device
+                and ln_weight.shape[0] == prefix_sum.shape[1]
+            ):
+                span = profiler.begin_profile_span() if profiler_active else None
+                out = mix_attn_residual_rmsnorm_triton(
+                    prefix_sum, block_residual, proj, res_norm, ln_weight, ln_eps
+                )
+                if profiler_active:
+                    profiler.end_profile_span(
+                        getattr(res_norm, "_streamed_sp8_profile_name", "depth_mix"),
+                        span,
+                    )
+                return out
+    mixed = apply_attn_res(prefix_sum, block_residual, proj, res_norm, chunk_size)
+    return ln_module(mixed)
+
+
+def apply_attn_res_rmsnorm_add(
+    prefix_sum: torch.Tensor,
+    add_src: torch.Tensor,
+    block_residual: torch.Tensor,
+    proj: nn.Linear,
+    res_norm,
+    ln_module,
+    *,
+    add_src2: Optional[torch.Tensor] = None,
+    in_place: bool = False,
+    prefix_out: Optional[torch.Tensor] = None,
+    write_prefix_out: bool = True,
+    chunk_size: int = 1024,
+):
+    """Apply ``(prefix_sum + add_src [+ add_src2])`` followed by K3 depth mixer + RMSNorm.
+
+    Returns ``(normed_output, updated_prefix_sum_or_none)``. On CUDA with
+    supported K3 shapes, fuses the residual add (or 2-term add), depth mix,
+    and RMSNorm into one single-pass multi-warp CUDA kernel (with Triton
+    fallback for shapes outside the CUDA kernel's contract) while optionally
+    writing ``updated_prefix_sum`` in the same memory pass.
+    """
+    row_group = getattr(res_norm, "_streamed_sp8_row_group", None)
+    profiler = getattr(res_norm, "_streamed_sp8_profiler", None)
+    profiler_active = profiler is not None and bool(
+        getattr(profiler, "_prefill_profile_enabled", False)
+    )
+    if (
+        row_group is None
+        and prefix_sum.is_cuda
+        and add_src.is_cuda
+        and (add_src2 is None or add_src2.is_cuda)
+        and not torch.is_grad_enabled()
+    ):
+        ln_params = _rmsnorm_weight_and_eps(ln_module)
+        if ln_params is not None:
+            ln_weight, ln_eps = ln_params
+            target_out = prefix_out if prefix_out is not None else (
+                prefix_sum if in_place else None
+            )
+            try:
+                from batchgen_kernels.attention.attn_res_rmsnorm import (
+                    attn_res_rmsnorm_cuda,
+                    supports_attn_res_rmsnorm_cuda,
+                )
+            except ImportError as exc:
+                logger.warning("CUDA attn_res_rmsnorm kernel unavailable: %s", exc)
+                supports_attn_res_rmsnorm_cuda = None
+                attn_res_rmsnorm_cuda = None
+            if supports_attn_res_rmsnorm_cuda is not None:
+                cw = attn_res_score_weight(proj, res_norm)
+                out_prefix = (
+                    (target_out if target_out is not None else torch.empty_like(prefix_sum))
+                    if write_prefix_out
+                    else None
+                )
+                if (
+                    add_src.shape == prefix_sum.shape
+                    and (add_src2 is None or add_src2.shape == prefix_sum.shape)
+                    and supports_attn_res_rmsnorm_cuda(
+                        prefix_sum,
+                        block_residual,
+                        cw,
+                        ln_weight,
+                        add_src=add_src,
+                        add_src2=add_src2,
+                        prefix_out=out_prefix,
+                    )
+                ):
+                    span = profiler.begin_profile_span() if profiler_active else None
+                    normed = attn_res_rmsnorm_cuda(
+                        prefix_sum,
+                        block_residual,
+                        cw,
+                        ln_weight,
+                        float(res_norm.variance_epsilon),
+                        float(ln_eps),
+                        add_mode=3 if add_src2 is not None else 1,
+                        add_src=add_src,
+                        add_src2=add_src2,
+                        prefix_out=out_prefix,
+                        write_prefix_out=bool(write_prefix_out),
+                    )
+                    if profiler_active:
+                        profiler.end_profile_span(
+                            getattr(res_norm, "_streamed_sp8_profile_name", "depth_mix"),
+                            span,
+                        )
+                    return normed, out_prefix
+            eff_add = (add_src + add_src2) if add_src2 is not None else add_src
+            from .attn_residual_triton import (
+                mix_attn_residual_rmsnorm_add_triton,
+                supports_attn_residual_triton,
+            )
+
+            if (
+                supports_attn_residual_triton(prefix_sum, block_residual)
+                and eff_add.shape == prefix_sum.shape
+                and eff_add.dtype == prefix_sum.dtype
+                and eff_add.device == prefix_sum.device
+                and eff_add.stride(1) == 1
+                and ln_weight.device == prefix_sum.device
+                and ln_weight.shape[0] == prefix_sum.shape[1]
+            ):
+                span = profiler.begin_profile_span() if profiler_active else None
+                res = mix_attn_residual_rmsnorm_add_triton(
+                    prefix_sum,
+                    eff_add,
+                    block_residual,
+                    proj,
+                    res_norm,
+                    ln_weight,
+                    ln_eps,
+                    prefix_out=target_out,
+                    write_prefix_out=write_prefix_out,
+                )
+                if profiler_active:
+                    profiler.end_profile_span(
+                        getattr(res_norm, "_streamed_sp8_profile_name", "depth_mix"),
+                        span,
+                    )
+                return res
+    eff_add = (add_src + add_src2) if add_src2 is not None else add_src
+    if in_place and prefix_out is None and write_prefix_out:
+        prefix_sum.add_(eff_add)
+        updated_prefix = prefix_sum
+    else:
+        updated_prefix = prefix_sum + eff_add
+    if write_prefix_out and prefix_out is not None:
+        prefix_out.copy_(updated_prefix)
+        updated_out = prefix_out
+    else:
+        updated_out = updated_prefix if write_prefix_out else None
+    normed = apply_attn_res_rmsnorm(
+        updated_prefix, block_residual, proj, res_norm, ln_module, chunk_size
+    )
+    return normed, updated_out
+
+
+def apply_attn_res_rmsnorm_gathered_add(
+    prefix_sum: torch.Tensor,
+    add_src: torch.Tensor,
+    idx: torch.Tensor,
+    valid: torch.Tensor,
+    block_residual: torch.Tensor,
+    proj: nn.Linear,
+    res_norm,
+    ln_module,
+    *,
+    prefix_out: Optional[torch.Tensor] = None,
+    write_prefix_out: bool = True,
+    chunk_size: int = 1024,
+):
+    """Apply ``add_gathered_rows_masked`` followed by K3 depth mixer + RMSNorm.
+
+    Returns ``(normed_output, updated_prefix_or_none)``. When ``prefix_out`` is
+    supplied (e.g. a boundary column of ``block_residual``), writes the updated
+    prefix directly into that buffer in the same kernel launch.
+    """
+    row_group = getattr(res_norm, "_streamed_sp8_row_group", None)
+    profiler = getattr(res_norm, "_streamed_sp8_profiler", None)
+    profiler_active = profiler is not None and bool(
+        getattr(profiler, "_prefill_profile_enabled", False)
+    )
+    if (
+        row_group is None
+        and prefix_sum.is_cuda
+        and add_src.is_cuda
+        and not torch.is_grad_enabled()
+    ):
+        ln_params = _rmsnorm_weight_and_eps(ln_module)
+        if ln_params is not None:
+            ln_weight, ln_eps = ln_params
+            try:
+                from batchgen_kernels.attention.attn_res_rmsnorm import (
+                    attn_res_rmsnorm_cuda,
+                    supports_attn_res_rmsnorm_cuda,
+                )
+            except ImportError as exc:
+                logger.warning("CUDA attn_res_rmsnorm kernel unavailable: %s", exc)
+                supports_attn_res_rmsnorm_cuda = None
+                attn_res_rmsnorm_cuda = None
+            if supports_attn_res_rmsnorm_cuda is not None:
+                cw = attn_res_score_weight(proj, res_norm)
+                out_prefix = (
+                    (prefix_out if prefix_out is not None else torch.empty_like(prefix_sum))
+                    if write_prefix_out
+                    else None
+                )
+                if (
+                    idx.is_cuda
+                    and idx.dtype == torch.int64
+                    and idx.is_contiguous()
+                    and idx.shape == (prefix_sum.shape[0],)
+                    and valid.is_cuda
+                    and valid.dtype == torch.int32
+                    and valid.is_contiguous()
+                    and valid.shape == (prefix_sum.shape[0],)
+                    and supports_attn_res_rmsnorm_cuda(
+                        prefix_sum,
+                        block_residual,
+                        cw,
+                        ln_weight,
+                        add_src=add_src,
+                        prefix_out=out_prefix,
+                    )
+                ):
+                    span = profiler.begin_profile_span() if profiler_active else None
+                    normed = attn_res_rmsnorm_cuda(
+                        prefix_sum,
+                        block_residual,
+                        cw,
+                        ln_weight,
+                        float(res_norm.variance_epsilon),
+                        float(ln_eps),
+                        add_mode=2,
+                        add_src=add_src,
+                        idx=idx,
+                        valid=valid,
+                        prefix_out=out_prefix,
+                        write_prefix_out=bool(write_prefix_out),
+                    )
+                    if profiler_active:
+                        profiler.end_profile_span(
+                            getattr(res_norm, "_streamed_sp8_profile_name", "depth_mix"),
+                            span,
+                        )
+                    return normed, out_prefix
+            from .attn_residual_triton import (
+                mix_attn_residual_rmsnorm_gathered_add_triton,
+                supports_attn_residual_triton,
+            )
+
+            if (
+                supports_attn_residual_triton(prefix_sum, block_residual)
+                and add_src.ndim == 2
+                and add_src.shape[1] == prefix_sum.shape[1]
+                and add_src.dtype == prefix_sum.dtype
+                and add_src.device == prefix_sum.device
+                and add_src.stride(1) == 1
+                and ln_weight.device == prefix_sum.device
+                and ln_weight.shape[0] == prefix_sum.shape[1]
+            ):
+                span = profiler.begin_profile_span() if profiler_active else None
+                res = mix_attn_residual_rmsnorm_gathered_add_triton(
+                    prefix_sum,
+                    add_src,
+                    idx,
+                    valid,
+                    block_residual,
+                    proj,
+                    res_norm,
+                    ln_weight,
+                    ln_eps,
+                    prefix_out=prefix_out,
+                    write_prefix_out=write_prefix_out,
+                )
+                if profiler_active:
+                    profiler.end_profile_span(
+                        getattr(res_norm, "_streamed_sp8_profile_name", "depth_mix"),
+                        span,
+                    )
+                return res
+    gathered = add_src.index_select(0, idx)
+    gathered = gathered * (valid != 0).to(prefix_sum.dtype).unsqueeze(-1)
+    updated_prefix = prefix_sum + gathered
+    if write_prefix_out and prefix_out is not None:
+        prefix_out.copy_(updated_prefix)
+        updated_out = prefix_out
+    else:
+        updated_out = updated_prefix if write_prefix_out else None
+    normed = apply_attn_res_rmsnorm(
+        updated_prefix, block_residual, proj, res_norm, ln_module, chunk_size
+    )
+    return normed, updated_out
+
+
 # ============================================================================
 #  Preallocated block_residual scratch
 # ============================================================================
@@ -330,6 +753,9 @@ class BlockResidualBuffer:
 
     _buf: Optional[torch.Tensor] = None
     _view: Optional[torch.Tensor] = None
+    _pending_add: Optional[torch.Tensor] = None
+    _pending_layer: Optional[int] = None
+    _defer_ffn_add_active: bool = False
 
     @classmethod
     def reset(cls) -> None:
@@ -349,6 +775,62 @@ class BlockResidualBuffer:
         """
         cls._buf = None
         cls._view = None
+        cls._pending_add = None
+        cls._pending_layer = None
+        cls._defer_ffn_add_active = False
+
+    @classmethod
+    def stash_pending_add(cls, layer_idx: int, tensor: torch.Tensor) -> None:
+        """Park ``ffn_out`` from ``layer_idx`` for layer ``layer_idx + 1``."""
+        if cls._pending_add is not None:
+            raise RuntimeError(
+                "block_residual pending_add already occupied by layer {} when "
+                "layer {} tried to stash".format(cls._pending_layer, layer_idx)
+            )
+        cls._pending_add = tensor
+        cls._pending_layer = int(layer_idx)
+
+    @classmethod
+    def take_pending_add(cls, layer_idx: int) -> Optional[torch.Tensor]:
+        """Consume ``ffn_out`` deferred from ``layer_idx - 1``, if any."""
+        pending = cls._pending_add
+        if pending is None:
+            return None
+        if cls._pending_layer != int(layer_idx) - 1:
+            stale = cls._pending_layer
+            cls._pending_add = None
+            cls._pending_layer = None
+            raise RuntimeError(
+                "block_residual pending_add out of order: layer {} expected "
+                "layer {} but found layer {}".format(
+                    layer_idx, int(layer_idx) - 1, stale
+                )
+            )
+        cls._pending_add = None
+        cls._pending_layer = None
+        return pending
+
+    @classmethod
+    def reserve_boundary_column(cls, block_residual: torch.Tensor):
+        """Return ``(target_col, next_view)`` for fused boundary writes, or None."""
+        if cls._view is None or block_residual is not cls._view:
+            return None
+        buf = cls._buf
+        num_blocks = block_residual.shape[1]
+        if num_blocks >= buf.shape[1]:
+            raise RuntimeError(
+                "block_residual overflow: boundary {} of a buffer sized for {} "
+                "boundaries. num_block_residual_columns() disagrees with the "
+                "layer stack actually being driven — the depth-attention would "
+                "silently drop this block.".format(num_blocks + 1, buf.shape[1])
+            )
+        return buf[:, num_blocks], buf[:, :num_blocks + 1]
+
+    @classmethod
+    def commit_boundary_column(cls, next_view: torch.Tensor) -> torch.Tensor:
+        """Advance the active narrowed view after a fused boundary write."""
+        cls._view = next_view
+        return next_view
 
     @classmethod
     def seed(cls, num_tokens: int, hidden: int, num_columns: int, *,
@@ -552,14 +1034,37 @@ def decoder_layer_forward_block_residual(
         loop). It is taken from and parked back on
         :class:`BlockResidualCarrier`.
     """
+    # A trailing empty prepack chunk has no depth history to carry and
+    # launches no local kernels. EP ranks still serve their peers' tokens.
+    if block_residual is None and hidden_states.numel() == 0:
+        moe = getattr(self, "block_sparse_moe", None)
+        if moe is not None:
+            hidden_states = moe(hidden_states)
+        return hidden_states, None
     carried = block_residual is None
     if carried:
         block_residual = BlockResidualCarrier.borrow(self.layer_idx, hidden_states)
 
-    prefix_sum, block_residual = self._forward_attn_residual(
-        hidden_states, attention_mask, position_ids, past_key_values,
-        cu_seqlens, block_residual, **kwargs,
+    # On explicit serving prefill passes backed by BlockResidualBuffer (all
+    # layers before the final layer), allow the layer body to defer
+    # ``prefix_sum.add_(ffn_out)`` into the next layer's fused
+    # ``apply_attn_res_rmsnorm_add`` pass. The final layer always materializes
+    # ``prefix_sum + ffn_out`` before the output depth mix.
+    prev_defer = BlockResidualBuffer._defer_ffn_add_active
+    BlockResidualBuffer._defer_ffn_add_active = (
+        not carried
+        and BlockResidualCarrier.num_layers is not None
+        and self.layer_idx < BlockResidualCarrier.num_layers - 1
+        and BlockResidualBuffer._view is not None
+        and block_residual is BlockResidualBuffer._view
     )
+    try:
+        prefix_sum, block_residual = self._forward_attn_residual(
+            hidden_states, attention_mask, position_ids, past_key_values,
+            cu_seqlens, block_residual, **kwargs,
+        )
+    finally:
+        BlockResidualBuffer._defer_ffn_add_active = prev_defer
 
     if carried:
         BlockResidualCarrier.stash(self.layer_idx, block_residual)
@@ -592,4 +1097,5 @@ def make_output_block_residual_pre_hook(model):
         ).view(shape)
         return (mixed,) + tuple(args[1:])
 
+    _pre_hook._is_output_block_residual_pre_hook = True
     return _pre_hook

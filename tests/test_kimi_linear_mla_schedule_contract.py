@@ -129,12 +129,23 @@ def test_layer_graph_decodes_through_the_seam_with_an_optional_schedule():
     (binding,) = _call_names(mla_safe, "mla_decode_nope_core")
     assert "mla_schedule" in {kw.arg for kw in binding.keywords}
     (decode,) = _call_names(core, "mla_paged_decode")
-    assert [kw.arg for kw in decode.keywords] == ["schedule"]
+    assert [kw.arg for kw in decode.keywords] == ["schedule", "return_lse"]
     assert ast.unparse(decode.keywords[0].value) == "mla_schedule"
+    # The layout's KV object decides whether the partial's LSE is needed
+    # (context parallel merges by it) and which lengths the kernel reads.
+    assert ast.unparse(decode.keywords[1].value) == "kv.needs_lse"
+    assert ast.unparse(decode.args[3]) == "step.local_seqlens"
     # Golden rule 7: the seam alone picks the kernel by capability.
     assert "get_device_capability" not in source
-    assert "get_device_capability" not in serving_source
+    # KDA has its own backend selection, independent of the MLA seam.
+    for node in serving_tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name in (
+            "_flashinfer_kda_backend",
+            "_flashinfer_kda_prefill_backend",
+        ):
+            continue
+        assert "get_device_capability" not in ast.unparse(node)
+        assert _kernel_imports(node) == set()
     assert _kernel_imports(tree) == set()
-    assert _kernel_imports(serving_tree) == set()
     assert "NotImplementedError" not in ast.unparse(mla_safe)
     assert "NotImplementedError" not in ast.unparse(core)

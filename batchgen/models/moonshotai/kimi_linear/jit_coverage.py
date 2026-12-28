@@ -44,6 +44,8 @@ SITE_DSA_PREFILL_SELECT = "dsa_prefill_select"
 SITE_DSA_SELECTED_POSITIONS = "dsa_selected_positions"
 SITE_DSA_PAGED_MQA_PREPARE = "dsa_paged_mqa_prepare"
 SITE_DSA_PAGED_MQA = "dsa_paged_mqa"
+SITE_PRIMARY_KV_FP8_PACK = "primary_kv_fp8_pack"
+SITE_DSA_Q_CONCAT_CAST_FP8 = "dsa_q_concat_cast_fp8"
 
 DEEP_GEMM_INVENTORY = register_backend_inventory(BackendInventory(
     backend="deep_gemm",
@@ -116,5 +118,17 @@ K31_DSA_JIT_KERNELS: Tuple[JitKernelSlot, ...] = (
         "sm90_fp8_paged_mqa_logits", "deep_gemm", (PHASE_DECODE,),
         (SITE_DSA_PAGED_MQA,),
         "fp8_paged_mqa_logits in the eager and graph scorers",
+    ),
+    JitKernelSlot(
+        "_pack_fp8_kv_kernel", "triton", (PHASE_PREFILL, PHASE_DECODE),
+        (SITE_PRIMARY_KV_FP8_PACK,),
+        "kv_layout.pack_primary_kv_fp8_packed fused Triton encoder for "
+        "656-byte fp8_e4m3 packed primary MLA KV records",
+    ),
+    JitKernelSlot(
+        "_concat_and_cast_q_fp8_kernel", "triton", (PHASE_DECODE,),
+        (SITE_DSA_Q_CONCAT_CAST_FP8,),
+        "kv_layout.concat_and_cast_q_fp8_triton in the graph step's aux-stream "
+        "query preparation (dsa_decode.dsa_decode_graph_safe), fp8 primary KV",
     ),
 )
