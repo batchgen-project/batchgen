@@ -2700,7 +2700,7 @@ class BatchScheduler:
         except FileExistsError:
             raise
         except OSError as exc:
-            logger.info("[POOL] Hardlink to %s failed, copying: %s", target, exc)
+            logger.warning("[POOL] Hardlink to %s failed, copying: %s", target, exc)
         with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as tmp:
             temp_path = Path(tmp.name)
         try:

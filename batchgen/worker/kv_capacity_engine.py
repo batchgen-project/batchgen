@@ -393,7 +393,11 @@ try:
         KV_CONTEXT_PARALLEL,
         KV_REPLICATED,
     )
-except ImportError:
+except ImportError as exc:
+    logging.warning(
+        "batchgen.contracts.parallel_declaration unavailable (%s); using default KV layout constants",
+        exc,
+    )
     KV_REPLICATED = "replicated"
     KV_CONTEXT_PARALLEL = "context_parallel"
 
