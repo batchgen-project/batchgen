@@ -93,6 +93,106 @@ std::vector<torch::Tensor> gate_sigmoid_topk_warp_cuda(
     int64_t rows_per_rank             // 0 without rank_token_counts
 );
 
+// Fused BF16 router + vectorized MXFP8 latent quantization (PDL):
+// Reads BF16 router_logits_bf16 [N, E] (row stride >= latent_offset + L) and
+// writes topk_indices [N, K] int32, topk_weights [N, K] FP32, plus MXFP8
+// latent_q_out [N, L] float8_e4m3fn and latent_sf_out [N, L/32] uint8.
+std::vector<torch::Tensor> gate_sigmoid_topk_mxfp8_bf16_cuda(
+    torch::Tensor router_logits_bf16,
+    torch::Tensor e_score_correction,
+    int k,
+    float routed_scaling_factor,
+    torch::Tensor topk_indices,
+    torch::Tensor topk_weights,
+    torch::Tensor num_valid_tokens,
+    torch::Tensor latent_q_out,
+    torch::Tensor latent_sf_out,
+    int64_t latent_offset,
+    torch::Tensor latent_gathered_bf16
+);
+
+// Decoupled uint64 bitonic-merge BF16 router (E <= 1024, K = 16, PDL).
+std::vector<torch::Tensor> gate_sigmoid_topk_bf16_bitonic_cuda(
+    torch::Tensor router_logits_bf16,
+    torch::Tensor e_score_correction,
+    int k,
+    float routed_scaling_factor,
+    torch::Tensor topk_indices,
+    torch::Tensor topk_weights,
+    torch::Tensor num_valid_tokens
+);
+
+// Multi-CTA rank-major gathered BF16 -> MXFP8 + UE8M0 quantizer (PDL).
+void mxfp8_quant_gathered_bf16_cuda(
+    torch::Tensor latent_gathered_bf16,
+    torch::Tensor num_valid_tokens,
+    torch::Tensor latent_q_out,
+    torch::Tensor latent_sf_out
+);
+
+// Fused RMSNorm(full L) + rank-slice + row-sharded up_proj + shared_add (M in {1, 2}, PDL).
+void fused_rmsnorm_up_proj_add_cuda(
+    torch::Tensor routed_full,
+    torch::Tensor norm_weight,
+    torch::Tensor up_weight,
+    torch::Tensor shared_out,
+    torch::Tensor out,
+    float eps,
+    int64_t lo
+);
+
+void build_trtllm_moe_routing_metadata_pdl_cuda(
+    torch::Tensor topk_indices, torch::Tensor topk_weights, torch::Tensor expert_weights,
+    torch::Tensor expanded_idx_to_permuted_idx, torch::Tensor permuted_idx_to_token_idx,
+    torch::Tensor cta_idx_xy_to_batch_idx, torch::Tensor cta_idx_xy_to_mn_limit,
+    torch::Tensor num_tokens_per_expert, torch::Tensor num_non_exiting_ctas,
+    torch::Tensor total_num_padded_tokens, int64_t num_experts, int64_t local_expert_offset,
+    int64_t num_local_experts, int64_t tile_tokens);
+
+void extract_strided_bf16_pdl_cuda(torch::Tensor src, torch::Tensor dst, int64_t col_offset);
+
+// PDL RMSNorm(full L) writing only the contiguous rank slice [lo : lo + cols).
+void rmsnorm_slice_pdl_cuda(
+    torch::Tensor x,
+    torch::Tensor weight,
+    torch::Tensor out,
+    float eps,
+    int64_t lo
+);
+
+// PDL BF16 SiTU-and-multiply ([M, 2*d] -> [M, d]), emitting launch_dependents for shared_down.
+void situ_and_mul_pdl_cuda(
+    torch::Tensor x,
+    torch::Tensor out,
+    float beta,
+    bool has_linear_beta,
+    float linear_beta
+);
+
+// PDL BF16 x * sigmoid(gate) -> out, emitting launch_dependents for o_proj.
+void fused_sigmoid_mul_pdl_cuda(
+    torch::Tensor x,
+    torch::Tensor gate,
+    torch::Tensor out
+);
+
+// Exact FP32 quotient reduction with first-index and first-NaN argmax semantics.
+torch::Tensor sampling_div_argmax_cuda(torch::Tensor probs, torch::Tensor q);
+
+// Single-pass sampling probability validator + in-place bad-row mask to 1.0.
+torch::Tensor sampling_validate_and_mask_cuda(torch::Tensor probs);
+
+// Split-V 2-pass PDL fused argmax + temp-scale + softmax + validate/mask.
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>
+sampling_splitv_softmax_validate_cuda(torch::Tensor logits, torch::Tensor temps);
+
+// Vectorized Split-V PDL fused softmax + validate + exponential-race draw.
+std::tuple<torch::Tensor, torch::Tensor>
+sampling_splitv_softmax_draw_cuda(torch::Tensor logits, torch::Tensor temps, torch::Tensor q);
+
+// Coalesced 128-bit PDL transpose [G, B, C] -> [B, G*C] for gathered BF16 logits.
+torch::Tensor assemble_gathered_logits_bf16_cuda(torch::Tensor gathered);
+
 // GLM-5 router GEMM: BF16 hidden x BF16 weight^T -> FP32 logits.
 // Uses device-side rank_token_counts for graph-stable rank-major padding masks.
 torch::Tensor glm5_router_gemm_cuda(

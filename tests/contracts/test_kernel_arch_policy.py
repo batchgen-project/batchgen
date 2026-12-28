@@ -31,9 +31,13 @@ EXCLUDED_PARTS = {"3rd"}
 
 # Files allowed to compile an sm_103-exclusive (103a) variant, by repo-relative
 # path. Registering a file here is the §1.8 act that unlocks the per-PR gate's
-# `noqa: hygiene` waiver for it. Empty: no shipped kernel needs f2fp-class
-# instructions today.
-SM103A_ALLOWLIST: frozenset[str] = frozenset()
+# `noqa: hygiene` waiver for it.
+# - batchgen_kernels/setup.py: `_C_mxfp4_decode_sm100` emits tcgen05 block-scaled
+#   MMA (`.scale_vec::1X`), which ptxas requires architecture-specific `sm_100a`
+#   / `sm_103a` targets to compile.
+SM103A_ALLOWLIST: frozenset[str] = frozenset({
+    "batchgen_kernels/setup.py",
+})
 
 
 def _python_files():
