@@ -22,10 +22,13 @@ v1 baseline (scoring kernel only): 15-21× over Torch
 v2: CUDA WGMMA wq_b + PyTorch RoPE/Hadamard — 8-17× full pipeline
 """
 
+import logging
 import torch
 import triton
 import triton.language as tl
 import math
+
+logger = logging.getLogger(__name__)
 
 from batchgen_kernels.attention.dsa.fast_topk_cuda import (
     fast_topk_2048,
@@ -518,11 +521,63 @@ def _topk_from_scores_kernel(
 # Python wrappers (no CPU-GPU syncs)
 # ============================================================
 
+_HEAD_GATES_CHUNK_ROWS = 16384
+
+
 def compute_head_gates(hidden_states, weights_proj_weight, n_heads, head_dim):
-    """Compute pre-scaled head gates. Pure GPU, no sync."""
-    gates = torch.nn.functional.linear(hidden_states.float(), weights_proj_weight.float())
+    """Compute pre-scaled head gates in FP32 without materializing [T, H] FP32.
+
+    Tiles non-FP32 inputs in 16384-row chunks (448 MiB FP32 at
+    hidden_size=7168 instead of 1.84 GiB at T=64128) while keeping exact
+    FP32 F.linear * scale math and full cuBLAS GEMM throughput. Pure GPU, no sync.
+    """
     scale = (n_heads ** -0.5) * (head_dim ** -0.5)
-    return (gates * scale).to(torch.float32)
+    w_fp32 = weights_proj_weight.float()
+    if hidden_states.dtype == torch.float32:
+        gates = torch.nn.functional.linear(hidden_states, w_fp32)
+        return (gates * scale).to(torch.float32)
+
+    orig_shape = hidden_states.shape
+    hidden_2d = (
+        hidden_states
+        if hidden_states.ndim == 2
+        else hidden_states.reshape(-1, orig_shape[-1])
+    )
+    total_rows = hidden_2d.shape[0]
+    if (
+        hidden_2d.is_cuda
+        and hidden_2d.dtype == torch.bfloat16
+        and hidden_2d.stride(1) == 1
+        and total_rows > 0
+    ):
+        try:
+            from batchgen_kernels.attention.dsa.fast_topk_cuda import (
+                compute_head_gates_bf16_cuda,
+                has_compute_head_gates_bf16,
+            )
+        except ImportError as exc:
+            logger.warning("fast_topk_cuda head-gate kernel unavailable: %s", exc)
+            has_compute_head_gates_bf16 = None
+        if has_compute_head_gates_bf16 is not None and has_compute_head_gates_bf16():
+            out = compute_head_gates_bf16_cuda(hidden_2d, w_fp32, scale)
+            return out.reshape(*orig_shape[:-1], w_fp32.shape[0])
+
+    if total_rows <= _HEAD_GATES_CHUNK_ROWS:
+        gates = torch.nn.functional.linear(hidden_2d.float(), w_fp32)
+        return (gates * scale).to(torch.float32).reshape(*orig_shape[:-1], w_fp32.shape[0])
+
+    out = torch.empty(
+        (total_rows, w_fp32.shape[0]),
+        dtype=torch.float32,
+        device=hidden_states.device,
+    )
+    w_t = w_fp32.t()
+    for start in range(0, total_rows, _HEAD_GATES_CHUNK_ROWS):
+        end = min(start + _HEAD_GATES_CHUNK_ROWS, total_rows)
+        chunk_out = out[start:end]
+        torch.mm(hidden_2d[start:end].float(), w_t, out=chunk_out)
+        chunk_out.mul_(scale)
+    return out.reshape(*orig_shape[:-1], w_fp32.shape[0])
 
 
 def _score_into_dense_agg(

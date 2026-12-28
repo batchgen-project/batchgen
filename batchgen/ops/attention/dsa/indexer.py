@@ -18,6 +18,8 @@ from dataclasses import dataclass
 import torch
 import torch.nn as nn
 
+from .sparse_gather import _gather_valid_tokens, _indexable_view
+
 try:
 	from batchgen_kernels.attention.dsa import fused_indexer_gather as _fused_indexer_gather
 except (ImportError, Exception):
@@ -130,7 +132,9 @@ class LightningIndexer(nn.Module):
 		effective_topk = min(self.index_topk, max_seqlen)
 		_, top_k_indices = torch.topk(aggregated_scores, effective_topk, dim=-1)  # [batch, topk]
 
-		return top_k_indices
+		# Short rows still receive a full top-k. Carry their length mask
+		# through the length-free sparse gather call as a sentinel.
+		return top_k_indices.masked_fill_(top_k_indices >= cache_seqlens[:, None], -1)
 
 
 def _gather_all_from_paged_cache(
@@ -153,48 +157,20 @@ def _gather_all_from_paged_cache(
 		gathered: [batch, max_seqlen, num_k_heads, k_head_dim]
 	"""
 	batch_size = block_table.shape[0]
-	num_k_heads = blocked_k.shape[2]
-	k_head_dim = blocked_k.shape[3]
 	device = blocked_k.device
 
-	# Use fused Triton kernel if available
-	if _fused_indexer_gather is not None:
-		return _fused_indexer_gather(
-			blocked_k, block_table, cache_seqlens, page_size, max_seqlen,
+	positions = torch.arange(max_seqlen, device=device).expand(batch_size, -1)
+	if (
+		_fused_indexer_gather is not None and blocked_k.is_cuda
+		and blocked_k.shape[0] and block_table.shape[1] and max_seqlen
+	):
+		# Dense Triton gather handles negative page ids but ignores row lengths.
+		result = _fused_indexer_gather(
+			blocked_k, block_table.masked_fill(block_table >= blocked_k.shape[0], -1),
+			cache_seqlens, page_size, max_seqlen,
 		)
+		invalid = positions >= cache_seqlens[:, None]
+		_indexable_view(result).masked_fill_(invalid[..., None, None], 0)
+		return result
 
-	# Pre-allocate output
-	gathered = torch.zeros(
-		batch_size, max_seqlen, num_k_heads, k_head_dim,
-		dtype=blocked_k.dtype, device=device,
-	)
-
-	# For each token position, compute which page and offset it maps to
-	token_positions = torch.arange(max_seqlen, device=device)  # [max_seqlen]
-	page_indices = token_positions // page_size  # [max_seqlen]
-	page_offsets = token_positions % page_size  # [max_seqlen]
-
-	# Expand for batch: [batch, max_seqlen]
-	page_indices = page_indices.unsqueeze(0).expand(batch_size, -1)
-
-	# Clamp page indices to valid range for gather (will be masked later)
-	max_pages = block_table.shape[1]
-	page_indices_clamped = page_indices.clamp(max=max_pages - 1)
-
-	# Map logical page index to physical page via block_table
-	physical_pages = torch.gather(block_table, 1, page_indices_clamped)  # [batch, max_seqlen]
-
-	# Flatten to index into blocked_k
-	# blocked_k is [num_pages, page_size, num_k_heads, k_head_dim]
-	# We need: blocked_k[physical_pages[b, t], page_offsets[t], :, :]
-	flat_idx = physical_pages * page_size + page_offsets.unsqueeze(0)  # [batch, max_seqlen]
-
-	# Reshape blocked_k to [num_pages * page_size, num_k_heads * k_head_dim]
-	blocked_flat = blocked_k.reshape(-1, num_k_heads * k_head_dim)
-
-	# Gather
-	flat_idx_expanded = flat_idx.reshape(-1).long()  # [batch * max_seqlen]
-	gathered_flat = blocked_flat[flat_idx_expanded]  # [batch * max_seqlen, num_k_heads * k_head_dim]
-	gathered = gathered_flat.view(batch_size, max_seqlen, num_k_heads, k_head_dim)
-
-	return gathered
+	return _gather_valid_tokens(blocked_k, block_table, positions, page_size, cache_seqlens)

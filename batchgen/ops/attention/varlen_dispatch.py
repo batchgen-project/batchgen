@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Callable, Optional
 
 import torch
 import torch.nn.functional as F
+
+logger = logging.getLogger(__name__)
 
 
 MODULE_CONTRACT = {
@@ -97,22 +100,46 @@ def _flashinfer_varlen_prefill(
     The portable FA2 backend supports asymmetric MLA QK/V head dimensions on
     capability 10.x; it is selected explicitly, with no dependency fallback.
     """
-    from flashinfer import BatchPrefillWithRaggedKVCacheWrapper
     from batchgen.ops.attention.flashinfer_plan import workspace
 
     global _FLASHINFER_PLAN
+    if q.ndim != 3 or k.ndim != 3 or v.ndim != 3:
+        raise ValueError("q, k and v must have shape (tokens, heads, head_dim)")
+    if q.shape[2] != k.shape[2] or k.shape[:2] != v.shape[:2]:
+        raise ValueError("q/k head dimensions and k/v token and head counts must match")
+    if not q.shape[1] or not k.shape[1] or q.shape[1] % k.shape[1]:
+        raise ValueError("query heads must be a positive multiple of KV heads")
+    if not q.is_floating_point() or not q.dtype == k.dtype == v.dtype:
+        raise TypeError("q, k and v must share a floating-point dtype")
+    if not q.device == k.device == v.device == cu_seqlens_q.device == cu_seqlens_k.device:
+        raise ValueError("q, k, v and cumulative lengths must share a device")
+    if (
+        cu_seqlens_q.ndim != 1
+        or cu_seqlens_q.shape != cu_seqlens_k.shape
+        or cu_seqlens_q.numel() == 0
+    ):
+        raise ValueError("cumulative lengths must be matching nonempty vectors")
+    index_types = (torch.int32, torch.int64)
+    if cu_seqlens_q.dtype not in index_types or cu_seqlens_k.dtype not in index_types:
+        raise TypeError("cumulative lengths must be int32 or int64")
     if sequence_lengths_q is None or sequence_lengths_k is None:
         raise ValueError("Blackwell varlen prefill requires host-owned sequence lengths")
     q_lengths, k_lengths = tuple(sequence_lengths_q), tuple(sequence_lengths_k)
-    if (not q_lengths or len(q_lengths) != len(k_lengths)
+    if (len(q_lengths) != len(k_lengths)
             or any(type(n) is not int or n < 0 for n in (*q_lengths, *k_lengths))):
         raise ValueError("varlen host lengths must be matching nonnegative integer rows")
     if (sum(q_lengths) != q.shape[0] or sum(k_lengths) != k.shape[0]
-            or k.shape[0] != v.shape[0]
             or cu_seqlens_q.shape != (len(q_lengths) + 1,)
             or cu_seqlens_k.shape != (len(k_lengths) + 1,)
-            or max(q_lengths) > max_seqlen_q or max(k_lengths) > max_seqlen_k):
+            or (q_lengths and (max(q_lengths) > max_seqlen_q or max(k_lengths) > max_seqlen_k))):
         raise ValueError("varlen host lengths disagree with the packed geometry")
+    if not q_lengths or q.shape[0] == 0:
+        return q.new_empty((0, q.shape[1], v.shape[2]))
+    try:
+        from flashinfer import BatchPrefillWithRaggedKVCacheWrapper
+    except ImportError as exc:
+        logger.warning("flashinfer top-level ragged wrapper unavailable (%s); trying flashinfer.prefill", exc)
+        from flashinfer.prefill import BatchPrefillWithRaggedKVCacheWrapper
     scale = q.shape[-1] ** -0.5 if softmax_scale is None else softmax_scale
     signature = (q_lengths, k_lengths, q.shape[1:], k.shape[1:], v.shape[1:],
                  q.dtype, k.dtype, v.dtype, q.device, scale, causal)
@@ -128,7 +155,7 @@ def _flashinfer_varlen_prefill(
                      head_dim_vo=v.shape[2], causal=causal, sm_scale=scale,
                      q_data_type=q.dtype, kv_data_type=k.dtype, non_blocking=True)
         _FLASHINFER_PLAN = (signature, wrapper)
-    return _FLASHINFER_PLAN[1].run(q, k, v)
+    return _FLASHINFER_PLAN[1].run(q.contiguous(), k.contiguous(), v.contiguous())
 
 
 def _select_backend(capability: tuple[int, int]) -> Callable[..., torch.Tensor]:

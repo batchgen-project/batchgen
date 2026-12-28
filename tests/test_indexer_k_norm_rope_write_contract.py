@@ -416,11 +416,27 @@ def test_plan_rejects_a_non_2d_k_raw():
         )
 
 
-def test_plan_rejects_a_noncontiguous_k_raw():
-    g = torch.Generator().manual_seed(1)
-    wide = torch.randn(8, 2 * DATA_DIM, generator=g).to(torch.bfloat16)
-    with pytest.raises(ValueError, match="k_raw must be contiguous"):
-        plan_norm_rope_write(**_plan_kwargs(k_raw=wide[:, :DATA_DIM]))
+@pytest.mark.parametrize("offset", [0, 8, 128])
+def test_plan_accepts_aligned_row_strided_k_raw(offset):
+    wide = torch.randn(8, 3 * DATA_DIM).bfloat16()
+    raw = wide[:, offset:offset + DATA_DIM]
+    assert not raw.is_contiguous()
+    plan = plan_norm_rope_write(**_plan_kwargs(k_raw=raw))
+    assert plan.num_tokens == 8
+
+
+@pytest.mark.parametrize("layout", ["column", "base", "row", "overlap"])
+def test_plan_rejects_unsupported_k_raw_layout(layout):
+    if layout == "column":
+        raw = torch.empty(8, 2 * DATA_DIM, dtype=torch.bfloat16)[:, ::2]
+    elif layout == "base":
+        raw = torch.empty(8, 2 * DATA_DIM, dtype=torch.bfloat16)[:, 1:DATA_DIM + 1]
+    elif layout == "row":
+        raw = torch.empty(8, DATA_DIM + 1, dtype=torch.bfloat16)[:, :DATA_DIM]
+    else:
+        raw = torch.empty(1, DATA_DIM, dtype=torch.bfloat16).expand(8, -1)
+    with pytest.raises(ValueError, match="k_raw requires"):
+        plan_norm_rope_write(**_plan_kwargs(k_raw=raw))
 
 
 def test_plan_rejects_mismatched_layernorm_parameter_dtypes():
@@ -502,3 +518,65 @@ def test_plan_rejects_a_non_bf16_k_raw():
             **_plan_kwargs(k_raw=torch.randn(8, DATA_DIM, generator=g))
         )
 
+
+
+def test_native_writer_passes_row_stride_without_changing_pybind_signature():
+    source = (_REPO_ROOT / "batchgen_kernels/src/attention/fused_indexer_k_norm_rope_write_fp8.cu").read_text()
+    assert "int64_t k_row_stride," in source
+    assert "k_raw + static_cast<int64_t>(token) * k_row_stride" in source
+    assert "const int64_t k_row_stride = k_raw.stride(0);" in source
+    assert "reinterpret_cast<const __nv_bfloat16*>(k_raw.data_ptr()), k_row_stride," in source
+    assert "k_raw.is_contiguous()" not in source
+    assert 'py::arg("k_row_stride")' not in source
+    assert 'py::arg("num_valid_tokens") = c10::nullopt' in source
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs the native CUDA writer")
+@pytest.mark.parametrize("param_dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("pos_dtype", [torch.int32, torch.int64])
+@pytest.mark.parametrize("hadamard", [False, True])
+@pytest.mark.parametrize("rows", [1, 9])
+def test_cuda_row_strided_writer_byte_parity_and_graph(param_dtype, pos_dtype, hadamard, rows):
+    from batchgen_kernels import load_extension
+
+    native = load_extension("batchgen_kernels.attention._C_fused_indexer_k_norm_rope_write_fp8")
+    device = torch.device("cuda")
+    storage = torch.randn(rows, 264, dtype=torch.bfloat16, device=device)
+    raw = storage[:, 8:136]
+    dense = raw.contiguous()
+    weight, bias = [t.to(device=device, dtype=param_dtype) for t in _norm_params()]
+    cos, sin = [t.to(device) for t in _rope_tables(torch.Generator().manual_seed(31))]
+    positions = torch.arange(rows, dtype=pos_dtype, device=device)
+    table = torch.zeros(1, 1, dtype=torch.int32, device=device)
+    slots = torch.zeros(rows, dtype=torch.int32, device=device)
+    if rows > 1:
+        slots[-1] = -1
+    tokens = torch.arange(rows, dtype=torch.int32, device=device)
+    valid = torch.tensor([rows], dtype=torch.int32, device=device)
+    cache = torch.empty(1, 16 * 132, dtype=torch.uint8, device=device)
+    reference_cache = torch.empty_like(cache)
+    keys = torch.empty(rows, 128, dtype=torch.uint8, device=device)
+    ref_keys = torch.empty_like(keys)
+    scales, ref_scales = [torch.empty(rows, device=device) for _ in range(2)]
+
+    def run(x, pages, q, sf):
+        native.fused_indexer_k_norm_rope_write_fp8(
+            x, weight, bias, cos, sin, positions, table, slots, tokens, pages,
+            16, LN_EPS, hadamard, q, sf, valid,
+        )
+
+    run(raw, cache, keys, scales)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run(raw, cache, keys, scales)
+    for count in (rows, 0, max(1, rows - 1)):
+        raw.normal_()
+        dense.copy_(raw)
+        valid.fill_(count)
+        cache.fill_(173)
+        reference_cache.fill_(173)
+        graph.replay()
+        run(dense, reference_cache, ref_keys, ref_scales)
+        assert torch.equal(cache, reference_cache)
+        assert torch.equal(keys, ref_keys)
+        assert torch.equal(scales.view(torch.int32), ref_scales.view(torch.int32))

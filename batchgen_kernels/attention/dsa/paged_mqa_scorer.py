@@ -42,7 +42,10 @@ import torch
 import triton
 import triton.language as tl
 
-from batchgen_kernels.attention.dsa.fast_topk_cuda import fast_topk_2048_out
+from batchgen_kernels.attention.dsa.fast_topk_cuda import (
+    fast_topk_2048_out,
+    fast_topk_2048_transform_out,
+)
 from batchgen_kernels.attention.dsa.fused_indexer_score import (
     _topk_from_scores_kernel,
 )
@@ -52,6 +55,7 @@ from batchgen_kernels.attention.dsa.paged_mqa_logits import (
     PagedMqaLogitsPlan,
     align_context_len,
     check_logits_layout,
+    gather_topk_scores,
     guard_deep_gemm_context_lens,
     paged_mqa_stage_align_pages,
     plan_paged_mqa_logits,
@@ -413,8 +417,19 @@ def _topk_from_logits(
     top_k_indices: torch.Tensor,
     plan: PagedMqaLogitsPlan,
     num_valid_tokens: Optional[torch.Tensor],
+    top_k_scores: Optional[torch.Tensor] = None,
+    *,
+    primary_page_table: Optional[torch.Tensor] = None,
+    physical_token_ids: Optional[torch.Tensor] = None,
+    selected_lengths: Optional[torch.Tensor] = None,
+    page_size: Optional[int] = None,
+    clamp_long_indices: bool = True,
+    safe_empty: bool = True,
 ) -> torch.Tensor:
     """Run the production top-k over UNMASKED logits.
+
+    With physical outputs supplied, select directly into those buffers and
+    return physical IDs; ``top_k_indices`` is not written in that mode.
 
     ``context_lens`` must be the TRUE lengths, not the guarded copy DeepGEMM
     was handed: a row 0 whose true length is 0 was forced to a one-token read
@@ -425,9 +440,27 @@ def _topk_from_logits(
     else, so the uninitialized tail DeepGEMM leaves behind is structurally
     unreachable. The generic Triton fallback masks explicitly instead, through
     the same lengths.
+
+    ``top_k_scores`` (``[batch, topk]`` float32), when given, receives each
+    selected key's logit and ``-inf`` for every slot that names no key
+    (``gather_topk_scores``) -- the selection kernels are untouched and the
+    indices they wrote are not changed. The gather is bounded by the TRUE
+    lengths, so it too never reads a column DeepGEMM did not write.
     """
 
     lengths = context_lens.view(plan.batch)
+    transform_outputs = (primary_page_table, physical_token_ids, selected_lengths)
+    if any(t is not None for t in transform_outputs):
+        if any(t is None for t in transform_outputs) or page_size is None:
+            raise ValueError("fused top-k requires page table, physical IDs, lengths and page_size")
+        if plan.topk != _FAST_TOPK_WIDTH or top_k_scores is not None:
+            raise ValueError("fused physical top-k requires width 2048 without selected scores")
+        fast_topk_2048_transform_out(
+            logits, lengths, primary_page_table, physical_token_ids, selected_lengths,
+            page_size=page_size, num_valid_tokens=num_valid_tokens,
+            clamp_long_indices=clamp_long_indices, safe_empty=safe_empty,
+        )
+        return physical_token_ids
     if plan.topk == _FAST_TOPK_WIDTH and top_k_indices.dtype == torch.int32:
         fast_topk_2048_out(
             logits,
@@ -435,18 +468,22 @@ def _topk_from_logits(
             top_k_indices,
             num_valid_tokens=num_valid_tokens,
         )
-        return top_k_indices
-    _topk_from_scores_kernel[(plan.batch,)](
-        logits,
-        top_k_indices,
-        num_valid_tokens if num_valid_tokens is not None else lengths,
-        lengths,
-        max_seqlen=plan.max_context_len,
-        topk=plan.topk,
-        HAS_VALID_TOKENS=num_valid_tokens is not None,
-        MASK_BY_SEQLEN=True,
-        BLOCK_N=triton.next_power_of_2(plan.max_context_len),
-    )
+    else:
+        _topk_from_scores_kernel[(plan.batch,)](
+            logits,
+            top_k_indices,
+            num_valid_tokens if num_valid_tokens is not None else lengths,
+            lengths,
+            max_seqlen=plan.max_context_len,
+            topk=plan.topk,
+            HAS_VALID_TOKENS=num_valid_tokens is not None,
+            MASK_BY_SEQLEN=True,
+            BLOCK_N=triton.next_power_of_2(plan.max_context_len),
+        )
+    if top_k_scores is not None:
+        gather_topk_scores(
+            logits, lengths, top_k_indices, top_k_scores, num_valid_tokens
+        )
     return top_k_indices
 
 
@@ -513,8 +550,19 @@ def paged_mqa_score_and_topk_prepared_out(
     page_size: int,
     num_valid_tokens: Optional[torch.Tensor] = None,
     q_prequantized: bool = False,
+    top_k_scores: Optional[torch.Tensor] = None,
+    primary_page_table: Optional[torch.Tensor] = None,
+    physical_token_ids: Optional[torch.Tensor] = None,
+    selected_lengths: Optional[torch.Tensor] = None,
+    primary_page_size: Optional[int] = None,
+    clamp_long_indices: bool = True,
+    safe_empty: bool = True,
 ) -> torch.Tensor:
     """The PER-LAYER half: this layer's ``q`` cast, logits and top-k.
+
+    Optional physical outputs fuse the primary page transform into top-k.
+    ``primary_page_size`` describes that table; ``page_size`` still describes
+    the auxiliary index cache. The returned IDs are physical in this mode.
 
     ``block_table``, ``context_lens``, ``deep_gemm_context_lens`` and
     ``schedule_meta`` must come from ``paged_mqa_step_prologue_out`` for THIS
@@ -530,6 +578,11 @@ def paged_mqa_score_and_topk_prepared_out(
     this function would otherwise spend a ``clamp`` and a bf16 -> e4m3 ``copy_``
     launch on. ``q`` is still required and still shape-checked, so the plan and
     every downstream contract stay derived from it.
+
+    ``top_k_scores`` (``[batch, topk]`` float32, caller's static buffer), when
+    given, receives each selected key's logit, ``-inf`` where a slot names no
+    key -- the input a distributed (context-parallel) selection needs. The
+    indices and the selection are exactly what they are without it.
     """
 
     plan = plan_paged_mqa_logits(
@@ -564,6 +617,17 @@ def paged_mqa_score_and_topk_prepared_out(
         raise TypeError(
             f"top_k_indices must be int32 or int64, got {top_k_indices.dtype}"
         )
+    if top_k_scores is not None:
+        if tuple(top_k_scores.shape) != (plan.batch, plan.topk):
+            raise ValueError(
+                f"top_k_scores must have shape {(plan.batch, plan.topk)}, "
+                f"got {tuple(top_k_scores.shape)}"
+            )
+        if top_k_scores.dtype != torch.float32 or not top_k_scores.is_contiguous():
+            raise TypeError(
+                "top_k_scores must be a contiguous float32 tensor, got "
+                f"{top_k_scores.dtype} strides {top_k_scores.stride()}"
+            )
 
     if tuple(deep_gemm_context_lens.shape) != tuple(context_lens.shape):
         raise ValueError(
@@ -597,7 +661,11 @@ def paged_mqa_score_and_topk_prepared_out(
         schedule_meta,
     )
     return _topk_from_logits(
-        logits, context_lens, top_k_indices, plan, num_valid_tokens
+        logits, context_lens, top_k_indices, plan, num_valid_tokens, top_k_scores,
+        primary_page_table=primary_page_table, physical_token_ids=physical_token_ids,
+        selected_lengths=selected_lengths,
+        page_size=page_size if primary_page_size is None else primary_page_size,
+        clamp_long_indices=clamp_long_indices, safe_empty=safe_empty,
     )
 
 
@@ -619,6 +687,7 @@ def paged_mqa_score_and_topk_out(
     page_size: int,
     num_valid_tokens: Optional[torch.Tensor] = None,
     q_prequantized: bool = False,
+    top_k_scores: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Graph-capturable scorer: every buffer read across steps is the caller's.
 
@@ -627,6 +696,10 @@ def paged_mqa_score_and_topk_out(
     prologue belongs once per step ahead of the layer loop -- call
     ``paged_mqa_step_prologue_out`` and
     ``paged_mqa_score_and_topk_prepared_out`` instead of this.
+
+    ``top_k_scores``, when given, receives each selected key's logit (``-inf``
+    where a slot names no key); see
+    ``paged_mqa_score_and_topk_prepared_out``.
 
     ``context_lens`` receives the TRUE per-row lengths and bounds the top-k.
     The guarded copy DeepGEMM reads is derived from the same inputs inside
@@ -663,6 +736,7 @@ def paged_mqa_score_and_topk_out(
         page_size=page_size,
         num_valid_tokens=num_valid_tokens,
         q_prequantized=q_prequantized,
+        top_k_scores=top_k_scores,
     )
 
 
@@ -677,12 +751,18 @@ def paged_mqa_score_and_topk(
     max_seqlen: int,
     index_head_dim: int,
     page_size: int,
-) -> torch.Tensor:
+    return_scores: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Eager scorer, for a block table that is ALREADY in batch-row order.
 
     The eager decode selector reorders the aux page table to batch slots before
     it calls the indexer, so there is no slot indirection left to resolve and
     the Triton preparation pass is not needed.
+
+    With ``return_scores=True`` the return is ``(top_k_indices, top_k_scores)``
+    -- the scores are each selected key's logit, ``-inf`` where a slot names no
+    key (``gather_topk_scores``); the indices are exactly what
+    ``return_scores=False`` returns.
     """
 
     plan = plan_paged_mqa_logits(
@@ -737,7 +817,17 @@ def paged_mqa_score_and_topk(
         plan,
         paged_mqa_logits_schedule_meta(deep_gemm_context_lens),
     )
-    return _topk_from_logits(logits, context_lens, top_k_indices, plan, None)
+    top_k_scores = (
+        torch.empty(plan.batch, plan.topk, dtype=torch.float32, device=q.device)
+        if return_scores
+        else None
+    )
+    _topk_from_logits(
+        logits, context_lens, top_k_indices, plan, None, top_k_scores
+    )
+    if return_scores:
+        return top_k_indices, top_k_scores
+    return top_k_indices
 
 
 # --------------------------------------------------------------------------- #

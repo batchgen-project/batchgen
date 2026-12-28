@@ -19,6 +19,8 @@ def sparse_gather_from_paged_kv(
 	block_table: torch.Tensor,
 	token_indices: torch.Tensor,
 	page_size: int,
+	*,
+	cache_seqlens: torch.Tensor | None = None,
 ) -> torch.Tensor:
 	"""Gather KV entries at specific token positions from paged cache.
 
@@ -34,59 +36,53 @@ def sparse_gather_from_paged_kv(
 		token_indices: [batch, topk]
 			Absolute token positions to gather (from indexer top-K).
 		page_size: Number of tokens per page.
+		cache_seqlens: Optional [batch] row lengths. Without lengths the
+			caller must mark short-row padding with -1.
 
 	Returns:
 		gathered_kv: [batch, topk, num_k_heads, k_head_dim]
 			KV entries at the requested positions.
 	"""
-	batch_size, topk = token_indices.shape
-	num_k_heads = blocked_k.shape[2]
-	k_head_dim = blocked_k.shape[3]
+	if not blocked_k.shape[0] or not block_table.shape[1]:
+		return blocked_k.new_zeros((*token_indices.shape, *blocked_k.shape[2:]))
 
-	# Use fused Triton kernel if available
-	if _fused_paged_gather is not None:
-		return _fused_paged_gather(blocked_k, block_table, token_indices, page_size)
-
-	# Convert absolute token positions to page index and offset
-	logical_page_idx = token_indices // page_size  # [batch, topk]
-	page_offset = token_indices % page_size  # [batch, topk]
-
-	# Clamp logical page indices to valid block_table range
-	max_pages = block_table.shape[1]
-	logical_page_idx = logical_page_idx.clamp(max=max_pages - 1)
-
-	# Map logical page to physical page via block_table
-	physical_page_idx = torch.gather(
-		block_table, 1, logical_page_idx.long()
-	)  # [batch, topk]
-
-	# Track -1 entries so we can zero-out those gather results. Historically
-	# we clamped to 0 here, which silently routed out-of-range positions to
-	# page 0 — if the sparse attention kernel failed to honor sparse_seqlens
-	# for any reason, page-0 KV (owned by another sequence) bled into the
-	# attention context and produced training-data-style corrupted outputs
-	# (observed 10 %+ of responses with Russian/repetition/README-like
-	# tail bleed). Zero-mask makes the fallback benign.
-	invalid_mask = physical_page_idx < 0  # [batch, topk]
-	physical_page_idx = physical_page_idx.clamp(min=0)
-
-	# Compute flat index into blocked_k reshaped as [num_pages * page_size, ...]
-	flat_idx = physical_page_idx * page_size + page_offset  # [batch, topk]
-
-	# Reshape blocked_k for flat indexing
-	blocked_flat = blocked_k.reshape(-1, num_k_heads * k_head_dim)
-
-	# Gather
-	flat_idx_expanded = flat_idx.reshape(-1).long()  # [batch * topk]
-	gathered_flat = blocked_flat[flat_idx_expanded]  # [batch * topk, num_k_heads * k_head_dim]
-	gathered_kv = gathered_flat.view(batch_size, topk, num_k_heads, k_head_dim)
-
-	# Zero out gather results at invalid (-1) page positions so downstream
-	# attention kernels can't read another sequence's data even if their
-	# own seqlen masking misfires.
-	if invalid_mask.any():
-		gathered_kv = gathered_kv.masked_fill(
-			invalid_mask.unsqueeze(-1).unsqueeze(-1), 0,
+	# The fused kernel expects nonnegative offsets. Redirect padding
+	# before dispatch and overwrite it even if the redirected value is NaN.
+	if _fused_paged_gather is not None and blocked_k.is_cuda and cache_seqlens is None:
+		invalid = (token_indices < 0) | (token_indices >= block_table.shape[1] * page_size)
+		result = _fused_paged_gather(
+			blocked_k, block_table.masked_fill(block_table >= blocked_k.shape[0], -1),
+			token_indices.masked_fill(invalid, 0), page_size,
 		)
+		_indexable_view(result).masked_fill_(invalid[..., None, None], 0)
+		return result
 
-	return gathered_kv
+	return _gather_valid_tokens(blocked_k, block_table, token_indices, page_size, cache_seqlens)
+
+
+def _indexable_view(cache: torch.Tensor) -> torch.Tensor:
+	"""Index FP8 as bytes where torch lacks FP8 indexing or masked_fill."""
+	return cache.view(torch.uint8) if cache.dtype == torch.float8_e4m3fn else cache
+
+
+def _gather_valid_tokens(blocked_k, block_table, positions, page_size, cache_seqlens):
+	"""Shared torch fallback for dense indexer and sparse MLA gathers."""
+	num_pages = blocked_k.shape[0]
+	max_pages = block_table.shape[1]
+	if not num_pages or not max_pages:
+		return blocked_k.new_zeros((*positions.shape, *blocked_k.shape[2:]))
+
+	valid = (positions >= 0) & (positions < max_pages * page_size)
+	if cache_seqlens is not None:
+		valid &= positions < cache_seqlens[:, None]
+	logical = positions.masked_fill(~valid, 0).long() // page_size
+	pages = torch.gather(block_table, 1, logical)
+	valid &= (pages >= 0) & (pages < num_pages)
+
+	# Filter both coordinates before indexing. Page 0 itself can contain
+	# stale NaNs, so explicitly overwrite invalid entries after the load.
+	pages = pages.masked_fill(~valid, 0).long()
+	offsets = positions.masked_fill(~valid, 0).long() % page_size
+	values = _indexable_view(blocked_k)[pages, offsets]
+	values.masked_fill_(~valid[..., None, None], 0)
+	return values.view(blocked_k.dtype)
