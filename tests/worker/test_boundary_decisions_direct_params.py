@@ -816,11 +816,15 @@ def _admission_trace(case, rank, *, poll=None, helper=decode_engine.decide_after
     else:
         message = None
 
+    dequeued = False
+
     def dequeue():
+        nonlocal dequeued
         assert rank == 0
         events.append("dequeue")
-        if case == "empty":
+        if case == "empty" or dequeued:
             raise Empty
+        dequeued = True
         return message
 
     if case != "no queue":
@@ -837,8 +841,8 @@ def _admission_trace(case, rank, *, poll=None, helper=decode_engine.decide_after
     def broadcast_object_list(payload, *, src):
         assert src == 0 and events[-1] == ("_shutdown_requested", False)
         if rank == 0:
-            assert payload[0] is message
-        payload[0] = message
+            assert payload[0] == [message]
+        payload[0] = [message]
         events.append("dist.broadcast_object_list")
 
     def all_gather(outputs, value):
@@ -890,6 +894,8 @@ def _assert_admission(case, rank, *, poll=None, helper=decode_engine.decide_afte
             expected.append("dequeue")
             if case == "shutdown":
                 expected.append(("_shutdown_requested", True))
+            elif case != "empty":
+                expected.append("dequeue")
         expected += ["dist.broadcast", ("_shutdown_requested", case == "shutdown")]
         collectives.append("dist.broadcast")
         if case not in {"empty", "shutdown"}:

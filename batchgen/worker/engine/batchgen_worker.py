@@ -1250,21 +1250,37 @@ class BatchGenWorker:
             "boundary admission", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
         )
 
-
-        has_new, msg_data = False, None
+        messages = []
         if self.rank == 0 and self._admission_queue is not None:
-            try:
-                msg = self._admission_queue.get_nowait()
-                if msg is None:
-                    self._worker_lifecycle_engine.set_shutdown_requested(True)
-                elif isinstance(msg, dict) and msg.get("type") in self._QUEUE_MESSAGE_TYPES:
-                    msg_data, has_new = msg, True
-                elif isinstance(msg, dict) and "prompts" in msg:
-                    raise LegacyInferenceDeprecated()
-                else:
-                    raise RuntimeError(f"Rank {self.rank}: unexpected admission-queue message: {msg!r}")
-            except queue_mod.Empty:
-                pass
+            while True:
+                try:
+                    msg = self._admission_queue.get_nowait()
+                    if msg is None:
+                        self._worker_lifecycle_engine.set_shutdown_requested(True)
+                        break
+                    elif isinstance(msg, dict) and msg.get("type") in self._QUEUE_MESSAGE_TYPES:
+                        if (
+                            msg.get("type") == "admit"
+                            and isinstance(msg.get("entries"), list)
+                            and messages
+                            and messages[-1].get("type") == "admit"
+                            and isinstance(messages[-1].get("entries"), list)
+                        ):
+                            prev = messages[-1]
+                            new_msg = dict(prev)
+                            new_msg["entries"] = list(prev["entries"]) + list(msg["entries"])
+                            messages[-1] = new_msg
+                        else:
+                            messages.append(dict(msg))
+                    elif isinstance(msg, dict) and "prompts" in msg:
+                        raise LegacyInferenceDeprecated()
+                    else:
+                        raise RuntimeError(f"Rank {self.rank}: unexpected admission-queue message: {msg!r}")
+                except queue_mod.Empty:
+                    break
+
+        has_new = len(messages) > 0
+
         # Broadcast status to all ranks
         if probe is None:
             status = torch.tensor(
@@ -1284,15 +1300,19 @@ class BatchGenWorker:
             self._worker_lifecycle_engine.set_shutdown_requested(shutdown)
 
         if has_new:
-            container = [msg_data]
+            container = [messages]
             if probe is None:
                 dist.broadcast_object_list(container, src=0)
             elif not bounded_broadcast_object_list(
                 container, src=0, rank=self.rank, device=self.torch_device, probe=probe,
             ):
                 raise BoundedCollectiveShutdown("cohort shutdown during boundary admission payload")
-            msg_data = container[0]
-            return self._take_queue_message(msg_data)
+            messages = container[0]
+            admitted = False
+            for msg_data in messages:
+                if self._take_queue_message(msg_data):
+                    admitted = True
+            return admitted
 
         return has_new
 
@@ -2780,6 +2800,8 @@ class BatchGenWorker:
                         prefill_time = decoding_time = 0.0
                         generation_start_time = time.perf_counter()
                         self._decode_state.update_counters(timing_logged=False)
+                        if not self._worker_lifecycle_engine.shutdown_requested:
+                            self._poll_admissions()
                     # Drop the idle-loop broadcast references before decode.
                     msg_to_take = msg = container = None
                 if self.global_batch.all_completed() and self._worker_lifecycle_engine.shutdown_requested:

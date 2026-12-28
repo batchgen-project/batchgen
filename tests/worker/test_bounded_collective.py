@@ -1,6 +1,7 @@
 """Deterministic CPU transport and CUDA-event regressions for bounded waits."""
 import json
 import pickle
+import queue
 import time
 from datetime import timedelta
 from types import SimpleNamespace as NS
@@ -491,11 +492,13 @@ def test_pending_load_task_is_polled_before_barrier(transport, abort):
 @pytest.mark.parametrize("phase", [1, 2, 3, 4])
 @pytest.mark.parametrize("abort", [None, "deadline", "shutdown"])
 def test_boundary_admission_broadcasts_are_bounded(transport, phase, abort):
-    poll = load_engine_method("engine/batchgen_worker.py", "BatchGenWorker", "_poll_admissions")
+    poll = load_engine_method("engine/batchgen_worker.py", "BatchGenWorker", "_poll_admissions", queue_mod=queue)
     received = Mock(return_value=True)
     message = {"type": "admit"}
+    q = Mock()
+    q.get_nowait.side_effect = [message, queue.Empty]
     worker = NS(rank=0, torch_device="cpu", _worker_lifecycle_engine=NS(shutdown_requested=False, set_shutdown_requested=Mock()),
-                _admission_queue=NS(get_nowait=lambda: message),
+                _admission_queue=q,
                 _QUEUE_MESSAGE_TYPES=("admit", "debug_state"), _take_queue_message=received)
     calls = []
     def broadcast(tensor, **kwargs):
