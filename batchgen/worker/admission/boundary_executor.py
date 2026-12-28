@@ -1138,8 +1138,30 @@ class BoundaryExecutor:
                             gpu_manager, new_load_global, existing_global_ids
                         )
                         if copy_counts is not None:
-                            pointers.primary_page_counts = copy_counts
-                            pointers.aux_page_counts = copy_counts
+                            p_cap = (
+                                torch.clamp(
+                                    copy_counts - pointers.primary_host_page_offsets.to(copy_counts.dtype),
+                                    min=0,
+                                )
+                                if pointers.primary_host_page_offsets is not None
+                                else copy_counts
+                            )
+                            a_cap = (
+                                torch.clamp(
+                                    copy_counts - pointers.aux_host_page_offsets.to(copy_counts.dtype),
+                                    min=0,
+                                )
+                                if pointers.aux_host_page_offsets is not None
+                                else copy_counts
+                            )
+                            pointers.primary_page_counts = torch.minimum(
+                                pointers.primary_page_counts,
+                                p_cap.to(pointers.primary_page_counts.dtype),
+                            )
+                            pointers.aux_page_counts = torch.minimum(
+                                pointers.aux_page_counts,
+                                a_cap.to(pointers.aux_page_counts.dtype),
+                            )
                         async_load_tensors = pointers
                         new_async_task = DeferredAsyncLoad(
                             kv=kv,
@@ -1181,10 +1203,15 @@ class BoundaryExecutor:
                                 skip_leading_pages=skip_offsets,
                             )
                             if copy_counts is not None:
-                                if skip_offsets is not None:
-                                    active_page_counts = torch.clamp(copy_counts - skip_offsets.to(copy_counts.dtype), min=0)
-                                else:
-                                    active_page_counts = copy_counts
+                                cap = (
+                                    torch.clamp(copy_counts - skip_offsets.to(copy_counts.dtype), min=0)
+                                    if skip_offsets is not None
+                                    else copy_counts
+                                )
+                                active_page_counts = torch.minimum(
+                                    active_page_counts,
+                                    cap.to(active_page_counts.dtype),
+                                )
                             async_load_tensors = {
                                 'k_ptrs': k_ptrs, 'v_ptrs': v_ptrs,
                                 'sequence_tensor': sequence_tensor,

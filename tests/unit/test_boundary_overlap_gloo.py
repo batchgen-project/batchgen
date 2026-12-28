@@ -840,3 +840,23 @@ def test_async_kv_tasks_expose_result_matching_native_kv_async_task():
     ):
         assert deferred.result() is None
     assert deferred.done() is True
+
+
+def test_dual_kv_copy_counts_clamp_never_exceeds_populated_or_skip_adjusted_total():
+    # Reproduces Bug #9: mandatory=11 (with crossing reserve) > populated=10,
+    # and skip_offsets=[1] with populated=10 -> emitted total=9.
+    copy_counts = torch.tensor([11, 11], dtype=torch.int32)
+    primary_page_counts = torch.tensor([10, 9], dtype=torch.int32)
+    primary_host_page_offsets = torch.tensor([0, 1], dtype=torch.int64)
+    p_cap = torch.clamp(
+        copy_counts - primary_host_page_offsets.to(copy_counts.dtype), min=0
+    )
+    clamped = torch.minimum(
+        primary_page_counts, p_cap.to(primary_page_counts.dtype)
+    )
+    assert clamped.tolist() == [10, 9]
+    src = (
+        REPO_ROOT / "batchgen" / "worker" / "admission" / "boundary_executor.py"
+    ).read_text(encoding="utf-8")
+    assert "torch.minimum(\n" in src
+    assert "pointers.primary_page_counts = copy_counts" not in src

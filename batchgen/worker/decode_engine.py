@@ -3539,8 +3539,21 @@ def collect_step_control_flags(
     from batchgen.contracts.decode_step import StepActionFlags
 
     async_dma.poll_retired_offloads()
+    max_rank_bsz = int(getattr(deps.phase_runtime, "decode_padding_bsz", 0) or 0) or None
+    kda_mgr_fn = getattr(deps.traj_store, "kda_state_manager", None)
+    kda_mgr = kda_mgr_fn() if callable(kda_mgr_fn) else None
+    free_state_slots = (
+        int(kda_mgr.get_stats().num_free_state_items)
+        if kda_mgr is not None
+        else None
+    )
     admission_ready = step_control.admission_ready(
-        deps.global_batch, deps.seq_table.uuid_to_local, gpu_manager.free_page_count_fast(),
+        deps.global_batch,
+        deps.seq_table.uuid_to_local,
+        gpu_manager.free_page_count_fast(),
+        max_rank_bsz=max_rank_bsz,
+        pending_load_count=len(pending_load_uuids),
+        free_state_slots=free_state_slots,
     )
     intake_ready = bool(deps.rank_ctx.rank == 0 and deps.admission_queue is not None
         and not deps.admission_queue.empty())
