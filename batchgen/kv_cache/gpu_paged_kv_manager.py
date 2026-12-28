@@ -1709,6 +1709,11 @@ class GPUPagedKVCacheManager:
 		self._sequences = {}
 		self._free_pages = _TensorStack(self.config.num_pages)
 		self._gpu_page_refcounts = {}
+		self._tracked_refcounts_dict = self._gpu_page_refcounts
+		self._multi_ref_gpu_pages = set()
+		self._multi_ref_version = 0
+		self._exclusive_count_cache = {}
+		self._tracked_refcount_len = 0
 		self._shared_page_key_to_gpu_page = {}
 		self._gpu_page_to_shared_key = {}
 		self._load_skip_leading_pages = {}
@@ -2572,6 +2577,11 @@ class GPUPagedKVCacheManager:
 		# not, which is the one place the keyed registry could outlive its
 		# pages.
 		self._gpu_page_refcounts = {}
+		self._tracked_refcounts_dict = self._gpu_page_refcounts
+		self._multi_ref_gpu_pages = set()
+		self._multi_ref_version = 0
+		self._exclusive_count_cache = {}
+		self._tracked_refcount_len = 0
 		self._shared_page_key_to_gpu_page = {}
 		self._gpu_page_to_shared_key = {}
 		self._load_skip_leading_pages = {}
@@ -3322,12 +3332,36 @@ class GPUPagedKVCacheManager:
 		state = self._sequences[seq_id]
 		if state.pages.device.type != "cpu":
 			raise RuntimeError("Sequence page ids must remain CPU allocator metadata")
+		fast_ok = (
+			hasattr(state, "sequence_id")
+			and getattr(self, "_tracked_refcounts_dict", None) is self._gpu_page_refcounts
+			and len(self._gpu_page_refcounts) == getattr(self, "_tracked_refcount_len", -1)
+		)
+		if fast_ok:
+			n_pages = int(state.pages.numel())
+			if not self._multi_ref_gpu_pages:
+				return n_pages
+			cached = self._exclusive_count_cache.get(seq_id)
+			if (
+				cached is not None
+				and cached[0] == id(state)
+				and cached[1] == self._multi_ref_version
+				and cached[2] == n_pages
+			):
+				return cached[3]
 		exclusive = 0
 		for page_id in state.pages.tolist():
 			count = self._gpu_page_refcounts.get(page_id, 0)
 			if count <= 0:
 				raise RuntimeError(f"GPU page {page_id} has no live reference")
 			exclusive += count == 1
+		if fast_ok:
+			self._exclusive_count_cache[seq_id] = (
+				id(state),
+				self._multi_ref_version,
+				n_pages,
+				exclusive,
+			)
 		return exclusive
 
 	@property
@@ -3550,9 +3584,14 @@ class GPUPagedKVCacheManager:
 	def _retain_gpu_pages(self, pages: torch.Tensor) -> None:
 		for page in pages.tolist():
 			page_id = int(page)
-			self._gpu_page_refcounts[page_id] = (
-				self._gpu_page_refcounts.get(page_id, 0) + 1
-			)
+			prev = self._gpu_page_refcounts.get(page_id, 0)
+			new_count = prev + 1
+			self._gpu_page_refcounts[page_id] = new_count
+			if prev == 0:
+				self._tracked_refcount_len += 1
+			elif new_count == 2:
+				self._multi_ref_gpu_pages.add(page_id)
+				self._multi_ref_version += 1
 
 	def _release_gpu_pages(self, pages: torch.Tensor) -> None:
 		self._cached_decode_write_plan = None
@@ -3565,9 +3604,17 @@ class GPUPagedKVCacheManager:
 					f"GPU page {page_id} has no live reference"
 				)
 			if count > 1:
-				self._gpu_page_refcounts[page_id] = count - 1
+				new_count = count - 1
+				self._gpu_page_refcounts[page_id] = new_count
+				if new_count == 1:
+					self._multi_ref_gpu_pages.discard(page_id)
+					self._multi_ref_version += 1
 				continue
 			del self._gpu_page_refcounts[page_id]
+			self._tracked_refcount_len -= 1
+			if page_id in self._multi_ref_gpu_pages:
+				self._multi_ref_gpu_pages.discard(page_id)
+				self._multi_ref_version += 1
 			shared_key = self._gpu_page_to_shared_key.pop(page_id, None)
 			if shared_key is not None:
 				mapped_page = self._shared_page_key_to_gpu_page.pop(
@@ -3858,6 +3905,11 @@ class GPUPagedKVCacheManager:
 		self._free_pages = _TensorStack(self.config.num_pages)
 		self._sequences: Dict[int, _SequenceState] = {}
 		self._gpu_page_refcounts: Dict[int, int] = {}
+		self._tracked_refcounts_dict: Dict[int, int] = self._gpu_page_refcounts
+		self._multi_ref_gpu_pages: set[int] = set()
+		self._multi_ref_version: int = 0
+		self._exclusive_count_cache: Dict[int, Tuple[int, int, int, int]] = {}
+		self._tracked_refcount_len: int = 0
 		self._shared_page_key_to_gpu_page: Dict[int, int] = {}
 		self._gpu_page_to_shared_key: Dict[int, int] = {}
 		self._load_skip_leading_pages: Dict[int, int] = {}
