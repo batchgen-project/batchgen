@@ -795,7 +795,9 @@ class BatchGenWorker:
         )
 
         kv_catalog = ensure_kv_catalog_initialized()
-        self.page_size = kv_catalog.resolve_primary(args.model_name, kv_dtype=args.kv_dtype).page_size
+        self.page_size = kv_catalog.resolve_primary(
+            args.model_name, kv_dtype=getattr(args, "kv_dtype", "bf16")
+        ).page_size
 
         from batchgen.worker.engine.composition_root import (
             create_decode_admission_config,

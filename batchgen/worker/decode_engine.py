@@ -3667,18 +3667,24 @@ def run_decoupled_gpu_decode(
         _tp_size = deps.phase_ctx.facts.attn_tp_size
         # Per-step control votes overlap with Stream-0 CUDA graphs and NVLS/NCCL
         # collectives; use async CPU Gloo so voting never contends with GPU SMs
-        # or NCCL communicators. Boundary transport runs only on quiesced boundaries
-        # and supplies the NCCL group/stream borrowed by speculative decoding.
+        # or NCCL communicators. Boundary transport also uses CPU Gloo on
+        # non-speculative paths to avoid pinning an idle NCCL communicator in HBM,
+        # reserving side_stream_nccl only when speculative decoding borrows it.
         control = create_step_control_transport(
             "local" if deps.rank_ctx.world_size == 1 else "gloo",
             world_size=deps.rank_ctx.world_size,
             tp_group_ranks=tuple(tuple(range(i, i + _tp_size))
                 for i in range(0, deps.rank_ctx.world_size, _tp_size)),
         )
+        _boundary_backend = (
+            "local"
+            if deps.rank_ctx.world_size == 1
+            else ("side_stream_nccl" if deps.spec_settings is not None else "gloo")
+        )
         boundary = create_step_control_transport(
-            "local" if deps.rank_ctx.world_size == 1 else "side_stream_nccl",
+            _boundary_backend,
             world_size=deps.rank_ctx.world_size,
-            **({"device": deps.torch_device} if deps.rank_ctx.world_size > 1 else {}),
+            **({"device": deps.torch_device} if _boundary_backend == "side_stream_nccl" else {}),
         )
         delivery = CompletionDeliveryChannel(
             rank=deps.rank_ctx.rank, world_size=deps.rank_ctx.world_size, response_queue=deps.response_queue,
