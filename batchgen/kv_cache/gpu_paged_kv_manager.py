@@ -14,6 +14,8 @@ MODULE_CONTRACT = {
         'batchgen.cuda_graph.vmm_arena',
         'batchgen.kv_cache.coordinator_utils',
         'batchgen.kv_cache.gpu_kv_kernels',
+        'batchgen.ops.attention.mla.context_parallel',
+        'batchgen.ops.attention.mla.kv_shard',
     ),
 }
 
@@ -24,6 +26,7 @@ import time
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
+import numpy as np
 import torch
 from torch.nn.utils.rnn import pad_sequence
 
@@ -42,6 +45,57 @@ from batchgen.kv_cache.coordinator_utils import (
 from batchgen.kv_cache.gpu_kv_kernels import (
 	run_paged_kv_token_update_fused,
 )
+try:
+	from batchgen.ops.attention.mla.context_parallel import (
+		ContextParallelError,
+		KVOwnership,
+		owned_page_rows,
+		pages_on_rank,
+	)
+except ModuleNotFoundError:
+	class ContextParallelError(ValueError):
+		pass
+
+	class KVOwnership:  # pragma: no cover - requires context_parallel module
+		pass
+
+	def pages_on_rank(num_pages, page_size, ownership, rank):
+		if ownership is not None:
+			raise ModuleNotFoundError(
+				"context-parallel KV requires batchgen.ops.attention.mla.context_parallel"
+			)
+		if not isinstance(num_pages, int) or isinstance(num_pages, bool) or num_pages < 0:
+			raise ContextParallelError(f"num_pages must be >= 0, got {num_pages!r}")
+		return num_pages
+
+	def owned_page_rows(ownership, rank, tables, counts, page_size):
+		if ownership is not None:
+			raise ModuleNotFoundError(
+				"context-parallel KV requires batchgen.ops.attention.mla.context_parallel"
+			)
+		if len(tables) != len(counts):
+			raise ContextParallelError(
+				f"owned_page_rows: {len(tables)} rows but {len(counts)} counts"
+			)
+		rows = []
+		for row_idx, (table, count) in enumerate(zip(tables, counts)):
+			count = int(count)
+			if count < 0 or count > len(table):
+				raise ContextParallelError(
+					f"owned_page_rows: row {row_idx} needs {count} pages but holds {len(table)}"
+				)
+			rows.append([int(page) for page in table[:count]])
+		return rows
+
+
+def _kv_shard_owner_of(own, positions):
+	from batchgen.ops.attention.mla.kv_shard import owner_of
+	return owner_of(own, positions)
+
+
+def _kv_shard_local_positions(own, positions):
+	from batchgen.ops.attention.mla.kv_shard import local_positions
+	return local_positions(own, positions)
 
 # Debug logging level for continuous batching page boundary
 BATCHGEN_CB_DEBUG = os.environ.get("BATCHGEN_CB_LOG", "").upper() == "DEBUG"
@@ -226,6 +280,7 @@ class GPUPagedKVConfig:
 	cuda_graph_max_slots: Optional[int] = None
 	logical_to_physical_layer: Optional[Sequence[int]] = None
 	max_model_len: Optional[int] = None
+	prefill_pool_dtype: Optional[torch.dtype] = None
 
 	@classmethod
 	def from_device_config(
@@ -331,13 +386,19 @@ def _normalize_gpu_layer_mapping(
 
 
 class _TensorStack:
-	"""A lightweight stack backed by a tensor for deterministic page allocation."""
+	"""A lightweight stack backed by a tensor for deterministic page allocation.
+
+	Pops return the top ``count`` elements in stack-pop order (top first, so a
+	fresh stack pops ascending page ids ``[0, 1, ..., count - 1]``). Pushing a
+	batch stores it reversed so freeing an ascending run and re-popping it
+	preserves ascending contiguity for Host<->GPU DMA coalescing.
+	"""
 
 	def __init__(self, capacity: int):
 		self._buffer = torch.empty(capacity, dtype=torch.int32)
 		self._size = 0
 		if capacity > 0:
-			self.push(torch.arange(capacity - 1, -1, -1, dtype=torch.int32))
+			self.push(torch.arange(capacity, dtype=torch.int32))
 
 	@property
 	def size(self) -> int:
@@ -348,11 +409,16 @@ class _TensorStack:
 		return self._buffer.numel()
 
 	def push(self, values: torch.Tensor | Iterable[int]) -> None:
-		tensor = torch.as_tensor(values, dtype=torch.int32)
+		if isinstance(values, torch.Tensor):
+			tensor = values.to(dtype=torch.int32).reshape(-1)
+		else:
+			tensor = torch.as_tensor(list(values), dtype=torch.int32).reshape(-1)
 		count = int(tensor.numel())
+		if count == 0:
+			return
 		if self._size + count > self.capacity:
 			raise RuntimeError("TensorStack overflow")
-		self._buffer[self._size : self._size + count] = tensor
+		self._buffer[self._size : self._size + count] = tensor.flip(0)
 		self._size += count
 
 	def pop(self, count: int) -> torch.Tensor:
@@ -361,7 +427,7 @@ class _TensorStack:
 		if count > self._size:
 			raise RuntimeError("Insufficient elements in TensorStack")
 		start = self._size - count
-		result = self._buffer[start : self._size].clone()
+		result = self._buffer[start : self._size].flip(0).clone()
 		self._size = start
 		return result
 
@@ -381,14 +447,45 @@ class _SequenceState:
 
 
 class GPUPagedKVGeometry:
-	"""Utility helpers mirroring the host geometry checks."""
+	"""Utility helpers mirroring the host geometry checks.
 
-	def __init__(self, config: GPUPagedKVConfig):
+	``ownership``/``rank`` make this the ONE global->local boundary (decode
+	context parallel): callers keep passing GLOBAL token counts, and
+	``required_pages`` answers with the pages THIS RANK stores of such a
+	sequence — the owned pages, which can be zero for a short sequence on a
+	late rank. With ``ownership=None`` (replicated KV) every identity is
+	bit-identical to the pre-ownership arithmetic.
+	"""
+
+	def __init__(
+		self,
+		config: GPUPagedKVConfig,
+		ownership: Optional[KVOwnership] = None,
+		rank: Optional[int] = None,
+	):
 		self._config = config
+		if (ownership is None) != (rank is None):
+			raise ContextParallelError(
+				"GPUPagedKVGeometry: ownership and rank come together "
+				f"(got ownership={ownership!r}, rank={rank!r})"
+			)
+		if ownership is not None:
+			# Validates page-granular ownership and the rank once, loudly.
+			ownership.local_page_count(0, config.page_size_tokens, rank)
+		self._ownership = ownership
+		self._rank = rank
 
 	@property
 	def config(self) -> GPUPagedKVConfig:
 		return self._config
+
+	@property
+	def ownership(self) -> Optional[KVOwnership]:
+		return self._ownership
+
+	@property
+	def ownership_rank(self) -> Optional[int]:
+		return self._rank
 
 	def ensure_layer_bounds(self, layer_idx: int, context: str) -> None:
 		if layer_idx < 0 or layer_idx >= self._config.num_layers:
@@ -404,17 +501,31 @@ class GPUPagedKVGeometry:
 		self,
 		num_tokens: Union[int, Sequence[int], torch.Tensor],
 	) -> Union[int, torch.Tensor]:
-		"""Returns the number of pages required for ``num_tokens``."""
+		"""Pages THIS RANK needs for sequences of GLOBAL ``num_tokens``."""
 
+		page_size = self._config.page_size_tokens
 		if isinstance(num_tokens, int):
 			self.ensure_positive_tokens(num_tokens, "required_pages")
-			return _ceil_div(num_tokens, self._config.page_size_tokens)
+			global_pages = _ceil_div(num_tokens, page_size)
+			return pages_on_rank(
+				global_pages, page_size, self._ownership, self._rank or 0
+			)
 
 		tokens = self._normalize_token_vector(num_tokens, "required_pages")
-		page_size = self._config.page_size_tokens
-		return torch.div(
+		global_pages = torch.div(
 			tokens + (page_size - 1), page_size, rounding_mode="floor"
 		)
+		if self._ownership is None:
+			return global_pages
+		own = self._ownership
+		pages_per_run = own.interleave // page_size
+		span = pages_per_run * own.group_size
+		full = torch.div(global_pages, span, rounding_mode="floor")
+		rest = global_pages - full * span
+		in_rest = (rest - self._rank * pages_per_run).clamp(
+			min=0, max=pages_per_run
+		)
+		return full * pages_per_run + in_rest
 
 	def _normalize_token_vector(
 		self, values: Union[Sequence[int], torch.Tensor], context: str
@@ -487,6 +598,9 @@ class _GPUPageTableManager:
 		] = []  # this is also sequence order
 		# Active GPU tensor of shape [current_slots, current_max_pages].
 		self.gpu_table: Optional[torch.Tensor] = None
+		# Grow-only flat GPU slab backing ``gpu_table`` across batch-size churn
+		# so rebuilds avoid per-boundary GPU allocations and -1 fill kernels.
+		self._gpu_table_storage: Optional[torch.Tensor] = None
 		# Stable graph tensor of shape [max_slots, graph_max_pages_per_sequence].
 		self._cuda_graph_table: Optional[torch.Tensor] = None
 		self._cuda_graph_table_valid: bool = False
@@ -527,12 +641,81 @@ class _GPUPageTableManager:
 		# decode-side gather caches can invalidate even when the GPU tensor is
 		# reused in place and keeps the same data_ptr().
 		self.rebuild_version: int = 0
+		# Decode context parallel only: a reserved, never-written pool page id
+		# written at COLUMN 0 of a row whose sequence has NO page on this rank.
+		# The trtllm-gen decode launch clamps a zero length to 1 and reads
+		# column 0 of that row, so column 0 must name a valid (mapped, finite)
+		# page, never the ``-1`` empty rows are otherwise padded with; the
+		# row's partial attention is then discarded by the LSE merge's
+		# ``present`` mask. ``None`` (replicated KV) keeps rows all ``-1``:
+		# a replicated row always has >= 1 page.
+		self.zero_length_pad_page: Optional[int] = None
+		self._last_cpu_table: Optional[torch.Tensor] = None
+		self._last_zero_length_pad_page: Optional[int] = None
+		self._last_gpu_table_id: Optional[int] = None
+		self._last_rebuild_unchanged: bool = False
+		self._last_cuda_graph_table_id: Optional[int] = None
+		self._last_sequences_ref: Optional[Dict[int, _SequenceState]] = None
+		self._last_pages_version: Optional[int] = None
+		# 2-slot pinned CPU staging ring for async H2D page-table transfers.
+		# Writing into ``1 - self._last_valid_slot`` keeps ``_last_cpu_table``
+		# intact while avoiding pageable staging allocations; a per-slot CUDA
+		# event ensures a slot is never overwritten while an earlier async H2D
+		# copy is still reading it.
+		self._pinned_cpu_ring: List[Optional[torch.Tensor]] = [None, None]
+		self._pinned_ring_events: List[Optional[torch.cuda.Event]] = [None, None]
+		self._last_valid_slot: int = 0
+		# 2-slot pinned int64 staging ring for async H2D _slot_to_seq_id updates.
+		self._slot_to_seq_id_pinned_ring: List[Optional[torch.Tensor]] = [None, None]
+		self._slot_to_seq_id_ring_events: List[Optional[torch.cuda.Event]] = [None, None]
+		self._slot_to_seq_id_ring_slot: int = 0
+
+	@property
+	def last_rebuild_unchanged(self) -> bool:
+		return self._last_rebuild_unchanged
+
+	def _acquire_cpu_staging(
+		self, num_slots: int, desired_pages: int
+	) -> Tuple[torch.Tensor, Optional[int]]:
+		"""Return a writable CPU staging slice ``[num_slots, desired_pages]``.
+
+		On CUDA devices, returns a view into the non-active slot of a 2-slot
+		pinned host buffer ring after waiting on that slot's prior copy event.
+		On CPU devices (unit tests), returns a plain CPU tensor.
+		"""
+		if self.device.type != "cuda" or num_slots == 0 or desired_pages == 0:
+			return torch.full((num_slots, desired_pages), -1, dtype=torch.int32), None
+		write_slot = 1 - self._last_valid_slot
+		prior_event = self._pinned_ring_events[write_slot]
+		if prior_event is not None:
+			prior_event.synchronize()
+		buf = self._pinned_cpu_ring[write_slot]
+		needed = int(num_slots) * int(desired_pages)
+		if buf is None or int(buf.numel()) < needed:
+			cur_elems = 0 if buf is None else int(buf.numel())
+			new_elems = max(((needed + 4095) // 4096) * 4096, cur_elems)
+			# Allocate outside InferenceMode so cached staging buffers can be
+			# mutated both inside the decode inference_mode loop and during
+			# non-inference_mode decode-entry/watermark rebuilds.
+			with torch.inference_mode(False):
+				buf = torch.empty(
+					(new_elems,),
+					dtype=torch.int32,
+					pin_memory=True,
+				)
+			self._pinned_cpu_ring[write_slot] = buf
+			self._pinned_ring_events[write_slot] = None
+		cpu_view = buf[:needed].view(num_slots, desired_pages)
+		cpu_view.numpy().fill(-1)
+		return cpu_view, write_slot
 
 	@torch.inference_mode(False)
 	def rebuild(
 		self,
 		sequence_ids: Sequence[int],
 		sequences: Dict[int, _SequenceState],
+		*,
+		pages_version: Optional[int] = None,
 	) -> torch.Tensor:
 		"""(Re)build the GPU page table for the provided sequence order.
 
@@ -543,6 +726,33 @@ class _GPUPageTableManager:
 		# Address metadata must retain version counters even inside decode's
 		# inference_mode: the per-step write cache detects in-place updates.
 		wanted_order = list(sequence_ids)
+		self._last_sequences_ref = sequences
+		num_slots = len(wanted_order)
+		order_match = self.slot_to_seq_id == wanted_order
+
+		# O(1) short-circuit when the sequence order and page-mutation version
+		# are both unchanged since the last rebuild.
+		if (
+			pages_version is not None
+			and order_match
+			and self.gpu_table is not None
+			and self.gpu_table.shape[0] == num_slots
+			and self._last_pages_version == pages_version
+			and self._last_gpu_table_id == id(self.gpu_table)
+			and self._last_zero_length_pad_page == self.zero_length_pad_page
+			and (
+				num_slots > self.max_slots
+				or (
+					self._cuda_graph_table_valid
+					and self._cuda_graph_table is not None
+					and self._last_cuda_graph_table_id == id(self._cuda_graph_table)
+					and self._cuda_graph_slot_count == num_slots
+				)
+			)
+		):
+			self._last_rebuild_unchanged = True
+			self.rebuild_version += 1
+			return self.gpu_table[:num_slots, :]
 
 		# Compute the maximum number of pages required by the provided sequences.
 		max_required = 0
@@ -554,42 +764,93 @@ class _GPUPageTableManager:
 
 		desired_pages = max_required + 1
 
-		num_slots = len(wanted_order)
-		flat_pages_cpu = self._build_flat_page_index_tensor(
-			wanted_order, sequences
-		)
-
 		old_shape = self.gpu_table.shape if self.gpu_table is not None else None
 		
 		shape_match = self.gpu_table is not None and self.gpu_table.shape[0] == num_slots
-		cols_sufficient = self.gpu_table is not None and self.gpu_table.shape[1] >= desired_pages
-		order_match = self.slot_to_seq_id == wanted_order
-		
+		cols_match = self.gpu_table is not None and self.gpu_table.shape[1] == desired_pages
+
 		reuse_existing = (
 			self.gpu_table is not None
 			and shape_match
-			and cols_sufficient
+			and cols_match
 			and order_match
 		)
-		
+
 		# DEBUG: Log detailed rebuild info
 		if BATCHGEN_CB_DEBUG:
 			logging.info(
 				f"GPUPageTableManager.rebuild: "
 				f"num_slots={num_slots}, new_max={desired_pages}, "
 				f"old_shape={old_shape}, "
-				f"shape_match={shape_match}, cols_sufficient={cols_sufficient}, "
+				f"shape_match={shape_match}, cols_match={cols_match}, "
 				f"order_match={order_match}, "
 				f"reuse_existing={reuse_existing}"
 			)
 
-		table = (
-			self.gpu_table
-			if reuse_existing
-			else torch.full(
-				(num_slots, desired_pages), -1, dtype=torch.int32, device=self.device
+		# Build the complete page table once in pinned CPU staging using fast
+		# NumPy row copies so active-table and CUDA-graph refreshes are async
+		# H2D copies (or a complete no-op when every row is unchanged), rather
+		# than O(B) PyTorch slice-assign dispatches.
+		cpu_table, write_slot = self._acquire_cpu_staging(num_slots, desired_pages)
+		cpu_np = cpu_table.numpy()
+		row_counts: List[int] = [0] * num_slots
+		zero_pad = self.zero_length_pad_page
+		for slot, seq_id in enumerate(wanted_order):
+			state = sequences.get(seq_id)
+			if state is None or state.pages.numel() == 0:
+				if zero_pad is not None:
+					# Context parallel: a zero-length row's column 0 must
+					# be a readable page (see zero_length_pad_page).
+					cpu_np[slot, 0] = zero_pad
+					row_counts[slot] = 1
+				continue
+			pages = state.pages
+			pages_cpu = (
+				pages
+				if (pages.device.type == "cpu" and pages.dtype == torch.int32)
+				else pages.to("cpu", dtype=torch.int32)
 			)
+			pages_np = pages_cpu.numpy()
+			count = int(pages_np.size)
+			cpu_np[slot, :count] = pages_np
+			row_counts[slot] = count
+
+		table_unchanged = (
+			reuse_existing
+			and self._last_cpu_table is not None
+			and self._last_gpu_table_id == id(self.gpu_table)
+			and self._last_cpu_table.shape == cpu_table.shape
+			and self._last_zero_length_pad_page == self.zero_length_pad_page
+			and bool(np.array_equal(self._last_cpu_table.numpy(), cpu_np))
 		)
+
+		if reuse_existing:
+			table = self.gpu_table
+		else:
+			needed = int(num_slots) * int(desired_pages)
+			if needed == 0:
+				with torch.inference_mode(False):
+					table = torch.empty(
+						(num_slots, desired_pages),
+						dtype=torch.int32,
+						device=self.device,
+					)
+			else:
+				storage = self._gpu_table_storage
+				if storage is None or int(storage.numel()) < needed:
+					cur_elems = 0 if storage is None else int(storage.numel())
+					new_elems = max(
+						((needed + 4095) // 4096) * 4096,
+						cur_elems * 2,
+					)
+					with torch.inference_mode(False):
+						storage = torch.empty(
+							(new_elems,),
+							dtype=torch.int32,
+							device=self.device,
+						)
+					self._gpu_table_storage = storage
+				table = storage[:needed].view(num_slots, desired_pages)
 
 		# Replace mappings with exactly the requested order. This keeps
 		# the slot mapping deterministic and equal in length to num_slots.
@@ -607,28 +868,50 @@ class _GPUPageTableManager:
 		# decode loop was under inference_mode. Watermark-driven rebuilds can run
 		# outside that context, where mutating an inference tensor is illegal.
 		with torch.inference_mode():
-			# Fill table rows from sequence state pages.
-			# Always clear unused columns to prevent stale page IDs from
-			# polluting page 0 (the first allocated page).
-			for slot, seq_id in enumerate(wanted_order):
-				state = sequences.get(seq_id)
-				if state is None or state.pages.numel() == 0:
-					fill_region[slot, :] = -1
-					continue
-				pages = state.pages.to(self.device, dtype=torch.int32)
-				count = int(pages.numel())
-				fill_region[slot, :count] = pages[:count]
-				if count < fill_region.shape[1]:
-					fill_region[slot, count:] = -1
-
+			cpu_table_read = False
+			if not table_unchanged:
+				if write_slot is not None:
+					fill_region.copy_(cpu_table, non_blocking=True)
+					cpu_table_read = True
+				else:
+					fill_region.copy_(cpu_table)
 			if not reuse_existing:
 				self.gpu_table = table
 			# Refresh the graph-stable copy on every rebuild: a reused active
 			# table can still gain pages (decode extension), and a stale graph
-			# row would send KV writes to page -1.
-			self._update_cuda_graph_table(wanted_order, sequences, max_required)
-		self._refresh_slot_view_tensors(wanted_order)
-		self._active_page_indices_cpu = flat_pages_cpu
+			# row would send KV writes to page -1. Copy directly async H2D from
+			# pinned ``cpu_table`` on CUDA to avoid an extra SM-bound D2D copy.
+			graph_read_cpu = self._update_cuda_graph_table(
+				wanted_order,
+				sequences,
+				max_required,
+				fill_region=fill_region,
+				cpu_table=cpu_table if write_slot is not None else None,
+				row_counts=row_counts,
+				table_unchanged=table_unchanged,
+			)
+			if write_slot is not None and (cpu_table_read or graph_read_cpu):
+				ev = self._pinned_ring_events[write_slot]
+				if ev is None:
+					ev = torch.cuda.Event()
+					self._pinned_ring_events[write_slot] = ev
+				ev.record()
+		if not table_unchanged:
+			self._last_cpu_table = cpu_table
+			if write_slot is not None:
+				self._last_valid_slot = write_slot
+			# Lazy: invalidate flat active page indices instead of building eagerly.
+			self._active_page_indices_cpu = None
+		self._last_zero_length_pad_page = self.zero_length_pad_page
+		self._last_gpu_table_id = id(self.gpu_table)
+		self._last_pages_version = pages_version
+		self._last_rebuild_unchanged = table_unchanged
+		if not (
+			order_match
+			and self._slot_count == num_slots
+			and self._slot_to_seq_id_tensor is not None
+		):
+			self._refresh_slot_view_tensors(wanted_order)
 		self.rebuild_version += 1
 		
 		# DEBUG: Log final state after rebuild
@@ -643,45 +926,270 @@ class _GPUPageTableManager:
 		
 		return table[:num_slots, :]
 
+	def rebuild_from_mirrored(
+		self,
+		source: "_GPUPageTableManager",
+		sequence_ids: Sequence[int],
+		sequences: Dict[int, _SequenceState],
+		*,
+		pages_version: Optional[int] = None,
+	) -> torch.Tensor:
+		"""Mirror ``source``'s already-rebuilt page table without rebuilding CPU staging.
+
+		Valid only when the coordinator guarantees primary and auxiliary hold
+		identical physical page ids (no keyed/shared pages assigned yet) on the
+		same device and with matching zero-length pad pages. Copies ``source``'s
+		active table GPU->GPU (or CPU->CPU) and updates this manager's own
+		CUDA-graph backing table and slot tensors in place.
+		"""
+		wanted_order = list(sequence_ids)
+		self._last_sequences_ref = sequences
+		num_slots = len(wanted_order)
+		order_match = self.slot_to_seq_id == wanted_order
+
+		if (
+			pages_version is not None
+			and order_match
+			and self.gpu_table is not None
+			and self.gpu_table.shape[0] == num_slots
+			and self._last_pages_version == pages_version
+			and self._last_gpu_table_id == id(self.gpu_table)
+			and self._last_zero_length_pad_page == self.zero_length_pad_page
+			and (
+				num_slots > self.max_slots
+				or (
+					self._cuda_graph_table_valid
+					and self._cuda_graph_table is not None
+					and self._last_cuda_graph_table_id == id(self._cuda_graph_table)
+					and self._cuda_graph_slot_count == num_slots
+				)
+			)
+		):
+			self._last_rebuild_unchanged = True
+			self.rebuild_version += 1
+			return self.gpu_table[:num_slots, :]
+
+		src_table = source.gpu_table
+		if (
+			src_table is None
+			or source.device != self.device
+			or source.zero_length_pad_page != self.zero_length_pad_page
+			or source.slot_to_seq_id != wanted_order
+		):
+			return self.rebuild(wanted_order, sequences, pages_version=pages_version)
+
+		desired_pages = int(src_table.shape[1])
+		max_required = max(0, desired_pages - 1)
+		shape_match = self.gpu_table is not None and self.gpu_table.shape[0] == num_slots
+		cols_match = self.gpu_table is not None and self.gpu_table.shape[1] == desired_pages
+		reuse_existing = (
+			self.gpu_table is not None
+			and shape_match
+			and cols_match
+			and order_match
+		)
+		table_unchanged = (
+			reuse_existing
+			and source._last_rebuild_unchanged
+			and self._last_gpu_table_id == id(self.gpu_table)
+			and self._last_zero_length_pad_page == self.zero_length_pad_page
+			and self._last_cpu_table is not None
+			and source._last_cpu_table is not None
+			and self._last_cpu_table.shape == source._last_cpu_table.shape
+		)
+		if reuse_existing:
+			table = self.gpu_table
+		else:
+			needed = int(num_slots) * int(desired_pages)
+			if needed == 0:
+				with torch.inference_mode(False):
+					table = torch.empty(
+						(num_slots, desired_pages),
+						dtype=torch.int32,
+						device=self.device,
+					)
+			else:
+				storage = self._gpu_table_storage
+				if storage is None or int(storage.numel()) < needed:
+					cur_elems = 0 if storage is None else int(storage.numel())
+					new_elems = max(
+						((needed + 4095) // 4096) * 4096,
+						cur_elems * 2,
+					)
+					with torch.inference_mode(False):
+						storage = torch.empty(
+							(new_elems,),
+							dtype=torch.int32,
+							device=self.device,
+						)
+					self._gpu_table_storage = storage
+				table = storage[:needed].view(num_slots, desired_pages)
+
+		self.seq_id_to_slot = dict(source.seq_id_to_slot)
+		self.slot_to_seq_id = list(wanted_order)
+		self.max_pages_per_sequence = int(desired_pages)
+		fill_region = table[:num_slots, :desired_pages]
+		row_counts = [
+			(
+				int(sequences[sid].pages.numel())
+				if (sid in sequences and sequences[sid].pages.numel() > 0)
+				else (1 if self.zero_length_pad_page is not None else 0)
+			)
+			for sid in wanted_order
+		]
+
+		with torch.inference_mode():
+			if not table_unchanged:
+				fill_region.copy_(src_table[:num_slots, :desired_pages])
+			if not reuse_existing:
+				self.gpu_table = table
+			self._update_cuda_graph_table(
+				wanted_order,
+				sequences,
+				max_required,
+				fill_region=fill_region,
+				cpu_table=None,
+				row_counts=row_counts,
+				table_unchanged=table_unchanged,
+			)
+		if not table_unchanged:
+			self._last_cpu_table = source._last_cpu_table
+			self._active_page_indices_cpu = None
+		self._last_zero_length_pad_page = self.zero_length_pad_page
+		self._last_gpu_table_id = id(self.gpu_table)
+		self._last_pages_version = pages_version
+		self._last_rebuild_unchanged = table_unchanged
+		if not (
+			order_match
+			and self._slot_count == num_slots
+			and self._slot_to_seq_id_tensor is not None
+		):
+			if (
+				num_slots <= self.max_slots
+				and source._slot_to_seq_id_tensor is not None
+				and source._slot_to_seq_id_tensor.device == self.device
+				and int(source._slot_to_seq_id_tensor.shape[0]) >= num_slots
+			):
+				if self._slot_index_storage is None:
+					with torch.inference_mode(False):
+						self._slot_index_storage = torch.arange(
+							self.max_slots, dtype=torch.int32, device=self.device
+						)
+				if self._slot_to_seq_id_storage is None:
+					with torch.inference_mode(False):
+						self._slot_to_seq_id_storage = torch.zeros(
+							self.max_slots, dtype=torch.int64, device=self.device
+						)
+				if num_slots:
+					with torch.inference_mode():
+						self._slot_to_seq_id_storage[:num_slots].copy_(
+							source._slot_to_seq_id_tensor[:num_slots]
+						)
+				self._slot_index_tensor = self._slot_index_storage[:num_slots]
+				self._slot_to_seq_id_tensor = self._slot_to_seq_id_storage[:num_slots]
+				self._slot_count = num_slots
+			else:
+				self._refresh_slot_view_tensors(wanted_order)
+		self.rebuild_version += 1
+		return table[:num_slots, :]
+
 	def _update_cuda_graph_table(
 		self,
 		sequence_ids: Sequence[int],
 		sequences: Dict[int, _SequenceState],
 		max_required: int,
-	) -> None:
+		*,
+		fill_region: Optional[torch.Tensor] = None,
+		cpu_table: Optional[torch.Tensor] = None,
+		row_counts: Optional[List[int]] = None,
+		table_unchanged: bool = False,
+	) -> bool:
 		num_slots = len(sequence_ids)
 		if num_slots > self.max_slots or max_required > self.graph_max_pages_per_sequence:
 			self._cuda_graph_table_valid = False
-			return
+			return False
 		table = self._ensure_cuda_graph_table()
 		extents = self._cuda_graph_row_extents
-		# Per-row staging bounded by the row's OWN page count. The reserved
-		# width is the deployment context bound; writing all of it for every
-		# row made this refresh cost `rows * width * 4 B` per step, which is
-		# tens of MB at a production batch and ~100x the rows' real extent.
-		# A row only ever needs: its pages, plus `-1` in the columns a SHORTER
-		# occupant of this slot leaves behind. Everything past
-		# `max(previous, count)` is already `-1` by the extent invariant.
-		for slot, seq_id in enumerate(sequence_ids):
-			state = sequences.get(seq_id)
-			count = 0 if state is None else int(state.pages.numel())
-			previous = extents[slot]
-			if count:
-				pages = state.pages.to(self.device, dtype=torch.int32)
-				table[slot, :count] = pages[:count]
-			if previous > count:
-				table[slot, count:previous] = -1
-			extents[slot] = count
-		# Slots the previous batch used and this one does not: they are past
-		# `num_slots`, so no reader indexes them, but a later wider batch would
-		# inherit stale page ids in those rows without this.
-		for slot in range(num_slots, min(self._cuda_graph_slot_count, self.max_slots)):
-			previous = extents[slot]
-			if previous:
-				table[slot, :previous] = -1
+		if (
+			table_unchanged
+			and self._cuda_graph_table_valid
+			and self._last_cuda_graph_table_id == id(table)
+			and self._cuda_graph_slot_count == num_slots
+			and row_counts is not None
+			and extents[:num_slots] == row_counts
+		):
+			return False
+		read_cpu_table = False
+		# Bulk refresh bounded by the active batch's max dirty width. The
+		# reserved width is the deployment context bound; writing all of it for
+		# every row would move tens of MB per step. Everything past
+		# ``max(previous, count)`` is already ``-1`` by the extent invariant.
+		if (cpu_table is not None or fill_region is not None) and row_counts is not None:
+			max_dirty = 0
+			for slot in range(num_slots):
+				dirty = row_counts[slot] if row_counts[slot] >= extents[slot] else extents[slot]
+				if dirty > max_dirty:
+					max_dirty = dirty
+			if num_slots > 0 and max_dirty > 0:
+				src_cols = int(cpu_table.shape[1]) if cpu_table is not None else int(fill_region.shape[1])
+				copy_cols = min(max_dirty, src_cols)
+				if copy_cols > 0:
+					# Always copy GPU->GPU from ``fill_region`` when available:
+					# ``fill_region`` was already populated by a contiguous 1D
+					# pinned async H2D copy, whereas slicing ``cpu_table[:, :copy_cols]``
+					# (``copy_cols = desired_pages - 1``) produces a non-contiguous
+					# CPU view that forces PyTorch to materialize a pageable temp
+					# buffer and synchronously drain the compute stream.
+					if fill_region is not None:
+						table[:num_slots, :copy_cols].copy_(
+							fill_region[:, :copy_cols]
+						)
+					elif cpu_table is not None:
+						src_cpu = (
+							cpu_table
+							if copy_cols == int(cpu_table.shape[1])
+							else cpu_table[:, :copy_cols].contiguous()
+						)
+						table[:num_slots, :copy_cols].copy_(
+							src_cpu, non_blocking=True
+						)
+						read_cpu_table = True
+				if max_dirty > copy_cols:
+					table[:num_slots, copy_cols:max_dirty].fill_(-1)
+			extents[:num_slots] = row_counts
+		else:
+			for slot, seq_id in enumerate(sequence_ids):
+				state = sequences.get(seq_id)
+				count = 0 if state is None else int(state.pages.numel())
+				previous = extents[slot]
+				if count:
+					pages = state.pages.to(self.device, dtype=torch.int32)
+					table[slot, :count] = pages[:count]
+				elif self.zero_length_pad_page is not None:
+					# Context parallel: keep column 0 readable for a zero-length
+					# row (see zero_length_pad_page). The pad write counts toward
+					# the extent so clear_cuda_graph_rows restores the -1.
+					table[slot, 0] = self.zero_length_pad_page
+					count = 1
+				if previous > count:
+					table[slot, count:previous] = -1
+				extents[slot] = count
+		# Slots the previous batch used and this one does not: bulk-clear up to
+		# the widest previously written retired extent in one kernel launch.
+		retired_end = min(self._cuda_graph_slot_count, self.max_slots)
+		if num_slots < retired_end:
+			max_retired = 0
+			for slot in range(num_slots, retired_end):
+				if extents[slot] > max_retired:
+					max_retired = extents[slot]
+			if max_retired > 0:
+				table[num_slots:retired_end, :max_retired].fill_(-1)
+			for slot in range(num_slots, retired_end):
 				extents[slot] = 0
 		self._cuda_graph_slot_count = num_slots
 		self._cuda_graph_table_valid = True
+		self._last_cuda_graph_table_id = id(table)
+		return read_cpu_table
 
 	def clear_cuda_graph_rows(self) -> None:
 		"""Restore the graph table to all ``-1`` without touching unused columns.
@@ -690,14 +1198,23 @@ class _GPUPageTableManager:
 		resetting the reserved width would re-write (at a 1M span) tens of MB
 		of columns that already hold it.
 		"""
+		self._last_cpu_table = None
+		self._last_cuda_graph_table_id = None
+		self._last_pages_version = None
 		if self._cuda_graph_table is None:
 			return
 		table = self._cuda_graph_table
 		extents = self._cuda_graph_row_extents
+		max_extent = 0
+		last_slot = -1
 		for slot, extent in enumerate(extents):
 			if extent:
-				table[slot, :extent] = -1
+				if extent > max_extent:
+					max_extent = extent
+				last_slot = slot
 				extents[slot] = 0
+		if last_slot >= 0 and max_extent > 0:
+			table[: last_slot + 1, :max_extent].fill_(-1)
 
 	def _ensure_cuda_graph_table(self) -> torch.Tensor:
 		if self._cuda_graph_table is None:
@@ -748,8 +1265,12 @@ class _GPUPageTableManager:
 
 	def get_active_page_indices(self) -> torch.Tensor:
 		if self._active_page_indices_cpu is None:
-			raise RuntimeError(
-				"Active page indices unavailable; call rebuild() first"
+			if self.gpu_table is None:
+				raise RuntimeError(
+					"Active page indices unavailable; call rebuild() first"
+				)
+			self._active_page_indices_cpu = self._build_flat_page_index_tensor(
+				self.slot_to_seq_id, self._last_sequences_ref or {}
 			)
 		return self._active_page_indices_cpu
 
@@ -770,42 +1291,98 @@ class _GPUPageTableManager:
 			)
 		return tensor[:batch_size]
 
+	def _stage_slot_seq_ids_pinned(
+		self, sequence_ids: Sequence[int]
+	) -> Tuple[torch.Tensor, int]:
+		"""Fill the next slot of the 2-slot pinned int64 ring for async H2D."""
+		num_slots = len(sequence_ids)
+		write_slot = self._slot_to_seq_id_ring_slot
+		prior_event = self._slot_to_seq_id_ring_events[write_slot]
+		if prior_event is not None:
+			prior_event.synchronize()
+		buf = self._slot_to_seq_id_pinned_ring[write_slot]
+		min_cap = max(self.max_slots, num_slots)
+		if buf is None or int(buf.numel()) < min_cap:
+			with torch.inference_mode(False):
+				buf = torch.empty(
+					(min_cap,), dtype=torch.int64, pin_memory=True
+				)
+			self._slot_to_seq_id_pinned_ring[write_slot] = buf
+			self._slot_to_seq_id_ring_events[write_slot] = None
+		buf.numpy()[:num_slots] = np.asarray(sequence_ids, dtype=np.int64)
+		return buf[:num_slots], write_slot
+
+	def _record_slot_seq_id_ring_event(self, write_slot: int) -> None:
+		ev = self._slot_to_seq_id_ring_events[write_slot]
+		if ev is None:
+			ev = torch.cuda.Event()
+			self._slot_to_seq_id_ring_events[write_slot] = ev
+		ev.record()
+		self._slot_to_seq_id_ring_slot = 1 - write_slot
+
 	@torch.inference_mode(False)
 	def _refresh_slot_view_tensors(self, sequence_ids: Sequence[int]) -> None:
 		"""Point the 1-D graph-visible tensors at fixed-capacity prefixes.
 
 		``_slot_index_tensor`` becomes a prefix of a constant arange and
-		``_slot_to_seq_id_tensor`` a prefix of storage written in place, so
-		both keep one address for the manager's life while holding exactly the
-		values the old per-rebuild tensors held. A batch past the reserved slot
-		capacity keeps the previous per-rebuild allocation rather than growing
-		the fixed storage; no captured graph can serve such a batch.
+		``_slot_to_seq_id_tensor`` a prefix of storage written in place via a
+		2-slot pinned int64 ring + async H2D on CUDA, so both keep one address
+		for the manager's life with zero pageable compute-stream sync. A batch
+		past the reserved slot capacity keeps a per-rebuild allocation rather
+		than growing the fixed storage; no captured graph can serve such a
+		batch.
 		"""
 		num_slots = len(sequence_ids)
 		if num_slots > self.max_slots:
 			self._slot_index_tensor = torch.arange(
 				num_slots, dtype=torch.int32, device=self.device
 			)
-			self._slot_to_seq_id_tensor = torch.as_tensor(
-				list(sequence_ids), dtype=torch.int64, device=self.device
-			)
+			if self.device.type == "cuda" and num_slots:
+				pinned_view, write_slot = self._stage_slot_seq_ids_pinned(
+					sequence_ids
+				)
+				with torch.inference_mode(False):
+					dst = torch.empty(
+						(num_slots,), dtype=torch.int64, device=self.device
+					)
+					dst.copy_(pinned_view, non_blocking=True)
+				self._record_slot_seq_id_ring_event(write_slot)
+				self._slot_to_seq_id_tensor = dst
+			else:
+				self._slot_to_seq_id_tensor = torch.as_tensor(
+					list(sequence_ids), dtype=torch.int64, device=self.device
+				)
 			self._slot_count = num_slots
 			return
 		if self._slot_index_storage is None:
-			self._slot_index_storage = torch.arange(
-				self.max_slots, dtype=torch.int32, device=self.device
-			)
+			with torch.inference_mode(False):
+				self._slot_index_storage = torch.arange(
+					self.max_slots, dtype=torch.int32, device=self.device
+				)
 		if self._slot_to_seq_id_storage is None:
-			self._slot_to_seq_id_storage = torch.zeros(
-				self.max_slots, dtype=torch.int64, device=self.device
-			)
+			with torch.inference_mode(False):
+				self._slot_to_seq_id_storage = torch.zeros(
+					self.max_slots, dtype=torch.int64, device=self.device
+				)
 		if num_slots:
 			# In place: the storage may have been created under inference_mode
 			# by an earlier rebuild inside the decode loop.
-			with torch.inference_mode():
-				self._slot_to_seq_id_storage[:num_slots] = torch.as_tensor(
-					list(sequence_ids), dtype=torch.int64, device=self.device
+			if self.device.type == "cuda":
+				pinned_view, write_slot = self._stage_slot_seq_ids_pinned(
+					sequence_ids
 				)
+				with torch.inference_mode():
+					self._slot_to_seq_id_storage[:num_slots].copy_(
+						pinned_view, non_blocking=True
+					)
+				self._record_slot_seq_id_ring_event(write_slot)
+			else:
+				with torch.inference_mode():
+					self._slot_to_seq_id_storage[:num_slots].copy_(
+						torch.as_tensor(
+							list(sequence_ids), dtype=torch.int64
+						)
+					)
 		self._slot_index_tensor = self._slot_index_storage[:num_slots]
 		self._slot_to_seq_id_tensor = self._slot_to_seq_id_storage[:num_slots]
 		self._slot_count = num_slots
@@ -835,7 +1412,25 @@ class GPUPagedKVCacheManager:
 		config: Optional[GPUPagedKVConfig] = None,
 		device: Optional[Union[str, int, torch.device]] = None,
 		fixed_address_pool: bool = False,
+		kv_ownership: Optional[KVOwnership] = None,
+		kv_ownership_rank: Optional[int] = None,
 	):
+		"""``kv_ownership``/``kv_ownership_rank`` put this manager under decode
+		context parallel: THE one global->local boundary. Invariant it
+		establishes (``None`` = replicated KV, nothing changes):
+
+		Under context parallel, rank ``r``'s device KV for a sequence of
+		GLOBAL length ``n`` is a dense LOCAL sequence of
+		``ownership.local_length(n, r)`` tokens at local positions
+		``0..local_length-1``; its page-table row lists the rank's OWN pages
+		in order — local page ``j`` holds global page
+		``ownership.global_page_of_local(j, page_size, r)``
+		(``j * G + r`` at interleave == page_size). Callers keep passing
+		GLOBAL lengths and positions; allocation/growth demand
+		(``required_pages``), decode write targets
+		(``decode_write_targets``) and the host-restore page filter
+		(``owned_host_page_rows``) convert here and nowhere else.
+		"""
 		if config is not None and (
 			engine_config is not None or model_config is not None
 		):
@@ -870,7 +1465,18 @@ class GPUPagedKVCacheManager:
 			self.config.logical_to_physical_layer,
 			self.config.num_layers,
 		)
-		self._geometry = GPUPagedKVGeometry(self.config)
+		if (kv_ownership is None) != (kv_ownership_rank is None):
+			raise ContextParallelError(
+				"GPUPagedKVCacheManager: kv_ownership and kv_ownership_rank "
+				"come together (None for replicated KV)"
+			)
+		self._kv_ownership = kv_ownership
+		self._kv_ownership_rank = (
+			None if kv_ownership_rank is None else int(kv_ownership_rank)
+		)
+		self._geometry = GPUPagedKVGeometry(
+			self.config, self._kv_ownership, self._kv_ownership_rank
+		)
 		self._layout = GPUPagedKVLayout(self.config)
 		self.device = resolved_device
 		# Fixed-address pool: the KV tensors are carved from one reserved
@@ -922,6 +1528,8 @@ class GPUPagedKVCacheManager:
 		)
 		if self._fixed_address_pool:
 			self._initialize_fixed_address_pool(shape, v_shape)
+			self._reserve_zero_length_pad_page()
+			self._initialize_padding_pages()
 			self._is_initialized = True
 			return
 
@@ -974,7 +1582,51 @@ class GPUPagedKVCacheManager:
 			total_bytes,
 			total_bytes / (1024**3),
 		)
+		self._reserve_zero_length_pad_page()
 		self._is_initialized = True
+
+	@property
+	def kv_ownership(self) -> Optional[KVOwnership]:
+		"""Decode context-parallel ownership (None = replicated KV)."""
+		return self._kv_ownership
+
+	@property
+	def kv_ownership_rank(self) -> Optional[int]:
+		"""This rank's index in the context-parallel group (None = replicated)."""
+		return self._kv_ownership_rank
+
+	@property
+	def zero_length_pad_page(self) -> Optional[int]:
+		"""The reserved pad page id (context parallel only; see the page-table
+		manager's field of the same name)."""
+		return self._gpu_page_table_manager.zero_length_pad_page
+
+	def _reserve_zero_length_pad_page(self) -> None:
+		"""Take ONE pool page out of circulation under context parallel.
+
+		A rank can hold no token of a short sequence, yet the trtllm-gen
+		decode launch clamps that row's length to 1 and reads page-table
+		column 0, so column 0 must name a valid page. The reserved page is
+		never in any sequence's page list and never written (an owner row
+		always has a real page: allocation precedes the write), so it holds
+		the pool's initialization zeros — finite values whose partial
+		attention the LSE merge discards via the ``present`` mask.
+
+		Exact capacity identity: under context parallel the pool serves
+		``num_pages - 1`` allocatable pages; replicated KV reserves nothing.
+		Popped from the fresh free stack at every initialize(), so both pools
+		of a dual coordinator reserve the SAME page id and their tables stay
+		mirrored.
+		"""
+		if self._kv_ownership is None:
+			return
+		if self._free_pages.size < 1:
+			raise ContextParallelError(
+				"context-parallel KV pool needs at least one page to reserve "
+				"as the zero-length pad page"
+			)
+		pad = int(self._free_pages.pop(1)[0].item())
+		self._gpu_page_table_manager.zero_length_pad_page = pad
 
 	def _make_pool_arena(self, nbytes: int):
 		"""Reserve one virtual range for the KV pool.
@@ -992,6 +1644,15 @@ class GPUPagedKVCacheManager:
 		# 512 MiB chunks keep the round-up waste under 0.5 GiB and the
 		# map/unmap handle count small.
 		return VmmArena(self.device, nbytes, chunk_bytes=512 << 20)
+
+	@torch.inference_mode()
+	def _initialize_padding_pages(self) -> None:
+		"""Only padding can be read before the first write after a VMM map."""
+		pad = self.zero_length_pad_page
+		page_id = 0 if pad is None else pad
+		self._k_cache[:, page_id].zero_()
+		if self._v_cache is not None:
+			self._v_cache[:, page_id].zero_()
 
 	def _initialize_fixed_address_pool(self, shape, v_shape) -> None:
 		"""Map (or re-map) the reserved KV range and restore its tensors.
@@ -1023,13 +1684,6 @@ class GPUPagedKVCacheManager:
 			self._pool_arena.map()
 
 		self._k_cache, self._v_cache = self._fixed_pool_tensors
-		# Arena contents are undefined right after map(); a freshly
-		# initialized manager hands out zeroed pages, so match that exactly
-		# rather than leaving a previous phase's bytes visible.
-		with torch.inference_mode():
-			self._k_cache.zero_()
-			if self._v_cache is not None:
-				self._v_cache.zero_()
 		self._refresh_page_pointer_tables()
 		logging.debug(
 			"GPUPagedKVCacheManager fixed-address pool mapped (device=%s, "
@@ -1055,8 +1709,14 @@ class GPUPagedKVCacheManager:
 		self._sequences = {}
 		self._free_pages = _TensorStack(self.config.num_pages)
 		self._gpu_page_refcounts = {}
+		self._tracked_refcounts_dict = self._gpu_page_refcounts
+		self._multi_ref_gpu_pages = set()
+		self._multi_ref_version = 0
+		self._exclusive_count_cache = {}
+		self._tracked_refcount_len = 0
 		self._shared_page_key_to_gpu_page = {}
 		self._gpu_page_to_shared_key = {}
+		self._load_skip_leading_pages = {}
 		self.clear_page_table()
 		if self._pool_arena is not None and self._pool_arena.is_mapped:
 			self._pool_arena.unmap()
@@ -1072,6 +1732,11 @@ class GPUPagedKVCacheManager:
 		still correct because the addresses did not move.
 		"""
 		return self._fixed_address_pool
+
+	@property
+	def geometry(self) -> GPUPagedKVGeometry:
+		"""Global-to-local page geometry for this GPU KV pool."""
+		return self._geometry
 
 	@property
 	def pool_is_mapped(self) -> bool:
@@ -1161,7 +1826,13 @@ class GPUPagedKVCacheManager:
 			self._release_cached_cuda_memory()
 
 	def allocate_pages(self, sequence_id: int, num_tokens: int) -> List[int]:
-		"""Allocates enough pages to hold ``num_tokens`` for ``sequence_id``."""
+		"""Allocates enough pages to hold ``num_tokens`` for ``sequence_id``.
+
+		``num_tokens`` is the GLOBAL length; under context parallel the demand
+		is this rank's owned pages, which can be ZERO — the sequence is then
+		registered with an empty page list so it still occupies a page-table
+		slot (its row reads the zero-length pad page).
+		"""
 
 		self._ensure_initialized()
 		required_pages = self._geometry.required_pages(num_tokens)
@@ -1169,6 +1840,11 @@ class GPUPagedKVCacheManager:
 		current_pages = state.pages.numel() if state else 0
 		missing = max(0, required_pages - current_pages)
 		if missing == 0:
+			if state is None:
+				self._sequences[sequence_id] = _SequenceState(
+					pages=torch.empty(0, dtype=torch.int32)
+				)
+				self._clear_active_page_pointer_tables()
 			return []
 		if missing > self._free_pages.size:
 			raise RuntimeError(
@@ -1213,7 +1889,14 @@ class GPUPagedKVCacheManager:
 		try:
 			for seq_id, required in zip(sequence_ids, required_pages):
 				required_int = int(required)
-				if required_int <= 0:
+				if required_int < 0:
+					raise ValueError(
+						f"allocate_pages_for_sequences: required pages must be >= 0 for seq {seq_id}, got {required_int}"
+					)
+				if required_int == 0 and self._kv_ownership is None:
+					# Replicated KV: geometry rejects non-positive token
+					# counts, so a zero page demand cannot arise; keep the
+					# historical loud failure.
 					raise ValueError(
 						f"allocate_pages_for_sequences: required pages must be positive for seq {seq_id}, got {required_int}"
 					)
@@ -1222,6 +1905,14 @@ class GPUPagedKVCacheManager:
 				current = state.pages.numel() if state else 0
 				missing = max(0, required_int - current)
 				if missing == 0:
+					if state is None:
+						# Context parallel: this rank owns no page of the
+						# sequence, but the row still needs a page-table slot
+						# (and a mirrored entry in a dual coordinator).
+						self._sequences[seq_id] = _SequenceState(
+							pages=torch.empty(0, dtype=torch.int32)
+						)
+						undo.append((seq_id, None, torch.empty(0, dtype=torch.int32)))
 					allocations[seq_id] = []
 					continue
 
@@ -1234,6 +1925,7 @@ class GPUPagedKVCacheManager:
 				self._retain_gpu_pages(new_pages)
 				if state is None:
 					self._sequences[seq_id] = _SequenceState(pages=new_pages)
+					self._load_skip_leading_pages.pop(int(seq_id), None)
 				else:
 					state.append_pages(new_pages)
 				undo.append((seq_id, int(current) if state else None, new_pages))
@@ -1264,6 +1956,8 @@ class GPUPagedKVCacheManager:
 				state = self._sequences[seq_id]
 				state.pages = state.pages[:previous_count].clone()
 			self._release_gpu_pages(new_pages)
+		if undo:
+			self._pages_version += 1
 
 	def count_new_shared_pages(
 		self,
@@ -1280,9 +1974,23 @@ class GPUPagedKVCacheManager:
 		the preview accepts cannot fail validation later; never mutates state.
 		"""
 
-		_rows, new_keys = self._normalize_shared_page_keys(
+		rows, new_keys = self._normalize_shared_page_keys(
 			sequence_ids, num_tokens, page_keys_by_sequence
 		)
+		# Cache immutable tuple key inputs for an immediate follow-up
+		# allocate_pages_for_sequences_with_page_keys call at the same
+		# _pages_version so dual-pool preflight + allocate avoids a duplicate
+		# full normalization pass.
+		if isinstance(page_keys_by_sequence, tuple):
+			self._last_normalized_shared_keys = (
+				self._pages_version,
+				id(page_keys_by_sequence),
+				tuple(int(s) for s in sequence_ids),
+				tuple(int(t) for t in num_tokens),
+				page_keys_by_sequence,
+				rows,
+				new_keys,
+			)
 		return len(new_keys)
 
 	def _normalize_shared_page_keys(
@@ -1311,6 +2019,17 @@ class GPUPagedKVCacheManager:
 		"""
 
 		self._ensure_initialized()
+		if self._kv_ownership is not None:
+			# Host page keys identify GLOBAL pages; a context-parallel pool
+			# holds only owned pages, and the admission credit
+			# (count_mapped_leading_shared_pages) counts LEADING global runs
+			# that this pool cannot see whole. Shared-page identity under
+			# context parallel is a separate design; refuse rather than
+			# mis-filter (FAIL FAST).
+			raise ContextParallelError(
+				"keyed (shared-page) GPU allocation is not defined under "
+				"context-parallel KV"
+			)
 		if not (
 			len(sequence_ids)
 			== len(num_tokens)
@@ -1323,49 +2042,72 @@ class GPUPagedKVCacheManager:
 			raise ValueError("shared GPU allocation sequence ids must be unique")
 
 		required_counts = self._geometry.required_pages(num_tokens).tolist()
+		sequences = self._sequences
+		mapped = self._shared_page_key_to_gpu_page
 		rows: List[List[int]] = []
-		new_keys: set[int] = set()
-		rows_per_key: Dict[int, int] = {}
+		seen_keys: set[int] = set()
+		multi_row_keys: set[int] = set()
 		for seq_id, required, raw_keys in zip(
 			sequence_ids, required_counts, page_keys_by_sequence
 		):
-			if int(seq_id) in self._sequences:
+			if int(seq_id) in sequences:
 				raise ValueError(
 					"shared GPU allocation requires a new sequence: "
 					f"{seq_id}"
 				)
-			keys = [int(key) for key in raw_keys]
+			if isinstance(raw_keys, tuple) and (
+				not raw_keys or type(raw_keys[0]) is int
+			):
+				keys = list(raw_keys)
+			else:
+				keys = list(map(int, raw_keys))
 			if len(keys) != int(required):
 				raise ValueError(
 					"Host page-key count does not match required GPU pages: "
 					f"sequence={seq_id}, keys={len(keys)}, required={required}"
 				)
-			if len(keys) != len(set(keys)):
+			key_set = set(keys)
+			if len(key_set) != len(keys):
 				raise ValueError(
 					f"sequence {seq_id} contains duplicate Host page keys"
 				)
 			rows.append(keys)
-			for key in keys:
-				rows_per_key[key] = rows_per_key.get(key, 0) + 1
-			new_keys.update(
-				key for key in keys if key not in self._shared_page_key_to_gpu_page
-			)
+			if seen_keys:
+				overlap = seen_keys & key_set
+				if overlap:
+					multi_row_keys.update(overlap)
+			seen_keys.update(key_set)
 
-		for seq_id, keys in zip(sequence_ids, rows):
-			private_seen = False
-			for index, key in enumerate(keys):
-				shared = (
-					key in self._shared_page_key_to_gpu_page
-					or rows_per_key[key] > 1
-				)
-				if shared and private_seen:
-					raise ValueError(
-						"shared GPU page keys must form a leading run: "
-						f"sequence={seq_id} shares page {index} after a "
-						"private page"
-					)
-				if not shared:
-					private_seen = True
+		new_keys = seen_keys - mapped.keys()
+		shared_keys = (seen_keys - new_keys) | multi_row_keys
+		if shared_keys:
+			for seq_id, keys in zip(sequence_ids, rows):
+				if not keys:
+					continue
+				if keys[0] not in shared_keys:
+					if not shared_keys.isdisjoint(keys):
+						for index, key in enumerate(keys):
+							if key in shared_keys:
+								raise ValueError(
+									"shared GPU page keys must form a leading run: "
+									f"sequence={seq_id} shares page {index} after a "
+									"private page"
+								)
+				else:
+					first_private = 0
+					n_keys = len(keys)
+					while first_private < n_keys and keys[first_private] in shared_keys:
+						first_private += 1
+					if first_private < n_keys and not shared_keys.isdisjoint(
+						keys[first_private:]
+					):
+						for index in range(first_private + 1, n_keys):
+							if keys[index] in shared_keys:
+								raise ValueError(
+									"shared GPU page keys must form a leading run: "
+									f"sequence={seq_id} shares page {index} after a "
+									"private page"
+								)
 		return rows, new_keys
 
 	def count_mapped_leading_shared_pages(
@@ -1384,6 +2126,11 @@ class GPUPagedKVCacheManager:
 		"""
 
 		self._ensure_initialized()
+		if self._kv_ownership is not None:
+			raise ContextParallelError(
+				"shared-page admission credit is not defined under "
+				"context-parallel KV (see _normalize_shared_page_keys)"
+			)
 		mapped = 0
 		for key in page_keys:
 			if int(key) not in self._shared_page_key_to_gpu_page:
@@ -1404,44 +2151,126 @@ class GPUPagedKVCacheManager:
 		only after the last sequence reference disappears.
 		"""
 
-		normalized_rows, new_keys = self._normalize_shared_page_keys(
-			sequence_ids, num_tokens, page_keys_by_sequence
+		cached = self._last_normalized_shared_keys
+		self._last_normalized_shared_keys = None
+		if (
+			cached is not None
+			and isinstance(page_keys_by_sequence, tuple)
+			and cached[0] == self._pages_version
+			and cached[1] == id(page_keys_by_sequence)
+			and cached[4] is page_keys_by_sequence
+			and cached[2] == tuple(int(s) for s in sequence_ids)
+			and cached[3] == tuple(int(t) for t in num_tokens)
+		):
+			self._ensure_initialized()
+			normalized_rows, new_keys = cached[5], cached[6]
+		else:
+			normalized_rows, new_keys = self._normalize_shared_page_keys(
+				sequence_ids, num_tokens, page_keys_by_sequence
+			)
+		return self._allocate_pages_from_normalized_keys(
+			sequence_ids, normalized_rows, new_keys
 		)
 
+	def _allocate_pages_from_normalized_keys(
+		self,
+		sequence_ids: Sequence[int],
+		normalized_rows: List[List[int]],
+		new_keys: set,
+	) -> Dict[int, List[int]]:
 		if len(new_keys) > self._free_pages.size:
 			raise RuntimeError(
 				"Insufficient free pages for shared GPU allocation: "
 				f"need {len(new_keys)}, have {self._free_pages.size}"
 			)
 
+		# Verify prefix-tree sharing invariant BEFORE mutating key_to_gpu:
+		# pre-existing resident shared pages (key not in new_keys) MUST form a
+		# contiguous leading prefix of each sequence. A resident page appearing
+		# after a newly allocated page would make leading-offset skipping
+		# impossible and could race with active decode readers during async H2D.
+		for seq_id, keys in zip(sequence_ids, normalized_rows):
+			seen_new = False
+			for index, key in enumerate(keys):
+				if key in new_keys:
+					seen_new = True
+				elif seen_new:
+					raise ValueError(
+						"pre-existing resident shared GPU page appears after "
+						f"a newly allocated page: sequence={seq_id}, page={index}"
+					)
+
+		key_to_gpu = self._shared_page_key_to_gpu_page
+		gpu_to_key = self._gpu_page_to_shared_key
+		refcounts = self._gpu_page_refcounts
+		sequences = self._sequences
 		new_page_by_key: Dict[int, int] = {}
 		if new_keys:
 			new_pages = self._free_pages.pop(len(new_keys)).tolist()
 			for key, page in zip(sorted(new_keys), new_pages):
-				new_page_by_key[key] = int(page)
-				self._shared_page_key_to_gpu_page[key] = int(page)
-				self._gpu_page_to_shared_key[int(page)] = key
+				page_id = int(page)
+				new_page_by_key[key] = page_id
+				key_to_gpu[key] = page_id
+				gpu_to_key[page_id] = key
 
 		allocations: Dict[int, List[int]] = {}
+		has_new = bool(new_page_by_key)
+		claimed_for_load: set[int] = set()
 		for seq_id, keys in zip(sequence_ids, normalized_rows):
-			pages = [
-				self._shared_page_key_to_gpu_page[key]
-				for key in keys
-			]
+			skip = 0
+			n_keys = len(keys)
+			while skip < n_keys and (
+				keys[skip] not in new_keys or keys[skip] in claimed_for_load
+			):
+				skip += 1
+			if skip < n_keys:
+				claimed_for_load.update(keys[skip:])
+
+			pages = [key_to_gpu[key] for key in keys]
+			for page_id in pages:
+				prev = refcounts.get(page_id, 0)
+				new_count = prev + 1
+				refcounts[page_id] = new_count
+				if prev == 0:
+					self._tracked_refcount_len += 1
+				elif new_count == 2:
+					self._multi_ref_gpu_pages.add(page_id)
+					self._multi_ref_version += 1
 			page_tensor = torch.tensor(pages, dtype=torch.int32)
-			self._retain_gpu_pages(page_tensor)
-			self._sequences[int(seq_id)] = _SequenceState(
-				pages=page_tensor
+			sid = int(seq_id)
+			sequences[sid] = _SequenceState(pages=page_tensor)
+			self._load_skip_leading_pages[sid] = skip
+			allocations[sid] = (
+				[new_page_by_key[key] for key in keys if key in new_page_by_key]
+				if has_new
+				else []
 			)
-			allocations[int(seq_id)] = [
-				new_page_by_key[key]
-				for key in keys
-				if key in new_page_by_key
-			]
 
 		if allocations:
 			self._clear_active_page_pointer_tables()
 		return allocations
+
+	def get_load_skip_leading_pages(
+		self, sequence_ids: Sequence[int]
+	) -> torch.Tensor:
+		"""Return per-sequence leading pages already resident or claimed for load.
+
+		Returns a contiguous 1-D CPU ``int64`` tensor aligned with
+		``sequence_ids`` (0 for sequences allocated without shared prefix reuse).
+		"""
+		self._ensure_initialized()
+		skips = [
+			int(self._load_skip_leading_pages.get(int(seq_id), 0))
+			for seq_id in sequence_ids
+		]
+		return torch.tensor(skips, dtype=torch.int64, device="cpu")
+
+	def clear_load_skip_leading_pages(
+		self, sequence_ids: Sequence[int]
+	) -> None:
+		"""Drop recorded leading-page skip counts for ``sequence_ids``."""
+		for seq_id in sequence_ids:
+			self._load_skip_leading_pages.pop(int(seq_id), None)
 
 	def grow_sequence_pages(
 		self, sequence_id: int, num_pages: int
@@ -1457,6 +2286,16 @@ class GPUPagedKVCacheManager:
 		"""Appends explicit page counts for the provided ``sequence_ids``."""
 
 		self._ensure_initialized()
+		if self._kv_ownership is not None:
+			# A raw page count does not say whether it is global or local, so
+			# this call cannot be converted at the boundary. Decode growth
+			# under context parallel goes through extend_pages_for_sequence
+			# (GLOBAL tokens), which converts exactly.
+			raise ContextParallelError(
+				"grow_pages_for_sequences takes raw page counts and is not "
+				"defined under context-parallel KV; grow with "
+				"extend_pages_for_sequence(sequence_id, new_total_tokens)"
+			)
 		if len(sequence_ids) != len(num_pages):
 			raise ValueError(
 				"grow_pages_for_sequences: sequence_ids and num_pages must be the same length"
@@ -1510,6 +2349,15 @@ class GPUPagedKVCacheManager:
 		"""Prepare destinations for flattened multi-token suffix K/V."""
 
 		self._ensure_initialized()
+		if self._kv_ownership is not None:
+			# Prefill suffix tokens are written at GLOBAL positions into every
+			# page of the sequence; a context-parallel pool holds only owned
+			# pages at local positions. The DCP decode pool is filled by the
+			# host restore (C6), never by a prefill-direct device write.
+			raise ContextParallelError(
+				"prepare_prefill_suffix_append is not defined under "
+				"context-parallel KV; decode KV is built by the host restore"
+			)
 		sequence_ids = [int(seq_id) for seq_id in sequence_ids]
 		if not sequence_ids:
 			raise ValueError(
@@ -1696,6 +2544,9 @@ class GPUPagedKVCacheManager:
 		mgr.gpu_table = torch.full(
 			(0, max_pages), -1, dtype=torch.int32, device=mgr.device
 		)
+		mgr._last_cpu_table = None
+		mgr._last_gpu_table_id = None
+		mgr._last_pages_version = None
 		# The graph table can have been lazily created under inference_mode.
 		with torch.inference_mode():
 			mgr._ensure_cuda_graph_table()
@@ -1733,8 +2584,17 @@ class GPUPagedKVCacheManager:
 		# not, which is the one place the keyed registry could outlive its
 		# pages.
 		self._gpu_page_refcounts = {}
+		self._tracked_refcounts_dict = self._gpu_page_refcounts
+		self._multi_ref_gpu_pages = set()
+		self._multi_ref_version = 0
+		self._exclusive_count_cache = {}
+		self._tracked_refcount_len = 0
 		self._shared_page_key_to_gpu_page = {}
 		self._gpu_page_to_shared_key = {}
+		self._load_skip_leading_pages = {}
+		# The rebuilt stack holds EVERY page again, so the context-parallel
+		# pad page must come back out of circulation (same id: fresh stack).
+		self._reserve_zero_length_pad_page()
 		self.clear_page_table()
 		self._k_cache.zero_()
 		if self._v_cache is not None:
@@ -1776,7 +2636,7 @@ class GPUPagedKVCacheManager:
 		old_shape = self._gpu_page_table_manager.gpu_table.shape if self._gpu_page_table_manager.gpu_table is not None else None
 		
 		table = self._gpu_page_table_manager.rebuild(
-			ordered_ids, self._sequences
+			ordered_ids, self._sequences, pages_version=self._pages_version
 		)
 		
 		# DEBUG: Log after rebuild
@@ -1787,7 +2647,54 @@ class GPUPagedKVCacheManager:
 			f"returned_shape={table.shape}"
 		)
 		
-		self._update_active_page_pointer_tables()
+		# Lazy pointer-table materialization: mark active tables valid and
+		# invalidate any stale cached gather instead of running an eager
+		# [num_layers, total_pages] CPU index_select on every boundary rebuild.
+		if not (
+			self._gpu_page_table_manager._last_rebuild_unchanged
+			and self._active_page_ptr_tables_valid
+		):
+			self._active_page_indices = None
+			self._k_active_page_ptr_table = None
+			self._v_active_page_ptr_table = None
+		self._active_page_ptr_tables_valid = True
+		self._scoring_page_table_dirty = False
+		return table
+
+	def _rebuild_page_table_from_mirrored(
+		self,
+		source: "GPUPagedKVCacheManager",
+		sequence_ids: Sequence[int],
+	) -> torch.Tensor:
+		"""Rebuild page table by mirroring ``source`` when physical page ids match."""
+		self._ensure_initialized()
+		ordered_ids = list(sequence_ids)
+		if not ordered_ids:
+			raise ValueError(
+				"rebuild_page_table: sequence_ids must be non-empty"
+			)
+		missing = [
+			seq_id for seq_id in ordered_ids if seq_id not in self._sequences
+		]
+		if missing:
+			raise KeyError(
+				"rebuild_page_table: unallocated active sequence ids: "
+				+ ", ".join(str(seq_id) for seq_id in missing[:20])
+			)
+		table = self._gpu_page_table_manager.rebuild_from_mirrored(
+			source._gpu_page_table_manager,
+			ordered_ids,
+			self._sequences,
+			pages_version=self._pages_version,
+		)
+		if not (
+			self._gpu_page_table_manager._last_rebuild_unchanged
+			and self._active_page_ptr_tables_valid
+		):
+			self._active_page_indices = None
+			self._k_active_page_ptr_table = None
+			self._v_active_page_ptr_table = None
+		self._active_page_ptr_tables_valid = True
 		self._scoring_page_table_dirty = False
 		return table
 
@@ -1810,6 +2717,8 @@ class GPUPagedKVCacheManager:
 
 		for seq_id in sequence_ids:
 			state = self._sequences.pop(seq_id)
+			self._exclusive_count_cache.pop(seq_id, None)
+			self._load_skip_leading_pages.pop(int(seq_id), None)
 			self._release_gpu_pages(state.pages)
 
 		if sequence_ids:
@@ -1913,6 +2822,39 @@ class GPUPagedKVCacheManager:
 		]
 		return k_ptrs, v_ptrs
 
+	def decode_write_targets(
+		self,
+		positions: torch.Tensor,
+		slot_indices: torch.Tensor,
+	) -> Tuple[torch.Tensor, torch.Tensor]:
+		"""Write targets for one decode step's new tokens.
+
+		``positions`` [B]: each row's new-token GLOBAL position (device
+		tensor; decode passes ``cache_seqlens - 1`` as ``sequence_lengths``).
+		``slot_indices`` [B]: the rows' page-table slots (``-1`` already means
+		"skip this row" to the write kernels — CUDA-graph bucket padding).
+
+		Returns ``(token_indices, slot_indices)`` for the paged write kernels.
+		Replicated KV: the inputs, unchanged. Context parallel: a row whose
+		new token THIS RANK owns gets its LOCAL position and keeps its slot;
+		every other row's slot becomes ``-1``, which the kernels skip
+		(``_paged_cache_update_with_page_table_kernel`` and the fused indexer
+		K writer both return on ``slot < 0``). Pure device-tensor arithmetic:
+		no host synchronization, so a captured decode graph can bake it (K8).
+		"""
+		if self._kv_ownership is None:
+			return positions, slot_indices
+		own = self._kv_ownership
+		rank = self._kv_ownership_rank
+		token_indices = _kv_shard_local_positions(own, positions).to(positions.dtype)
+		owner = _kv_shard_owner_of(own, positions)
+		slots = torch.where(
+			owner.to(slot_indices.device) == rank,
+			slot_indices,
+			torch.full_like(slot_indices, -1),
+		)
+		return token_indices, slots
+
 	def update_layer_decode_new_token(
 		self,
 		k_tensor: torch.Tensor,
@@ -1984,6 +2926,12 @@ class GPUPagedKVCacheManager:
 				"update_layer_decode_new_token: sequence_lengths must align with k_tensor batch, "
 				f"got sequence_lengths.shape[0]={token_indices.shape[0]}, batch_size={batch_size}"
 			)
+		# The one global->local boundary for decode writes: owner rows get
+		# their local position, non-owner rows a -1 slot the kernel skips.
+		# Identity under replicated KV.
+		token_indices, slot_indices = self.decode_write_targets(
+			token_indices, slot_indices
+		)
 		k_tokens = k_tensor.view(batch_size, -1)
 
 		if v_tensor is not None and self._v_cache is not None:
@@ -2392,12 +3340,38 @@ class GPUPagedKVCacheManager:
 		state = self._sequences[seq_id]
 		if state.pages.device.type != "cpu":
 			raise RuntimeError("Sequence page ids must remain CPU allocator metadata")
+		fast_ok = (
+			hasattr(state, "append_pages")
+			and getattr(self, "_tracked_refcounts_dict", None) is self._gpu_page_refcounts
+			and len(self._gpu_page_refcounts) == getattr(self, "_tracked_refcount_len", -1)
+		)
+		if fast_ok:
+			n_pages = int(state.pages.numel())
+			if not self._multi_ref_gpu_pages:
+				return n_pages
+			cached = self._exclusive_count_cache.get(seq_id)
+			if (
+				cached is not None
+				and cached[0] == id(state)
+				and cached[1] == id(state.pages)
+				and cached[2] == self._multi_ref_version
+				and cached[3] == n_pages
+			):
+				return cached[4]
 		exclusive = 0
 		for page_id in state.pages.tolist():
 			count = self._gpu_page_refcounts.get(page_id, 0)
 			if count <= 0:
 				raise RuntimeError(f"GPU page {page_id} has no live reference")
 			exclusive += count == 1
+		if fast_ok:
+			self._exclusive_count_cache[seq_id] = (
+				id(state),
+				id(state.pages),
+				self._multi_ref_version,
+				n_pages,
+				exclusive,
+			)
 		return exclusive
 
 	@property
@@ -2620,9 +3594,14 @@ class GPUPagedKVCacheManager:
 	def _retain_gpu_pages(self, pages: torch.Tensor) -> None:
 		for page in pages.tolist():
 			page_id = int(page)
-			self._gpu_page_refcounts[page_id] = (
-				self._gpu_page_refcounts.get(page_id, 0) + 1
-			)
+			prev = self._gpu_page_refcounts.get(page_id, 0)
+			new_count = prev + 1
+			self._gpu_page_refcounts[page_id] = new_count
+			if prev == 0:
+				self._tracked_refcount_len += 1
+			elif new_count == 2:
+				self._multi_ref_gpu_pages.add(page_id)
+				self._multi_ref_version += 1
 
 	def _release_gpu_pages(self, pages: torch.Tensor) -> None:
 		self._cached_decode_write_plan = None
@@ -2635,9 +3614,17 @@ class GPUPagedKVCacheManager:
 					f"GPU page {page_id} has no live reference"
 				)
 			if count > 1:
-				self._gpu_page_refcounts[page_id] = count - 1
+				new_count = count - 1
+				self._gpu_page_refcounts[page_id] = new_count
+				if new_count == 1:
+					self._multi_ref_gpu_pages.discard(page_id)
+					self._multi_ref_version += 1
 				continue
 			del self._gpu_page_refcounts[page_id]
+			self._tracked_refcount_len -= 1
+			if page_id in self._multi_ref_gpu_pages:
+				self._multi_ref_gpu_pages.discard(page_id)
+				self._multi_ref_version += 1
 			shared_key = self._gpu_page_to_shared_key.pop(page_id, None)
 			if shared_key is not None:
 				mapped_page = self._shared_page_key_to_gpu_page.pop(
@@ -2919,14 +3906,23 @@ class GPUPagedKVCacheManager:
 		self._active_page_indices = None
 		self._k_active_page_ptr_table = None
 		self._v_active_page_ptr_table = None
+		self._active_page_ptr_tables_valid = False
+		self._pages_version: int = 0
+		self._last_normalized_shared_keys = None
 		# Dropped AFTER every tensor allocated under use_mem_pool: with all
 		# blocks freed, the dead pool's segments become releasable.
 		self._mem_pool = None
 		self._free_pages = _TensorStack(self.config.num_pages)
 		self._sequences: Dict[int, _SequenceState] = {}
 		self._gpu_page_refcounts: Dict[int, int] = {}
+		self._tracked_refcounts_dict: Dict[int, int] = self._gpu_page_refcounts
+		self._multi_ref_gpu_pages: set[int] = set()
+		self._multi_ref_version: int = 0
+		self._exclusive_count_cache: Dict[int, Tuple[int, int, int, int, int]] = {}
+		self._tracked_refcount_len: int = 0
 		self._shared_page_key_to_gpu_page: Dict[int, int] = {}
 		self._gpu_page_to_shared_key: Dict[int, int] = {}
+		self._load_skip_leading_pages: Dict[int, int] = {}
 		max_pages_per_seq = self._resolve_page_table_max_pages_per_sequence()
 		max_slots = self._resolve_page_table_max_slots()
 		self._gpu_page_table_manager = _GPUPageTableManager(
@@ -3013,6 +4009,15 @@ class GPUPagedKVCacheManager:
 		self._active_page_indices = None
 		self._k_active_page_ptr_table = None
 		self._v_active_page_ptr_table = None
+		self._active_page_ptr_tables_valid = False
+		self._pages_version += 1
+		self._last_normalized_shared_keys = None
+
+	def _ensure_active_page_pointer_tables_materialized(self) -> None:
+		if not self._active_page_ptr_tables_valid:
+			return
+		if self._k_active_page_ptr_table is None or self._active_page_indices is None:
+			self._update_active_page_pointer_tables()
 
 	def _select_active_page_columns(
 		self,
@@ -3032,6 +4037,7 @@ class GPUPagedKVCacheManager:
 		return torch.index_select(base_table, dim=1, index=index)
 
 	def _get_active_page_ptr_table(self, *, is_value: bool) -> torch.Tensor:
+		self._ensure_active_page_pointer_tables_materialized()
 		table = (
 			self._v_active_page_ptr_table
 			if is_value
@@ -3080,7 +4086,7 @@ class GPUPagedKVCacheManager:
 		return result
 
 	def _require_active_slot_order(self, *, op_name: str) -> List[int]:
-		if self._active_page_indices is None:
+		if not self._active_page_ptr_tables_valid:
 			raise RuntimeError(
 				f"{op_name}: active page tables unavailable; call rebuild_page_table() first"
 			)
@@ -3169,6 +4175,29 @@ class GPUPagedKVCacheManager:
 			raise ValueError("active page table must be an int32 matrix on the KV cache device")
 		return table
 
+	def owned_host_page_rows(
+		self,
+		host_tables: Sequence[Sequence[int]],
+		local_counts: Sequence[int],
+	) -> List[List[int]]:
+		"""Host page ids THIS RANK restores, row for row (the restore filter).
+
+		``host_tables[i]`` is sequence ``i``'s FULL host page chain in global
+		page order; ``local_counts[i]`` the rank's device page count for it
+		(``export_active_sequence_page_counts`` in the same order). Context
+		parallel: local page ``j`` is loaded from host page
+		``global_page_of_local(j)`` — rank ``r`` loads exactly the global
+		pages ``p`` with ``(p // ppr) % G == r``, in order. Replicated: the
+		leading ``local_counts[i]`` pages, exactly today's restore.
+		"""
+		return owned_page_rows(
+			self._kv_ownership,
+			self._kv_ownership_rank if self._kv_ownership is not None else 0,
+			host_tables,
+			local_counts,
+			self.config.page_size_tokens,
+		)
+
 	def get_padded_3d_page_pointers(
 		self,
 	) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
@@ -3200,6 +4229,189 @@ class GPUPagedKVCacheManager:
 
 		return k_tensor, v_tensor
 
+	def export_sequence_page_counts(
+		self, sequence_ids: Sequence[int]
+	) -> torch.Tensor:
+		"""Return per-sequence page counts for ``sequence_ids`` without touching
+		``_gpu_page_table_manager``."""
+		self._ensure_initialized()
+		ordered_ids = [int(seq_id) for seq_id in sequence_ids]
+		if not ordered_ids:
+			raise ValueError(
+				"export_sequence_page_counts: sequence_ids must be non-empty"
+			)
+		page_counts = self._build_sequence_page_counts(ordered_ids)
+		return torch.tensor(page_counts, dtype=torch.int32, device="cpu")
+
+	def get_flat_2d_page_pointers_for_sequences(
+		self,
+		sequence_ids: Sequence[int],
+		skip_leading_pages: Optional[Union[Sequence[int], torch.Tensor]] = None,
+		max_pages_per_sequence: Optional[Union[Sequence[int], torch.Tensor]] = None,
+	) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+		"""Export packed 2D device pointer tables ONLY for ``sequence_ids``.
+
+		When ``skip_leading_pages`` is supplied (1-D CPU int sequence/tensor of
+		length ``len(sequence_ids)``), emits device pointers starting at logical
+		page ``skip_i`` so already-resident shared prefix pages are never
+		overwritten by async H2D loads.
+
+		When ``max_pages_per_sequence`` is supplied (1-D CPU int sequence/tensor
+		of length ``len(sequence_ids)``), caps the emitted logical page end to
+		``end_i = min(total_pages_i, max_pages_i)`` so empty future decode
+		buffer pages reserved beyond populated prompt/context tokens are not
+		copied. Emits logical pages ``[skip_i .. end_i)`` with
+		``active_page_counts[i] = end_i - skip_i`` (handling 0 cleanly).
+		"""
+		self._ensure_initialized()
+		ordered_ids = [int(seq_id) for seq_id in sequence_ids]
+		if not ordered_ids:
+			raise ValueError(
+				"get_flat_2d_page_pointers_for_sequences: sequence_ids must be non-empty"
+			)
+		if skip_leading_pages is None:
+			skips = [0] * len(ordered_ids)
+		else:
+			if isinstance(skip_leading_pages, torch.Tensor):
+				if skip_leading_pages.dim() != 1:
+					raise ValueError(
+						"get_flat_2d_page_pointers_for_sequences: "
+						"skip_leading_pages must be 1-D"
+					)
+				skips = [int(v) for v in skip_leading_pages.tolist()]
+			else:
+				skips = [int(v) for v in skip_leading_pages]
+			if len(skips) != len(ordered_ids):
+				raise ValueError(
+					"get_flat_2d_page_pointers_for_sequences: "
+					f"skip_leading_pages length ({len(skips)}) must match "
+					f"sequence_ids length ({len(ordered_ids)})"
+				)
+		max_pages: Optional[List[int]]
+		if max_pages_per_sequence is None:
+			max_pages = None
+		else:
+			if isinstance(max_pages_per_sequence, torch.Tensor):
+				if max_pages_per_sequence.dim() != 1:
+					raise ValueError(
+						"get_flat_2d_page_pointers_for_sequences: "
+						"max_pages_per_sequence must be 1-D"
+					)
+				max_pages = [int(v) for v in max_pages_per_sequence.tolist()]
+			else:
+				max_pages = [int(v) for v in max_pages_per_sequence]
+			if len(max_pages) != len(ordered_ids):
+				raise ValueError(
+					"get_flat_2d_page_pointers_for_sequences: "
+					f"max_pages_per_sequence length ({len(max_pages)}) must match "
+					f"sequence_ids length ({len(ordered_ids)})"
+				)
+		states = [self._get_sequence_state(seq_id) for seq_id in ordered_ids]
+		page_counts: List[int] = []
+		buffers: List[torch.Tensor] = []
+		for idx, (seq_id, state, skip_i) in enumerate(
+			zip(ordered_ids, states, skips)
+		):
+			total_i = int(state.pages.numel())
+			if skip_i < 0 or skip_i > total_i:
+				raise ValueError(
+					"get_flat_2d_page_pointers_for_sequences: "
+					f"skip_leading_pages={skip_i} out of range [0, {total_i}] "
+					f"for sequence {seq_id}"
+				)
+			if max_pages is not None:
+				max_i = max_pages[idx]
+				if max_i < 0:
+					raise ValueError(
+						"get_flat_2d_page_pointers_for_sequences: "
+						f"max_pages_per_sequence={max_i} must be non-negative "
+						f"for sequence {seq_id}"
+					)
+				end_i = min(total_i, max_i)
+				if end_i < skip_i:
+					raise ValueError(
+						"get_flat_2d_page_pointers_for_sequences: "
+						f"max_pages_per_sequence={max_i} (clamped end={end_i}) "
+						f"< skip_leading_pages={skip_i} for sequence {seq_id}"
+					)
+			else:
+				end_i = total_i
+			copy_i = end_i - skip_i
+			page_counts.append(copy_i)
+			if copy_i > 0:
+				buffers.append(
+					state.pages[skip_i:end_i].to("cpu", dtype=torch.int64)
+				)
+		active_page_counts = torch.tensor(
+			page_counts, dtype=torch.int32, device="cpu"
+		)
+		total_pages_per_seq = active_page_counts
+		flat_indices = (
+			torch.cat(buffers, dim=0)
+			if buffers
+			else torch.empty(0, dtype=torch.int64)
+		)
+		k_device_ptrs_2d = self._select_active_page_columns(
+			self._k_page_ptr_table, flat_indices
+		)
+		v_device_ptrs_2d: Optional[torch.Tensor] = None
+		if self.config.has_v_cache:
+			v_device_ptrs_2d = self._select_active_page_columns(
+				self._v_page_ptr_table, flat_indices
+			)
+		return (
+			active_page_counts,
+			total_pages_per_seq,
+			k_device_ptrs_2d,
+			v_device_ptrs_2d,
+		)
+
+	def get_padded_3d_page_pointers_for_sequences(
+		self, sequence_ids: Sequence[int]
+	) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+		"""Gather 3D page pointers ONLY for ``sequence_ids`` directly from
+		``_k_page_ptr_table``/``_v_page_ptr_table`` and ``_sequences``.
+
+		Does not mutate ``_gpu_page_table_manager``, ``gpu_table``,
+		``_last_cpu_table``, or ``_cuda_graph_table``. Shapes, dtypes, and zero
+		padding match ``get_padded_3d_page_pointers()``.
+		"""
+		self._ensure_initialized()
+		ordered_ids = [int(seq_id) for seq_id in sequence_ids]
+		if not ordered_ids:
+			raise ValueError(
+				"get_padded_3d_page_pointers_for_sequences: sequence_ids must be non-empty"
+			)
+		states = [self._get_sequence_state(seq_id) for seq_id in ordered_ids]
+		page_counts = [int(state.pages.numel()) for state in states]
+		buffers = [
+			state.pages.to("cpu", dtype=torch.int64)
+			for state in states
+			if state.pages.numel() > 0
+		]
+		flat_indices = (
+			torch.cat(buffers, dim=0)
+			if buffers
+			else torch.empty(0, dtype=torch.int64)
+		)
+		k_selected = self._select_active_page_columns(
+			self._k_page_ptr_table, flat_indices
+		)
+		k_tensor = self._materialize_layer_pointer_tensor(
+			pointer_table=k_selected,
+			page_counts=page_counts,
+		)
+		v_tensor: Optional[torch.Tensor] = None
+		if self.config.has_v_cache:
+			v_selected = self._select_active_page_columns(
+				self._v_page_ptr_table, flat_indices
+			)
+			v_tensor = self._materialize_layer_pointer_tensor(
+				pointer_table=v_selected,
+				page_counts=page_counts,
+			)
+		return k_tensor, v_tensor
+
 	# In gpu_paged_kv_manager.py
 	def extend_pages_for_sequence(self, sequence_id: int, new_total_tokens: int) -> int:
 		self._ensure_initialized()
@@ -3227,3 +4439,44 @@ class GPUPagedKVCacheManager:
 		self._clear_active_page_pointer_tables()
 		
 		return additional_pages
+
+	def extend_pages_for_sequences(
+		self,
+		sequence_ids: Sequence[int],
+		new_total_tokens: Sequence[int],
+	) -> List[int]:
+		"""Batched ``extend_pages_for_sequence`` with a single capacity check and invalidation."""
+		self._ensure_initialized()
+		if len(sequence_ids) != len(new_total_tokens):
+			raise ValueError(
+				"extend_pages_for_sequences: sequence_ids and new_total_tokens must have equal length"
+			)
+		if not sequence_ids:
+			return []
+		required_counts = self._geometry.required_pages(new_total_tokens).tolist()
+		deltas: List[int] = []
+		total_additional = 0
+		for seq_id, required in zip(sequence_ids, required_counts):
+			state = self._sequences.get(seq_id)
+			current_pages = int(state.pages.numel()) if state else 0
+			additional = max(0, int(required) - current_pages)
+			deltas.append(additional)
+			total_additional += additional
+		if total_additional <= 0:
+			return deltas
+		if total_additional > self._free_pages.size:
+			raise RuntimeError(
+				f"Insufficient free pages: need {total_additional}, have {self._free_pages.size}"
+			)
+		for seq_id, additional in zip(sequence_ids, deltas):
+			if additional <= 0:
+				continue
+			new_pages = self._free_pages.pop(additional)
+			self._retain_gpu_pages(new_pages)
+			state = self._sequences.get(seq_id)
+			if state is None:
+				self._sequences[seq_id] = _SequenceState(pages=new_pages)
+			else:
+				state.append_pages(new_pages)
+		self._clear_active_page_pointer_tables()
+		return deltas

@@ -277,6 +277,16 @@ def get_registry():
                 "--threads", "4",
             ] + _GENERIC_GENCODE,
         },
+        "batchgen_kernels.common._C_situ_and_mul": {
+            "sources": ["src/common/situ_and_mul.cu"],
+            "nvcc_flags": [
+                "-O3", _CXX_STD, "--expt-relaxed-constexpr",
+                "-U__CUDA_NO_HALF_OPERATORS__",
+                "-U__CUDA_NO_HALF_CONVERSIONS__",
+                "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
+                "--threads", "4",
+            ] + _GENERIC_GENCODE,
+        },
         "batchgen_kernels.moe._C_mxfp4_dequant_cute": {
             "sources": ["src/moe/mxfp4_dequant_cute.cu"],
             "nvcc_flags": [
@@ -449,6 +459,14 @@ def get_registry():
             "sources": ["src/moe/fused_moe_token_permutation.cu"],
             "nvcc_flags": [
                 "-O3", "--use_fast_math", _CXX_STD,
+                "--threads", "4",
+            ] + _GENERIC_GENCODE,
+        },
+        "batchgen_kernels.moe._C_prefill_nvls_rs": {
+            "sources": ["src/moe/prefill_nvls_rs.cu"],
+            "nvcc_flags": [
+                "-O3", _CXX_STD,
+                "-U__CUDA_NO_BFLOAT16_CONVERSIONS__",
                 "--threads", "4",
             ] + _GENERIC_GENCODE,
         },

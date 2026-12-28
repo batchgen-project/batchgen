@@ -394,7 +394,7 @@ def test_g2_only_the_host_kv_leader_contributes_a_cached_count():
         follower._gather_completed_tokens(["turn_abc"])
     finally:
         _DIST_OVERRIDE["fn"] = original
-    assert seen["local"] == {"turn_abc": ("answer", None)}
+    assert seen["local"] == {}
 
 
 def test_disagreeing_owner_counts_for_one_uuid_raise():

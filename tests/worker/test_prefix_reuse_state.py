@@ -635,3 +635,169 @@ def test_prefix_reuse_state_attach_for_prefill_uses_self_config_and_direct_owner
     assert 3 in store.prefix_sequence_states
     assert store.prefix_sequence_states[3].attached_tokens == 4
     assert settled == [1]
+
+
+def test_admission_segments_exact_nested_tree_and_zero_double_counting():
+    from batchgen.worker.prefill import PrefillCandidate, PrefillScheduler
+    from batchgen.worker.shared_prefix_charge import (
+        SharedPrefixLedger,
+        segments_from_pairs,
+    )
+
+    page_size = 4
+    root = [10, 11, 12, 13]
+    doc_a = [100 + t for t in range(5 * page_size)]
+    doc_b = [200 + t for t in range(5 * page_size)]
+    q_sub = [900, 901, 902, 903]
+
+    prompts = {
+        "a-sub-0": root + doc_a + q_sub + [1, 2, 3],
+        "a-sub-1": root + doc_a + q_sub + [4, 5, 6],
+        **{
+            f"a-base-{i}": root + doc_a + [700 + i, 701, 702, 703, 704]
+            for i in range(6)
+        },
+        "b-extra": root + doc_b + [888, 889, 890, 891, 892],
+        **{
+            f"b-base-{i}": root + doc_b + [800 + i, 801, 802, 803, 804]
+            for i in range(7)
+        },
+        "lone": [9999 + t for t in range(6 * page_size + 2)],
+    }
+    sequences = {
+        uuid: SimpleNamespace(
+            uuid=uuid,
+            global_idx=idx,
+            prompt_length=len(toks),
+            PAGE_SIZE=page_size,
+            prefill_order=idx,
+            tokens=toks,
+        )
+        for idx, (uuid, toks) in enumerate(prompts.items())
+    }
+
+    store = PrefixReuseState()
+    segs = store.admission_shared_prefix_segments(
+        list(sequences),
+        sequence_for=sequences.__getitem__,
+        tokens_for=lambda seq: seq.tokens,
+        credit_enabled=True,
+    )
+    assert "lone" not in segs
+    assert len(segs["a-sub-0"]) == 3
+    assert segs["a-sub-0"] == segs["a-sub-1"]
+    assert [p for _, p in segs["a-sub-0"]] == [1, 5, 1]
+    h_root, h_doc_a, _ = [k for k, _ in segs["a-sub-0"]]
+    for i in range(6):
+        assert segs[f"a-base-{i}"] == ((h_root, 1), (h_doc_a, 5))
+    assert len(segs["b-extra"]) == 2
+    assert segs["b-extra"][0] == (h_root, 1)
+    assert segs["b-extra"][1][1] == 5
+    h_doc_b = segs["b-extra"][1][0]
+    assert h_doc_b != h_doc_a
+    for i in range(7):
+        assert segs[f"b-base-{i}"] == ((h_root, 1), (h_doc_b, 5))
+
+    doc_a_uuids = ["a-sub-0", "a-sub-1"] + [f"a-base-{i}" for i in range(6)]
+    expected_unique_tokens = (1 + 5 + 1) * page_size + 2 * 3 + 6 * 5
+    expected_unique_pages = (1 + 5 + 1) + 2 * 1 + 6 * 2
+    for order in (
+        doc_a_uuids,
+        list(reversed(doc_a_uuids)),
+        [doc_a_uuids[3], doc_a_uuids[0], doc_a_uuids[4], doc_a_uuids[1],
+         doc_a_uuids[2], doc_a_uuids[5], doc_a_uuids[6], doc_a_uuids[7]],
+    ):
+        seen_keys: set[int] = set()
+        total_tokens = 0
+        ledger = SharedPrefixLedger()
+        total_pages = 0
+        for uuid in order:
+            seq = sequences[uuid]
+            cand = PrefillCandidate(
+                uuid=uuid,
+                assigned_rank=0,
+                node_id=0,
+                is_evicted=False,
+                global_idx=seq.global_idx,
+                total_decoded_before_eviction=0,
+                prompt_length=seq.prompt_length,
+                kv_token_budget=seq.prompt_length + 16,
+                page_size=page_size,
+                shared_prefix_segments=segs[uuid],
+            )
+            total_tokens += PrefillScheduler.wave_computed_tokens(cand, seen_keys)
+            seen_keys.update(k for k, _ in cand.shared_prefix_segments)
+            row_pages = (seq.prompt_length + page_size - 1) // page_size
+            res = ledger.charge(
+                total_pages=row_pages,
+                segments=segments_from_pairs(cand.shared_prefix_segments),
+            )
+            total_pages += res.marginal_pages
+        assert total_tokens == expected_unique_tokens
+        assert total_pages == expected_unique_pages
+
+
+def test_admission_segments_independent_of_prefill_order_and_evicted_mix():
+    import random
+
+    page_size = 4
+    root = [1, 2, 3, 4]
+    doc_a = [10 + t for t in range(3 * page_size)]
+    doc_b = [50 + t for t in range(3 * page_size)]
+    sub_mid = [99, 98, 97, 96]
+
+    raw = [
+        ("a0", root + doc_a + [100, 1, 2, 3, 4], None),
+        ("b0", root + doc_b + [200, 1, 2, 3, 4], 99),
+        ("a1-sub", root + doc_a + sub_mid + [10, 11], 5),
+        ("lone", [777 + t for t in range(10)], 2),
+        ("a2-sub", root + doc_a + sub_mid + [20, 21], None),
+        ("b1", root + doc_b + [201, 1, 2, 3, 4], 1),
+        ("a3", root + doc_a + [300, 1, 2, 3, 4], 42),
+    ]
+    base_seqs = {
+        uuid: SimpleNamespace(
+            uuid=uuid,
+            global_idx=idx,
+            prompt_length=len(toks),
+            PAGE_SIZE=page_size,
+            prefill_order=order,
+            tokens=toks,
+        )
+        for idx, (uuid, toks, order) in enumerate(raw)
+    }
+    base_segs = PrefixReuseState().admission_shared_prefix_segments(
+        list(base_seqs),
+        sequence_for=base_seqs.__getitem__,
+        tokens_for=lambda seq: seq.tokens,
+        credit_enabled=True,
+    )
+    assert "lone" not in base_segs
+    assert len(base_segs["a1-sub"]) == 3
+    assert base_segs["a1-sub"] == base_segs["a2-sub"]
+    assert base_segs["a0"] == base_segs["a3"] == base_segs["a1-sub"][:2]
+    assert base_segs["b0"] == base_segs["b1"]
+    assert base_segs["b0"][0] == base_segs["a0"][0]
+
+    for seed in range(5):
+        rng = random.Random(seed)
+        uuids = list(base_seqs)
+        rng.shuffle(uuids)
+        scrambled = {
+            uuid: SimpleNamespace(
+                uuid=uuid,
+                global_idx=seq.global_idx,
+                prompt_length=seq.prompt_length,
+                PAGE_SIZE=seq.PAGE_SIZE,
+                prefill_order=rng.choice([None, rng.randrange(0, 1000)]),
+                tokens=seq.tokens,
+            )
+            for uuid, seq in base_seqs.items()
+        }
+        got = PrefixReuseState().admission_shared_prefix_segments(
+            uuids,
+            sequence_for=scrambled.__getitem__,
+            tokens_for=lambda seq: seq.tokens,
+            credit_enabled=True,
+        )
+        assert got == base_segs

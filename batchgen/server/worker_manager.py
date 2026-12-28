@@ -59,7 +59,7 @@ import torch.multiprocessing as mp
 
 from batchgen.contracts.server_debug_state import DebugState
 from batchgen.eventlog import process as eventlog_process
-from batchgen.kv_cache.host_kv_mananger_config import build_host_kv_config
+from batchgen.kv_cache.host_kv_mananger_config import KVProfileSource, build_host_kv_config
 from batchgen.runtime.memfd import create_memfd
 from batchgen.runtime.native_loader import core_engine as bg_lib
 from batchgen.runtime.utils import config_torch_module_initializer
@@ -462,6 +462,7 @@ class WorkerManager:
         self.parameter_server_instance = None
         self.host_kv_manager = None
         self.host_kv_aux_manager = None
+        self.primary_kv_layout: Any = None
         self.distributed_weight_daemon = None
         self.distributed_weight_config = None
         # The server-owned staged copy of the distributed weight store, and
@@ -606,6 +607,16 @@ class WorkerManager:
                 logging.warning(f"Failed to close skeleton memfd: {e}")
             self.skeleton_memfd_fd = -1
         self.skeleton_state_dict_file = None
+
+    def _close_kda_record_map_memfd(self) -> None:
+        """Release the durable KDA record map memfd."""
+        fd = getattr(self, "_kda_record_map_memfd_fd", -1)
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError as e:
+                logging.warning(f"Failed to close KDA record map memfd: {e}")
+            self._kda_record_map_memfd_fd = -1
 
     def _prepare_runtime_dir(self) -> None:
         runtime_dir = self.args.runtime_identity.runtime_dir
@@ -916,6 +927,9 @@ class WorkerManager:
     def _start_impl(self) -> None:
         import time as _time
 
+        self.primary_kv_layout = BatchGenWorkerArgs.resolve_primary_kv_layout(
+            self.args.model, self.args.kv_dtype
+        )
         startup_start = _time.monotonic()
         # The start-up cohort is restart epoch 0's on every node, named before
         # any of it exists: a failure this node publishes while it is still
@@ -984,6 +998,7 @@ class WorkerManager:
                     aux_shm_name=self.args.runtime_identity.host_kv_aux_shm_name,
                     enable_thp=self.args.fast_init,
                     allowed_numa_nodes=self._allowed_numa_nodes,
+                    primary_kv_layout=self.primary_kv_layout,
                 )
                 _diag("<<< allocate_host_kv_cache")
                 if isinstance(result, tuple):
@@ -1160,6 +1175,7 @@ class WorkerManager:
                     self._close_flash_host_pages_memfd()
                     for island in getattr(self, "_islands", ()):
                         island.close()
+                    self._close_kda_record_map_memfd()
                     self._release_staged_weight_store()
                     runtime_dir = self.args.runtime_identity.runtime_dir
                     # Last holder of this run's liveness lock, and the lock file
@@ -1529,6 +1545,27 @@ class WorkerManager:
         self._cohort_shutdown_flag = None
         self._cohort_rendezvous_flag = None
 
+    def _reset_prefix_cache_state(self) -> None:
+        coordinator = getattr(self, "prefix_cache_coordinator", None)
+        if coordinator is None:
+            return
+        reset = getattr(coordinator, "reset", None)
+        if reset is None:
+            raise RuntimeError("prefix-cache coordinator lacks reset")
+        reset()
+
+    def _reset_kda_record_map(self) -> None:
+        fd = getattr(self, "_kda_record_map_memfd_fd", -1)
+        if fd < 0:
+            return
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            os.ftruncate(fd, 0)
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+
     def _release_host_kv_sequences(self) -> None:
         managers = [self.host_kv_manager, self.host_kv_aux_manager]
         if self.num_islands > 1:
@@ -1541,20 +1578,99 @@ class WorkerManager:
                 raise RuntimeError("host-KV manager lacks release_all_sequences")
             release_all()
 
+    def _verify_post_reconcile_state(self) -> None:
+        log = logging.getLogger("uvicorn.error")
+        for label, manager in (
+            ("primary", self.host_kv_manager),
+            ("aux", self.host_kv_aux_manager),
+        ):
+            if manager is None:
+                continue
+            get_audited = getattr(manager, "get_audited_stats", None)
+            if get_audited is None:
+                continue
+            stats = get_audited()
+            audit = getattr(stats, "audit", None)
+            prefix_resident = (
+                int(audit.prefix_resident_pages) if audit is not None else 0
+            )
+            live_pages = (
+                int(audit.live_sequence_pages) if audit is not None else 0
+            )
+            delta = int(audit.page_identity_delta) if audit is not None else 0
+            if (
+                int(stats.num_free_pages) != int(stats.num_total_pages)
+                or int(getattr(stats, "num_used_pages", 0)) != 0
+                or int(getattr(stats, "num_active_sequences", 0)) != 0
+                or live_pages != 0
+                or prefix_resident != 0
+                or delta != 0
+            ):
+                raise RuntimeError(
+                    f"post-reconcile host-KV ({label}) invariant violated: "
+                    f"free={stats.num_free_pages}/{stats.num_total_pages} "
+                    f"used={getattr(stats, 'num_used_pages', 0)} "
+                    f"active_seqs={getattr(stats, 'num_active_sequences', 0)} "
+                    f"live_pages={live_pages} "
+                    f"prefix_resident={prefix_resident} delta={delta}"
+                )
+            log.info(
+                "[reconcile] host-KV (%s) free=%d/%d prefix_resident=%d delta=%d",
+                label,
+                int(stats.num_free_pages),
+                int(stats.num_total_pages),
+                prefix_resident,
+                delta,
+            )
+
+        coordinator = getattr(self, "prefix_cache_coordinator", None)
+        if coordinator is not None:
+            get_stats = getattr(coordinator, "get_stats", None)
+            if get_stats is not None:
+                pstats = get_stats()
+                if (
+                    int(pstats.resident_nodes) != 0
+                    or int(pstats.active_attachments) != 0
+                    or int(pstats.pending_load_entries) != 0
+                    or int(pstats.pending_load_refs) != 0
+                ):
+                    raise RuntimeError(
+                        "post-reconcile prefix-cache invariant violated: "
+                        f"resident_nodes={pstats.resident_nodes} "
+                        f"active_attachments={pstats.active_attachments} "
+                        f"pending_load_entries={pstats.pending_load_entries} "
+                        f"pending_load_refs={pstats.pending_load_refs}"
+                    )
+                log.info(
+                    "[reconcile] prefix-cache resident_nodes=%d "
+                    "active_attachments=%d",
+                    int(pstats.resident_nodes),
+                    int(pstats.active_attachments),
+                )
+
     def _reconcile(self, reason: str, *, fail_in_flight: bool) -> Dict[str, Any]:
         failed_batches = 0
         if fail_in_flight and not self._reconciled_failure:
             if self._fail_in_flight_hook is not None:
                 failed_batches = int(self._fail_in_flight_hook(reason) or 0)
             self._reconciled_failure = True
+        # Strict idempotent cohort-boundary reset under _teardown_lock with
+        # zero live workers: clear prefix-cache coordinator metadata (healing
+        # any orphaned pins or EOWNERDEAD mutex), truncate the durable KDA
+        # record map, then reclaim 100% of primary & aux Host KV pages
+        # (including prefix-resident pages) without touching data_base.
+        self._reset_prefix_cache_state()
+        self._reset_kda_record_map()
         self._release_host_kv_sequences()
+        self._verify_post_reconcile_state()
         # Reconciliation never reads the worker queues.  The cohort it cleans
         # up after was force-killed, so a read could block forever on a
         # truncated frame; the channels are abandoned unread instead, see
         # _abandon_worker_channels.
         # The run prefix covers named QueryBook and token-store objects.  Host
-        # KV, weights, tensor metadata, and skeleton state are server-owned
-        # memfds and therefore intentionally remain open across this cleanup.
+        # KV, prefix cache, KDA record map, weights, tensor metadata, and
+        # skeleton state are server-owned memfds and therefore intentionally
+        # remain open across this cleanup.
         cleanup_shm_files(self.args.runtime_identity.shm_prefix)
         return {"failed_batches": failed_batches}
 
@@ -2239,6 +2355,7 @@ class WorkerManager:
             cache_dir=self.args.cache_dir,
             converted_ckpt_dir=self.args.converted_ckpt_dir,
             kv_dtype=self.args.kv_dtype,
+            primary_kv_layout=self.primary_kv_layout,
             dist_init_addr=self.args.dist_init_addr,
             world_size=world_size,
             local_world_size=local_world_size,
@@ -2291,13 +2408,25 @@ class WorkerManager:
             ),
             prefill_attention_tp=self.args.prefill_attention_tp,
             prefill_moe_ep=self.args.prefill_moe_ep,
+            prefill_moe_tp=self.args.prefill_moe_tp,
+            prefill_wave_micro_batches=self.args.prefill_wave_micro_batches,
             decode_attention_tp=self.args.decode_attention_tp,
             decode_moe_ep=self.args.decode_moe_ep,
+            decode_moe_tp=self.args.decode_moe_tp,
+            decode_attention_cp=self.args.decode_attention_cp,
+            decode_custom_allreduce=self.args.decode_custom_allreduce,
+            decode_comm_backend=self.args.decode_comm_backend,
             prefix_rank_assignment_mode=self.args.prefix_rank_assignment_mode,
             prefix_rank_cost_profile=self.args.prefix_rank_cost_profile,
             # The pool starts under the server's current debug state.
             debug_state=self.debug_state.to_wire(),
             debug_num_layers=getattr(self.args, "debug_num_layers", None),
+            k3_moe_decode_impl=getattr(self.args, "k3_moe_decode_impl", None),
+            expert_weight_layout=self.args.expert_weight_layout,
+            # Handoff 2 of 4 (ServerArgs -> BatchGenWorkerArgs): read directly,
+            # never through a getattr default that would mask a dropped field.
+            num_kda_slots=self.args.num_kda_slots,
+            planned_row_context=self.args.planned_row_context,
             enable_cuda_graph=self.args.enable_cuda_graph,
             disable_cuda_graphs=self.args.disable_cuda_graphs,
             cuda_graph_max_bucket_size=self.args.cuda_graph_max_bucket_size,
@@ -3349,13 +3478,16 @@ class WorkerManager:
         enable_thp: bool = False,
         kv_dtype: str = "bfloat16",
         allowed_numa_nodes: Tuple[int, ...] = (),
+        *,
+        primary_kv_layout: Any | None = None,
     ) -> Any:
         from batchgen.kv_cache.dual_host_kv_coordinator import create_dual_host_kv_managers
         from batchgen.kv_cache.host_kv_mananger_config import build_server_host_kv_config
 
         # DSA models: split budget into primary + auxiliary
         dual = create_dual_host_kv_managers(
-            model_name=model_name,
+            model_name=(KVProfileSource(model_name, primary_kv_layout)
+                        if primary_kv_layout is not None else model_name),
             host_kv_cache_size=int(host_kv_cache_size_gb * (1024**3)),
             enable_thp=enable_thp,
             allowed_numa_nodes=allowed_numa_nodes,
@@ -3375,6 +3507,7 @@ class WorkerManager:
             shm_name=primary_shm_name,
             kv_dtype=kv_dtype,
             allowed_numa_nodes=allowed_numa_nodes,
+            primary_kv_layout=primary_kv_layout,
         )
         config.enable_thp = enable_thp
         # Select manager based on model's KV cache configuration
@@ -3404,13 +3537,16 @@ class WorkerManager:
         host_budget = int(budget_gib * (1024**3))
         identity = self.args.runtime_identity
         configs = DualHostKVCoordinator.build_host_configs(
-            self.args.model, host_budget,
+            (KVProfileSource(self.args.model, self.primary_kv_layout)
+             if self.primary_kv_layout is not None else self.args.model),
+            host_budget,
             identity.host_kv_shm_name, identity.host_kv_aux_shm_name,
         )
         if configs is None:
             host_config = build_host_kv_config(
                 model_name=self.args.model, host_kv_cache_size=host_budget,
                 kv_dtype=self.args.kv_dtype,
+                primary_kv_layout=self.primary_kv_layout,
             )
             aux_config = None
         else:

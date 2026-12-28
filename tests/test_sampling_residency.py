@@ -156,6 +156,9 @@ class FakeSequence:
         self.status = SequenceStatus.IN_DECODE
         self.assigned_rank = 0
 
+    def release_multimodal(self):
+        pass
+
 
 def _sequences(params_list, prefix="s"):
     return [
@@ -1022,3 +1025,38 @@ def test_a_clean_batch_is_bitwise_identical_in_both_fallback_formulations():
         host_decisions=decisions,
     )
     assert torch.equal(branched, selected)
+
+
+def test_every_production_decode_select_tokens_call_passes_residency():
+    """Contract guard: no production decode path may bypass DecodeSamplingResidency.
+
+    Every production `select_tokens(...)` call in `batchgen/worker/decode_engine.py`
+    (both legacy whole-model graph replay and `_decode_step_graph` / eager decode)
+    must forward `residency=` and `batch_rows=`.
+    """
+    import ast
+    from pathlib import Path
+
+    engine_path = (
+        Path(__file__).resolve().parent.parent / "batchgen" / "worker" / "decode_engine.py"
+    )
+    tree = ast.parse(engine_path.read_text(encoding="utf-8"), filename=str(engine_path))
+    production_calls = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "select_tokens":
+            kw_names = {kw.arg for kw in node.keywords}
+            production_calls.append((node.lineno, kw_names))
+
+    assert len(production_calls) >= 2, (
+        f"Expected at least 2 production select_tokens calls in decode_engine.py, "
+        f"found {production_calls}"
+    )
+    missing = [
+        (lineno, sorted(kw_names))
+        for lineno, kw_names in production_calls
+        if not {"residency", "batch_rows"}.issubset(kw_names)
+    ]
+    assert not missing, (
+        "Production select_tokens calls in decode_engine.py missing "
+        f"residency/batch_rows: {missing}"
+    )

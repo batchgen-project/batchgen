@@ -348,17 +348,32 @@ def test_fixed_pool_keeps_one_address_across_destroy_and_initialize():
     assert int(manager._k_page_ptr_table[0, 0]) == manager._k_cache[0].data_ptr()
 
 
-def test_fixed_pool_is_zeroed_after_every_remap():
-    manager = _fixed_manager()
-    assert int(manager._k_cache.abs().sum()) == 0
+@pytest.mark.parametrize("v_cache", [False, True])
+def test_fixed_pool_only_zeroes_page_zero_after_every_remap(v_cache):
+    manager = _fixed_manager(v_cache=v_cache)
+    for cycle in range(2):
+        if cycle:
+            manager.destroy()
+            manager.initialize()
+        for cache in (manager._k_cache, manager._v_cache):
+            if cache is not None:
+                assert not cache[:, 0].count_nonzero()
+                assert (cache[:, 1:].view(torch.uint8) == 0xAB).all()
+                cache.fill_(3.0)
 
-    manager._k_cache.fill_(3.0)
-    manager.destroy()
-    manager.initialize()
 
-    # map() handed back undefined (0xAB-filled) memory; a freshly initialized
-    # manager must still look zeroed to its callers.
-    assert int(manager._k_cache.abs().sum()) == 0
+@pytest.mark.parametrize("pad", [None, 5])
+def test_padding_initialization_leaves_unread_pages_poisoned(pad):
+    manager = _fixed_manager(v_cache=True)
+    manager._gpu_page_table_manager.zero_length_pad_page = pad
+    caches = (manager._k_cache, manager._v_cache)
+    for cache in caches:
+        cache.fill_(float("nan"))
+    manager._initialize_padding_pages()
+    page = 0 if pad is None else pad
+    for cache in caches:
+        assert not cache[:, page].count_nonzero()
+        assert cache[:, torch.arange(cache.shape[1]) != page].isnan().all()
 
 
 def test_fixed_pool_destroy_is_refused_inside_a_capacity_snapshot():
@@ -435,6 +450,8 @@ class _StubPool:
 
     def __init__(self, *, mapped=True, fixed=True):
         self.config = types.SimpleNamespace(page_size_tokens=64)
+        self.kv_ownership = None
+        self.kv_ownership_rank = None
         self.pool_is_mapped = mapped
         self.uses_fixed_address_pool = fixed
         self.depth = 0

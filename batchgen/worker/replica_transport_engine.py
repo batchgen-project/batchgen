@@ -102,7 +102,9 @@ class CrossNodeTransport:
         """Drop all cached replica control-block entries."""
         self.replica_block_cache.clear()
 
-    def uninstall_replica_transport(self, *, engine: Any, rank: int) -> None:
+    def uninstall_replica_transport(
+        self, *, engine: Any, rank: int, streamed_sp8_h2d_installed: bool = False
+    ) -> None:
         """Tear the replica plan down in the spec v4 order (4.5).
 
         The producer is already stopped by every caller. The group barrier
@@ -111,6 +113,8 @@ class CrossNodeTransport:
         """
         if not self.replica_plan_installed:
             return
+        if self.thread is not None:
+            self.stop()
         # The phase's transport counters, before they are lost with the plan.
         # Zero replica_pulled with a plan installed means the pull path never
         # ran — that is a finding, never a pass.
@@ -130,6 +134,9 @@ class CrossNodeTransport:
         )
         dist.barrier()
         engine.uninstall_replica_plan()
+        # Peer imports retain physical pages until the last rank uninstalls.
+        if streamed_sp8_h2d_installed:
+            dist.barrier()
         self.replica_plan_installed = False
 
     def install_replica_transport(
@@ -719,7 +726,7 @@ class CrossNodeTransport:
         stop_event.set()
         thread.join(timeout=10.0)
         if thread.is_alive():
-            logging.warning(
+            raise RuntimeError(
                 "[XREPLICA] comm thread did not stop within 10 s"
             )
         self.stop_event = None

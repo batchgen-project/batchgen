@@ -424,13 +424,15 @@ def test_worker_constructs_independent_nccl_transports(monkeypatch):
         create_step_control_transport,
     )
     groups = []
+    backends = {}
     def new_group(*, backend):
-        assert backend == "nccl"
+        assert backend in ("gloo", "nccl")
         group = object()
         groups.append(group)
+        backends[group] = backend
         return group
     monkeypatch.setattr(torch.distributed, "new_group", new_group)
-    monkeypatch.setattr(torch.distributed, "get_backend", lambda group: "nccl")
+    monkeypatch.setattr(torch.distributed, "get_backend", lambda group: backends[group])
     monkeypatch.setattr(torch.distributed, "get_world_size", lambda group: 2)
     entered_streams = []
     def fake_stream_ctx(s):
@@ -453,8 +455,10 @@ def test_worker_constructs_independent_nccl_transports(monkeypatch):
     exec(code, namespace)
     assert groups == [worker.decode_state.control_transport.process_group, worker.decode_state.boundary_transport.process_group]
     assert groups[0] is not groups[1]
-    assert worker.decode_state.control_transport.stream is not worker.decode_state.boundary_transport.stream
-    assert entered_streams == [worker.decode_state.control_transport.stream, worker.decode_state.boundary_transport.stream]
+    assert worker.decode_state.control_transport.name == "gloo"
+    assert worker.decode_state.control_transport.stream is None
+    assert worker.decode_state.boundary_transport.name == "side_stream_nccl"
+    assert entered_streams == [worker.decode_state.boundary_transport.stream]
     assert LocalSingleRankStepControlTransport().stream is None
     exec(code, namespace)
     assert len(groups) == 2  # Transports live across decode rounds.

@@ -100,3 +100,16 @@ def test_glm5_planner_keeps_full_persistent_two_node_decode():
     assert config.GPU_Buffer_Config.num_prefill_module_buffer["routed_expert"] == 512
     assert config.GPU_Buffer_Config.num_prefill_module_buffer["shared_expert"] == 2
     assert config.GPU_Buffer_Config.num_prefill_module_buffer["attn"] == 2
+
+
+def test_glm5_normalized_decode_attn_mode_uses_continuous_path():
+    # The GLM family declares its single decode path at its planner (the
+    # registration seam); the shared owner applies it after validating raw.
+    from batchgen.config.decode_strategy import normalize_attn_mode
+    from batchgen.planner.base_planner import BasePlanner
+
+    assert GLM5Planner.FORCED_DECODE_MODE == 3
+    assert BasePlanner.FORCED_DECODE_MODE is None
+    assert normalize_attn_mode(1, GLM5Planner.FORCED_DECODE_MODE) == 3
+    assert normalize_attn_mode(0, GLM5Planner.FORCED_DECODE_MODE) == 3
+    assert normalize_attn_mode(1, BasePlanner.FORCED_DECODE_MODE) == 1

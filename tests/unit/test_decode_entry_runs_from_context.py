@@ -264,6 +264,19 @@ def test_prefilled_and_onhold_select_in_global_idx_order(monkeypatch):
     assert gpu.snapshots == 1
 
 
+def test_onhold_beats_lower_global_idx_prefilled(monkeypatch):
+    gpu = FakeGpuManager(num_free_pages=100, num_total_pages=100)
+    h = _context(monkeypatch, gpu)
+    _add_seq(h.pool, h.table, "seq-prefilled-low", 10,
+             status=SequenceStatus.PREFILLED, req_pages=2)
+    _add_seq(h.pool, h.table, "seq-prefilled-low2", 11,
+             status=SequenceStatus.PREFILLED, req_pages=2)
+    _add_seq(h.pool, h.table, "seq-onhold-high", 200,
+             status=SequenceStatus.ON_HOLD, req_pages=2)
+
+    assert DecodeEntry().select(h.ctx, 2, kv_engine=h.kv) == ["seq-onhold-high", "seq-prefilled-low"]
+
+
 # --------------------------------------------------------------------------- #
 #  3. A candidate that does not fit is left out                               #
 # --------------------------------------------------------------------------- #

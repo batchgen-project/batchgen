@@ -12,7 +12,6 @@ from pathlib import Path
 
 import pytest
 
-
 _REPO_ROOT = Path(__file__).parents[2]
 _MODULE_PATH = (
     _REPO_ROOT / "batchgen" / "prefix_reuse" / "trajectory_frontier.py"
@@ -337,16 +336,31 @@ def test_state_pool_declares_the_dtypes_the_sizing_assumes():
     assert profile.conv_element_bytes == 2
 
 
-def test_state_pool_declares_three_conv_pools_per_layer():
-    """The snapshot copies q, k and v conv state, so the count is pinned."""
+@pytest.mark.parametrize("layout", ["kv", "vk"])
+def test_state_pool_exports_three_conv_views_per_layer(layout):
+    """Each snapshot chunk holds one distinct q, k or v channel group."""
+    pytest.importorskip("torch")
+    from tests.triton_cpu_stub import install_triton_cpu_stub
 
-    declared = {
-        name
-        for name in ("_conv_q", "_conv_k", "_conv_v")
-        if re.search(rf"^\s*self\.{name} = torch\.zeros\($", _STATE_POOL_SOURCE, re.M)
-    }
-    assert declared == {"_conv_q", "_conv_k", "_conv_v"}
-    assert _profile().num_conv_pools == len(declared)
+    install_triton_cpu_stub()
+    from batchgen.kv_cache.kda_state_gpu_manager import (
+        KDAStateGPUConfig,
+        KDAStateGPUManager,
+    )
+
+    profile = _profile()
+    config = KDAStateGPUConfig(
+        num_kda_layers=profile.num_kda_layers, num_state_items=2,
+        num_heads=profile.num_heads, head_dim=profile.head_dim,
+        conv_width=profile.conv_width, recurrent_layout=layout,
+    )
+    manager = KDAStateGPUManager(config=config, device="cpu")
+    manager.initialize()
+    views = manager.get_layer_conv_views(0)
+    assert len(views) == profile.num_conv_pools == 3
+    assert len({view.data_ptr() for view in views}) == len(views)
+    for view in views:
+        assert view.shape == (config.num_state_items, profile.conv_dim, profile.conv_width - 1)
 
 
 def test_state_dtype_widths_match_torch_itemsize():

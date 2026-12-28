@@ -88,6 +88,7 @@ MODULE_CONTRACT = {
         "core_engine.replica_cross_enable",
         "core_engine.reset_prefill_buffer",
         "core_engine.reset_weight_stream_profile",
+        "core_engine.resume_prefill_buffer",
         "core_engine.set_weight_copy_queue",
         "core_engine.start_h2d_worker",
         "core_engine.stop_h2d_worker",
@@ -141,6 +142,7 @@ MODULE_CONTRACT = {
         "seqs[].global_idx",
         "seqs[].prompt_length",
         "sequences[].token_types",
+        "streamed_prefill.forward",
         "value.strip",
         "wave.global_ids",
         "wave.materialized",
@@ -182,8 +184,10 @@ import logging
 import math
 import os
 import time
-from dataclasses import dataclass, replace
 from contextlib import nullcontext
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
+from fractions import Fraction
 from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
 
 import torch
@@ -318,6 +322,31 @@ def _prefill_sequence_limits(parallel_manager) -> dict:
     if not isinstance(limits, dict):
         raise TypeError("parallel_manager.prefill_sequence_limits() must return a dict")
     return limits
+
+
+_POOL_KDA_PREFILL_OFFLOAD: ContextVar[
+    Optional[tuple[int, Optional[Callable[[list], object]]]]
+] = ContextVar("_POOL_KDA_PREFILL_OFFLOAD", default=None)
+
+
+def _set_pool_kda_prefill_offload(
+    wave: object,
+    callback: Optional[Callable[[list], object]],
+) -> None:
+    """Bind the wave's async KDA prefill offload callback across the pool hand-off."""
+    _POOL_KDA_PREFILL_OFFLOAD.set((id(wave), callback))
+
+
+def _pop_pool_kda_prefill_offload(
+    wave: object,
+) -> Optional[Callable[[list], object]]:
+    """Consume the wave's bound async KDA prefill offload callback, if matching."""
+    bound = _POOL_KDA_PREFILL_OFFLOAD.get()
+    if bound is None:
+        return None
+    _POOL_KDA_PREFILL_OFFLOAD.set(None)
+    bound_wave_id, callback = bound
+    return callback if bound_wave_id == id(wave) else None
 
 
 def _reentry_history_length(
@@ -957,7 +986,13 @@ class PrefillEngine:
         if attn_group_size is not None:
             return int(attn_group_size)
         if self._rank_ctx is not None:
-            return int(self._rank_ctx.decode_group_size)
+            return int(
+                getattr(
+                    self._rank_ctx,
+                    "prefill_group_size",
+                    self._rank_ctx.decode_group_size,
+                )
+            )
         return 1
 
     @staticmethod
@@ -1066,7 +1101,9 @@ class PrefillEngine:
             return torch.cat((prefix, history.long()))
         out = torch.empty(int(length), dtype=torch.int32)
         traj.copy_span_to(slot, out, start=int(start), length=int(length))
-        return out if dtype == torch.int32 else out.to(dtype=torch.int64)
+        if dtype == torch.int32:
+            return out
+        return out.long()
 
     def _trajectory_commit_requested(self, seqs) -> bool:
         return bool(
@@ -1095,12 +1132,11 @@ class PrefillEngine:
         until the transient fits.
         """
         use_l2 = os.environ.get("BATCHGEN_L2_BALANCE", "1") == "1"
-        single_sequence_only = (
-            token_cap > 0
-            and max(seq_lengths) > token_cap
-            and hasattr(self._parallel_manager, "prefill_uses_streamed_sp8")
-            and self._parallel_manager.prefill_uses_streamed_sp8()
-        )
+        # build_prefill_micro_batches already isolates every sequence with
+        # seq_len > token_cap in its own 1-sequence micro-batch while still
+        # packing shorter prompts (<= token_cap) together, avoiding asymmetric
+        # pass inflation on ranks that carry one long prompt alongside short ones.
+        single_sequence_only = False and (self._parallel_manager is not None)
         prefix_hits = [int(tokens) > 0 for tokens in compute_cached_tokens]
         kv_pages = [0] * len(prefix_hits)
         kv_page_cap = 0
@@ -1259,6 +1295,19 @@ class PrefillEngine:
 
     def _prefill_pool_group(self, *, attn_group_size: Optional[int] = None):
         """The process group a pool wave must be identical over; None at G==1."""
+        rank_ctx = getattr(self, "_rank_ctx", None)
+        if rank_ctx is not None and getattr(rank_ctx, "cross_group_prefill", False):
+            if int(rank_ctx.prefill_group_size) <= 1:
+                return None
+            group = getattr(self._parallel_manager, "prefill_attn_tp_group", None)
+            if group is None:
+                group = getattr(self._parallel_manager, "attn_tp_group", None)
+            if group is None:
+                raise RuntimeError(
+                    "the prefill prefix pool at prefill_group_size>1 needs the prefill "
+                    "attention TP process group"
+                )
+            return group
         if self._attn_group_size(attn_group_size) <= 1:
             return None
         group = getattr(self._parallel_manager, "attn_tp_group", None)
@@ -1275,7 +1324,9 @@ class PrefillEngine:
         A pooled segment runs as a row of its own under a pseudo sequence id, so
         it holds one slot for the whole wave on top of the wave's sequences.
         """
-        manager = self._require_traj_store().kda_state_manager()
+        traj = self._require_traj_store()
+        provider = getattr(traj, "prefill_kda_state_manager", None)
+        manager = provider() if provider is not None else traj.kda_state_manager()
         if manager is None:
             return -1
         return int(manager.get_stats().num_free_state_items)
@@ -1615,6 +1666,7 @@ class PrefillEngine:
         trajectory_commit_requested: Optional[Callable] = None,
         trajectory_tokens: Optional[Callable] = None,
         owns_host_kv: Optional[Callable] = None,
+        budget: Optional[Tuple[int, int]] = None,
     ):
         """Plan this rank's in-wave sharing. CPU-side: the GPU pool is built in
         the prefill phase (``_construct_prefill_pool``), after configure_prefill
@@ -1652,20 +1704,15 @@ class PrefillEngine:
         rank = self._rank()
         prefill_state = self._require_prefill_state()
         prefix_reuse = self._require_prefix_reuse()
-        seqs = [self._global_batch.get_sequence(uuid) for uuid in uuids]
-        total_pages = prefill_state.pool_page_budget
+        total_pages = prefill_state.pool_page_budget if budget is None else int(budget[0])
         if total_pages is None:
-            logging.info(
-                "[PREFIX_POOL] Rank %s first wave keeps the existing path: "
-                "prefill-phase pool budget not yet measured",
-                rank,
+            raise RuntimeError(
+                f"Rank {rank}: prefill-phase pool budget must be measured "
+                "during startup prefill configuration before wave planning"
             )
-            self._settle_trajectory_restore_plan(
-                seqs, {}, "the prefill-phase pool budget is not yet measured"
-            )
-            return None
+        seqs = [self._global_batch.get_sequence(uuid) for uuid in uuids]
         group_size = self._attn_group_size(attn_group_size)
-        group = self._prefill_pool_group(attn_group_size=group_size)
+        group = None if budget is not None else self._prefill_pool_group(attn_group_size=group_size)
         tokens_fn = (
             self._trajectory_tokens
             if trajectory_tokens is None
@@ -1685,7 +1732,9 @@ class PrefillEngine:
             geometry, host_view_is_dual=host_view_is_dual
         )
         chunk_tokens = token_cap
-        state_slots = self._prefill_pool_free_state_slots()
+        state_slots = (
+            self._prefill_pool_free_state_slots() if budget is None else int(budget[1])
+        )
         hits, hits_confirmed, hit_pages, drops = self._materialized_prefix_hits(
             seqs,
             page_tokens=page_tokens,
@@ -1830,6 +1879,20 @@ class PrefillEngine:
                 f"{state_slots_needed} state slot(s) needed, {state_slots} free",
             )
             return None
+        MIN_IN_WAVE_SAVINGS_RATIO = Fraction(1, 5)
+        saved_tokens = plan.prompt_tokens - plan.computed_tokens
+        if (
+            not plan.materialized_segments
+            and saved_tokens < plan.prompt_tokens * MIN_IN_WAVE_SAVINGS_RATIO
+        ):
+            reason = (
+                "the wave is not pooled: in-wave sharing saves "
+                f"{saved_tokens}/{plan.prompt_tokens} prompt tokens, below "
+                f"the {float(MIN_IN_WAVE_SAVINGS_RATIO):.0%} minimum"
+            )
+            logging.info("[PREFIX_POOL] Rank %s %s", rank, reason)
+            self._settle_trajectory_restore_plan(seqs, drops, reason)
+            return None
         wave = PoolWave(
             plan=plan,
             prompts=prompts,
@@ -1931,7 +1994,8 @@ class PrefillEngine:
         geometry = build_gpu_kv_config(
             self._config.huggingface_ckpt_name, [page_tokens], kv_dtype=self._config.kv_dtype,
         )
-        element = torch.empty((), dtype=geometry.kv_dtype).element_size()
+        dtype = getattr(geometry, "prefill_pool_dtype", None) or geometry.kv_dtype
+        element = torch.empty((), dtype=dtype).element_size()
         with_v, indexer_layers, indexer_dim = self._prefill_pool_layout(
             geometry, host_view_is_dual=host_view_is_dual
         )
@@ -1994,7 +2058,29 @@ class PrefillEngine:
             self._prefill_pool_page_bytes(host_view_is_dual=host_view_is_dual),
         )
         previous = prefill_state.pool_page_budget
-        prefill_state.update_pool_state(pool_page_budget=budget)
+        pool_state_slots = None
+        rank_ctx = getattr(self, "_rank_ctx", None)
+        if rank_ctx is not None and getattr(rank_ctx, "cross_group_prefill", False):
+            traj = self._require_traj_store()
+            provider = getattr(
+                self._parallel_manager,
+                "get_prefill_kda_state_manager",
+                traj.prefill_kda_state_manager,
+            )
+            manager = provider()
+            if manager is None and traj.kda_record_store is not None:
+                raise RuntimeError("no live prefill KDA pool at prefill phase entry")
+            pool_state_slots = (
+                -1 if manager is None else int(manager.get_stats().num_free_state_items)
+            )
+        prefill_state.update_pool_state(
+            pool_page_budget=budget,
+            **(
+                {"pool_state_slots": pool_state_slots}
+                if pool_state_slots is not None
+                else {}
+            ),
+        )
         if previous is None or previous != budget:
             logging.info(
                 "[PREFIX_POOL] Rank %s prefill-phase pool budget: %d pages "
@@ -2030,7 +2116,6 @@ class PrefillEngine:
         prefill_state = self._require_prefill_state()
         rank = self._rank()
         local_rank = self._local_rank()
-        num_pages = wave.total_pages
         budget = prefill_state.pool_page_budget
         group = self._prefill_pool_group(attn_group_size=attn_group_size)
         if group is not None:
@@ -2041,23 +2126,19 @@ class PrefillEngine:
             )
             dist.all_reduce(reduced, op=dist.ReduceOp.MIN, group=group)
             budget = None if int(reduced.item()) < 0 else int(reduced.item())
-        if budget is not None and budget < num_pages:
-            required = wave.plan.peak_pool_pages + wave.scratch_pages
-            if budget < required:
-                raise RuntimeError(
-                    f"Rank {rank}: prefill pool budget shrank to {budget} "
-                    f"pages below the required {required} (peak "
-                    f"{wave.plan.peak_pool_pages} + scratch {wave.scratch_pages})"
-                )
-            logging.info(
-                "[PREFIX_POOL] Rank %s pool shrinks to the fresh budget: "
-                "%d pages (planned %d, required %d)",
-                rank,
-                budget,
-                num_pages,
-                required,
+        required = wave.plan.peak_pool_pages + wave.scratch_pages
+        if budget is not None and budget < required:
+            raise RuntimeError(
+                f"Rank {rank}: prefill pool budget shrank to {budget} "
+                f"pages below the required {required} (peak "
+                f"{wave.plan.peak_pool_pages} + scratch {wave.scratch_pages})"
             )
-            num_pages = budget
+        if wave.total_pages < required:
+            raise RuntimeError(
+                f"Rank {rank}: planned prefill pool budget is "
+                f"{wave.total_pages} pages below the required {required} "
+                f"(peak {wave.plan.peak_pool_pages} + scratch {wave.scratch_pages})"
+            )
 
         geometry_page_bytes = self._prefill_pool_page_bytes(
             host_view_is_dual=host_view_is_dual
@@ -2073,11 +2154,11 @@ class PrefillEngine:
         )
         pool = PrefillPrefixPool(
             num_layers=pool_layers,
-            num_pages=num_pages,
+            num_pages=required,
             page_tokens=wave.page_tokens,
             num_kv_heads=pool_heads,
             head_dim=k_head_dim,
-            dtype=geometry.kv_dtype,
+            dtype=getattr(geometry, "prefill_pool_dtype", None) or geometry.kv_dtype,
             device=self._config.torch_device,
             with_v=with_v,
             v_head_dim=v_head_dim,
@@ -2293,7 +2374,14 @@ class PrefillEngine:
         A materialized segment is excluded: its pages are the frontier's,
         already allocated and retained by the wave that computed it.
         """
-        wave = self._require_prefill_state().pool_wave
+        prefill_state = self._require_prefill_state()
+        group_waves = getattr(prefill_state, "pool_group_waves", None)
+        if group_waves:
+            return sum(
+                sum(seg.tokens for seg in wave.computed_segments()) // wave.page_tokens
+                for wave in group_waves.values()
+            )
+        wave = prefill_state.pool_wave
         if wave is None:
             return 0
         return sum(seg.tokens for seg in wave.computed_segments()) // wave.page_tokens
@@ -2304,34 +2392,39 @@ class PrefillEngine:
             allocate_segment_host_pages,
         )
 
-        wave = self._require_prefill_state().pool_wave
+        prefill_state = self._require_prefill_state()
+        group_waves = getattr(prefill_state, "pool_group_waves", None)
+        waves = tuple(group_waves.values()) if group_waves else (prefill_state.pool_wave,)
         prefix_reuse = self._require_prefix_reuse()
-        allocated = allocate_segment_host_pages(
-            wave, host_views, self._next_pool_segment_sid
-        )
-        expected = self._prefill_pool_segment_host_pages()
-        if allocated != expected:
-            raise RuntimeError(
-                f"pool segments got {allocated} Host pages, planned {expected}"
-            )
-        for index, global_id in enumerate(wave.global_ids):
-            if not wave.chains[index]:
+        for wave in waves:
+            if wave is None:
                 continue
-            state = replace(
-                prefix_states[global_id],
-                planned_shared_page_ids={
-                    group_id: tuple(pages)
-                    for group_id, pages in wave.chain_host_pages(index).items()
-                },
+            allocated = allocate_segment_host_pages(
+                wave, host_views, self._next_pool_segment_sid
             )
-            prefix_states[global_id] = state
-            prefix_reuse.install_state(global_id, state)
-            sids = tuple(
-                wave.segment_sids[seg]
-                for seg in wave.chains[index]
-                if seg not in wave.materialized
-            )
-            prefix_reuse.add_pool_member_refs(global_id, sids)
+            expected = sum(seg.tokens for seg in wave.computed_segments()) // wave.page_tokens
+            if allocated != expected:
+                raise RuntimeError(
+                    f"pool segments got {allocated} Host pages, planned {expected}"
+                )
+            for index, global_id in enumerate(wave.global_ids):
+                if not wave.chains[index]:
+                    continue
+                state = replace(
+                    prefix_states[global_id],
+                    planned_shared_page_ids={
+                        group_id: tuple(pages)
+                        for group_id, pages in wave.chain_host_pages(index).items()
+                    },
+                )
+                prefix_states[global_id] = state
+                prefix_reuse.install_state(global_id, state)
+                sids = tuple(
+                    wave.segment_sids[seg]
+                    for seg in wave.chains[index]
+                    if seg not in wave.materialized
+                )
+                prefix_reuse.add_pool_member_refs(global_id, sids)
 
     def _materialized_segment_loader(
         self,
@@ -2400,7 +2493,7 @@ class PrefillEngine:
                 page_tokens=int(wave.page_tokens),
                 carrier_bytes=self._prefix_pool_index_key_carrier(aux_geometry),
                 slab_pages=primary.slab_pages,
-                dtype=geometry.kv_dtype,
+                dtype=getattr(geometry, "prefill_pool_dtype", None) or geometry.kv_dtype,
                 device=self._config.torch_device,
             )
         logging.info(
@@ -2751,8 +2844,13 @@ class PrefillEngine:
         again in the ``finally`` block.
         """
         prefill_state = self._require_prefill_state()
-        wave = prefill_state.pool_wave
-        if wave is None:
+        group_waves = getattr(prefill_state, "pool_group_waves", None)
+        waves = (
+            tuple(group_waves.values())
+            if group_waves
+            else (() if prefill_state.pool_wave is None else (prefill_state.pool_wave,))
+        )
+        if not waves:
             return
         owns_host_fn = (
             self._require_rank_ctx().owns_host_kv
@@ -2760,15 +2858,6 @@ class PrefillEngine:
             else owns_host_kv
         )
         prefill_state.clear_pool_wave()
-        if not all(
-            owns_host_fn(self._global_batch.get_sequence(uuid))
-            for uuid in wave.uuids
-        ):
-            for view in self._resolve_host_views_by_group(
-                host_views_by_group
-            ).values():
-                view.unregister_sequences(list(wave.segment_sids.values()))
-            return
         from batchgen.prefix_reuse.wave_runtime import (
             attach_pool_members,
             commit_pool_segments,
@@ -2778,28 +2867,46 @@ class PrefillEngine:
         coordinator = prefix_reuse.prefix_cache_coordinator
         runtime = prefix_reuse.prefix_cache_runtime_config
         try:
-            segment_handles = commit_pool_segments(
-                wave,
-                coordinator=coordinator,
-                worker_views_by_group=self._resolve_host_views_by_group(
-                    host_views_by_group
-                ),
-                namespace_digest=runtime.namespace_digest,
-                publish_boundary_tokens=runtime.publish_boundary_tokens,
-                max_scan_nodes=runtime.max_nodes,
-            )
-            try:
-                member_handles = attach_pool_members(
+            for wave in waves:
+                if not all(
+                    owns_host_fn(self._global_batch.get_sequence(uuid))
+                    for uuid in wave.uuids
+                ):
+                    for view in self._resolve_host_views_by_group(
+                        host_views_by_group
+                    ).values():
+                        view.unregister_sequences(list(wave.segment_sids.values()))
+                    continue
+                segment_handles = commit_pool_segments(
                     wave,
                     coordinator=coordinator,
+                    worker_views_by_group=self._resolve_host_views_by_group(
+                        host_views_by_group
+                    ),
                     namespace_digest=runtime.namespace_digest,
+                    publish_boundary_tokens=runtime.publish_boundary_tokens,
+                    max_scan_nodes=runtime.max_nodes,
                 )
-            finally:
-                for handle in segment_handles:
-                    coordinator.release_attachment(handle)
-            for index, handle in member_handles.items():
-                global_id = wave.global_ids[index]
-                prefix_reuse.append_commit_handle(global_id, handle)
+                computed_fn = getattr(wave, "computed_segments", None)
+                attach_kwargs = {}
+                if callable(computed_fn):
+                    attach_kwargs["segment_handles"] = {
+                        seg.segment_id: handle
+                        for seg, handle in zip(computed_fn(), segment_handles)
+                    }
+                try:
+                    member_handles = attach_pool_members(
+                        wave,
+                        coordinator=coordinator,
+                        namespace_digest=runtime.namespace_digest,
+                        **attach_kwargs,
+                    )
+                finally:
+                    for handle in segment_handles:
+                        coordinator.release_attachment(handle)
+                for index, handle in member_handles.items():
+                    global_id = wave.global_ids[index]
+                    prefix_reuse.append_commit_handle(global_id, handle)
         finally:
             prefill_state.clear_pool_wave()
 
@@ -2814,7 +2921,7 @@ class PrefillEngine:
             parallel_manager=self._parallel_manager,
             local_token_count=local_token_count,
             reason=reason,
-            decode_attn_tp_size=rank_ctx.decode_group_size,
+            decode_attn_tp_size=rank_ctx.prefill_group_size,
         )
 
     def _select_prefill_tokens(self, logits, sequences, completion_ctx, attn_group_size):
@@ -2840,6 +2947,7 @@ class PrefillEngine:
         completion_ctx: CompletionContext,
         attn_group_size: int,
         trajectory_tokens: Optional[Callable[..., torch.Tensor]] = None,
+        streamed_prefill=None,
     ):
         """Handle the padded (non-prepacked) prefill forward for a batch.
 
@@ -2959,7 +3067,15 @@ class PrefillEngine:
                                         for row, index in enumerate(cur_batch_local)]
                         capture_scope = capture_spec_prefill(capture_rows, ids)
                     with capture_scope:
-                        outputs = self._model(
+                        forward = self._model
+                        if streamed_prefill is not None:
+                            from functools import partial
+                            forward = partial(
+                                streamed_prefill.forward,
+                                ids.numel(),
+                                forward,
+                            )
+                        outputs = forward(
                             ids.to(self._config.torch_device, dtype=torch.int64),
                             attention_mask=prefill_micro_batch_attention_masks[micro_batch_idx].to(self._config.torch_device),
                             use_cache=False,
@@ -3005,12 +3121,17 @@ class PrefillEngine:
         trace=None,
         layer_probe=None,
         capture_rows=None,
+        streamed_prefill=None,
         **media,
     ):
         scope = capture_spec_prefill(capture_rows, input_ids) if capture_rows is not None else nullcontext()
+        forward = self._run_prefill_model_pass
+        if streamed_prefill is not None:
+            from functools import partial
+            forward = partial(streamed_prefill.forward, input_ids.numel(), forward)
         with scope:
-            return self._run_prefill_model_pass(input_ids, tail_rows, lmhead_fp32=lmhead_fp32,
-                                                trace=trace, layer_probe=layer_probe, **media)
+            return forward(input_ids, tail_rows, lmhead_fp32=lmhead_fp32,
+                           trace=trace, layer_probe=layer_probe, **media)
 
     def _run_prefill_model_pass(
         self, input_ids, tail_rows, *, lmhead_fp32, trace, layer_probe,
@@ -3152,6 +3273,8 @@ class PrefillEngine:
         attn_group_size: Optional[int] = None,
         host_view_is_dual: Optional[Callable[[], bool]] = None,
         host_views_by_group: Optional[Callable[[], dict]] = None,
+        enqueue_kda_prefill_offload: Optional[Callable[[list], object]] = None,
+        streamed_prefill=None,
     ):
         """Handle prefill for a batch using prepack optimization.
 
@@ -3165,6 +3288,9 @@ class PrefillEngine:
 
         prefill_state = self._require_prefill_state()
         if prefill_state.pool_wave is not None:
+            _set_pool_kda_prefill_offload(
+                prefill_state.pool_wave, enqueue_kda_prefill_offload
+            )
             with self._weight_passes.scope("prefill"):
                 return self._prefill_prepacked_pool(
                     batch,
@@ -3175,6 +3301,8 @@ class PrefillEngine:
                     attn_group_size=attn_group_size,
                     host_view_is_dual=host_view_is_dual,
                     host_views_by_group=host_views_by_group,
+                    enqueue_kda_prefill_offload=enqueue_kda_prefill_offload,
+                    streamed_prefill=streamed_prefill,
                 )
 
         self._parallel_manager.prepare_model_attention_for_phase(self._model, "prefill")
@@ -3443,7 +3571,11 @@ class PrefillEngine:
                 batch_max_seqlen = max(batch_seq_lengths)
                 prefix_materialization = None
                 if any(tokens > 0 for tokens in batch_compute_cached):
-                    if any(result is None for result in batch_lookup_results):
+                    # A mirrored cache miss has no local attachment and needs no H2D.
+                    if any(
+                        cached and result is None
+                        for cached, result in zip(batch_compute_cached, batch_lookup_results)
+                    ):
                         raise RuntimeError(
                             "prefix-hit microbatch is missing lookup results"
                         )
@@ -3545,6 +3677,7 @@ class PrefillEngine:
                     lmhead_fp32=_lmhead_fp32,
                     trace=unpooled_trace,
                     layer_probe=_memprof_probe,
+                    streamed_prefill=streamed_prefill,
                     **_multimodal_kwargs(batch_sequences, batch_compute_cached, batch_seq_lengths, device),
                     **capture_kwargs,
                 )
@@ -3571,6 +3704,8 @@ class PrefillEngine:
                     )
                 output_tokens.append(batch_new_tokens)
                 self._weight_passes.end()
+                if enqueue_kda_prefill_offload is not None:
+                    enqueue_kda_prefill_offload(batch_sequences)
 
                 if prefix_materialization is not None:
                     binder._retire_prefill_pending_offloads(
@@ -3596,9 +3731,16 @@ class PrefillEngine:
                 _ids[-8:],
                 len(_ids),
             )
-        _num_final_kv_tasks = binder._retire_prefill_pending_offloads(
-            device=device,
-            reason="prefill metrics KV-ready boundary",
+        _num_final_kv_tasks = (
+            0
+            if (
+                prefill_state.global_passes is not None
+                and int(prefill_state.global_passes) > len(micro_batches)
+            )
+            else binder._retire_prefill_pending_offloads(
+                device=device,
+                reason="prefill metrics KV-ready boundary",
+            )
         )
         _prefill_kv_ready_s = time.perf_counter() - _prefill_forward_t0
         if _prefill_profile_enabled:
@@ -3682,6 +3824,8 @@ class PrefillEngine:
         attn_group_size: Optional[int] = None,
         host_view_is_dual: Optional[Callable[[], bool]] = None,
         host_views_by_group: Optional[Callable[[], dict]] = None,
+        enqueue_kda_prefill_offload: Optional[Callable[[list], object]] = None,
+        streamed_prefill=None,
     ) -> torch.Tensor:
         """Prefill a planned wave: each pooled segment once, then every tail."""
         from batchgen.prefix_reuse.wave_plan import prefill_plan_work
@@ -3694,6 +3838,12 @@ class PrefillEngine:
         world_size = self._world_size()
 
         wave = prefill_state.pool_wave
+        inherited_kda_offload = _pop_pool_kda_prefill_offload(wave)
+        kda_offload = (
+            enqueue_kda_prefill_offload
+            if enqueue_kda_prefill_offload is not None
+            else inherited_kda_offload
+        )
         pool_base = prefill_state.pool_base
         if wave.pool is None:
             constructed_base = self._construct_prefill_pool(
@@ -3747,8 +3897,15 @@ class PrefillEngine:
         )
         materialized_tokens = 0
         offload_recorder_handed_off = False
+        rank_ctx = getattr(self, "_rank_ctx", None)
+        traj_store = self._require_traj_store()
+        default_release_slots = (
+            traj_store.free_prefill_kda_sequences
+            if rank_ctx is not None and getattr(rank_ctx, "cross_group_prefill", False)
+            else traj_store.free_kda_sequences
+        )
         release_slots_fn = (
-            self._require_traj_store().free_kda_sequences
+            default_release_slots
             if release_recurrent_state_slots is None
             else release_recurrent_state_slots
         )
@@ -3809,15 +3966,18 @@ class PrefillEngine:
                     rows.tail_rows if rows.tail_wave_indices else None,
                     lmhead_fp32=False,
                     trace=epilogue_trace,
+                    streamed_prefill=streamed_prefill,
                     **capture_kwargs,
                 )
+                tail_sequences = None
                 if rows.tail_wave_indices:
+                    tail_sequences = [
+                        self._global_batch.get_sequence(wave.uuids[i])
+                        for i in rows.tail_wave_indices
+                    ]
                     selected = self._select_prefill_tokens(
                         logits,
-                        [
-                            self._global_batch.get_sequence(wave.uuids[i])
-                            for i in rows.tail_wave_indices
-                        ],
+                        tail_sequences,
                         completion_ctx, attn_group_size,
                     )
                     for row, index in enumerate(rows.tail_wave_indices):
@@ -3837,6 +3997,8 @@ class PrefillEngine:
                             logits=logits,
                         )
                 self._weight_passes.end()
+                if tail_sequences and kda_offload is not None:
+                    kda_offload(tail_sequences)
                 executed += int(rows.input_ids.numel())
                 wave.executor.finish(chunk)
                 if epilogue_trace is not None:
@@ -3983,6 +4145,7 @@ class PrefillEngine:
         prefill_ctx: PrefillPhaseContext,
         trajectory_tokens: Optional[Callable] = None,
         attn_group_size: Optional[int] = None,
+        free_rank_placement: bool = False,
     ) -> List[str]:
         """Select sequences for prefill based on per-node HOST KV cache capacity.
 
@@ -4226,6 +4389,7 @@ class PrefillEngine:
             enable_prefix_cache=enable_prefix_cache, pool_enabled=self._prefill_prefix_pool_enabled,
             model_context_length=self._model_context_length, core_engine=self._core_engine,
             parallel_manager=self._parallel_manager,
+            free_rank_placement=free_rank_placement,
         )
         required_pages = {
             candidate.uuid: PrefillScheduler.required_host_pages(
@@ -4519,6 +4683,31 @@ class PrefillEngine:
                     )
                 )
 
+        selection = replace(
+            selection,
+            has_buffered_decode_work=admission_live,
+        )
+        wave_selection = PrefillScheduler.defer_undersized_host_kv_wave(
+            wave_selection, selection
+        )
+        if wave_selection.deferred_undersized_host_kv_wave:
+            prefill_batch = list(wave_selection.admitted_uuids)
+            if rank == 0:
+                defer_threshold = (
+                    PrefillScheduler.host_kv_tail_deferral_token_threshold(
+                        selection.group_compute_token_budget
+                    )
+                )
+                logging.info(
+                    "[PREFILL] Deferring undersized host_kv_pages tail wave "
+                    "(admitted=%d/%d, admitted_prompt_tokens=%d, threshold=%s; "
+                    "buffered decode work exists, exiting prefill to decode)",
+                    wave_selection.deferred_admitted_count,
+                    wave_selection.cap_record.candidates_offered,
+                    wave_selection.deferred_admitted_prompt_tokens,
+                    defer_threshold,
+                )
+
         admission_state = (
             tuple(per_node_host_free),
             tuple(per_node_host_total),
@@ -4598,6 +4787,7 @@ class PrefillEngine:
         trajectory_slot: Optional[Callable] = None,
         check_local_binding_matches_group: Optional[Callable] = None,
         owns_local_sequence: Optional[Callable] = None,
+        owns_prefill_sequence: Optional[Callable] = None,
         set_phase: Optional[Callable] = None,
         attn_group_size: Optional[int] = None,
         host_view_is_dual: Optional[Callable[[], bool]] = None,
@@ -4690,12 +4880,13 @@ class PrefillEngine:
                 phase_rt.update_phase_state(phase="prefill")
             else:
                 set_phase("prefill")
+            # The pipeline allocates the weight ring outside the torch allocator.
+            install_prefill_weight_copy_pipeline(prefill_profile_enabled)
             if enable_prefix_cache:
                 self._measure_prefill_prefix_kv_budget(
                     attn_group_size=group_size,
                     host_view_is_dual=host_view_is_dual,
                 )
-            install_prefill_weight_copy_pipeline(prefill_profile_enabled)
         else:
             parallel_manager.admit(
                 desired_key, AdmitContext(uuids=list(prefill_uuids))
@@ -4714,6 +4905,11 @@ class PrefillEngine:
             if owns_local_sequence is None
             else owns_local_sequence
         )
+        owns_prefill_fn = (
+            owns_prefill_sequence
+            if owns_prefill_sequence is not None
+            else owns_seq_fn
+        )
         if (
             not persistent
             and hasattr(parallel_manager, "prefill_uses_resident_ep")
@@ -4722,7 +4918,7 @@ class PrefillEngine:
             local_lengths = [
                 int(seq.prompt_length)
                 for seq in prefill_sequences
-                if owns_seq_fn(seq)
+                if owns_prefill_fn(seq)
             ]
             use_l2 = os.environ.get("BATCHGEN_L2_BALANCE", "1") == "1"
             predicted_batches, _ = build_prefill_micro_batches(
@@ -4888,6 +5084,7 @@ class PrefillEngine:
                 prefix_states=prefix_reuse.prefix_sequence_states,
                 tap_store=prefix_reuse.tap_store,
                 dist_module=dist,
+                trajectory_tokens=self._trajectory_tokens,
             )
 
         if rank == 0:
@@ -4938,7 +5135,8 @@ def install_prefill_weight_copy_pipeline(
                 "changed after the H2D pipeline was installed; the "
                 "distributed weight schedule no longer matches the rebuilt task"
             )
-    if not sp8_reentry:
+        core_engine.resume_prefill_buffer()
+    else:
         core_engine.reset_prefill_buffer()
     core_engine.reset_weight_stream_profile(prefill_profile_enabled)
     parallel_manager.reset_prefill_profile(prefill_profile_enabled)

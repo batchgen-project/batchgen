@@ -1,9 +1,10 @@
 """Cross-rank synchronization helpers.
 
-Responsibility: Synchronize completion flags and decode sequence identifiers across ranks.
-Owns: None (stateless).
+Responsibility: Coordinate cross-rank completion/UUID sync and provide the
+shared persistent CPU Gloo control-plane process group for page boundaries.
+Owns: Process-lifetime cache of the CPU Gloo control group handle.
 Depends on: Tensor collectives, sequence batches and status transition plans.
-Out of scope: Creating process groups or choosing decode candidates.
+Out of scope: GPU KV allocation, CUDA stream management, and scheduling policy.
 
 All ranks must issue collectives in the same order with matching shapes.
 Completion updates follow the collective so they reflect the agreed result.
@@ -18,15 +19,16 @@ from __future__ import annotations
 # place, and the orderings it relies on. A change here that the source
 # does not match, or a source change this does not cover, fails that test.
 MODULE_CONTRACT = {
-    "purpose": (
-        "Tensor-based cross-rank completion and decode-UUID synchronization "
-        "over an injected CollectiveBackend protocol."
-    ),
+    "purpose": "Cross-rank decode completion/UUID sync and CPU Gloo control-plane group helper.",
     "state_lifetime": "stateless",
     "owned_mutable_state": (),
     "allowed_collaborators": (
+        "CollectiveBackend",
+        "SequenceBatch",
         "batchgen.sequence",
         "batchgen.worker.admission.plan",
+        "batchgen.worker.bounded_collective",
+        "torch.distributed",
     ),
     "reads": (
         "ctx.global_batch",
@@ -38,6 +40,11 @@ MODULE_CONTRACT = {
         "ctx.rank",
         "ctx.torch_device",
         "ctx.uuid_to_local",
+        "dist_mod.ReduceOp",
+        "dist_mod.all_gather_object",
+        "dist_mod.all_reduce",
+        "dist_mod.is_initialized",
+        "dist_mod.new_group",
     ),
     "writes": (),
     "writes_via_local": (
@@ -52,7 +59,7 @@ MODULE_CONTRACT = {
 
 import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, List, Protocol, Set, Tuple
+from typing import TYPE_CHECKING, Dict, List, Protocol, Set, Tuple
 
 import torch
 
@@ -61,6 +68,48 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+
+_CPU_CONTROL_GROUP_CACHE: Dict[int, Tuple[object, object, object]] = {}
+
+
+def get_cpu_control_group(world_size: int, dist_mod=None):
+    """Return a lazily initialized persistent world-wide CPU Gloo group.
+
+    All page-boundary control-plane collectives (barriers, capacity snapshots,
+    preflight votes, digest checks, decision broadcasts) share this single CPU
+    Gloo group so control-plane synchronization never touches CUDA stream 0 or
+    synchronously drains async H2D copy streams.
+
+    Returns ``None`` for single-rank runs, uninitialized process groups, or
+    lightweight mock ``dist`` modules without ``new_group``. Real multi-rank
+    group-creation failures propagate loudly.
+    """
+    if world_size <= 1:
+        return None
+    if dist_mod is None:
+        import torch.distributed as dist_mod
+    if not (
+        callable(getattr(dist_mod, "is_initialized", None))
+        and dist_mod.is_initialized()
+        and callable(getattr(dist_mod, "new_group", None))
+    ):
+        return None
+    world_group = getattr(getattr(dist_mod, "group", None), "WORLD", None)
+    size_key = int(world_size)
+    cached = _CPU_CONTROL_GROUP_CACHE.get(size_key)
+    if (
+        cached is not None
+        and cached[0] is dist_mod
+        and cached[1] is world_group
+    ):
+        return cached[2]
+    group = dist_mod.new_group(
+        ranks=list(range(size_key)),
+        backend="gloo",
+    )
+    _CPU_CONTROL_GROUP_CACHE[size_key] = (dist_mod, world_group, group)
+    return group
 
 
 # ---------------------------------------------------------------------------
@@ -261,3 +310,101 @@ class SyncCoordinator:
                 synced_uuids.append(idx_to_uuid[global_idx])
 
         return synced_uuids
+
+
+def verify_decode_set_agreement(
+    dist_mod,
+    torch_device,
+    rank: int,
+    world_size: int,
+    decode_uuids: List[str],
+    *,
+    probe=None,
+) -> None:
+    """Verify every rank entered a page boundary with the exact same decode UUID set.
+
+    Uses a single 32-byte int64 all-reduce(MAX) over a 124-bit blake2b digest on
+    the persistent CPU Gloo control group (falling back to CUDA all-reduce only
+    when no Gloo group is available, and to full ``all_gather_object`` on any
+    digest mismatch or mock distributed backend) so desync errors always report
+    the exact per-rank sets without touching CUDA stream 0.
+    """
+    if world_size <= 1:
+        return
+    import hashlib
+    from batchgen.worker.bounded_collective import (
+        BoundedCollectiveShutdown,
+        bounded_all_gather_object,
+        bounded_all_reduce,
+    )
+
+    local_decode_set = tuple(sorted(set(decode_uuids)))
+    gloo_group = get_cpu_control_group(world_size, dist_mod=dist_mod)
+    can_all_reduce = (
+        callable(getattr(dist_mod, "all_reduce", None))
+        and callable(getattr(dist_mod, "is_initialized", None))
+        and dist_mod.is_initialized()
+    )
+    fast_sync_gloo = gloo_group is not None and can_all_reduce
+    fast_sync_cuda = (
+        not fast_sync_gloo
+        and can_all_reduce
+        and getattr(torch_device, "type", None) == "cuda"
+    )
+    if fast_sync_gloo or fast_sync_cuda:
+        digest = hashlib.blake2b(
+            "\0".join(local_decode_set).encode("utf-8"),
+            digest_size=16,
+        ).digest()
+        mask = (1 << 62) - 1
+        d0 = int.from_bytes(digest[:8], "little") & mask
+        d1 = int.from_bytes(digest[8:], "little") & mask
+        if fast_sync_gloo:
+            vec = torch.tensor([d0, d1, -d0, -d1], dtype=torch.int64)
+            if probe is None:
+                dist_mod.all_reduce(vec, op=dist_mod.ReduceOp.MAX, group=gloo_group)
+            elif not bounded_all_reduce(
+                vec, op=dist_mod.ReduceOp.MAX, probe=probe, group=gloo_group,
+            ):
+                raise BoundedCollectiveShutdown("cohort shutdown during boundary UUID hash check")
+        else:
+            vec = torch.tensor(
+                [d0, d1, -d0, -d1], dtype=torch.int64, device=torch_device
+            )
+            if probe is None:
+                dist_mod.all_reduce(vec, op=dist_mod.ReduceOp.MAX)
+            elif not bounded_all_reduce(
+                vec, op=dist_mod.ReduceOp.MAX, probe=probe,
+            ):
+                raise BoundedCollectiveShutdown("cohort shutdown during boundary UUID hash check")
+        vals = vec.tolist()
+        if vals[0] == -vals[2] and vals[1] == -vals[3]:
+            return
+    if probe is not None:
+        completed, all_decode_sets = bounded_all_gather_object(
+            local_decode_set,
+            world_size=world_size,
+            device=torch_device,
+            probe=probe,
+            group=gloo_group,
+        )
+        if not completed:
+            raise BoundedCollectiveShutdown("cohort shutdown during boundary UUID gather")
+    else:
+        all_decode_sets = [None] * world_size
+        if gloo_group is not None:
+            dist_mod.all_gather_object(
+                all_decode_sets, local_decode_set, group=gloo_group
+            )
+        else:
+            dist_mod.all_gather_object(all_decode_sets, local_decode_set)
+    all_sets_equal = all(s == local_decode_set for s in all_decode_sets if s is not None)
+    if not all_sets_equal:
+        logger.error(
+            f"Rank {rank}: decode_uuids DESYNC detected at boundary start: "
+            f"rank_sets={all_decode_sets}"
+        )
+        raise RuntimeError(
+            "[SCHED_INVARIANT] decode UUID set diverged before boundary "
+            "pending-load/empty handling"
+        )

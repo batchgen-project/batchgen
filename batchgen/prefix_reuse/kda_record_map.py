@@ -623,6 +623,42 @@ class KDARecordSharedMap:
             self._slot_by_sid.pop(int(sequence_id), None)
             self._free_slots.append(slot)
 
+    def remove_many(self, sequence_ids: Iterable[int]) -> None:
+        """Drop several released records' entries under ONE lock.
+
+        Every id is located first; a missing one raises by name before any
+        slot is cleared, so a batch never half-applies on a bookkeeping bug.
+        """
+
+        sids = [int(sequence_id) for sequence_id in sequence_ids]
+        if not sids:
+            return
+        if len(set(sids)) != len(sids):
+            raise KDARecordMapCorrupt(
+                f"duplicate sequence id(s) in a KDA record map batch removal: "
+                f"{sorted(sid for sid in set(sids) if sids.count(sid) > 1)}"
+            )
+        with self._lock:
+            slots: list[int] = []
+            missing: list[int] = []
+            for sid in sids:
+                slot = self._find_slot_locked(sid)
+                if slot is None:
+                    missing.append(sid)
+                else:
+                    slots.append(slot)
+            if missing:
+                raise KDARecordMapCorrupt(
+                    f"sequence(s) {missing} hold no entry in the KDA record "
+                    "map, but their records were just accounted for"
+                )
+            for sid, slot in zip(sids, slots, strict=True):
+                struct.pack_into(
+                    "<B", self._view, self._slot_offset(slot), _STATE_EMPTY
+                )
+                self._slot_by_sid.pop(sid, None)
+                self._free_slots.append(slot)
+
     def bump_generation(self) -> int:
         """Open a new cohort generation; returns it.  Recovery-sweep only.
 

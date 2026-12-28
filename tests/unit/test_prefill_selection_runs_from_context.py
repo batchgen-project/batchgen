@@ -152,13 +152,17 @@ def _facts(*, rank=0, world_size=8, local_world_size=8, attn_tp_size=1):
     )
 
 
-def _ctx(pool, *, prefix=None, **facts_kwargs):
+def _ctx(pool, *, prefix=None, wave_compute_tokens=4 * 131072,
+         **facts_kwargs):
+    facts = _facts(**facts_kwargs)
     return PrefillPhaseContext(
-        facts=_facts(**facts_kwargs),
+        facts=facts,
         sched=SchedulingState(
             pool=pool, seq_table=SequenceTable(), trajectories=TrajectoryStore()
         ),
         prefix=prefix if prefix is not None else PrefixReuseState(),
+        wave_compute_tokens=wave_compute_tokens,
+        prefill_attn_group_size=facts.attn_tp_size,
     )
 
 
@@ -176,6 +180,8 @@ def _stub_worker(pool, *, rank=0, table=None, query_book=None,
             pool=pool, seq_table=seq_table, trajectories=traj
         ),
         prefix=PrefixReuseState(),
+        wave_compute_tokens=4 * 131072,
+        prefill_attn_group_size=1,
     )
     return SimpleNamespace(
         rank=rank,
@@ -562,7 +568,14 @@ def test_the_context_carries_state_only_never_a_callable():
     fields = [
         node for node in cls.body if isinstance(node, ast.AnnAssign)
     ]
-    assert [f.target.id for f in fields] == ["facts", "sched", "prefix"]
+    assert [f.target.id for f in fields] == [
+        "facts", "sched", "prefix", "wave_compute_tokens", "prefill_attn_group_size",
+    ]
+    # The clause-C7 budget and the DP-worker width are values the worker
+    # resolved, never a method that computes them later.
+    assert {
+        f.target.id: ast.unparse(f.annotation) for f in fields[3:]
+    } == {"wave_compute_tokens": "int", "prefill_attn_group_size": "int"}
     for field in fields:
         assert "Callable" not in ast.unparse(field.annotation), (
             f"{field.target.id}: the context must not carry a bound worker "

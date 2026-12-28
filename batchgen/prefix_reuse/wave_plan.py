@@ -55,6 +55,40 @@ import heapq
 from dataclasses import dataclass, replace
 from typing import Optional, Sequence
 
+import numpy as np
+
+
+def _prompt_to_numpy(tokens: Sequence[int], limit: Optional[int] = None) -> Optional[np.ndarray]:
+    """Return a 1-D contiguous integer numpy array for ``tokens[:limit]``, or None if out of int64 range."""
+    if isinstance(tokens, np.ndarray):
+        arr = tokens if limit is None else tokens[:limit]
+    elif (
+        hasattr(tokens, "detach")
+        and hasattr(tokens, "cpu")
+        and hasattr(tokens, "numpy")
+    ):
+        sliced = tokens if limit is None else tokens[:limit]
+        arr = sliced.detach().cpu().numpy()
+    else:
+        sliced = tokens if limit is None else tokens[:limit]
+        arr = np.asarray(sliced)
+    if arr.size == 0:
+        return np.empty(0, dtype=np.int64)
+    if arr.dtype.kind not in "iu":
+        return None
+    return np.ascontiguousarray(arr).reshape(-1)
+
+
+def _prompt_int64_bytes(tokens: Sequence[int], limit: Optional[int] = None) -> object:
+    """Exact collision-free hashable key for ``tokens[:limit]`` without Python tuple boxing."""
+    arr = _prompt_to_numpy(tokens, limit)
+    if arr is None:
+        sliced = tokens if limit is None else tokens[:limit]
+        return tuple(int(v) for v in sliced)
+    if arr.dtype != np.int64:
+        arr = np.ascontiguousarray(arr, dtype=np.int64)
+    return arr.tobytes()
+
 
 # Why a materialized-prefix hit was NOT planned, per row. The planner never
 # drops a hit silently: every hit it does not keep is reported on the plan
@@ -220,19 +254,12 @@ class _Tree:
     paths: tuple[tuple[int, ...], ...]  # per prompt: segments root to leaf
 
 
-def _build_tree(
+def _build_tree_tuple_fallback(
     prompts: Sequence[Sequence[int]],
     block_tokens: int,
     skip: frozenset[int] = frozenset(),
 ) -> _Tree:
-    """The wave's prefix tree; ``skip``ped prompts contribute no block.
-
-    A skipped prompt is one whose prefix is materialized: it shares nothing
-    in-wave by construction, so it must not create or deepen a tree node --
-    otherwise the same tokens would be both loaded and computed, and only one
-    of the two would be read.
-    """
-
+    """Reference tuple-trie builder for arbitrary-precision Python int inputs."""
     children: list[dict[tuple[int, ...], int]] = [{}]
     parent_node = [-1]
     depth = [0]
@@ -257,8 +284,6 @@ def _build_tree(
             node = nxt
         node_paths.append(path)
 
-    # Nodes are numbered after their parent, so one ascending pass compresses
-    # every chain whose parent neither branches nor loses a prompt.
     seg_of = [-1] * len(count)
     start_block: list[int] = []
     end_block: list[int] = []
@@ -288,6 +313,167 @@ def _build_tree(
         tuple(start_block), tuple(end_block), tuple(seg_parent),
         tuple(seg_count), tuple(paths),
     )
+
+
+def _build_tree(
+    prompts: Sequence[Sequence[int]],
+    block_tokens: int,
+    skip: frozenset[int] = frozenset(),
+) -> _Tree:
+    """The wave's prefix tree; ``skip``ped prompts contribute no block.
+
+    A skipped prompt is one whose prefix is materialized: it shares nothing
+    in-wave by construction, so it must not create or deepen a tree node --
+    otherwise the same tokens would be both loaded and computed, and only one
+    of the two would be read.
+
+    Constructs the exact compressed radix tree in O(N log N + total_tokens/C)
+    via contiguous byte sorting, vectorized block-LCPs, an O(N) monotone stack
+    over laminar intervals, and exact ``(min_prompt, start_block)`` renumbering
+    matching first-appearance trie node numbering bit-for-bit.
+    """
+    n = len(prompts)
+    arrs: list[Optional[np.ndarray]] = [None] * n
+    shareable = [0] * n
+    active: list[int] = []
+    common_dtype = None
+    mixed_dtype = False
+    for index, tokens in enumerate(prompts):
+        if index in skip:
+            continue
+        sh = (len(tokens) - 1) // block_tokens
+        if sh <= 0:
+            continue
+        arr = _prompt_to_numpy(tokens, sh * block_tokens)
+        if arr is None:
+            return _build_tree_tuple_fallback(prompts, block_tokens, skip)
+        if common_dtype is None:
+            common_dtype = arr.dtype
+        elif arr.dtype != common_dtype:
+            mixed_dtype = True
+        shareable[index] = sh
+        arrs[index] = arr
+        active.append(index)
+
+    if not active:
+        return _Tree((), (), (), (), tuple(() for _ in range(n)))
+
+    if mixed_dtype:
+        for index in active:
+            arr = arrs[index]
+            if arr is not None and arr.dtype != np.int64:
+                arrs[index] = np.ascontiguousarray(arr, dtype=np.int64)
+
+    # Sort active prompts by fixed-width block bytes so every shared prefix
+    # forms a contiguous interval; tie-break by original prompt index.
+    keys = {index: arrs[index].tobytes() for index in active}
+    active.sort(key=lambda index: (keys[index], index))
+    k = len(active)
+
+    # Exact block-granular LCP between each adjacent sorted pair in C numpy.
+    lcps = [0] * (k - 1)
+    for pos in range(k - 1):
+        a = arrs[active[pos]]
+        b = arrs[active[pos + 1]]
+        m = min(len(a), len(b))
+        diff = a[:m] != b[:m]
+        if diff.any():
+            lcps[pos] = int(np.argmax(diff)) // block_tokens
+        else:
+            lcps[pos] = m // block_tokens
+
+    # Enumerate every compressed tree segment (both count >= 2 shared intervals
+    # and count == 1 private tails) in O(k) via a monotone stack.
+    intervals: list[tuple[int, int, int]] = []
+    stack: list[tuple[int, int]] = []
+    for pos in range(k):
+        left_lcp = lcps[pos - 1] if pos > 0 else 0
+        right_lcp = lcps[pos] if pos < k - 1 else 0
+        max_adj = left_lcp if left_lcp >= right_lcp else right_lcp
+        cur_sh = shareable[active[pos]]
+        if cur_sh > max_adj:
+            intervals.append((pos, pos, cur_sh))
+
+        start = pos
+        while stack and stack[-1][1] > right_lcp:
+            lo, depth_val = stack.pop()
+            intervals.append((lo, pos, depth_val))
+            start = lo
+        if right_lcp > 0 and (not stack or stack[-1][1] < right_lcp):
+            stack.append((start, right_lcp))
+
+    # Laminar intervals ordered by (lo asc, hi desc, end_depth asc) form a
+    # strict DFS preorder of the compressed radix tree.
+    intervals.sort(key=lambda iv: (iv[0], -iv[1], iv[2]))
+    m_segs = len(intervals)
+    raw_start = [0] * m_segs
+    raw_end = [0] * m_segs
+    raw_parent: list[Optional[int]] = [None] * m_segs
+    raw_count = [0] * m_segs
+
+    anc_stack: list[int] = []
+    for seg_idx, (lo, hi, end_d) in enumerate(intervals):
+        while anc_stack and intervals[anc_stack[-1]][1] < hi:
+            anc_stack.pop()
+        if anc_stack:
+            p_seg = anc_stack[-1]
+            raw_parent[seg_idx] = p_seg
+            raw_start[seg_idx] = intervals[p_seg][2]
+        else:
+            raw_parent[seg_idx] = None
+            raw_start[seg_idx] = 0
+        raw_end[seg_idx] = end_d
+        raw_count[seg_idx] = hi - lo + 1
+        anc_stack.append(seg_idx)
+
+    # Find each sorted position's deepest covering segment in a single O(k) sweep.
+    deepest_for_pos = [-1] * k
+    cur_stack: list[int] = []
+    iv_idx = 0
+    for pos in range(k):
+        while cur_stack and intervals[cur_stack[-1]][1] < pos:
+            cur_stack.pop()
+        while iv_idx < m_segs and intervals[iv_idx][0] == pos:
+            cur_stack.append(iv_idx)
+            iv_idx += 1
+        deepest_for_pos[pos] = cur_stack[-1]
+
+    # Propagate min_prompt bottom-up so segment ids match first-appearance order.
+    raw_min_prompt = [n + 1] * m_segs
+    for pos in range(k):
+        seg_idx = deepest_for_pos[pos]
+        prompt_idx = active[pos]
+        if prompt_idx < raw_min_prompt[seg_idx]:
+            raw_min_prompt[seg_idx] = prompt_idx
+    for seg_idx in range(m_segs - 1, -1, -1):
+        p_seg = raw_parent[seg_idx]
+        if p_seg is not None and raw_min_prompt[seg_idx] < raw_min_prompt[p_seg]:
+            raw_min_prompt[p_seg] = raw_min_prompt[seg_idx]
+
+    order = sorted(
+        range(m_segs), key=lambda seg_idx: (raw_min_prompt[seg_idx], raw_start[seg_idx])
+    )
+    remap = [0] * m_segs
+    for new_id, old_id in enumerate(order):
+        remap[old_id] = new_id
+
+    start_block = tuple(raw_start[old_id] for old_id in order)
+    end_block = tuple(raw_end[old_id] for old_id in order)
+    seg_parent = tuple(
+        None if raw_parent[old_id] is None else remap[raw_parent[old_id]]
+        for old_id in order
+    )
+    seg_count = tuple(raw_count[old_id] for old_id in order)
+
+    seg_paths: list[tuple[int, ...]] = [() for _ in range(m_segs)]
+    for new_id in range(m_segs):
+        p_id = seg_parent[new_id]
+        seg_paths[new_id] = (new_id,) if p_id is None else seg_paths[p_id] + (new_id,)
+
+    paths: list[tuple[int, ...]] = [() for _ in range(n)]
+    for pos in range(k):
+        paths[active[pos]] = seg_paths[remap[deepest_for_pos[pos]]]
+    return _Tree(start_block, end_block, seg_parent, seg_count, tuple(paths))
 
 
 def _schedule(
@@ -576,7 +762,7 @@ def group_materialized_prefixes(
                 f"{len(prompt)} tokens; the last prompt token must stay "
                 "private so the row produces a logit"
             )
-        key = (tokens, tuple(prompt[:tokens]))
+        key = (tokens, _prompt_int64_bytes(prompt, tokens))
         if key not in groups:
             groups[key] = []
             order.append(key)
@@ -593,7 +779,7 @@ def _cap_pooled_segments(
     """The threshold's pooled set, trimmed to at most ``budget`` segments.
 
     Each computed segment holds a per-sequence recurrent-state slot for its
-    wave (K3/K3.1 KDA), so a model with such state can pool only as many
+    wave (linear-attention KDA), so a model with such state can pool only as many
     segments as it has spare slots. Rather than declining the whole wave, keep
     the segments that save the most computed tokens: grow an ancestor-closed
     set from the roots, always taking the frontier segment with the largest
@@ -643,20 +829,35 @@ def pool_chain_coverage(
 
     block = int(block_tokens)
     chosen = frozenset(int(index) for index in candidates)
+    if not chosen:
+        return {}
     others = [index for index in range(len(prompts)) if index not in chosen]
     shareable = [(len(tokens) - 1) // block for tokens in prompts]
+    prompt_arrs = [
+        _prompt_to_numpy(tokens, shareable[index] * block) if shareable[index] > 0 else None
+        for index, tokens in enumerate(prompts)
+    ]
     coverage: dict[int, int] = {}
     for index in sorted(chosen):
         prompt = prompts[index]
+        p_arr = prompt_arrs[index]
         best = 0
         for other in others:
-            peer = prompts[other]
             limit = min(shareable[index], shareable[other])
-            blocks = 0
-            while blocks < limit and tuple(
-                prompt[blocks * block:(blocks + 1) * block]
-            ) == tuple(peer[blocks * block:(blocks + 1) * block]):
-                blocks += 1
+            if limit <= best:
+                continue
+            o_arr = prompt_arrs[other]
+            if p_arr is not None and o_arr is not None:
+                m = limit * block
+                diff = p_arr[:m] != o_arr[:m]
+                blocks = int(np.argmax(diff)) // block if diff.any() else limit
+            else:
+                peer = prompts[other]
+                blocks = 0
+                while blocks < limit and tuple(
+                    prompt[blocks * block:(blocks + 1) * block]
+                ) == tuple(peer[blocks * block:(blocks + 1) * block]):
+                    blocks += 1
             best = max(best, blocks)
         coverage[index] = best * block
     return coverage
@@ -899,10 +1100,17 @@ def validate_wave_prefix_plan(
         else:
             assert seg.token_start == 0
         first = prompts[seg.members[0]][seg.token_start:seg.token_end]
+        first_arr = _prompt_to_numpy(first)
         for index in seg.members:
             tokens = prompts[index]
             assert seg.token_end <= len(tokens) - 1, "last prompt token must stay private"
-            assert list(tokens[seg.token_start:seg.token_end]) == list(first)
+            seg_slice = tokens[seg.token_start:seg.token_end]
+            if first_arr is not None:
+                seg_arr = _prompt_to_numpy(seg_slice)
+                if seg_arr is not None:
+                    assert np.array_equal(seg_arr, first_arr)
+                    continue
+            assert list(seg_slice) == list(first)
 
     computed_at: dict[tuple[str, int], int] = {}
     order_at: dict[tuple[str, int], int] = {}

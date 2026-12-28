@@ -119,7 +119,12 @@ def _load_worker_manager_class():
             exit_process=_unexpected_exit,
         ),
     }
-    module = ast.Module(body=constants + [node], type_ignores=[])
+    future = ast.ImportFrom(
+        module="__future__", names=[ast.alias(name="annotations")], level=0
+    )
+    module = ast.fix_missing_locations(
+        ast.Module(body=[future, *constants, node], type_ignores=[])
+    )
     exec(compile(module, str(WORKER_MANAGER_PATH), "exec"), namespace)
     return namespace["WorkerManager"]
 
@@ -314,6 +319,8 @@ def _manager(monkeypatch):
     manager.worker_process = SimpleNamespace(processes=[])
     manager.host_kv_manager = SimpleNamespace(release_all_sequences=lambda: None)
     manager.host_kv_aux_manager = SimpleNamespace(release_all_sequences=lambda: None)
+    manager.prefix_cache_coordinator = None
+    manager._kda_record_map_memfd_fd = -1
     manager.args = SimpleNamespace(
         runtime_identity=SimpleNamespace(shm_prefix="run."),
         nnodes=1,
@@ -1162,8 +1169,154 @@ def test_release_all_binding_walks_metadata_without_memset():
         "void HostPagedKVBackend::SharedState::ReleaseAllSequences()", 1
     )[1].split("std::vector<std::int32_t>", 1)[0]
     assert "sequence_table" in body
-    assert "ReleaseSequence(sequence_id)" in body
+    assert "RebuildFreeStateLocked();" in body
+    assert "ReleaseSequence(sequence_id)" not in body
     assert "memset" not in body
+
+
+def test_reconcile_resets_prefix_cache_kda_map_and_host_kv_in_order(
+    monkeypatch, tmp_path
+):
+    manager = _manager(monkeypatch)
+    events = []
+    kda_file = tmp_path / "kda_record_map.bin"
+    kda_file.write_bytes(b"KDARMAP1" + b"\xab" * 64)
+    kda_fd = os.open(kda_file, os.O_RDWR)
+    manager._kda_record_map_memfd_fd = kda_fd
+
+    def _audited_ok(label):
+        events.append(f"audit:{label}")
+        return SimpleNamespace(
+            num_total_pages=16,
+            num_free_pages=16,
+            num_used_pages=0,
+            num_active_sequences=0,
+            audit=SimpleNamespace(
+                live_sequence_pages=0,
+                prefix_resident_pages=0,
+                page_identity_delta=0,
+            ),
+        )
+
+    expect_nonzero_kda = [True]
+
+    def _reset_prefix():
+        events.append("prefix_reset")
+        if expect_nonzero_kda[0]:
+            assert os.fstat(kda_fd).st_size > 0
+
+    def _release(label):
+        events.append(f"release:{label}")
+        assert os.fstat(kda_fd).st_size == 0
+
+    manager.prefix_cache_coordinator = SimpleNamespace(
+        reset=_reset_prefix,
+        get_stats=lambda: (
+            events.append("prefix_stats")
+            or SimpleNamespace(
+                resident_nodes=0,
+                active_attachments=0,
+                pending_load_entries=0,
+                pending_load_refs=0,
+            )
+        ),
+    )
+    manager.host_kv_manager = SimpleNamespace(
+        release_all_sequences=lambda: _release("primary"),
+        get_audited_stats=lambda: _audited_ok("primary"),
+    )
+    manager.host_kv_aux_manager = SimpleNamespace(
+        release_all_sequences=lambda: _release("aux"),
+        get_audited_stats=lambda: _audited_ok("aux"),
+    )
+    monkeypatch.setitem(
+        manager._reconcile.__globals__,
+        "cleanup_shm_files",
+        lambda prefix: events.append(f"shm:{prefix}"),
+    )
+
+    try:
+        res1 = manager._reconcile("worker_crash", fail_in_flight=True)
+        assert res1 == {"failed_batches": 2}
+        assert os.fstat(kda_fd).st_size == 0
+        assert events == [
+            "prefix_reset",
+            "release:primary",
+            "release:aux",
+            "audit:primary",
+            "audit:aux",
+            "prefix_stats",
+            "shm:run.",
+        ]
+
+        # Second reconcile (e.g., restart_workers after _handle_worker_failure)
+        # must be cleanly idempotent.
+        events.clear()
+        expect_nonzero_kda[0] = False
+        res2 = manager._reconcile("worker_restart", fail_in_flight=True)
+        assert res2 == {"failed_batches": 0}
+        assert os.fstat(kda_fd).st_size == 0
+        assert events == [
+            "prefix_reset",
+            "release:primary",
+            "release:aux",
+            "audit:primary",
+            "audit:aux",
+            "prefix_stats",
+            "shm:run.",
+        ]
+    finally:
+        manager._close_kda_record_map_memfd()
+        assert manager._kda_record_map_memfd_fd == -1
+
+
+def test_reconcile_fails_loud_if_post_reconcile_host_kv_not_fully_free(
+    monkeypatch,
+):
+    manager = _manager(monkeypatch)
+    manager.host_kv_manager = SimpleNamespace(
+        release_all_sequences=lambda: None,
+        get_audited_stats=lambda: SimpleNamespace(
+            num_total_pages=16,
+            num_free_pages=12,
+            num_used_pages=4,
+            num_active_sequences=0,
+            audit=SimpleNamespace(
+                live_sequence_pages=0,
+                prefix_resident_pages=4,
+                page_identity_delta=0,
+            ),
+        ),
+    )
+    with pytest.raises(RuntimeError, match="post-reconcile host-KV"):
+        manager._reconcile("restart", fail_in_flight=False)
+
+
+def test_reconcile_fails_loud_if_prefix_cache_lacks_reset(monkeypatch):
+    manager = _manager(monkeypatch)
+    manager.prefix_cache_coordinator = SimpleNamespace()
+    with pytest.raises(RuntimeError, match="prefix-cache coordinator lacks reset"):
+        manager._reconcile("restart", fail_in_flight=False)
+
+
+def test_stop_closes_kda_record_map_memfd(monkeypatch, tmp_path):
+    manager = _manager(monkeypatch)
+    kda_file = tmp_path / "kda_map_stop.bin"
+    kda_file.write_bytes(b"0" * 16)
+    fd = os.open(kda_file, os.O_RDWR)
+    manager._kda_record_map_memfd_fd = fd
+
+    manager._close_kda_record_map_memfd()
+    assert manager._kda_record_map_memfd_fd == -1
+    with pytest.raises(OSError):
+        os.fstat(fd)
+
+    # Confirm stop() invokes _close_kda_record_map_memfd().
+    source = (ROOT / "batchgen/server/worker_manager.py").read_text()
+    stop_body = source.split("def stop(self)", 1)[1].split(
+        "def _publish_restart_stopping", 1
+    )[0]
+    assert "self._close_kda_record_map_memfd()" in stop_body
 
 
 # --------------------------------------------------------------------------

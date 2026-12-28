@@ -17,6 +17,7 @@ MODULE_CONTRACT = {
     "allowed_collaborators": (
         'batchgen.worker.engine.continuous_batching',
         'batchgen.distributed.decode_dp_group',
+        'batchgen.ops.attention.mla.context_parallel',
         'batchgen.worker.decode',
     ),
 }
@@ -25,6 +26,29 @@ import logging
 from dataclasses import dataclass
 from typing import Dict, List, Mapping, Optional, Tuple
 
+try:
+    from batchgen.ops.attention.mla.context_parallel import (
+        KVOwnership,
+        local_page_delta,
+        pages_on_rank,
+    )
+except ModuleNotFoundError:
+    class KVOwnership:  # pragma: no cover - requires context_parallel module
+        pass
+
+    def pages_on_rank(num_pages, page_size, ownership, rank):
+        if ownership is not None:
+            raise ModuleNotFoundError(
+                "context-parallel KV requires batchgen.ops.attention.mla.context_parallel"
+            )
+        return int(num_pages)
+
+    def local_page_delta(before_pages, after_pages, page_size, ownership, rank):
+        if ownership is not None:
+            raise ModuleNotFoundError(
+                "context-parallel KV requires batchgen.ops.attention.mla.context_parallel"
+            )
+        return int(after_pages) - int(before_pages)
 from batchgen.worker.decode import reduce_decode_capacity_snapshot
 from batchgen.worker.engine.continuous_batching import (
     BoundaryDecisions,
@@ -94,6 +118,8 @@ class BoundaryDecisionRequest:
     max_rank_bsz: int = 0
     draft_kv_pages_per_seq: int = 0
     page_size: int = 64
+    kv_ownership: Optional[KVOwnership] = None
+    per_rank_free_state_slots: Tuple[int, ...] = ()
 
 
 def _coalesced_pages(
@@ -158,6 +184,28 @@ class BoundaryHandler:
         if group_size <= 0 or world_size % group_size != 0:
             raise ValueError(
                 f"attn_tp_size={group_size} must divide world_size={world_size}"
+            )
+        kv_ownership = req.kv_ownership
+        if kv_ownership is not None and req.page_size <= 0:
+            raise ValueError(
+                "BoundaryDecisionRequest.page_size is required under "
+                "context-parallel KV"
+            )
+
+        def binding_pages(pages: object) -> int:
+            """A row's BINDING per-rank page demand from its GLOBAL pages.
+
+            Rank 0 of the group holds the most pages of every sequence, so
+            the group's decisions compare rank-0 demand against the group's
+            min free pages. Identity under replicated KV.
+            """
+            return pages_on_rank(int(pages), req.page_size, kv_ownership, 0)
+
+        def binding_growth(before_pages: object, additional: object) -> int:
+            """Binding per-rank pages a GLOBAL growth adds (exact delta)."""
+            before = int(before_pages)
+            return local_page_delta(
+                before, before + int(additional), req.page_size, kv_ownership, 0
             )
 
         def capacity_group(state: Mapping[str, object], uuid: str) -> int:
@@ -360,6 +408,26 @@ class BoundaryHandler:
                 completed_host_pages = sum(
                     host_owned_pages(uuid) for uuid in node_completed_uuids
                 )
+                if not node_growth_uuids:
+                    # Eviction is strictly growth-driven: with zero growth debt
+                    # on this node, nothing is evicted and no candidate sort is
+                    # needed.
+                    base_free = min(
+                        max(total_pages, 0),
+                        max(free_pages, 0)
+                        + max(completed_host_pages, 0)
+                        + max(reclaimable_pages, 0),
+                    )
+                    per_node_growth_plans[node] = {
+                        'expected_free_pages': base_free,
+                        'reclaimable_pages': reclaimable_pages,
+                        'num_candidates': 0,
+                        'free_pages': free_pages,
+                        'completed_pages': completed_host_pages,
+                        'evicted_pages': 0,
+                    }
+                    continue
+
                 eviction_candidates = []
                 if node_active_uuids and enable_host_kv_eviction:
                     for uuid in node_active_uuids:
@@ -470,8 +538,6 @@ class BoundaryHandler:
         for uuid in decode_after_eviction:
             state = global_seq_state[uuid]
             capacity = capacity_group(state, uuid)
-            # Previously granted private tails are available to mandatory
-            # demand. A held row must not give us this credit a second time.
             tail = state.get('reclaimable_gpu_pages', 0)
             if tail:
                 if not 0 < tail <= state['exclusive_gpu_pages'] or state['additional_pages_needed']:
@@ -479,7 +545,10 @@ class BoundaryHandler:
                 reclaimable[uuid] = tail
                 capacity_free_pages[capacity] += tail
             if state['additional_pages_needed'] > 0:
-                total_additional_by_rank[capacity] += state['additional_pages_needed']
+                total_additional_by_rank[capacity] += binding_growth(
+                    state['gpu_pages_allocated'],
+                    state['additional_pages_needed'],
+                )
                 seqs_needing_extension.append(uuid)
 
         all_can_extend = all(
@@ -515,10 +584,17 @@ class BoundaryHandler:
                         if freed >= pages_to_free:
                             break
                         onhold_uuids.append(uuid)
-                        credit = state['exclusive_gpu_pages'] - reclaimable.get(uuid, 0)
+                        excl = (
+                            binding_pages(state['exclusive_gpu_pages'])
+                            if kv_ownership is not None
+                            else state['exclusive_gpu_pages']
+                        )
+                        credit = excl - reclaimable.get(uuid, 0)
                         freed += credit
-                        # This victim will not write again before being resumed.
-                        pages_to_free -= state['additional_pages_needed']
+                        pages_to_free -= binding_growth(
+                            state['gpu_pages_allocated'],
+                            state['additional_pages_needed'],
+                        )
                         capacity_free_pages[g] += credit
 
             # Compute actual extension for remaining sequences
@@ -527,7 +603,10 @@ class BoundaryHandler:
                 if uuid not in onhold_set:
                     state = global_seq_state.get(uuid, {})
                     g = capacity_group(state, uuid)
-                    actual_extension_by_rank[g] += state.get('additional_pages_needed', 0)
+                    actual_extension_by_rank[g] += binding_growth(
+                        state.get('gpu_pages_allocated', 0),
+                        state.get('additional_pages_needed', 0),
+                    )
 
         # Keep host growth for GPU-held rows: exact resume reservations need
         # their next writable page (and explicit reserve) to exist in the Host
@@ -611,23 +690,62 @@ class BoundaryHandler:
             ]
             # Loads join the next decode step, so they may only fill the rows
             # left under the padding cap the decode entry also enforces.
+            # On models with a bounded recurrent-state pool, new PREFILLED loads
+            # are additionally bounded by the physical free state slots (plus
+            # slots freed by rows completing or host-evicting at this boundary;
+            # ON_HOLD rows keep their live slots and consume 0 new slots).
             seq_slots = None
+            new_state_slots = None
+            excluded = completed_set | onhold_set | evicted_set
             if req.max_rank_bsz > 0:
                 in_decode = [0] * num_capacity_groups
                 for uuid in decode_uuids_final:
                     in_decode[capacity_group(global_seq_state.get(uuid, {}), uuid)] += 1
                 seq_slots = [max(0, req.max_rank_bsz - n) for n in in_decode]
+            if req.per_rank_free_state_slots:
+                if len(req.per_rank_free_state_slots) != world_size:
+                    raise ValueError(
+                        f"per_rank_free_state_slots has "
+                        f"{len(req.per_rank_free_state_slots)} ranks; "
+                        f"expected {world_size}"
+                    )
+                new_state_slots = [
+                    min(
+                        req.per_rank_free_state_slots[
+                            g * group_size:(g + 1) * group_size
+                        ]
+                    )
+                    for g in range(num_capacity_groups)
+                ]
+                for uuid in completed_uuids:
+                    new_state_slots[
+                        capacity_group(global_seq_state.get(uuid, {}), uuid)
+                    ] += 1
+                for uuid in host_evicted_uuids:
+                    new_state_slots[
+                        capacity_group(global_seq_state.get(uuid, {}), uuid)
+                    ] += 1
+                new_state_slots = [max(0, n) for n in new_state_slots]
+            load_candidates = {
+                uuid: {
+                    **info,
+                    "pages_needed": (
+                        binding_pages(info.get("pages_needed", 0))
+                        if kv_ownership is not None
+                        else info["pages_needed"]
+                    ) + req.draft_kv_pages_per_seq,
+                }
+                for uuid, info in global_candidate_info.items()
+            }
             new_load_uuids, load_cost = select_sequences_for_loading(
-                candidates={
-                    uuid: {**info, "pages_needed": info["pages_needed"] + req.draft_kv_pages_per_seq}
-                    for uuid, info in global_candidate_info.items()
-                },
+                candidates=load_candidates,
                 per_rank_free_pages=adjusted_per_rank_free,
-                exclude_uuids=completed_set | onhold_set | evicted_set,
+                exclude_uuids=excluded,
                 strategy=LoadingStrategy.LONGEST_FIRST,
                 get_global_idx_fn=meta_global_idx,
                 group_size=group_size,
                 per_group_seq_slots=seq_slots,
+                per_group_new_state_slots=new_state_slots,
             )
 
         # Return unused tails only when a real extension or selected load

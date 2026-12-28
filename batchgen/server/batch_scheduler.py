@@ -38,6 +38,10 @@ import json
 import logging
 import math
 import os
+import shutil
+import tempfile
+from contextlib import ExitStack
+from pathlib import Path
 import threading
 import time
 import uuid
@@ -1094,7 +1098,7 @@ class BatchScheduler:
         groups = {}
         results = {}
 
-        def flush(rows, key):
+        def _flush_admit_group(rows, key):
             # Recreate the JSON options so a tokenizer mutating nested tool
             # schemas cannot alter the original requests during a retry.
             kwargs = json.loads(key)
@@ -1151,10 +1155,10 @@ class BatchScheduler:
             rows = groups.setdefault(key, [])
             rows.append((index, messages, media_types, videos))
             if len(rows) == _CHAT_BATCH_SIZE:
-                flush(rows, key)
+                _flush_admit_group(rows, key)
                 del groups[key]
         for key, rows in groups.items():
-            flush(rows, key)
+            _flush_admit_group(rows, key)
         return [results[i] for i in range(len(requests))]
 
     def _convert_requests_to_worker_inputs(
@@ -1854,6 +1858,12 @@ class BatchScheduler:
             self._wait_and_finalize_batch(batch_id, requests)
         )
 
+    @property
+    def _result_lock(self):
+        if "_io_lock" not in self.__dict__:
+            self.__dict__.setdefault("_io_lock", threading.RLock())
+        return self._io_lock
+
     async def _wait_and_finalize_batch(
         self,
         batch_id: str,
@@ -1864,29 +1874,58 @@ class BatchScheduler:
         A batch whose tracker is gone was discarded by another failure path,
         which already persisted its status; this task then just ends.
         """
-        import time as _time
-        deadline = _time.time() + self._batch_timeout
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._batch_timeout
+        event = asyncio.Event()
+        with self._result_lock:
+            self.__dict__.setdefault("_result_events", {})[batch_id] = (loop, event)
+        try:
+            while True:
+                with self._result_lock:
+                    event.clear()
+                    tracker = self._scheduling_pool.get_batch_tracker(batch_id)
+                    if tracker is None:
+                        return
+                    if tracker.error:
+                        self._discard_failed_batch(batch_id, str(tracker.error))
+                        return
+                    if tracker.is_complete:
+                        try:
+                            self._finalize_batch_output(batch_id, requests)
+                        except Exception as exc:
+                            logger.exception("[POOL] Could not publish batch %s", batch_id)
+                            self._discard_failed_batch(batch_id, f"output: {exc}")
+                        return
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        self._discard_failed_batch(
+                            batch_id,
+                            f"timeout: batch did not complete within {self._batch_timeout}s",
+                        )
+                        return
+                try:
+                    await asyncio.wait_for(event.wait(), remaining)
+                except asyncio.TimeoutError:
+                    # Recheck the tracker under lock for a racing completion.
+                    continue
+        finally:
+            with self._result_lock:
+                self._result_events.pop(batch_id, None)
+                self._close_result_writer(batch_id)
 
-        while True:
-            tracker = self._scheduling_pool.get_batch_tracker(batch_id)
-            if tracker is None:
-                return
-            if tracker.is_complete:
-                break
-            if getattr(tracker, 'error', None):
-                logger.error(f"[POOL] Batch {batch_id} failed: {tracker.error}")
-                self._discard_failed_batch(batch_id, str(tracker.error))
-                return
-            if _time.time() > deadline:
-                logger.error(f"[POOL] Batch {batch_id} timed out after {self._batch_timeout}s")
-                self._discard_failed_batch(
-                    batch_id,
-                    f"timeout: batch did not complete within {self._batch_timeout}s",
-                )
-                return
-            await asyncio.sleep(0.5)
+    def _wake_result_waiter(self, batch_id: str) -> None:
+        waiter = getattr(self, "_result_events", {}).get(batch_id)
+        if waiter:
+            loop, event = waiter
+            loop.call_soon_threadsafe(event.set)
 
-        self._finalize_batch_output(batch_id, requests)
+    def _close_result_writer(self, batch_id: str) -> None:
+        writer = getattr(self, "_result_writers", {}).pop(batch_id, None)
+        if writer is not None:
+            try:
+                writer.flush()
+            finally:
+                writer.close()
 
     def _discard_failed_batch(self, batch_id: str, error: str) -> None:
         """Persist a batch as FAILED and release the scheduler state it holds.
@@ -1909,9 +1948,19 @@ class BatchScheduler:
         (the listener frees the slot and drops the late completion), or all at
         once in clear_active_slots after a worker fatal.
         """
+        import threading
+        with self.__dict__.setdefault("_io_lock", threading.RLock()):
+            if getattr(self, "_result_events", None):
+                self._wake_result_waiter(batch_id)
+            try:
+                if getattr(self, "_result_writers", None):
+                    self._close_result_writer(batch_id)
+            except Exception as exc:
+                logger.exception("[POOL] Closing output for failed batch %s", batch_id)
+                error = f"{error}, output close: {exc}"
+            tracker = self._scheduling_pool.remove_batch_tracker(batch_id)
         purged = self._intake_pool.remove_batch_entries(batch_id)
         self._intake_pool.remove_batch_info(batch_id)
-        tracker = self._scheduling_pool.remove_batch_tracker(batch_id)
         self._pool_request_meta.pop(batch_id, None)
         counts = (
             {} if tracker is None
@@ -2452,13 +2501,24 @@ class BatchScheduler:
                     "code": "invalid_worker_logprobs", "status_code": 500,
                     "message": f"Cannot build requested logprobs: {exc}",
                 }}
-        recorded = self._scheduling_pool.record_request_result(
-            request_id, batch_id, failed=bool(result.get("error"))
-        )
-        if recorded is None:
-            return False
-        self._write_pool_completion(batch_id, request_id, result)
-        return recorded
+        # Cover both counting and appending so the last count cannot wake
+        # publication while another request still has unwritten bytes.
+        with self._result_lock:
+            recorded = self._scheduling_pool.record_request_result(
+                request_id, batch_id, failed=bool(result.get("error"))
+            )
+            if recorded is None:
+                return False
+            try:
+                self._write_pool_completion(batch_id, request_id, result)
+                if recorded:
+                    self._close_result_writer(batch_id)
+                    self._wake_result_waiter(batch_id)
+            except Exception as exc:
+                logger.exception("[POOL] Writing request %s failed", request_id)
+                self._discard_failed_batch(batch_id, f"output: {exc}")
+                return False
+            return recorded
 
     def with_live_request_counts(self, batch: BatchObject) -> BatchObject:
         """``batch`` as a client sees it.
@@ -2491,8 +2551,7 @@ class BatchScheduler:
         """
         meta = self._pool_request_meta.get(batch_id, {}).get(request_id)
         if not meta:
-            logger.warning(f"[POOL] No metadata for {request_id} in batch {batch_id}")
-            return
+            raise KeyError(f"No metadata for {request_id} in batch {batch_id}")
 
         error = result.get("error")
         if error:
@@ -2613,16 +2672,42 @@ class BatchScheduler:
         self, batch_id: str, request_id: str, result_item: dict
     ) -> None:
         """Append one BatchResultItem to the batch's incremental JSONL."""
+        import threading
         from pathlib import Path
-        output_path = (
-            Path(self.server_args.incremental_output_dir) / f"{batch_id}.jsonl"
-        )
+
+        line = json.dumps(result_item, ensure_ascii=False) + "\n"
+        if "_io_lock" not in self.__dict__:
+            self.__dict__.setdefault("_io_lock", threading.RLock())
+        with self._io_lock:
+            writers = self.__dict__.setdefault("_result_writers", {})
+            writer = writers.get(batch_id)
+            first = writer is None
+            if writer is None:
+                path = Path(self.server_args.incremental_output_dir) / f"{batch_id}.jsonl"
+                writer = path.open("a", encoding="utf-8")
+                writers[batch_id] = writer
+            if writer.write(line) != len(line):
+                raise OSError(f"Short write for request {request_id}")
+            # Make the first item visible to incremental readers immediately.
+            if first:
+                writer.flush()
+
+    @staticmethod
+    def _publish_result(source: Path, target: Path) -> None:
         try:
-            with open(output_path, "a") as f:
-                f.write(json.dumps(result_item, ensure_ascii=False) + "\n")
-                f.flush()
-        except Exception as e:
-            logger.error(f"[POOL] Failed to write completion for {request_id}: {e}")
+            os.link(source, target)
+            return
+        except FileExistsError:
+            raise
+        except OSError as exc:
+            logger.warning("[POOL] Hardlink to %s failed, copying: %s", target, exc)
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as tmp:
+            temp_path = Path(tmp.name)
+        try:
+            shutil.copy2(source, temp_path)
+            os.replace(temp_path, target)
+        finally:
+            temp_path.unlink(missing_ok=True)
 
     def _finalize_batch_output(
         self,
@@ -2641,46 +2726,41 @@ class BatchScheduler:
         tracker = self._scheduling_pool.get_batch_tracker(batch_id)
         output_file_id = f"file-{uuid.uuid4().hex}"
 
-        from pathlib import Path
-        incremental_path = (
-            Path(self.server_args.incremental_output_dir) / f"{batch_id}.jsonl"
-        )
-
-        if incremental_path.exists() and incremental_path.stat().st_size > 0:
-            import shutil
-            api_path = self.storage.files_dir / output_file_id
-            shutil.copy2(incremental_path, api_path)
-            output_path = self.storage.output_dir / f"{output_file_id}.jsonl"
-            shutil.copy2(incremental_path, output_path)
-        else:
-            # No incremental output available — write empty placeholder
-            output_path = self.storage.output_dir / f"{output_file_id}.jsonl"
-            output_path.write_text("")
-            logger.warning(
-                f"[POOL] Batch {batch_id}: no incremental output found, "
-                f"writing empty output"
+        self._close_result_writer(batch_id)
+        source = Path(self.server_args.incremental_output_dir) / f"{batch_id}.jsonl"
+        size = source.stat().st_size
+        if not size and tracker.total_requests:
+            raise ValueError(f"Empty output for batch {batch_id}")
+        api_path = self.storage.files_dir / output_file_id
+        output_path = self.storage.output_dir / f"{output_file_id}.jsonl"
+        # POSIX cannot atomically publish two directory entries together.
+        # Roll back each successful step until the batch status is durable.
+        with ExitStack() as rollback:
+            for target in (api_path, output_path):
+                self._publish_result(source, target)
+                rollback.callback(target.unlink, missing_ok=True)
+            output_meta = FileObject(
+                id=output_file_id,
+                bytes=size,
+                created_at=int(time.time()),
+                filename=output_path.name,
+                purpose=FilePurpose.BATCH_OUTPUT.value,
+                status=FileStatus.PROCESSED.value,
+                status_details=None,
+                checksum=None,
             )
-
-        output_meta = FileObject(
-            id=output_file_id,
-            bytes=output_path.stat().st_size,
-            created_at=int(time.time()),
-            filename=output_path.name,
-            purpose=FilePurpose.BATCH_OUTPUT.value,
-            status=FileStatus.PROCESSED.value,
-            status_details=None,
-            checksum=None,
-        )
-        self.storage.save_metadata(output_file_id, output_meta.dict())
-
-        completed_at = int(time.time())
-        self.storage.update_batch_status(
-            batch_id,
-            BatchStatus.COMPLETED,
-            completed_at=completed_at,
-            output_file_id=output_file_id,
-            request_counts=tracker_request_counts(tracker),
-        )
+            rollback.callback(self.storage.delete_file_metadata, output_file_id)
+            self.storage.save_metadata(output_file_id, output_meta.model_dump())
+            updated = self.storage.update_batch_status(
+                batch_id,
+                BatchStatus.COMPLETED,
+                completed_at=int(time.time()),
+                output_file_id=output_file_id,
+                request_counts=tracker_request_counts(tracker),
+            )
+            if updated is None:
+                raise LookupError(f"Missing batch {batch_id} during publication")
+            rollback.pop_all()
 
         # Clean up batch tracker, intake info, and request metadata
         self._scheduling_pool.remove_batch_tracker(batch_id)
