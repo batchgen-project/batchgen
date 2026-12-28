@@ -136,13 +136,30 @@ class StepScheduler:
             flags |= StepActionFlags.PHASE_INTERRUPT_REQUESTED
         return flags
 
-    def admission_ready(self, pool, local_uuids, free_pages):
+    def admission_ready(
+        self,
+        pool,
+        local_uuids,
+        free_pages,
+        *,
+        max_rank_bsz=None,
+        pending_load_count=0,
+        free_state_slots=None,
+    ):
         """O(1) between queue mutations; candidate demand uses allocator units.
 
         Waiting rows do not advance. Status/membership mutations invalidate
         the pool epoch, and bind invalidates local ownership after a boundary.
         Capacity is compared on every call without rescanning or sorting.
         """
+        if pending_load_count > 0:
+            return False
+        if max_rank_bsz is not None and max_rank_bsz > 0:
+            active_rows = len(self.controller.rows) if self.controller is not None else 0
+            if active_rows >= max_rank_bsz:
+                return False
+        if free_state_slots is not None and free_state_slots <= 0:
+            return False
         key = (pool, pool.scheduling_epoch)
         if key != self._admission_key:
             self._admission_min_pages = pool.minimum_resumable_pages(
