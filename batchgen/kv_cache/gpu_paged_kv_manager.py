@@ -2228,7 +2228,14 @@ class GPUPagedKVCacheManager:
 
 			pages = [key_to_gpu[key] for key in keys]
 			for page_id in pages:
-				refcounts[page_id] = refcounts.get(page_id, 0) + 1
+				prev = refcounts.get(page_id, 0)
+				new_count = prev + 1
+				refcounts[page_id] = new_count
+				if prev == 0:
+					self._tracked_refcount_len += 1
+				elif new_count == 2:
+					self._multi_ref_gpu_pages.add(page_id)
+					self._multi_ref_version += 1
 			page_tensor = torch.tensor(pages, dtype=torch.int32)
 			sid = int(seq_id)
 			sequences[sid] = _SequenceState(pages=page_tensor)
@@ -2710,6 +2717,7 @@ class GPUPagedKVCacheManager:
 
 		for seq_id in sequence_ids:
 			state = self._sequences.pop(seq_id)
+			self._exclusive_count_cache.pop(seq_id, None)
 			self._load_skip_leading_pages.pop(int(seq_id), None)
 			self._release_gpu_pages(state.pages)
 
@@ -3333,7 +3341,7 @@ class GPUPagedKVCacheManager:
 		if state.pages.device.type != "cpu":
 			raise RuntimeError("Sequence page ids must remain CPU allocator metadata")
 		fast_ok = (
-			hasattr(state, "sequence_id")
+			hasattr(state, "append_pages")
 			and getattr(self, "_tracked_refcounts_dict", None) is self._gpu_page_refcounts
 			and len(self._gpu_page_refcounts) == getattr(self, "_tracked_refcount_len", -1)
 		)
@@ -3345,10 +3353,11 @@ class GPUPagedKVCacheManager:
 			if (
 				cached is not None
 				and cached[0] == id(state)
-				and cached[1] == self._multi_ref_version
-				and cached[2] == n_pages
+				and cached[1] == id(state.pages)
+				and cached[2] == self._multi_ref_version
+				and cached[3] == n_pages
 			):
-				return cached[3]
+				return cached[4]
 		exclusive = 0
 		for page_id in state.pages.tolist():
 			count = self._gpu_page_refcounts.get(page_id, 0)
@@ -3358,6 +3367,7 @@ class GPUPagedKVCacheManager:
 		if fast_ok:
 			self._exclusive_count_cache[seq_id] = (
 				id(state),
+				id(state.pages),
 				self._multi_ref_version,
 				n_pages,
 				exclusive,
@@ -3908,7 +3918,7 @@ class GPUPagedKVCacheManager:
 		self._tracked_refcounts_dict: Dict[int, int] = self._gpu_page_refcounts
 		self._multi_ref_gpu_pages: set[int] = set()
 		self._multi_ref_version: int = 0
-		self._exclusive_count_cache: Dict[int, Tuple[int, int, int, int]] = {}
+		self._exclusive_count_cache: Dict[int, Tuple[int, int, int, int, int]] = {}
 		self._tracked_refcount_len: int = 0
 		self._shared_page_key_to_gpu_page: Dict[int, int] = {}
 		self._gpu_page_to_shared_key: Dict[int, int] = {}

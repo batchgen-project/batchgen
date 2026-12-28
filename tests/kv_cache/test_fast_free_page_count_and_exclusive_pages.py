@@ -99,11 +99,20 @@ def test_exclusive_counts_track_actual_shared_prefix_reclamation(monkeypatch):
         assert manager._sequences[101].pages.device.type == "cpu"
         assert manager.count_exclusive_gpu_pages(101) == 1
         assert manager.count_exclusive_gpu_pages(102) == 1
+        # Verify the O(1) cache actually engages on real _SequenceState rows.
+        assert 101 in manager._exclusive_count_cache
+        assert 102 in manager._exclusive_count_cache
+        orig_pages_102 = manager._sequences[102].pages
+        # Second call with unchanged multi-ref version must hit cache without scanning.
+        assert manager.count_exclusive_gpu_pages(102) == 1
         free = manager.free_page_count_fast()
         manager.free_pages_for_sequences([101])
         assert manager.free_page_count_fast() == free + 1
-        # The shared keyed prefix now has a sole owner and is reclaimable.
+        # The shared keyed prefix now has a sole owner and is reclaimable;
+        # zero multi-ref pages remain, so fast path returns numel() directly.
+        assert not manager._multi_ref_gpu_pages
         assert manager.count_exclusive_gpu_pages(102) == 3
+        assert manager._sequences[102].pages is orig_pages_102
         manager.free_pages_for_sequences([102])
         assert manager.free_page_count_fast() == free + 4
         with pytest.raises(KeyError):
