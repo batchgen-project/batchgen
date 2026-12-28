@@ -142,6 +142,12 @@ _DSA_PAGE_SPLIT_INDEXER_EXTENSIONS = (
     "batchgen_kernels.attention._C_dsa_fast_topk",
 )
 
+# Kimi-K3.1 DSA extensions: page-split indexer plus the decode context-parallel
+# NVLink workspace (sharded top-k merge and LSE combine).
+_K31_DSA_EXTENSIONS = _DSA_PAGE_SPLIT_INDEXER_EXTENSIONS + (
+    "batchgen_kernels.attention._C_dcp_nvlink",
+)
+
 # AOT extensions the GLM-5 DSA decode path loads on top of the common set.
 # They are listed per contract rather than in _COMMON_EXTENSIONS because a
 # model that never takes the DSA decode path must not be refused for them.
@@ -385,7 +391,7 @@ _CONTRACTS: dict[str, RuntimeContract] = {
     # index keys (paged on decode, causal on prefill).
     "kimi_k31": RuntimeContract(
         modules=("flash_attn_interface", "flash_mla", "libucx"),
-        extensions=_KDA_EXTENSIONS + _DSA_PAGE_SPLIT_INDEXER_EXTENSIONS,
+        extensions=_KDA_EXTENSIONS + _K31_DSA_EXTENSIONS,
         hopper_extensions=_KDA_HOPPER_EXTENSIONS,
         require_deepgemm=True,
         capabilities=((9, 0), (10, 0), (10, 3), (12, 0)),
@@ -492,7 +498,7 @@ def _blackwell_kimi_contract(contract: RuntimeContract) -> RuntimeContract:
     requirement (paged and causal MQA logits, SM100-family kernels) carry over.
     """
     dsa = tuple(
-        name for name in _DSA_PAGE_SPLIT_INDEXER_EXTENSIONS
+        name for name in _K31_DSA_EXTENSIONS
         if name in contract.extensions and name not in _SM103A_EXTENSIONS
     )
     return RuntimeContract(
