@@ -121,8 +121,8 @@ class GptOssPlanner(BasePlanner):
             # No module buffer swapping needed - all experts resident
             self.config.GPU_Buffer_Config.num_decoding_module_buffer["routed_expert"] = 0
 
-        # GPT-OSS does NOT have shared experts - set buffer counts to 0
-        self.config.GPU_Buffer_Config.num_prefill_module_buffer["shared_expert"] = 0
+        # GPT-OSS does NOT have shared experts - no decode slots (the prefill
+        # ring is planned by _prefill_streamed_modules_per_layer).
         self.config.GPU_Buffer_Config.num_decoding_module_buffer["shared_expert"] = 0
 
         # In-wave prefix pool: the prefill HBM budget the pool planner may
@@ -131,6 +131,16 @@ class GptOssPlanner(BasePlanner):
         # the worker fails loudly if a chunk's allocated peak passes this
         # value, so an undersized budget cannot corrupt a wave.
         self.config.Module_Batching_Config.prefill_prefix_pool_workspace_bytes = 16 * 2**30
+
+    def _prefill_streamed_modules_per_layer(self) -> dict:
+        """Prefill streams one attention per layer; the routed experts are
+        resident (zero ring slots) unless EP offloading streams every one of
+        them (the PSM's prefill copy task lists all of a layer's experts
+        exactly when ``EP_Config.enable_offloading``); no shared expert."""
+        streamed_experts = (
+            self.NUM_EXPERTS if self.config.EP_Config.enable_offloading else 0
+        )
+        return {"attn": 1, "routed_expert": streamed_experts, "shared_expert": 0}
 
     def get_module_shapes(self) -> dict:
         """Return GPT-OSS-120B specific tensor shapes."""

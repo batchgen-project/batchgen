@@ -66,7 +66,9 @@ class KimiK25Planner(BasePlanner):
         """K2.5-specific config adjustments.
 
         K2.5 uses INT4 W4A16 experts which are ~30MB each (not 2.4GB like FP8/BF16).
-        Override expert memory calculations.
+        Override expert memory calculations. The prefill weight rings are the
+        base planner's two layers of the replicated streamed prefill (attn 2,
+        shared_expert 2, routed_expert 2 x 384 = 768 slots per GPU).
         """
         # INT4 expert size: ~30MB per expert (vs 2.4GB for FP8/BF16)
         # With 384 experts / 8 ranks = 48 experts per rank.
