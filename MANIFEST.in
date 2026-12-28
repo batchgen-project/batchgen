@@ -6,3 +6,4 @@ recursive-include batchgen *.json *.parquet *.jinja *.model
 graft batchgen/core
 graft batchgen/external
 graft batchgen/ops/normalization
+include requirements.txt requirements-cu*.txt
