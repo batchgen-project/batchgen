@@ -28,6 +28,9 @@
 <!-- news-rewrite-ack 2026/12: tighten README News entries to 2-3 lines max with doc links per revised News template -->
 <!-- news-rewrite-ack 2026/12: add tencent/Hy4-FP8 block-FP8 Hopper support to the 2026/12 HY4-A49B News entry -->
 <!-- news-rewrite-ack 2026/12: add SM120 deployment guide link to the 2026/12 DeepSeek-V4.1-Flash-1214 News entry -->
+- **2026/12 — [Kimi-K3.1-Pro (`moonshotai/Kimi-K3.1-Pro`)](docs/articles/2026-12-kimi-k3.1-pro-b300.md) on 1×8 B300 (`v1.1.5`).**
+  Adds Blackwell `sm103a` serving with native MXFP4 resident EP=8 decode, DP=8 prefill, DCP=8 NVLink combine, and prefix caching.
+  See the [release article](docs/articles/2026-12-kimi-k3.1-pro-b300.md), [B300](docs/deploy-kimi-k3.1-b300.md) / [H20](docs/deploy-kimi-k3.1-h20.md) guides, and [`benchmarks/`](benchmarks/).
 - **2026/12 — [DeepSeek-V4.1-Flash-1214 (`deepseek-ai/DeepSeek-V4.1-Flash-1214`)](docs/articles/2026-12-deepseek-v4.1-flash-1214.md) on 1×8 H200 & SM120.**
   Adds Hopper varlen prefill, prefix caching, DeepGEMM MoE/indexer, SM120 native FP4/MXFP8 decode, ViT, and DSpark.
   See the [release article](docs/articles/2026-12-deepseek-v4.1-flash-1214.md), [H200](docs/deploy-deepseek-v4.1-flash-h200.md) / [SM120](docs/deploy-deepseek-v4.1-flash-sm120.md) guides, and [`benchmarks/`](benchmarks/).
@@ -79,6 +82,7 @@ Full settings and reproduction scripts: [`benchmarks/`](benchmarks/).
 
 | Model and hardware | Workload | BatchGen | Best tuned reference | Faster engine |
 | --- | --- | ---: | ---: | ---: |
+| [Kimi-K3.1-Pro](https://huggingface.co/moonshotai/Kimi-K3.1-Pro) (2.9T, MXFP4), 1×8 B300 | LiveCodeBench (`n=1,024`) · Mixed eval (`n=2,048`) · Grouped 64K QA (`n=512`) · Distinct 64K QA (`n=312`) | 486.1 s · 536.0 s · 476.4 s (`87.40%` saved) · 696.8 s | SGLang 0.5.23 · TP=8 × DCP=8 + `512 GiB` HiCache Host-KV (1:1 parity vs BatchGen `512 GiB`): 852.1 s · 931.6 s · 933.2 s · 1,007.1 s | **BG 1.75× · 1.74× · 1.96× · 1.45×** *(4/4)* |
 | [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) (MXFP8/MXFP4), 1×8 H200 | LiveCodeBench (`n=1,024`) · Mixed eval (`n=2,048`) · Grouped 64K QA (`n=512`) · Distinct 64K QA (`n=312`) | 240.6 s · 480.6 s · 321.8 s · 501.6 s | SGLang 1.0.0 · TP=8 × EP=8 + `480 GiB` HiCache Host-KV (1:1 parity vs BatchGen `473 GiB`): 453.3 s · 619.0 s · 331.7 s · 530.7 s | **BG 1.88× · 1.29× · 1.03× · 1.06×** *(4/4)* |
 | [HY4-A49B](https://huggingface.co/tencent/Hy4) (BF16 text), 4×8 H20 | LiveCodeBench code/reasoning replay: 1,024 prompts, exact-length replay (`525,883` prompt / `3,622,084` completion tokens) | 947.4 s | vLLM 0.35 · DP=4 × TP=8 × EP=32 tuned Arm A2 (`0` preemptions): 1,764.3 s | **BatchGen 1.86×** |
 | [HY4-A49B](https://huggingface.co/tencent/Hy4) (BF16 text), 4×8 H20 | Mixed eval replay (MMLU-Pro + LongBench): 2,048 prompts (`2,796,546` prompt / `5,324,779` completion tokens) | 1,696.7 s | vLLM 0.35 · DP=4 × TP=8 × EP=32 tuned Arm A2 (`0` preemptions): 3,203.0 s | **BatchGen 1.89×** |
@@ -98,6 +102,8 @@ We publish the grouped row even though the tuned reference wins it: at an
 tool, and the row documents exactly where that crossover sits. BatchGen's
 advantage concentrates where reuse cannot help — long distinct contexts and
 long forced decodes under heavy oversubscription.
+
+The 2026/12 Kimi-K3.1-Pro B300 row uses the `v1.1.5` Blackwell `sm103a` release build (`--enable-prefix-cache`, `512 GiB` Host KV, `0` post-readiness compiles/captures; see the [Kimi-K3.1-Pro B300 release article](docs/articles/2026-12-kimi-k3.1-pro-b300.md) and [B300 deployment guide](docs/deploy-kimi-k3.1-b300.md)).
 
 The 2026/12 DeepSeek-V4.1-Flash-1214 row uses the Wave-2 Hopper build (`be3c515eb`, `--enable-prefix-cache`, `0` post-readiness compiles/captures; see the [DeepSeek-V4.1-Flash-1214 release article](docs/articles/2026-12-deepseek-v4.1-flash-1214.md) and [H200 deployment guide](docs/deploy-deepseek-v4.1-flash-h200.md)).
 

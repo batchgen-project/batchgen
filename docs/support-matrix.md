@@ -18,13 +18,19 @@ This page is the README-specific map of current model support. It is deliberatel
 | DeepSeek-R1 / V3 | 671B | FP8 | 2×8 H20 guide; H200 evaluation | Documented deployment · Benchmark evidence | Published OSDI'26 BCT results: 1.66× faster than SGLang-Opt on 16×H20 for 8K → 2K. |
 | Kimi-K2.5 | 1.04T | INT4 / W4A16 | 16× H20 long-context campaign | Benchmark evidence | 255K prefill comparison uses SGLang 0.5.9 DP8/TP16: 1.61× faster in the recorded workload. |
 | Kimi-K3 | 2.8T | MXFP4, 896 experts | 2×8 H200; 4×8 H20 guides | Documented deployment · Benchmark evidence | Exact-64K comparison uses SGLang 0.5.18 TP16/EP16: 1.42× faster in the recorded workload. |
-| Kimi-K3.1-Pro | 2.8T | MXFP4, 896 experts + DSA indexer | 4×8 H20 guide | Documented deployment | Gated sparse attention on the 24 full-attention layers; validated end to end with an MMLU-Pro smoke and a 512-request mixed eval batch. Hopper (sm90a) only. |
+| Kimi-K3.1-Pro (`moonshotai/Kimi-K3.1-Pro`) | 2.9T (93L: 69 KDA + 24 MLA/DSA, 896E MXFP4 top-16 + 2 shared) | Native MXFP4 + FP8 E4M3 primary KV & FP8 paged DSA indexer | 1×8 NVIDIA B300 (Blackwell `sm103a`) · 4×8 H20 (Hopper `sm90a`) | Documented deployment · Benchmark evidence (B300) | Single-node `1×8 B300` (`sm103a`) native MXFP4 resident EP=8 decode (`bg_sm100`), DP=8 prefill with two-layer expert streaming rings & NVLS reduce-scatter, decode context-parallel (`DCP=8`) NVLink combine (`_C_dcp_nvlink`), fused AttnRes RMSNorm & NVLink all-reduce, KDA QKV conv1d & FlashInfer fused KDA decode, packed FP8 host KV + batched KDA state DMA (`512 GiB` Host KV), page-level prefix caching (`--enable-prefix-cache`), overlapped CPU Gloo `StepScheduler`, and whole-model decode CUDA graphs (`0` post-readiness compiles across 8 ranks). **1×8 B300 4-suite exact-length BCT replays** vs SGLang `0.5.23` `s3b_hicache` (`512 GiB` HiCache Host-KV 1:1 parity, `0`-diff completion tokens across `3,896` requests): **`1.75×`** on LiveCodeBench (`486.12 s` vs `852.13 s`), **`1.74×`** on MMLU-Pro + LongBench (`535.97 s` vs `931.58 s`), **`1.96×`** on NarrativeQA-64K Grouped (`476.36 s` vs `933.22 s`, **`87.40%` prompt saved**), **`1.45×`** on NarrativeQA-64K Distinct (`696.81 s` vs `1,007.13 s`) — **`1.70×`** 4-suite aggregate (`4/4` wins). Matched single-wave decode beats locked SGLang `0.5.23` per-tier best on `9/9` tiers (`B=1` `7.60 ms` `1.03×` through `B=512` `63.20 ms` `1.06×`; unified BCT-server `DCP=8` + prefix-ON decode `7.9..66.9 ms/step`); MMLU-Pro `n=128` **`91.41%`** (`117/128`, `0` extraction errors); 64K in-wave + cross-wave prefix parity verified (`6/6` exact prompt tokens); live `/v1/workers/restart` verified (`486.74 s`, `0` batch errors). Also documented on `4×8 H20` (Hopper `sm90a`). See the [Kimi-K3.1-Pro B300 release article](articles/2026-12-kimi-k3.1-pro-b300.md), [B300 deployment guide](deploy-kimi-k3.1-b300.md), and [H20 deployment guide](deploy-kimi-k3.1-h20.md). |
 | GLM-5 / GLM-5.1 | 754B (≈40B active) | FP8 | H20 support note | Documented deployment | Deployment and validation instructions are available; performance coverage is workload-dependent. |
 | GLM-5.2 | 753B MoE | FP8 | 1×8 H200 guide and long-context prefill campaign | Documented deployment · Benchmark evidence | The pure-DP8 `8×1M` comparison uses the best completed SGLang 0.5.18 chunk/offload point: 1.71× faster in the recorded workload. Final installed-wheel replay remains required. |
 | GLM-5.3 | 753B MoE | FP8 | 1×8 H200 deployment guide and MMLU-Pro qualification | Documented deployment | A 2,048-request MMLU-Pro batch completed without worker errors on the qualified configuration. Shares the GLM-5.2 architecture and long-context prefill path. |
 | GPT-OSS-120B | 117B (≈5.1B active) | MXFP4 | H20 deployment guide | Documented deployment · Experimental | Functional path is documented; no comparable recent end-to-end advantage is claimed here. |
 | MiniMax-M2.5 | 230B (≈10B active) | FP8 | H20 testbed | Experimental | Registered and tested; broader deployment and performance coverage is still being expanded. |
 | Kimi-Linear-48B-A3B | 48B | BF16 | Development testbed | Experimental | Useful for integration testing; not a current headline performance target. |
+
+### Known limitations in v1.1.5
+
+- Kimi-K3.1-Pro (`moonshotai/Kimi-K3.1-Pro`) Blackwell benchmark coverage in `v1.1.5` targets single-node **`1×8 NVIDIA B300` (`sm103a`)** using a native MXFP4 converted checkpoint (`--expert-weight-layout native`).
+- `--enable-deepep` remains unsupported for Kimi-K3.1-Pro; decode uses native NCCL/NVLink expert-parallel exchange.
+- Because `moonshotai/Kimi-K3.1-Pro` omits a Jinja `chat_template`, BatchGen's HuggingFace-exact `encoding_k3.py` appends the 3-token thinking-open marker whereas SGLang `0.5.23` omits it (`bg - sgl == 3` prompt tokens per request across all `3,896` BCT requests; `0`-diff completion tokens).
 
 ### Known limitations in v1.1.4
 
@@ -57,6 +63,8 @@ For a production rollout, start from the deployment guide, confirm the checkpoin
 
 ## Related guides
 
+- [Kimi-K3.1-Pro (`moonshotai/Kimi-K3.1-Pro`) on Blackwell B300](deploy-kimi-k3.1-b300.md)
+- [Kimi-K3.1-Pro (`moonshotai/Kimi-K3.1-Pro`) on H20](deploy-kimi-k3.1-h20.md)
 - [DeepSeek-V4.1-Flash-1214 (`deepseek-ai/DeepSeek-V4.1-Flash-1214`) on H200](deploy-deepseek-v4.1-flash-h200.md)
 - [DeepSeek-V4.1-Flash-1214 (`deepseek-ai/DeepSeek-V4.1-Flash-1214`) on Blackwell SM120](deploy-deepseek-v4.1-flash-sm120.md)
 - [HY4-A49B (`tencent/Hy4` & `tencent/Hy4-FP8`) on H20](deploy-hy4-h20.md)
