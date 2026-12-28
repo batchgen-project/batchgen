@@ -23,7 +23,7 @@ import os
 import sys
 from typing import Optional
 
-_LOGGER = logging.getLogger(__name__)
+logger = logging.getLogger(__name__)
 
 #: Compute capability -> the ``BUILD_ARCH`` whose build carries its device code.
 DEVICE_BUILD_ARCH = {
@@ -56,7 +56,7 @@ def visible_device_build_arch() -> Optional[str]:
     try:
         import torch
     except ImportError:
-        _LOGGER.warning(
+        logger.warning(
             "torch is unavailable; skipping visible GPU build-arch detection")
         return None
     if not torch.cuda.is_available():
