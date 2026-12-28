@@ -196,6 +196,7 @@ class ContextParallelKV:
                 if not torch.cuda.is_available() or dtype != torch.bfloat16:
                     raise ValueError("requires CUDA and BF16 partials")
             except (ImportError, OSError, ValueError) as exc:
+                logger.warning("DCP NVLink import/capability check failed: %s", exc)
                 error = exc
             if not self._combine_setup_failed(error, "DCP NVLink"):
                 try:

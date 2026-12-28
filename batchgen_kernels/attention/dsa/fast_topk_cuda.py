@@ -8,7 +8,11 @@ and never compiled at runtime.
 
 from __future__ import annotations
 
+import logging
+
 import torch
+
+logger = logging.getLogger(__name__)
 
 _MODULE = None
 _TOPK = 2048
@@ -187,7 +191,8 @@ def fuse_q_fp8_head_gates_pdl(
 def _try_get_module():
     try:
         return _get_module()
-    except ImportError:
+    except ImportError as exc:
+        logger.warning("batchgen_kernels.attention._C_dsa_fast_topk unavailable: %s", exc)
         return None
 
 

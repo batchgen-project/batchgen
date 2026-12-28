@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Callable, Optional
 
 import torch
 import torch.nn.functional as F
+
+logger = logging.getLogger(__name__)
 
 
 MODULE_CONTRACT = {
@@ -134,7 +137,8 @@ def _flashinfer_varlen_prefill(
         return q.new_empty((0, q.shape[1], v.shape[2]))
     try:
         from flashinfer import BatchPrefillWithRaggedKVCacheWrapper
-    except ImportError:
+    except ImportError as exc:
+        logger.warning("flashinfer top-level ragged wrapper unavailable (%s); trying flashinfer.prefill", exc)
         from flashinfer.prefill import BatchPrefillWithRaggedKVCacheWrapper
     scale = q.shape[-1] ** -0.5 if softmax_scale is None else softmax_scale
     signature = (q_lengths, k_lengths, q.shape[1:], k.shape[1:], v.shape[1:],

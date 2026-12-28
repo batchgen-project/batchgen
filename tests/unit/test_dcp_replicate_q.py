@@ -1,5 +1,6 @@
 """The DSA decode query layout, from checkpoint rows to absorbed heads."""
 
+import logging
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -15,7 +16,8 @@ from batchgen.models.moonshotai.kimi_linear.Parallel_Strategy_Manager import (
 
 try:
     from batchgen.ops.gemm.small_m_bf16 import small_m_bf16_linear
-except ImportError:
+except ImportError as exc:
+    logging.warning("small_m_bf16_linear unavailable in unit test environment: %s", exc)
     small_m_bf16_linear = None
 
 pytestmark = pytest.mark.skipif(

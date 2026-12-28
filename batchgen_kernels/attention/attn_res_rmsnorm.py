@@ -7,11 +7,14 @@ production so no per-worker JIT build ever triggers during decode.
 
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 import torch
 
 from batchgen_kernels import load_extension
+
+logger = logging.getLogger(__name__)
 
 _ext = None
 _ext_tried = False
@@ -26,7 +29,8 @@ def _get_ext():
                 "batchgen_kernels.attention._C_attn_res_rmsnorm",
                 allow_dev_jit=False,
             )
-        except ImportError:
+        except ImportError as exc:
+            logger.warning("batchgen_kernels.attention._C_attn_res_rmsnorm unavailable: %s", exc)
             _ext = None
     return _ext
 

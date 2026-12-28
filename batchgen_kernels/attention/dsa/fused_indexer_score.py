@@ -22,10 +22,13 @@ v1 baseline (scoring kernel only): 15-21× over Torch
 v2: CUDA WGMMA wq_b + PyTorch RoPE/Hadamard — 8-17× full pipeline
 """
 
+import logging
 import torch
 import triton
 import triton.language as tl
 import math
+
+logger = logging.getLogger(__name__)
 
 from batchgen_kernels.attention.dsa.fast_topk_cuda import (
     fast_topk_2048,
@@ -552,7 +555,8 @@ def compute_head_gates(hidden_states, weights_proj_weight, n_heads, head_dim):
                 compute_head_gates_bf16_cuda,
                 has_compute_head_gates_bf16,
             )
-        except ImportError:
+        except ImportError as exc:
+            logger.warning("fast_topk_cuda head-gate kernel unavailable: %s", exc)
             has_compute_head_gates_bf16 = None
         if has_compute_head_gates_bf16 is not None and has_compute_head_gates_bf16():
             out = compute_head_gates_bf16_cuda(hidden_2d, w_fp32, scale)

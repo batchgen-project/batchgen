@@ -9,9 +9,13 @@ time.
 
 from __future__ import annotations
 
+import logging
+
 import torch
 
 from batchgen_kernels import load_extension
+
+logger = logging.getLogger(__name__)
 
 _ext = None
 _ext_tried = False
@@ -27,7 +31,8 @@ def _get_ext():
                 "batchgen_kernels.conv1d._C_kda_qkv_conv1d",
                 allow_dev_jit=False,
             )
-        except ImportError:
+        except ImportError as exc:
+            logger.warning("batchgen_kernels.conv1d._C_kda_qkv_conv1d unavailable: %s", exc)
             _ext = None
     return _ext
 
