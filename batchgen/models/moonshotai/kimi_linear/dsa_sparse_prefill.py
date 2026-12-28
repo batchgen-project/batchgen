@@ -44,11 +44,14 @@ is the identity whenever a row sees at most ``index_topk`` keys.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Tuple
 
 import torch
 import torch.nn.functional as F
+
+logger = logging.getLogger(__name__)
 
 from batchgen.ops.attention.mla.sparse_dispatch import (
     SparseMlaShapeError,
@@ -341,7 +344,8 @@ def _score_and_select_prefill(
             has_quant_strided_q_and_weights,
             quant_strided_q_and_weights_cuda,
         )
-    except ImportError:
+    except ImportError as exc:
+        logger.warning("CUDA quant_strided_q_and_weights kernel unavailable: %s", exc)
         has_quant_strided_q_and_weights = None
         quant_strided_q_and_weights_cuda = None
 

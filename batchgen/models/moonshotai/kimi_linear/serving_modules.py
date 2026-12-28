@@ -1188,7 +1188,8 @@ def _flashinfer_kda_backend(device):
         return None
     try:
         from flashinfer import kda_decode
-    except (ImportError, OSError, RuntimeError):
+    except (ImportError, OSError, RuntimeError) as exc:
+        logger.warning("flashinfer kda_decode backend unavailable: %s", exc)
         return None
     backend = getattr(kda_decode, "fused_kda_decode", None)
     if not getattr(kda_decode, "_FUSED_KDA_DECODE_AVAILABLE", False) or not callable(backend):
@@ -1500,7 +1501,8 @@ def _strided_gated_rmsnorm(module, o, z, *, out):
                 strided_gated_rmsnorm_cuda,
                 supports_strided_gated_rmsnorm_cuda,
             )
-        except ImportError:
+        except ImportError as exc:
+            logger.warning("CUDA strided_gated_rmsnorm kernel unavailable: %s", exc)
             supports_strided_gated_rmsnorm_cuda = None
             strided_gated_rmsnorm_cuda = None
         if (
@@ -1769,7 +1771,8 @@ def _flashinfer_kda_prefill_backend(device):
     try:
         from flashinfer.cute_dsl.availability import is_cute_dsl_available
         from flashinfer.kda import recurrent_kda
-    except ImportError:
+    except ImportError as exc:
+        logger.warning("flashinfer recurrent_kda backend unavailable: %s", exc)
         return None
     if callable(recurrent_kda) and is_cute_dsl_available():
         from functools import partial

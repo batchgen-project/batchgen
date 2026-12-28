@@ -133,7 +133,8 @@ def situ_and_mul_triton(
             situ_and_mul_cuda,
             supports_situ_and_mul_cuda,
         )
-    except ImportError:
+    except ImportError as exc:
+        logging.warning("CUDA situ_and_mul kernel unavailable: %s", exc)
         supports_situ_and_mul_cuda = None
         situ_and_mul_cuda = None
     if supports_situ_and_mul_cuda is not None and supports_situ_and_mul_cuda(x2, out=y):

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import importlib.util
+import logging
 import pathlib
 import sys
 from types import SimpleNamespace
@@ -48,8 +49,8 @@ def _load_compute_head_gates():
         )
 
         return compute_head_gates
-    except ImportError:
-        pass
+    except ImportError as exc:
+        logging.warning("fused_indexer_score unavailable in unit test environment: %s", exc)
     src = (
         KERNELS_ROOT / "attention" / "dsa" / "fused_indexer_score.py"
     ).read_text()

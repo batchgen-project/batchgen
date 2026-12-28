@@ -1606,7 +1606,8 @@ class StreamedSP8MXFP4MoELayer(StreamTransport):
                     has_unpack_meta_wire,
                     unpack_meta_wire_cuda,
                 )
-            except ImportError:
+            except ImportError as exc:
+                logging.warning("CUDA unpack_meta_wire kernel unavailable: %s", exc)
                 has_unpack_meta_wire = None
             if has_unpack_meta_wire is not None and has_unpack_meta_wire():
                 unpack_meta_wire_cuda(meta_wire, count, sf_out, ids_out, weights_out)

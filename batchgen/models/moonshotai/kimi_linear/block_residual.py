@@ -47,10 +47,13 @@ Import-light on purpose (torch only, no relative imports): a test can
 file-path load this module without importing ``batchgen`` or ``fla``.
 """
 
+import logging
 from typing import Optional
 
 import torch
 import torch.nn as nn
+
+logger = logging.getLogger(__name__)
 
 # ============================================================================
 #  Depth mixer (memory-lean)
@@ -365,7 +368,8 @@ def apply_attn_res_rmsnorm(
                     attn_res_rmsnorm_cuda,
                     supports_attn_res_rmsnorm_cuda,
                 )
-            except ImportError:
+            except ImportError as exc:
+                logger.warning("CUDA attn_res_rmsnorm kernel unavailable: %s", exc)
                 supports_attn_res_rmsnorm_cuda = None
                 attn_res_rmsnorm_cuda = None
             if supports_attn_res_rmsnorm_cuda is not None:
@@ -456,7 +460,8 @@ def apply_attn_res_rmsnorm_add(
                     attn_res_rmsnorm_cuda,
                     supports_attn_res_rmsnorm_cuda,
                 )
-            except ImportError:
+            except ImportError as exc:
+                logger.warning("CUDA attn_res_rmsnorm kernel unavailable: %s", exc)
                 supports_attn_res_rmsnorm_cuda = None
                 attn_res_rmsnorm_cuda = None
             if supports_attn_res_rmsnorm_cuda is not None:
@@ -588,7 +593,8 @@ def apply_attn_res_rmsnorm_gathered_add(
                     attn_res_rmsnorm_cuda,
                     supports_attn_res_rmsnorm_cuda,
                 )
-            except ImportError:
+            except ImportError as exc:
+                logger.warning("CUDA attn_res_rmsnorm kernel unavailable: %s", exc)
                 supports_attn_res_rmsnorm_cuda = None
                 attn_res_rmsnorm_cuda = None
             if supports_attn_res_rmsnorm_cuda is not None:

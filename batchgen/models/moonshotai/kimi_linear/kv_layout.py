@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import logging
+
 import torch
+
+logger = logging.getLogger(__name__)
 
 from batchgen.config.config import HostPagedKVConfig
 
@@ -476,7 +480,8 @@ def fused_sigmoid_mul_triton(
                 fused_sigmoid_mul_bf16_cuda,
                 has_fused_sigmoid_mul_bf16,
             )
-        except ImportError:
+        except ImportError as exc:
+            logger.warning("CUDA fused_sigmoid_mul_bf16 kernel unavailable: %s", exc)
             has_fused_sigmoid_mul_bf16 = None
         if has_fused_sigmoid_mul_bf16 is not None and has_fused_sigmoid_mul_bf16():
             return fused_sigmoid_mul_bf16_cuda(x, gate_raw, out)

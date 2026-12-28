@@ -17,6 +17,7 @@ from __future__ import annotations
 import ast
 import importlib
 import importlib.util
+import logging
 import re
 import sys
 import types
@@ -46,8 +47,8 @@ def _ensure_triton_stub(monkeypatch) -> None:
     try:
         importlib.import_module("triton")
         return
-    except ImportError:
-        pass
+    except ImportError as exc:
+        logging.warning("triton unavailable in CPU unit test environment: %s", exc)
     fake_triton = types.ModuleType("triton")
     fake_triton.jit = lambda *a, **kw: (lambda fn: fn)
     fake_triton.autotune = lambda *a, **kw: (lambda fn: fn)
@@ -68,7 +69,8 @@ def _ensure_triton_stub(monkeypatch) -> None:
 def _load_topk_mod(monkeypatch=None):
     try:
         return importlib.import_module("batchgen_kernels.attention.dsa.fast_topk_cuda")
-    except ImportError:
+    except ImportError as exc:
+        logging.warning("fast_topk_cuda import failed before triton stub (%s); retrying with stub", exc)
         if monkeypatch is not None:
             _ensure_triton_stub(monkeypatch)
             return importlib.import_module(
