@@ -15,6 +15,7 @@
 // returns everything.
 
 #include <cuda.h>
+#include <cuda_runtime_api.h>
 
 #include <cstdint>
 #include <stdexcept>
@@ -52,34 +53,14 @@ inline size_t vmm_padded_bytes(int device, int64_t bytes) {
 class VmmRingSegment {
   public:
     VmmRingSegment(int device, int64_t bytes) : device_(device) {
-        mapped_bytes_ = vmm_padded_bytes(device, bytes);
-        CUmemAllocationProp prop = {};
-        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-        prop.location.id = device;
-        prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+        select_device();
+        mapped_bytes_ = vmm_padded_bytes(device_, bytes);
         vmm_check(cuMemAddressReserve(&va_, mapped_bytes_, 0, 0, 0),
                   "cuMemAddressReserve");
         try {
-            vmm_check(cuMemCreate(&handle_, mapped_bytes_, &prop, 0),
-                      "cuMemCreate");
+            resume();
         } catch (...) {
-            cuMemAddressFree(va_, mapped_bytes_);
-            throw;
-        }
-        try {
-            vmm_check(cuMemMap(va_, mapped_bytes_, 0, handle_, 0), "cuMemMap");
-            CUmemAccessDesc access = {};
-            access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-            access.location.id = device;
-            access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-            vmm_check(cuMemSetAccess(va_, mapped_bytes_, &access, 1),
-                      "cuMemSetAccess");
-            vmm_check(cuMemsetD8(va_, 0, mapped_bytes_), "cuMemsetD8");
-        } catch (...) {
-            cuMemUnmap(va_, mapped_bytes_);
-            cuMemRelease(handle_);
-            cuMemAddressFree(va_, mapped_bytes_);
+            destroy();
             throw;
         }
     }
@@ -87,14 +68,55 @@ class VmmRingSegment {
     VmmRingSegment(const VmmRingSegment&) = delete;
     VmmRingSegment& operator=(const VmmRingSegment&) = delete;
 
-    ~VmmRingSegment() {
-        cuMemUnmap(va_, mapped_bytes_);
-        cuMemRelease(handle_);
-        cuMemAddressFree(va_, mapped_bytes_);
+    ~VmmRingSegment() { destroy(); }
+
+    // Tensor views retain the reservation across phases. The owner drains
+    // producers, consumers and peer imports before dropping the pages.
+    void suspend() {
+        if (!owns_handle_) return;
+        select_device();
+        if (mapped_) {
+            vmm_check(cuMemUnmap(va_, mapped_bytes_), "cuMemUnmap");
+            mapped_ = false;
+        }
+        vmm_check(cuMemRelease(handle_), "cuMemRelease");
+        owns_handle_ = false;
+    }
+
+    void resume() {
+        if (mapped_) return;
+        if (owns_handle_) {
+            throw std::runtime_error("VMM ring handle release incomplete");
+        }
+        select_device();
+        CUmemAllocationProp prop = {};
+        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        prop.location.id = device_;
+        prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+        vmm_check(cuMemCreate(&handle_, mapped_bytes_, &prop, 0), "cuMemCreate");
+        owns_handle_ = true;
+        try {
+            vmm_check(cuMemMap(va_, mapped_bytes_, 0, handle_, 0), "cuMemMap");
+            mapped_ = true;
+            CUmemAccessDesc access = {};
+            access.location = prop.location;
+            access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+            vmm_check(cuMemSetAccess(va_, mapped_bytes_, &access, 1),
+                      "cuMemSetAccess");
+            vmm_check(cuMemsetD8(va_, 0, mapped_bytes_), "cuMemsetD8");
+        } catch (...) {
+            suspend();
+            throw;
+        }
     }
 
     // The caller owns the returned fd and closes it after the peers imported.
     int export_fd() const {
+        if (!mapped_) {
+            throw std::runtime_error("Cannot export a suspended VMM ring");
+        }
+        select_device();
         int fd = -1;
         vmm_check(cuMemExportToShareableHandle(
                       &fd, handle_, CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
@@ -108,6 +130,23 @@ class VmmRingSegment {
     int device() const { return device_; }
 
   private:
+    void select_device() const {
+        const auto result = cudaSetDevice(device_);
+        if (result != cudaSuccess) {
+            throw std::runtime_error(std::string("cudaSetDevice failed: ") +
+                                     cudaGetErrorString(result));
+        }
+    }
+
+    void destroy() noexcept {
+        cudaSetDevice(device_);
+        if (mapped_) cuMemUnmap(va_, mapped_bytes_);
+        if (owns_handle_) cuMemRelease(handle_);
+        cuMemAddressFree(va_, mapped_bytes_);
+    }
+
+    bool mapped_ = false;
+    bool owns_handle_ = false;
     int device_ = -1;
     CUdeviceptr va_ = 0;
     CUmemGenericAllocationHandle handle_ = 0;

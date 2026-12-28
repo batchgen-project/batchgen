@@ -152,8 +152,7 @@ void GPU_Weight_Buffer::append_ring_slots_(const std::string& module_type,
             .requires_grad(false);
     // The segment is VMM-backed so the replica transport can export it to
     // node peers as a POSIX fd mapping of exactly this range (slice 2c). The
-    // tensor view keeps the mapping alive; releasing the last view unmaps
-    // and returns the memory immediately, outside the torch pool.
+    // tensor view keeps the VA reserved even while decode borrows the pages.
     // Field-major layout: a slot is several per-field ranges rather than one
     // contiguous span, so the replica pull addresses records through the
     // per-field table (ring_field_layout) instead of one slot stride.
@@ -402,6 +401,7 @@ std::optional<
     std::pair<std::reference_wrapper<module_weight_tensor_map>, int64_t>>
 GPU_Weight_Buffer::acquireEmptyBuffer(const std::string& module_type) {
     std::lock_guard<std::mutex> lock(this->mutex_);
+    this->requirePrefillMappedLocked();
     this->reclaimCompletedReleasesLocked();
     const std::optional<int64_t> buffer_idx = this->slots_.reserve(module_type);
     if (!buffer_idx.has_value()) {
@@ -472,6 +472,7 @@ module_weight_tensor_map GPU_Weight_Buffer::get_weights(
     // check_lease throws at once for a module that can never be leased in
     // this pass, so the wait only covers FILLING and not yet produced.
     this->waitWithoutStallLocked(lock, module_name, [this, &module_name] {
+        this->requirePrefillMappedLocked();
         return this->slots_.check_lease(module_name) ==
                WeightLeaseCheck::kReady;
     });
@@ -749,6 +750,7 @@ GPU_Weight_Buffer::SkipCounts GPU_Weight_Buffer::skip_modules(
 std::vector<torch::Tensor> GPU_Weight_Buffer::ring_segments(
     const std::string& module_type) const {
     std::lock_guard<std::mutex> lock(this->mutex_);
+    this->requirePrefillMappedLocked();
     auto found = this->segments_.find(module_type);
     return found == this->segments_.end() ? std::vector<torch::Tensor>{}
                                           : found->second;
@@ -757,6 +759,7 @@ std::vector<torch::Tensor> GPU_Weight_Buffer::ring_segments(
 std::pair<int, int64_t> GPU_Weight_Buffer::ring_segment_export_fd(
     const std::string& module_type) const {
     std::lock_guard<std::mutex> lock(this->mutex_);
+    this->requirePrefillMappedLocked();
     auto found = this->segment_backings_.find(module_type);
     if (found == this->segment_backings_.end() || found->second.size() != 1) {
         throw std::runtime_error(
@@ -774,6 +777,7 @@ std::pair<int, int64_t> GPU_Weight_Buffer::ring_segment_export_fd(
 std::pair<void*, int64_t> GPU_Weight_Buffer::ring_segment_base(
     const std::string& module_type) const {
     std::lock_guard<std::mutex> lock(this->mutex_);
+    this->requirePrefillMappedLocked();
     auto found = this->segment_backings_.find(module_type);
     if (found == this->segment_backings_.end() || found->second.size() != 1) {
         throw std::runtime_error(
@@ -979,11 +983,39 @@ GPU_Weight_Buffer::SlotSnapshot GPU_Weight_Buffer::slot_snapshot() const {
 //     }
 // }
 
+void GPU_Weight_Buffer::requirePrefillMappedLocked() const {
+    if (prefill_suspended_) {
+        throw std::runtime_error("Prefill weight ring is suspended");
+    }
+}
+
+void GPU_Weight_Buffer::suspend_prefill_buffer() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    slots_.require_no_open_pass("suspend the prefill weight ring");
+    synchronizePendingReleasesLocked();
+    // Fail closed even if a driver error interrupts a multi-segment switch.
+    prefill_suspended_ = true;
+    for (const auto& [type, segments] : segment_backings_) {
+        for (const auto& segment : segments) segment->suspend();
+    }
+}
+
+void GPU_Weight_Buffer::resume_prefill_buffer() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!prefill_suspended_) return;
+    slots_.require_no_open_pass("resume the prefill weight ring");
+    for (const auto& [type, segments] : segment_backings_) {
+        for (const auto& segment : segments) segment->resume();
+    }
+    prefill_suspended_ = false;
+}
+
 void GPU_Weight_Buffer::reset_prefill_buffer() {
     auto& num_buffers = this->engine_config_.gpu_buffer_config.num_prefill_module_buffer;
 
     {
         std::lock_guard<std::mutex> lock(this->mutex_);
+        this->requirePrefillMappedLocked();
         // Between forwards only: a closed pass holds no slot and no skip.
         this->slots_.require_no_open_pass("reset the prefill weight ring");
         this->synchronizePendingReleasesLocked();
@@ -1211,6 +1243,7 @@ void GPU_Weight_Buffer::reset_decoding_buffer() {
 
     {
         std::lock_guard<std::mutex> lock(this->mutex_);
+        this->requirePrefillMappedLocked();
         // Between forwards only: a closed pass holds no slot and no skip.
         this->slots_.require_no_open_pass("reset the decoding weight ring");
         this->synchronizePendingReleasesLocked();

@@ -10,9 +10,11 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <deque>
 #include <future>
 #include <iomanip>
 #include <limits>
@@ -24,6 +26,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -154,20 +157,424 @@ class ScopedCudaEvent final {
     std::shared_ptr<spdlog::logger> logger_;
 };
 
+// Thread-safe pool of reusable non-timing CUDA events. Eliminates per-call
+// cudaEventCreateWithFlags / cudaEventDestroy overhead in RecordProducerEvent
+// and SynchronizeWithEvent on the page_boundary hot path.
+class CudaEventPool final
+    : public std::enable_shared_from_this<CudaEventPool> {
+   public:
+    CudaEventPool(int device_index, std::shared_ptr<spdlog::logger> logger)
+        : device_index_(device_index), logger_(std::move(logger)) {}
+
+    CudaEventPool(const CudaEventPool&) = delete;
+    CudaEventPool& operator=(const CudaEventPool&) = delete;
+
+    ~CudaEventPool() { Clear(); }
+
+    std::shared_ptr<ScopedCudaEvent> Acquire() {
+        ScopedCudaEvent* raw = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (!free_events_.empty()) {
+                raw = free_events_.back().release();
+                free_events_.pop_back();
+            }
+        }
+        if (raw == nullptr) {
+            c10::cuda::OptionalCUDAGuard guard(device_index_);
+            raw = new ScopedCudaEvent(logger_);
+        }
+        std::weak_ptr<CudaEventPool> weak_pool = shared_from_this();
+        return std::shared_ptr<ScopedCudaEvent>(
+            raw, [weak_pool](ScopedCudaEvent* ev) noexcept {
+                if (ev == nullptr) {
+                    return;
+                }
+                if (auto pool = weak_pool.lock()) {
+                    pool->Release(std::unique_ptr<ScopedCudaEvent>(ev));
+                } else {
+                    delete ev;
+                }
+            });
+    }
+
+    void Release(std::unique_ptr<ScopedCudaEvent> ev) noexcept {
+        if (ev == nullptr) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mu_);
+        if (closed_) {
+            return;
+        }
+        free_events_.push_back(std::move(ev));
+    }
+
+    void Clear() noexcept {
+        std::vector<std::unique_ptr<ScopedCudaEvent>> to_free;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            closed_ = true;
+            to_free.swap(free_events_);
+        }
+        if (!to_free.empty() && device_index_ >= 0) {
+            try {
+                c10::cuda::OptionalCUDAGuard guard(device_index_);
+                to_free.clear();
+            } catch (...) {
+            }
+        }
+    }
+
+   private:
+    int device_index_ = -1;
+    std::shared_ptr<spdlog::logger> logger_;
+    std::mutex mu_;
+    bool closed_ = false;
+    std::vector<std::unique_ptr<ScopedCudaEvent>> free_events_;
+};
+
 void LaunchUvaPageCopyKernel(uint8_t** src_ptrs, uint8_t** dst_ptrs,
                              std::size_t page_size_bytes, int num_pages,
                              cudaStream_t stream,
                              const std::int64_t* copy_sizes = nullptr);
+
+class AsyncTaskCompletion {
+   public:
+    virtual ~AsyncTaskCompletion() = default;
+    virtual bool Done() = 0;
+    virtual void Wait() = 0;
+};
+
+// Pooled pinned host staging buffers + reusable CUDA events for decode D2H
+// copy-engine DMA. Avoids per-step cudaHostAlloc / cudaEventCreate
+// and eliminates background std::async CUDA calls that contend with main-thread
+// cudaGraphLaunch on the CUDA driver context lock.
+class DecodeDmaStagingPool final {
+   public:
+    struct Slot {
+        int device_index = -1;
+        void* pinned_buf = nullptr;
+        std::size_t capacity_bytes = 0;
+        cudaEvent_t producer_event = nullptr;
+        cudaEvent_t done_event = nullptr;
+
+        explicit Slot(int dev) : device_index(dev) {
+            c10::cuda::OptionalCUDAGuard guard(device_index);
+            CUDA_CHECK(cudaEventCreateWithFlags(&producer_event,
+                                                cudaEventDisableTiming));
+            CUDA_CHECK(
+                cudaEventCreateWithFlags(&done_event, cudaEventDisableTiming));
+        }
+
+        Slot(const Slot&) = delete;
+        Slot& operator=(const Slot&) = delete;
+
+        ~Slot() {
+            if (device_index >= 0) {
+                try {
+                    c10::cuda::OptionalCUDAGuard guard(device_index);
+                    if (done_event != nullptr) {
+                        cudaEventDestroy(done_event);
+                    }
+                    if (producer_event != nullptr) {
+                        cudaEventDestroy(producer_event);
+                    }
+                    if (pinned_buf != nullptr) {
+                        cudaFreeHost(pinned_buf);
+                    }
+                } catch (...) {
+                }
+            }
+        }
+
+        void EnsureCapacity(std::size_t required_bytes) {
+            if (required_bytes <= capacity_bytes) {
+                return;
+            }
+            c10::cuda::OptionalCUDAGuard guard(device_index);
+            if (pinned_buf != nullptr) {
+                CUDA_CHECK(cudaFreeHost(pinned_buf));
+                pinned_buf = nullptr;
+                capacity_bytes = 0;
+            }
+            const std::size_t alloc_bytes =
+                std::max<std::size_t>(required_bytes, 64 * 1024);
+            CUDA_CHECK(
+                cudaHostAlloc(&pinned_buf, alloc_bytes, cudaHostAllocDefault));
+            capacity_bytes = alloc_bytes;
+        }
+    };
+
+    explicit DecodeDmaStagingPool(int device_index)
+        : device_index_(device_index) {}
+
+    std::unique_ptr<Slot> Acquire() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (!free_slots_.empty()) {
+                auto slot = std::move(free_slots_.back());
+                free_slots_.pop_back();
+                return slot;
+            }
+        }
+        return std::make_unique<Slot>(device_index_);
+    }
+
+    void Release(std::unique_ptr<Slot> slot) noexcept {
+        if (slot == nullptr) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mu_);
+        if (closed_) {
+            return;
+        }
+        free_slots_.push_back(std::move(slot));
+    }
+
+    void Clear() noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        closed_ = true;
+        free_slots_.clear();
+    }
+
+   private:
+    int device_index_ = -1;
+    std::mutex mu_;
+    bool closed_ = false;
+    std::vector<std::unique_ptr<Slot>> free_slots_;
+};
+
+// Pooled pinned host pointer arrays for UVA page-copy kernel launches.
+// Eliminates per-load cudaHostAlloc / cudaFreeHost on the boundary hot path.
+// Each slot is acquired and grown on the calling thread, and returned to the
+// pool ONLY after SynchronizeWithEvent(cuda_stream) finishes on the worker
+// thread, guaranteeing no in-flight kernel ever reads a reused slot.
+class PinnedPointerSlotPool final {
+   public:
+    struct Slot {
+        int device_index = -1;
+        torch::Tensor tensor;
+        std::size_t capacity_elements = 0;
+
+        explicit Slot(int dev) : device_index(dev) {}
+
+        void EnsureCapacity(std::size_t required_elements) {
+            if (required_elements <= capacity_elements && tensor.defined()) {
+                return;
+            }
+            c10::cuda::OptionalCUDAGuard guard(device_index);
+            std::size_t alloc_elements =
+                capacity_elements > 0 ? capacity_elements : 4096;
+            while (alloc_elements < required_elements) {
+                if (alloc_elements >
+                    std::numeric_limits<std::size_t>::max() / 2) {
+                    alloc_elements = required_elements;
+                    break;
+                }
+                alloc_elements *= 2;
+            }
+            tensor = torch::empty(
+                {static_cast<std::int64_t>(alloc_elements)},
+                torch::TensorOptions()
+                    .dtype(torch::kInt64)
+                    .pinned_memory(true));
+            capacity_elements = alloc_elements;
+        }
+    };
+
+    explicit PinnedPointerSlotPool(int device_index)
+        : device_index_(device_index) {}
+
+    std::unique_ptr<Slot> Acquire(std::size_t required_elements) {
+        std::unique_ptr<Slot> slot;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (!free_slots_.empty()) {
+                slot = std::move(free_slots_.back());
+                free_slots_.pop_back();
+            }
+        }
+        if (slot == nullptr) {
+            slot = std::make_unique<Slot>(device_index_);
+        }
+        slot->EnsureCapacity(required_elements);
+        return slot;
+    }
+
+    void Release(std::unique_ptr<Slot> slot) noexcept {
+        if (slot == nullptr) {
+            return;
+        }
+        std::lock_guard<std::mutex> lock(mu_);
+        if (closed_) {
+            return;
+        }
+        free_slots_.push_back(std::move(slot));
+    }
+
+    void Clear() noexcept {
+        std::vector<std::unique_ptr<Slot>> to_free;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            closed_ = true;
+            to_free.swap(free_slots_);
+        }
+        to_free.clear();
+    }
+
+   private:
+    int device_index_ = -1;
+    std::mutex mu_;
+    bool closed_ = false;
+    std::vector<std::unique_ptr<Slot>> free_slots_;
+};
+
+struct PinnedPointerSlotLease final {
+    std::shared_ptr<PinnedPointerSlotPool> pool;
+    std::unique_ptr<PinnedPointerSlotPool::Slot> slot;
+    bool release_to_pool = true;
+
+    PinnedPointerSlotLease(std::shared_ptr<PinnedPointerSlotPool> p,
+                           std::unique_ptr<PinnedPointerSlotPool::Slot> s)
+        : pool(std::move(p)), slot(std::move(s)) {}
+
+    PinnedPointerSlotLease(const PinnedPointerSlotLease&) = delete;
+    PinnedPointerSlotLease& operator=(const PinnedPointerSlotLease&) = delete;
+
+    ~PinnedPointerSlotLease() {
+        if (release_to_pool && pool != nullptr && slot != nullptr) {
+            pool->Release(std::move(slot));
+        }
+    }
+};
+
+// Persistent single worker thread replacing per-call std::async thread spawns.
+// Lazily started on first Submit() and cleanly drained and joined on Stop()
+// (invoked before copy streams and pinned memory are torn down).
+class PersistentAsyncWorker final {
+   public:
+    PersistentAsyncWorker() = default;
+    PersistentAsyncWorker(const PersistentAsyncWorker&) = delete;
+    PersistentAsyncWorker& operator=(const PersistentAsyncWorker&) = delete;
+
+    ~PersistentAsyncWorker() { Stop(); }
+
+    void EnsureRunning() {
+        std::lock_guard<std::mutex> lock(mu_);
+        stopped_ = false;
+        if (!worker_.joinable()) {
+            worker_ = std::thread([this]() { RunLoop(); });
+        }
+    }
+
+    void Stop() noexcept {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            stopped_ = true;
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) {
+            worker_.join();
+        }
+    }
+
+    template <typename Fn>
+    std::shared_future<void> Submit(Fn&& fn) {
+        std::packaged_task<void()> task(std::forward<Fn>(fn));
+        std::shared_future<void> future = task.get_future().share();
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (stopped_) {
+                throw std::runtime_error(
+                    "HostPagedKVWorkerView async worker has been stopped");
+            }
+            if (!worker_.joinable()) {
+                worker_ = std::thread([this]() { RunLoop(); });
+            }
+            queue_.emplace_back(std::move(task));
+        }
+        cv_.notify_one();
+        return future;
+    }
+
+   private:
+    void RunLoop() {
+        while (true) {
+            std::packaged_task<void()> task;
+            {
+                std::unique_lock<std::mutex> lock(mu_);
+                cv_.wait(lock, [this]() {
+                    return stopped_ || !queue_.empty();
+                });
+                if (queue_.empty()) {
+                    if (stopped_) {
+                        return;
+                    }
+                    continue;
+                }
+                task = std::move(queue_.front());
+                queue_.pop_front();
+            }
+            task();
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<std::packaged_task<void()>> queue_;
+    bool stopped_ = false;
+    std::thread worker_;
+};
+
+// Enqueue contiguous D2H runs via copy-engine cudaMemcpyAsync. When layers
+// live in one contiguous GPU slab (e.g. whole-model graph staged clone), all
+// layers coalesce into a single cudaMemcpyAsync call.
+template <typename PtrAtFn>
+inline void EnqueueCoalescedD2H(std::size_t num_entries,
+                                std::size_t entry_bytes,
+                                std::byte* dst_base,
+                                cudaStream_t stream,
+                                PtrAtFn&& ptr_at) {
+    if (num_entries == 0 || entry_bytes == 0) {
+        return;
+    }
+    std::size_t i = 0;
+    while (i < num_entries) {
+        const auto* run_src = ptr_at(i);
+        const std::size_t run_start = i;
+        std::size_t run_bytes = entry_bytes;
+        ++i;
+        while (i < num_entries) {
+            const auto* next_src = ptr_at(i);
+            if (next_src == run_src + run_bytes) {
+                run_bytes += entry_bytes;
+                ++i;
+            } else {
+                break;
+            }
+        }
+        CUDA_CHECK(cudaMemcpyAsync(
+            static_cast<void*>(dst_base + run_start * entry_bytes),
+            static_cast<const void*>(run_src), run_bytes,
+            cudaMemcpyDeviceToHost, stream));
+    }
+}
 }  // namespace worker_detail
 
 struct KVAsyncTask {
     KVAsyncTask() = default;
     KVAsyncTask(std::uint64_t id, std::shared_future<void> future)
         : id_(id), future_(std::move(future)) {}
+    KVAsyncTask(std::uint64_t id,
+                std::shared_ptr<worker_detail::AsyncTaskCompletion> completion)
+        : id_(id), completion_(std::move(completion)) {}
 
     [[nodiscard]] std::uint64_t id() const { return id_; }
 
     [[nodiscard]] bool done() const {
+        if (completion_ != nullptr) {
+            return completion_->Done();
+        }
         if (!future_.valid()) {
             return true;
         }
@@ -176,20 +583,21 @@ struct KVAsyncTask {
     }
 
     void wait() const {
+        if (completion_ != nullptr) {
+            completion_->Wait();
+            return;
+        }
         if (future_.valid()) {
             future_.get();
         }
     }
 
-    void result() const {
-        if (future_.valid()) {
-            future_.get();
-        }
-    }
+    void result() const { wait(); }
 
    private:
     std::uint64_t id_ = 0;
     std::shared_future<void> future_;
+    std::shared_ptr<worker_detail::AsyncTaskCompletion> completion_;
 };
 
 using SequenceLengthMap = std::unordered_map<std::int64_t, std::size_t>;
@@ -319,6 +727,7 @@ class HostPagedKVWorkerView : private LayerMapper {
     ~HostPagedKVWorkerView() {
         shutdown_ = true;
         try {
+            async_worker_.Stop();
             ResetCopyStreams();
             UnregisterPinnedMemory();
         } catch (const std::exception& ex) {
@@ -344,6 +753,7 @@ class HostPagedKVWorkerView : private LayerMapper {
         const HostPagedKVStats stats = backend_.CollectStats();
         const auto duration_us =
             util::MeasureTime([this] { RegisterPinnedMemory(); });
+        async_worker_.EnsureRunning();
         InitializeCopyStreams();
         const double duration_sec =
             std::chrono::duration_cast<std::chrono::duration<double>>(
@@ -463,6 +873,7 @@ class HostPagedKVWorkerView : private LayerMapper {
         shutdown_ = true;
         logger_->info("Shutting down HostPagedKVWorkerView (device_index={})",
                       device_index_);
+        async_worker_.Stop();
         ResetCopyStreams();
         UnregisterPinnedMemory();
         page_table_.Clear();
@@ -526,9 +937,12 @@ class HostPagedKVWorkerView : private LayerMapper {
             "Prepared AsyncLoadLayerKVToDevice (num_layers={}, total_pages={}, "
             "prep_time_ms={:.3f})",
             num_layers, total_pages, prep_ms);
-        auto pointer_slots = PinnedPointerSlots(
+        std::shared_ptr<worker_detail::PinnedPointerSlotLease> pointer_lease;
+#if !defined(CUDART_VERSION) || CUDART_VERSION < 12080
+        pointer_lease = AcquirePinnedPointerSlots(
             kHasVCache && batch.v_device_ptrs.has_value() ? 2 : 1,
             copy_entries);
+#endif
         auto producer_event = RecordProducerEvent();
         return LaunchAsyncTask([
             device_index = device_index_,
@@ -536,21 +950,26 @@ class HostPagedKVWorkerView : private LayerMapper {
             logger = logger_, backend_owner = backend_owner_,
             host_mapping = pinned_mapping_, layout = layout_, geometry = geometry_,
             host_base = backend_.DataBase(),
+            event_pool = event_pool_,
             batch = std::move(batch),
-            pointer_slots = std::move(pointer_slots),
+            pointer_lease = std::move(pointer_lease),
             page_table = std::move(page_table),
             sequence_offsets = std::move(sequence_offsets),
             total_pages, num_layers, pointer_columns,
             copy_entries, producer_event, kOpName]() mutable {
             const auto start = std::chrono::high_resolution_clock::now();
             c10::cuda::OptionalCUDAGuard device_guard(device_index);
-            worker_detail::ScopedCudaEvent done_event(logger);
+            auto done_event = event_pool != nullptr
+                                  ? event_pool->Acquire()
+                                  : std::make_shared<worker_detail::ScopedCudaEvent>(
+                                        logger);
             const auto cuda_stream = copy_stream_handle.stream();
             worker_detail::CopyStreamDrainGuard drain_guard(cuda_stream);
             drain_guard.track(host_mapping);
             drain_guard.track(backend_owner);
-            drain_guard.track(
-                std::make_shared<decltype(pointer_slots)>(pointer_slots));
+            if (pointer_lease != nullptr) {
+                drain_guard.track(pointer_lease);
+            }
             drain_guard.track(
                 std::make_shared<decltype(batch)>(batch));
             WaitForProducerEvent(cuda_stream, *producer_event);
@@ -607,15 +1026,17 @@ class HostPagedKVWorkerView : private LayerMapper {
             }
 
             drain_guard.arm();
-            LaunchPlanFromPinned(k_plan, pointer_slots, 0, copy_entries,
-                                 k_page_bytes, cuda_stream);
+            if (pointer_lease != nullptr) {
+                pointer_lease->release_to_pool = false;
+            }
+            LaunchPlanToDevice(k_plan, pointer_lease, 0, copy_entries,
+                               k_page_bytes, cuda_stream);
 
             if constexpr (kHasVCache) {
                 if (v_plan.has_value()) {
                     const std::size_t v_page_bytes = layout.VPageBytes();
-                    LaunchPlanFromPinned(*v_plan, pointer_slots, 1,
-                                         copy_entries, v_page_bytes,
-                                         cuda_stream);
+                    LaunchPlanToDevice(*v_plan, pointer_lease, 1, copy_entries,
+                                       v_page_bytes, cuda_stream);
                 }
             }
             logger->debug(
@@ -623,7 +1044,10 @@ class HostPagedKVWorkerView : private LayerMapper {
                 "total_pages={}, "
                 "k_page_bytes={})",
                 num_layers, total_pages, k_page_bytes);
-            SynchronizeWithEvent(cuda_stream, done_event, drain_guard);
+            SynchronizeWithEvent(cuda_stream, *done_event, drain_guard);
+            if (pointer_lease != nullptr) {
+                pointer_lease->release_to_pool = true;
+            }
         });
     }
 
@@ -694,6 +1118,166 @@ class HostPagedKVWorkerView : private LayerMapper {
         return LaunchHostPageTableLoadToDevice(
             std::move(page_table), page_counts, std::move(validated_k_ptrs),
             std::move(validated_v_ptrs), kOpName, prep_start);
+    }
+
+    KVAsyncTask AsyncLoadLayerPagedKVToDeviceFlat(
+        std::vector<std::int64_t> sequence_ids,
+        std::vector<std::int64_t> active_page_counts,
+        std::vector<std::int64_t> total_pages_per_seq,
+        torch::Tensor k_device_ptrs_2d,
+        std::optional<torch::Tensor> v_device_ptrs_2d = std::nullopt,
+        std::vector<torch::Tensor> tensors = {},
+        std::optional<torch::Tensor> host_page_offsets = std::nullopt) {
+        EnsureNotShutDown("AsyncLoadLayerPagedKVToDeviceFlat");
+        EnsureDeviceReady();
+        constexpr std::string_view kOpName =
+            "AsyncLoadLayerPagedKVToDeviceFlat";
+
+        const std::size_t batch_size = sequence_ids.size();
+        if (active_page_counts.size() != batch_size) {
+            std::ostringstream oss;
+            oss << kOpName << ": active_page_counts length="
+                << active_page_counts.size()
+                << " does not match sequence_ids length=" << batch_size;
+            throw std::out_of_range(oss.str());
+        }
+        if (total_pages_per_seq.size() != batch_size) {
+            std::ostringstream oss;
+            oss << kOpName << ": total_pages_per_seq length="
+                << total_pages_per_seq.size()
+                << " does not match sequence_ids length=" << batch_size;
+            throw std::out_of_range(oss.str());
+        }
+
+        std::optional<torch::Tensor> validated_offsets;
+        std::vector<std::size_t> offsets(batch_size, 0);
+        if (host_page_offsets.has_value()) {
+            torch::Tensor offset_tensor = ValidateCpuTensor1D(
+                std::move(*host_page_offsets), torch::kInt64,
+                "host_page_offsets", kOpName);
+            if (static_cast<std::size_t>(offset_tensor.size(0)) != batch_size) {
+                std::ostringstream oss;
+                oss << kOpName << ": host_page_offsets length="
+                    << offset_tensor.size(0)
+                    << " does not match sequence_ids length=" << batch_size;
+                throw std::out_of_range(oss.str());
+            }
+            const auto* offset_data = offset_tensor.data_ptr<std::int64_t>();
+            for (std::size_t seq_idx = 0; seq_idx < batch_size; ++seq_idx) {
+                const std::int64_t raw_offset = offset_data[seq_idx];
+                if (raw_offset < 0) {
+                    std::ostringstream oss;
+                    oss << kOpName
+                        << ": host_page_offsets must be non-negative (index="
+                        << seq_idx << ", value=" << raw_offset << ')';
+                    throw std::out_of_range(oss.str());
+                }
+                offsets[seq_idx] = static_cast<std::size_t>(raw_offset);
+            }
+            validated_offsets = std::move(offset_tensor);
+        }
+
+        auto validated_k_ptrs = ValidatePointerMatrix(
+            std::move(k_device_ptrs_2d), "k_device_ptrs_2d", kOpName);
+
+        std::optional<torch::Tensor> validated_v_ptrs;
+        if (v_device_ptrs_2d.has_value()) {
+            if constexpr (!kHasVCache) {
+                throw std::invalid_argument(std::string(kOpName) +
+                                            ": V cache is disabled");
+            }
+            auto tensor = ValidatePointerMatrix(
+                std::move(*v_device_ptrs_2d), "v_device_ptrs_2d", kOpName);
+            if (tensor.sizes() != validated_k_ptrs.sizes()) {
+                std::ostringstream oss;
+                oss << kOpName
+                    << ": v_device_ptrs_2d must match k_device_ptrs_2d shape";
+                throw std::invalid_argument(oss.str());
+            }
+            validated_v_ptrs = std::move(tensor);
+        }
+
+        std::vector<std::size_t> page_counts(batch_size, 0);
+        std::vector<std::size_t> sequence_offsets(batch_size, 0);
+        std::size_t total_columns = 0;
+        std::size_t total_active_pages = 0;
+        for (std::size_t seq_idx = 0; seq_idx < batch_size; ++seq_idx) {
+            const std::int64_t active = active_page_counts[seq_idx];
+            const std::int64_t total = total_pages_per_seq[seq_idx];
+            if (active < 0) {
+                std::ostringstream oss;
+                oss << kOpName
+                    << ": active_page_counts must be non-negative (index="
+                    << seq_idx << ", value=" << active << ')';
+                throw std::out_of_range(oss.str());
+            }
+            if (total < 0) {
+                std::ostringstream oss;
+                oss << kOpName
+                    << ": total_pages_per_seq must be non-negative (index="
+                    << seq_idx << ", value=" << total << ')';
+                throw std::out_of_range(oss.str());
+            }
+            if (active > total) {
+                std::ostringstream oss;
+                oss << kOpName << ": active_page_counts[" << seq_idx
+                    << "]=" << active << " exceeds total_pages_per_seq["
+                    << seq_idx << "]=" << total;
+                throw std::out_of_range(oss.str());
+            }
+            page_counts[seq_idx] = static_cast<std::size_t>(active);
+            sequence_offsets[seq_idx] = total_columns;
+            total_columns += static_cast<std::size_t>(total);
+            total_active_pages += static_cast<std::size_t>(active);
+        }
+
+        const auto pointer_columns =
+            static_cast<std::size_t>(validated_k_ptrs.size(1));
+        if (pointer_columns != total_columns) {
+            std::ostringstream oss;
+            oss << kOpName << ": k_device_ptrs_2d columns (" << pointer_columns
+                << ") must equal sum(total_pages_per_seq) (" << total_columns
+                << ')';
+            throw std::invalid_argument(oss.str());
+        }
+
+        if (batch_size == 0 ||
+            (total_active_pages == 0 && !validated_offsets.has_value())) {
+            return LaunchAsyncTask([] {});
+        }
+
+        const auto prep_start = std::chrono::high_resolution_clock::now();
+        EnsureSequencesRegistered(sequence_ids);
+        auto page_table = BuildPageTable(sequence_ids);
+
+        for (std::size_t seq_idx = 0; seq_idx < batch_size; ++seq_idx) {
+            const std::size_t offset = offsets[seq_idx];
+            const std::size_t requested = page_counts[seq_idx];
+            const auto available = page_table[seq_idx].size();
+            if (offset > available || requested > available - offset) {
+                std::ostringstream oss;
+                oss << kOpName << ": requested page range [" << offset << ", "
+                    << offset << " + " << requested
+                    << ") exceeds host allocation " << available
+                    << " for sequence " << sequence_ids[seq_idx];
+                throw std::out_of_range(oss.str());
+            }
+            if (requested == 0) {
+                page_table[seq_idx].clear();
+            } else {
+                page_table[seq_idx].resize(offset + requested);
+            }
+        }
+
+        if (total_active_pages == 0) {
+            return LaunchAsyncTask([] {});
+        }
+
+        return LaunchFlatHostPageTableLoadToDevice(
+            std::move(page_table), std::move(sequence_offsets),
+            total_active_pages, pointer_columns, std::move(validated_k_ptrs),
+            std::move(validated_v_ptrs), std::move(tensors), kOpName,
+            prep_start, std::move(validated_offsets));
     }
 
     KVAsyncTask AsyncLoadPrefixPagesToDevice(
@@ -819,17 +1403,7 @@ class HostPagedKVWorkerView : private LayerMapper {
 
     std::vector<std::vector<std::int32_t>> BuildPageTable(
         const std::vector<std::int64_t>& sequence_ids) const {
-        std::vector<std::vector<std::int32_t>> table;
-        table.resize(sequence_ids.size());
-#pragma omp parallel for
-        for (std::size_t i = 0; i < sequence_ids.size(); ++i) {
-            std::int64_t seq_id = sequence_ids[i];
-            try {
-                table[i] = page_table_.Pages(seq_id);
-            } catch (const std::out_of_range&) {
-            }
-        }
-        return table;
+        return page_table_.PagesBatch(sequence_ids);
     }
 
     std::pair<std::vector<void*>, std::optional<std::vector<void*>>>
@@ -1353,25 +1927,350 @@ class HostPagedKVWorkerView : private LayerMapper {
 
     /**
      * Collapse all per-(layer × seq) host-KV appends for this decode step
-     * into a single kernel launch for all K/V/scale regions. Reuses
-     * `worker_detail::LaunchUvaPageCopyKernel` (direction-agnostic): src
-     * ptrs are GPU-resident K/V token slots, dst ptrs are UVA-mapped host
-     * pinned pages. GPU issues PCIe writes directly — no cudaMemcpyAsync
-     * per copy pair. Replaces 78×batch_size cudaMemcpyAsync launches +
-     * per-layer thread-pool task + per-task producer-stream wait with:
-     *   - pointer arrays in pinned host memory, read by the kernel over UVA
-     *   - 1 UvaPageCopyKernel launch
-     *   - 1 event record
+     * into coalesced copy-engine DMA issued directly on the calling thread:
+     *   - zero SM-based UVA copy kernels (zero compute-stream / PCIe-coherency
+     *     contention with concurrent decode CUDA graphs)
+     *   - zero std::async OS thread spawns and zero background CUDA calls
+     *     competing with cudaGraphLaunch on the CUDA driver context lock
+     *   - pooled pinned host staging buffer + pooled CUDA events
+     *   - CPU scatter from pinned staging into host KV pages on completion
      */
     KVAsyncTask AsyncAppendDecodeKVToHostBatchedKernel(
         std::vector<BatchedKVEntry> entries,
         std::vector<std::int64_t> sequence_ids,
         SequenceLengths sequence_lengths) {
         EnsureNotShutDown("AsyncAppendDecodeKVToHostBatchedKernel");
-        const SequenceLengthVector counts(sequence_ids.size(), 1);
-        return AsyncAppendDecodeKVToHostBatchedImpl(
-            std::move(entries), std::move(sequence_ids),
-            std::move(sequence_lengths), counts, 1);
+        if (entries.empty() || sequence_ids.empty()) {
+            return KVAsyncTask{};
+        }
+        EnsureDeviceReady();
+        constexpr std::string_view op_name =
+            "AsyncAppendDecodeKVToHostBatchedKernel";
+        const std::size_t batch = sequence_ids.size();
+
+        bool has_v = false;
+        for (auto& entry : entries) {
+            entry.layer_idx = ResolvePhysicalLayer(entry.layer_idx, op_name);
+            const std::size_t entry_width =
+                ValidateKTensorShape(entry.k_tensor, batch);
+            if (entry_width != 1) {
+                throw std::invalid_argument(
+                    "single-token append expects 1 token per sequence");
+            }
+            if (entry.v_tensor.has_value()) {
+                if constexpr (kHasVCache) {
+                    ValidateVTensorShape(*entry.v_tensor, batch, 1);
+                    if (entry.v_tensor->scalar_type() !=
+                        entry.k_tensor.scalar_type()) {
+                        throw std::invalid_argument(
+                            "decode V dtype must match K dtype");
+                    }
+                    has_v = true;
+                } else {
+                    throw std::invalid_argument(
+                        "V tensor provided but V cache is disabled");
+                }
+            }
+            entry.scale_tensor = PrepareScaleTensor(
+                std::move(entry.scale_tensor), batch, op_name);
+            if (geometry_.IsPageSplit() &&
+                entry.k_tensor.scalar_type() != torch::kFloat8_e4m3fn &&
+                entry.k_tensor.scalar_type() != torch::kUInt8) {
+                throw std::invalid_argument(
+                    "page-split K must be FP8 e4m3 or its uint8 byte carrier");
+            }
+        }
+        if (has_v) {
+            for (const auto& entry : entries) {
+                if (!entry.v_tensor.has_value()) {
+                    throw std::invalid_argument(
+                        "all entries must provide V when any entry provides V");
+                }
+            }
+        }
+        ValidateSequenceLengthsInput(sequence_lengths, batch, op_name);
+
+        // Resolve per-seq page locations ONCE (shared across all layers).
+        struct SeqLoc {
+            std::int32_t page_idx;
+            std::size_t page_offset_tokens;
+        };
+        std::vector<SeqLoc> seq_locs(batch);
+        const std::size_t page_size_tokens = geometry_.PageSizeTokens();
+        for (std::size_t b = 0; b < batch; ++b) {
+            const auto sid = sequence_ids[b];
+            const auto seq_len = ResolveSequenceLength(
+                sequence_lengths, b, sid, std::nullopt, op_name);
+            const auto pages = page_table_.Pages(sid);
+            geometry_.ValidatePageCapacity(pages, seq_len + 1, op_name);
+            const std::size_t page_slot = seq_len / page_size_tokens;
+            const std::int32_t page_idx = pages[page_slot];
+            geometry_.EnsurePageBounds(page_idx, op_name);
+            seq_locs[b] = {page_idx, seq_len % page_size_tokens};
+        }
+
+        const std::size_t k_token_bytes = geometry_.KDataTokenBytes();
+        std::size_t v_token_bytes = 0;
+        if constexpr (kHasVCache) {
+            v_token_bytes = geometry_.template VTokenBytes<kHasVCache>();
+        }
+        const std::size_t scale_token_bytes = geometry_.ScaleTokenBytes();
+        const std::size_t num_entries = entries.size();
+        const std::size_t k_layer_bytes = batch * k_token_bytes;
+        const std::size_t v_layer_bytes = has_v ? batch * v_token_bytes : 0;
+        const bool has_scales = geometry_.IsPageSplit();
+        const std::size_t scale_layer_bytes =
+            has_scales ? batch * scale_token_bytes : 0;
+
+        const std::size_t total_k_bytes = num_entries * k_layer_bytes;
+        const std::size_t total_v_bytes = num_entries * v_layer_bytes;
+        const std::size_t total_scale_bytes = num_entries * scale_layer_bytes;
+        const std::size_t total_bytes =
+            total_k_bytes + total_v_bytes + total_scale_bytes;
+
+        auto slot = decode_staging_pool_->Acquire();
+        slot->EnsureCapacity(total_bytes);
+
+        auto* pinned_base = static_cast<std::byte*>(slot->pinned_buf);
+        auto* k_pinned = pinned_base;
+        auto* v_pinned = pinned_base + total_k_bytes;
+        auto* s_pinned = v_pinned + total_v_bytes;
+
+        {
+            c10::cuda::OptionalCUDAGuard device_guard(device_index_);
+            const auto producer_stream =
+                at::cuda::getCurrentCUDAStream(device_index_).stream();
+            const auto cuda_stream =
+                CopyStreamHandle(CopyDirection::kDeviceToHost).stream();
+            CUDA_CHECK(cudaEventRecord(slot->producer_event, producer_stream));
+            CUDA_CHECK(
+                cudaStreamWaitEvent(cuda_stream, slot->producer_event, 0));
+
+            worker_detail::EnqueueCoalescedD2H(
+                num_entries, k_layer_bytes, k_pinned, cuda_stream,
+                [&](std::size_t li) -> const std::byte* {
+                    return static_cast<const std::byte*>(
+                        entries[li].k_tensor.data_ptr());
+                });
+
+            if constexpr (kHasVCache) {
+                if (has_v) {
+                    worker_detail::EnqueueCoalescedD2H(
+                        num_entries, v_layer_bytes, v_pinned, cuda_stream,
+                        [&](std::size_t li) -> const std::byte* {
+                            return static_cast<const std::byte*>(
+                                entries[li].v_tensor->data_ptr());
+                        });
+                }
+            }
+
+            if (has_scales) {
+                worker_detail::EnqueueCoalescedD2H(
+                    num_entries, scale_layer_bytes, s_pinned, cuda_stream,
+                    [&](std::size_t li) -> const std::byte* {
+                        return static_cast<const std::byte*>(
+                            entries[li].scale_tensor->data_ptr());
+                    });
+            }
+
+            CUDA_CHECK(cudaEventRecord(slot->done_event, cuda_stream));
+        }
+
+        std::vector<std::size_t> layer_indices;
+        layer_indices.reserve(num_entries);
+        std::vector<torch::Tensor> gpu_refs;
+        gpu_refs.reserve(num_entries *
+                         (1 + (has_v ? 1 : 0) + (has_scales ? 1 : 0)));
+        for (auto& e : entries) {
+            layer_indices.push_back(e.layer_idx);
+            gpu_refs.push_back(std::move(e.k_tensor));
+            if (e.v_tensor.has_value()) {
+                gpu_refs.push_back(std::move(*e.v_tensor));
+            }
+            if (e.scale_tensor.has_value()) {
+                gpu_refs.push_back(std::move(*e.scale_tensor));
+            }
+        }
+
+        class DecodeKVScatterCompletion final
+            : public worker_detail::AsyncTaskCompletion {
+           public:
+            DecodeKVScatterCompletion(
+                std::weak_ptr<worker_detail::DecodeDmaStagingPool> pool,
+                std::unique_ptr<worker_detail::DecodeDmaStagingPool::Slot> slot,
+                int device_index,
+                std::shared_ptr<HostPagedKVBackend> backend_owner,
+                std::shared_ptr<worker_detail::PinnedHostMapping> host_mapping,
+                std::byte* host_base, Layout layout,
+                std::vector<std::size_t> layer_indices,
+                std::vector<SeqLoc> seq_locs,
+                std::vector<torch::Tensor> gpu_refs,
+                std::size_t k_token_bytes, std::size_t v_token_bytes,
+                std::size_t scale_token_bytes, std::size_t total_k_bytes,
+                std::size_t total_v_bytes, bool has_v, bool has_scales)
+                : pool_(std::move(pool)),
+                  slot_(std::move(slot)),
+                  device_index_(device_index),
+                  backend_owner_(std::move(backend_owner)),
+                  host_mapping_(std::move(host_mapping)),
+                  host_base_(host_base),
+                  layout_(std::move(layout)),
+                  layer_indices_(std::move(layer_indices)),
+                  seq_locs_(std::move(seq_locs)),
+                  gpu_refs_(std::move(gpu_refs)),
+                  k_token_bytes_(k_token_bytes),
+                  v_token_bytes_(v_token_bytes),
+                  scale_token_bytes_(scale_token_bytes),
+                  total_k_bytes_(total_k_bytes),
+                  total_v_bytes_(total_v_bytes),
+                  has_v_(has_v),
+                  has_scales_(has_scales) {}
+
+            ~DecodeKVScatterCompletion() override {
+                std::lock_guard<std::mutex> lock(mu_);
+                if (!finalized_ && slot_ != nullptr) {
+                    try {
+                        c10::cuda::OptionalCUDAGuard guard(device_index_);
+                        cudaEventSynchronize(slot_->done_event);
+                    } catch (...) {
+                    }
+                    gpu_refs_.clear();
+                    ReleaseSlotLocked();
+                    finalized_ = true;
+                }
+            }
+
+            bool Done() override {
+                std::lock_guard<std::mutex> lock(mu_);
+                if (finalized_) {
+                    return true;
+                }
+                c10::cuda::OptionalCUDAGuard guard(device_index_);
+                const cudaError_t status = cudaEventQuery(slot_->done_event);
+                if (status == cudaErrorNotReady) {
+                    return false;
+                }
+                if (status != cudaSuccess) {
+                    ReleaseSlotLocked();
+                    gpu_refs_.clear();
+                    finalized_ = true;
+                    CUDA_CHECK(status);
+                }
+                ScatterAndReleaseLocked();
+                return true;
+            }
+
+            void Wait() override {
+                std::lock_guard<std::mutex> lock(mu_);
+                if (finalized_) {
+                    return;
+                }
+                try {
+                    c10::cuda::OptionalCUDAGuard guard(device_index_);
+                    CUDA_CHECK(cudaEventSynchronize(slot_->done_event));
+                } catch (...) {
+                    gpu_refs_.clear();
+                    ReleaseSlotLocked();
+                    finalized_ = true;
+                    throw;
+                }
+                ScatterAndReleaseLocked();
+            }
+
+           private:
+            void ReleaseSlotLocked() noexcept {
+                if (slot_ == nullptr) {
+                    return;
+                }
+                if (auto pool = pool_.lock()) {
+                    pool->Release(std::move(slot_));
+                } else {
+                    slot_.reset();
+                }
+            }
+
+            void ScatterAndReleaseLocked() {
+                gpu_refs_.clear();
+                const auto* pinned_base =
+                    static_cast<const std::byte*>(slot_->pinned_buf);
+                const auto* k_src_base = pinned_base;
+                const auto* v_src_base = pinned_base + total_k_bytes_;
+                const auto* s_src_base = v_src_base + total_v_bytes_;
+                const std::size_t batch = seq_locs_.size();
+                const std::size_t num_layers = layer_indices_.size();
+
+                for (std::size_t li = 0; li < num_layers; ++li) {
+                    const std::size_t layer_idx = layer_indices_[li];
+                    const auto* k_layer_src =
+                        k_src_base + li * batch * k_token_bytes_;
+                    const auto* v_layer_src =
+                        v_src_base + li * batch * v_token_bytes_;
+                    const auto* s_layer_src =
+                        s_src_base + li * batch * scale_token_bytes_;
+                    for (std::size_t b = 0; b < batch; ++b) {
+                        const auto& loc = seq_locs_[b];
+                        std::byte* k_dst = layout_.KDataTokenAddress(
+                            host_base_, layer_idx, loc.page_idx,
+                            loc.page_offset_tokens);
+                        std::memcpy(k_dst, k_layer_src + b * k_token_bytes_,
+                                    k_token_bytes_);
+                        if (has_scales_) {
+                            std::byte* s_dst = layout_.ScaleTokenAddress(
+                                host_base_, layer_idx, loc.page_idx,
+                                loc.page_offset_tokens);
+                            std::memcpy(s_dst,
+                                        s_layer_src + b * scale_token_bytes_,
+                                        scale_token_bytes_);
+                        }
+                        if constexpr (kHasVCache) {
+                            if (has_v_) {
+                                std::byte* v_dst =
+                                    layout_.template VPageAddress<>(
+                                        host_base_, layer_idx,
+                                        static_cast<std::size_t>(
+                                            loc.page_idx)) +
+                                    loc.page_offset_tokens * v_token_bytes_;
+                                std::memcpy(
+                                    v_dst, v_layer_src + b * v_token_bytes_,
+                                    v_token_bytes_);
+                            }
+                        }
+                    }
+                }
+                ReleaseSlotLocked();
+                finalized_ = true;
+            }
+
+            std::mutex mu_;
+            bool finalized_ = false;
+            std::weak_ptr<worker_detail::DecodeDmaStagingPool> pool_;
+            std::unique_ptr<worker_detail::DecodeDmaStagingPool::Slot> slot_;
+            int device_index_ = -1;
+            std::shared_ptr<HostPagedKVBackend> backend_owner_;
+            std::shared_ptr<worker_detail::PinnedHostMapping> host_mapping_;
+            std::byte* host_base_ = nullptr;
+            Layout layout_;
+            std::vector<std::size_t> layer_indices_;
+            std::vector<SeqLoc> seq_locs_;
+            std::vector<torch::Tensor> gpu_refs_;
+            std::size_t k_token_bytes_ = 0;
+            std::size_t v_token_bytes_ = 0;
+            std::size_t scale_token_bytes_ = 0;
+            std::size_t total_k_bytes_ = 0;
+            std::size_t total_v_bytes_ = 0;
+            bool has_v_ = false;
+            bool has_scales_ = false;
+        };
+
+        auto completion = std::make_shared<DecodeKVScatterCompletion>(
+            decode_staging_pool_, std::move(slot), device_index_,
+            backend_owner_, pinned_mapping_, backend_.DataBase(), layout_,
+            std::move(layer_indices), std::move(seq_locs), std::move(gpu_refs),
+            k_token_bytes, v_token_bytes, scale_token_bytes, total_k_bytes,
+            total_v_bytes, has_v, has_scales);
+        const std::uint64_t id =
+            task_id_counter_.fetch_add(1, std::memory_order_relaxed) + 1;
+        return KVAsyncTask{id, std::move(completion)};
     }
 
     KVAsyncTask AsyncAppendDecodeKVToHostVariableCountBatchedKernel(
@@ -1517,10 +2416,11 @@ class HostPagedKVWorkerView : private LayerMapper {
             throw std::overflow_error("too many batched decode copy descriptors");
         }
         const std::size_t capacity = fields * chunks.size();
-        // One pinned allocation: source pointers, destination pointers and
-        // per-descriptor byte counts. No device allocation or pageable H2D copy.
-        auto pointer_slots = PinnedPointerSlots(2, capacity);
-        auto* slots = pointer_slots.data_ptr<std::int64_t>();
+        // Lease 4 * capacity int64s from the pinned pointer pool to hold
+        // src_host, dst_host, and per-descriptor copy_sizes (3 * capacity).
+        std::shared_ptr<worker_detail::PinnedPointerSlotLease> pointer_lease =
+            AcquirePinnedPointerSlots(2, capacity);
+        auto* slots = pointer_lease->slot->tensor.data_ptr<std::int64_t>();
         auto** src_host = reinterpret_cast<uint8_t**>(slots);
         auto** dst_host = src_host + capacity;
         auto* copy_sizes = slots + 2 * capacity;
@@ -1567,26 +2467,37 @@ class HostPagedKVWorkerView : private LayerMapper {
             copy_stream_handle = CopyStreamHandle(CopyDirection::kDeviceToHost),
             logger = logger_, backend_owner = backend_owner_,
             host_mapping = pinned_mapping_,
-            pointer_slots = std::move(pointer_slots),
+            event_pool = event_pool_,
+            pointer_lease = std::move(pointer_lease),
             entries = std::move(entries), src_host,
             dst_host, copy_sizes, capacity,
             producer_event]() mutable {
             c10::cuda::OptionalCUDAGuard device_guard(device_index);
-            worker_detail::ScopedCudaEvent done_event(logger);
+            auto done_event = event_pool != nullptr
+                                  ? event_pool->Acquire()
+                                  : std::make_shared<worker_detail::ScopedCudaEvent>(
+                                        logger);
             const auto cuda_stream = copy_stream_handle.stream();
             worker_detail::CopyStreamDrainGuard drain_guard(cuda_stream);
             drain_guard.track(host_mapping);
             drain_guard.track(backend_owner);
-            drain_guard.track(
-                std::make_shared<decltype(pointer_slots)>(pointer_slots));
+            if (pointer_lease != nullptr) {
+                drain_guard.track(pointer_lease);
+            }
             drain_guard.track(
                 std::make_shared<decltype(entries)>(entries));
             WaitForProducerEvent(cuda_stream, *producer_event);
             drain_guard.arm();
+            if (pointer_lease != nullptr) {
+                pointer_lease->release_to_pool = false;
+            }
             worker_detail::LaunchUvaPageCopyKernel(
                 src_host, dst_host, 0, static_cast<int>(capacity), cuda_stream,
                 copy_sizes);
-            SynchronizeWithEvent(cuda_stream, done_event, drain_guard);
+            SynchronizeWithEvent(cuda_stream, *done_event, drain_guard);
+            if (pointer_lease != nullptr) {
+                pointer_lease->release_to_pool = true;
+            }
         });
     }
 
@@ -1675,6 +2586,64 @@ class HostPagedKVWorkerView : private LayerMapper {
             sequence_id, num_pages, num_layers, k_page_bytes);
 
         return {std::move(k_out), std::move(v_out)};
+    }
+
+    /**
+     * Read K pages for a sequence verbatim into a caller-supplied 1D
+     * contiguous CPU uint8 buffer (no allocation).
+     *
+     * Copies up to min(num_layers * num_pages * k_page_bytes,
+     * dst_bytes.numel()) bytes in the same (layer, page) order as
+     * ReadSequenceKVToCPU, truncating cleanly on a partial trailing page when
+     * dst_bytes ends mid-page. Returns exact bytes written.
+     */
+    std::size_t ReadSequenceKVIntoBuffer(std::int64_t sequence_id,
+                                         torch::Tensor& dst_bytes) const {
+        TORCH_CHECK(
+            dst_bytes.device().is_cpu() &&
+                dst_bytes.scalar_type() == torch::kUInt8 &&
+                dst_bytes.dim() == 1 && dst_bytes.is_contiguous(),
+            "ReadSequenceKVIntoBuffer requires a 1D contiguous CPU uint8 "
+            "tensor");
+        const auto pages = page_table_.Pages(sequence_id);
+        const std::size_t num_pages = pages.size();
+        const std::size_t num_layers = config_.num_layers;
+        const std::size_t k_page_bytes = layout_.KPageBytes();
+        const std::size_t total_available =
+            num_layers * num_pages * k_page_bytes;
+        const std::size_t capacity =
+            static_cast<std::size_t>(dst_bytes.numel());
+        const std::size_t to_copy = std::min(total_available, capacity);
+        if (to_copy == 0) {
+            logger_->debug(
+                "ReadSequenceKVIntoBuffer: seq={}, pages={}, layers={}, "
+                "k_page_bytes={}, written=0",
+                sequence_id, num_pages, num_layers, k_page_bytes);
+            return 0;
+        }
+
+        auto* dst_ptr = static_cast<std::byte*>(dst_bytes.data_ptr());
+        const std::byte* host_base = backend_.DataBase();
+        std::size_t remaining = to_copy;
+        std::size_t offset = 0;
+
+        for (std::size_t layer = 0; layer < num_layers && remaining > 0;
+             ++layer) {
+            for (std::size_t p = 0; p < num_pages && remaining > 0; ++p) {
+                const void* src =
+                    layout_.KPageAddress(host_base, layer, pages[p]);
+                const std::size_t take = std::min(k_page_bytes, remaining);
+                std::memcpy(dst_ptr + offset, src, take);
+                offset += take;
+                remaining -= take;
+            }
+        }
+
+        logger_->debug(
+            "ReadSequenceKVIntoBuffer: seq={}, pages={}, layers={}, "
+            "k_page_bytes={}, written={}",
+            sequence_id, num_pages, num_layers, k_page_bytes, offset);
+        return offset;
     }
 
     /**
@@ -1769,20 +2738,30 @@ class HostPagedKVWorkerView : private LayerMapper {
     struct PageCopyPlan {
         std::vector<uint8_t*> host_sources;
         std::vector<uint8_t*> device_dests;
+        std::size_t entries_per_layer = 0;
     };
 
     // The UVA page-copy kernel reads its src/dst pointer arrays straight from
-    // pinned host memory. Task lambdas run on background threads, where a
-    // cudaMalloc/cudaFree or a pageable H2D copy serializes with the compute
-    // stream: with an NCCL collective in flight there, every decode rank hung.
-    // So the slots are allocated on the calling thread, and a task only writes
-    // pointers into them and launches the kernel.
+    // pinned host memory. Task lambdas run on the background worker thread,
+    // where a cudaMalloc/cudaFree or a pageable H2D copy serializes with the
+    // compute stream: with an NCCL collective in flight there, decode ranks
+    // hang. So pinned pointer slots are leased from a persistent pool on the
+    // calling thread and returned only after SynchronizeWithEvent completes.
     // Layout: `regions` blocks of [src (capacity) | dst (capacity)].
-    static torch::Tensor PinnedPointerSlots(std::size_t regions,
-                                            std::size_t capacity) {
-        return torch::empty(
-            {static_cast<std::int64_t>(2 * regions * capacity)},
-            torch::TensorOptions().dtype(torch::kInt64).pinned_memory(true));
+    std::shared_ptr<worker_detail::PinnedPointerSlotLease>
+    AcquirePinnedPointerSlots(std::size_t regions,
+                              std::size_t capacity) const {
+        const std::size_t required = 2 * regions * capacity;
+        if (pointer_slot_pool_ != nullptr) {
+            return std::make_shared<worker_detail::PinnedPointerSlotLease>(
+                pointer_slot_pool_, pointer_slot_pool_->Acquire(required));
+        }
+        auto slot =
+            std::make_unique<worker_detail::PinnedPointerSlotPool::Slot>(
+                device_index_);
+        slot->EnsureCapacity(required);
+        return std::make_shared<worker_detail::PinnedPointerSlotLease>(
+            nullptr, std::move(slot));
     }
 
     static void LaunchPlanFromPinned(const PageCopyPlan& plan,
@@ -1807,6 +2786,108 @@ class HostPagedKVWorkerView : private LayerMapper {
         std::memcpy(dst, plan.device_dests.data(), n * sizeof(uint8_t*));
         worker_detail::LaunchUvaPageCopyKernel(
             src, dst, page_bytes, static_cast<int>(n), stream);
+    }
+
+    static void LaunchPlanToDevice(
+        const PageCopyPlan& plan,
+        const std::shared_ptr<worker_detail::PinnedPointerSlotLease>&
+            pointer_lease,
+        std::size_t region, std::size_t capacity, std::size_t page_bytes,
+        cudaStream_t stream) {
+        const std::size_t n = plan.host_sources.size();
+        if (n == 0 || page_bytes == 0) {
+            return;
+        }
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+        // Use the Copy Engine (0 SMs) via cudaMemcpy3DBatchAsync
+        // with per-layer contiguous run coalescing so host-to-device page
+        // loads never starve compute kernels or CUDA graphs. Never coalesce
+        // across layer boundaries so each op stays inside one cudaHostRegister
+        // segment.
+        const std::size_t layer_span =
+            plan.entries_per_layer > 0 ? plan.entries_per_layer : n;
+        if (stream != nullptr) {
+            constexpr std::size_t kMaxBatchOps = 65536;
+            std::vector<cudaMemcpy3DBatchOp> ops;
+            ops.reserve(std::min(n, kMaxBatchOps));
+            std::size_t idx = 0;
+            bool fallback_to_async_loop = false;
+            bool submitted_any = false;
+            while (idx < n) {
+                ops.clear();
+                while (idx < n && ops.size() < kMaxBatchOps) {
+                    uint8_t* run_src = plan.host_sources[idx];
+                    uint8_t* run_dst = plan.device_dests[idx];
+                    std::size_t run_bytes = page_bytes;
+                    const std::size_t layer_end =
+                        ((idx / layer_span) + 1) * layer_span;
+                    ++idx;
+                    while (idx < n && idx < layer_end &&
+                           plan.host_sources[idx] == run_src + run_bytes &&
+                           plan.device_dests[idx] == run_dst + run_bytes) {
+                        run_bytes += page_bytes;
+                        ++idx;
+                    }
+                    cudaMemcpy3DBatchOp op{};
+                    op.src.type = cudaMemcpyOperandTypePointer;
+                    op.src.op.ptr.ptr = static_cast<void*>(run_src);
+                    op.src.op.ptr.rowLength = run_bytes;
+                    op.src.op.ptr.layerHeight = 1;
+                    op.dst.type = cudaMemcpyOperandTypePointer;
+                    op.dst.op.ptr.ptr = static_cast<void*>(run_dst);
+                    op.dst.op.ptr.rowLength = run_bytes;
+                    op.dst.op.ptr.layerHeight = 1;
+                    op.extent = make_cudaExtent(run_bytes, 1, 1);
+                    op.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+                    op.flags = 0;
+                    ops.push_back(op);
+                }
+#if CUDART_VERSION >= 13000
+                const cudaError_t err = cudaMemcpy3DBatchAsync(
+                    ops.size(), ops.data(), 0ULL, stream);
+#else
+                std::size_t fail_idx = 0;
+                const cudaError_t err = cudaMemcpy3DBatchAsync(
+                    ops.size(), ops.data(), &fail_idx, 0ULL, stream);
+#endif
+                if (err == cudaErrorNotSupported && !submitted_any) {
+                    (void)cudaGetLastError();
+                    fallback_to_async_loop = true;
+                    break;
+                }
+                CUDA_CHECK(err);
+                submitted_any = true;
+            }
+            if (!fallback_to_async_loop) {
+                return;
+            }
+        }
+        std::size_t idx = 0;
+        while (idx < n) {
+            uint8_t* run_src = plan.host_sources[idx];
+            uint8_t* run_dst = plan.device_dests[idx];
+            std::size_t run_bytes = page_bytes;
+            const std::size_t layer_end =
+                ((idx / layer_span) + 1) * layer_span;
+            ++idx;
+            while (idx < n && idx < layer_end &&
+                   plan.host_sources[idx] == run_src + run_bytes &&
+                   plan.device_dests[idx] == run_dst + run_bytes) {
+                run_bytes += page_bytes;
+                ++idx;
+            }
+            CUDA_CHECK(cudaMemcpyAsync(static_cast<void*>(run_dst),
+                                       static_cast<const void*>(run_src),
+                                       run_bytes, cudaMemcpyHostToDevice,
+                                       stream));
+        }
+        (void)pointer_lease;
+        (void)region;
+        (void)capacity;
+#else
+        LaunchPlanFromPinned(plan, pointer_lease->slot->tensor, region,
+                             capacity, page_bytes, stream);
+#endif
     }
 
     struct CopyPointerPair {
@@ -2134,6 +3215,14 @@ class HostPagedKVWorkerView : private LayerMapper {
         d2h_stream_.emplace(at::cuda::getStreamFromPool(
             /* isHighPriority */ false,
             device_index_));  // the flag is NonBlocking Stream
+        decode_staging_pool_ =
+            std::make_shared<worker_detail::DecodeDmaStagingPool>(
+                device_index_);
+        pointer_slot_pool_ =
+            std::make_shared<worker_detail::PinnedPointerSlotPool>(
+                device_index_);
+        event_pool_ = std::make_shared<worker_detail::CudaEventPool>(
+            device_index_, logger_);
         copy_streams_ready_ = true;
         logger_->info("Initialized dedicated copy streams on device {}",
                       device_index_);
@@ -2141,6 +3230,18 @@ class HostPagedKVWorkerView : private LayerMapper {
 
     void ResetCopyStreams() noexcept {
         copy_streams_ready_ = false;
+        if (event_pool_ != nullptr) {
+            event_pool_->Clear();
+            event_pool_.reset();
+        }
+        if (decode_staging_pool_ != nullptr) {
+            decode_staging_pool_->Clear();
+            decode_staging_pool_.reset();
+        }
+        if (pointer_slot_pool_ != nullptr) {
+            pointer_slot_pool_->Clear();
+            pointer_slot_pool_.reset();
+        }
         h2d_stream_.reset();
         d2h_stream_.reset();
     }
@@ -2503,63 +3604,105 @@ class HostPagedKVWorkerView : private LayerMapper {
         const std::vector<std::size_t>& sequence_offsets,
         std::size_t num_layers, std::size_t row_stride,
         std::size_t total_entries, const std::int64_t* device_ptr_matrix,
-        HostPtrProvider&& host_ptr_provider, std::string_view op_name) {
+        HostPtrProvider&& host_ptr_provider, std::string_view op_name,
+        const std::vector<std::size_t>* host_page_offsets = nullptr) {
         if (device_ptr_matrix == nullptr) {
             throw std::invalid_argument(std::string(op_name) +
                                         ": device pointer tensor is null");
         }
         PageCopyPlan plan;
-        plan.host_sources.reserve(total_entries);
-        plan.device_dests.reserve(total_entries);
-        std::unordered_set<CopyPointerPair, CopyPointerPairHash> seen_copies;
-        seen_copies.reserve(total_entries);
+        if (num_layers == 0 || total_entries == 0) {
+            return plan;
+        }
+        // Deduplicate (host_page_id, layer0_device_ptr) ONCE at the page level
+        // before expanding across num_layers (~23x fewer unordered_set inserts
+        // than per-layer pointer deduplication), preserving bit-exact copy-plan
+        // ordering and semantics.
+        const std::size_t total_pages_est = total_entries / num_layers;
+        std::vector<std::pair<std::int32_t, std::size_t>> unique_slots;
+        unique_slots.reserve(total_pages_est);
+        std::unordered_set<CopyPointerPair, CopyPointerPairHash>
+            seen_page_pairs;
+        seen_page_pairs.reserve(total_pages_est);
+
+        for (std::size_t seq_idx = 0; seq_idx < page_table.size(); ++seq_idx) {
+            const auto& pages = page_table[seq_idx];
+            if (pages.empty()) {
+                continue;
+            }
+            const std::size_t host_offset =
+                (host_page_offsets != nullptr) ? (*host_page_offsets)[seq_idx] : 0;
+            if (host_offset > pages.size()) {
+                std::ostringstream oss;
+                oss << op_name << ": host_page_offset=" << host_offset
+                    << " exceeds page_table length=" << pages.size()
+                    << " for sequence index " << seq_idx;
+                throw std::out_of_range(oss.str());
+            }
+            const std::size_t copy_pages = pages.size() - host_offset;
+            if (copy_pages == 0) {
+                continue;
+            }
+            const std::size_t seq_offset = sequence_offsets[seq_idx];
+            for (std::size_t slot = 0; slot < copy_pages; ++slot) {
+                const std::int32_t page_idx = pages[host_offset + slot];
+                if (page_idx < 0) {
+                    std::ostringstream oss;
+                    oss << op_name << ": negative page index=" << page_idx;
+                    throw std::out_of_range(oss.str());
+                }
+                const std::size_t column = seq_offset + slot;
+                if (column >= row_stride) {
+                    std::ostringstream oss;
+                    oss << op_name
+                        << ": pointer tensor columns insufficient for "
+                           "sequence slot (column="
+                        << column << ")";
+                    throw std::out_of_range(oss.str());
+                }
+                const auto dest_raw_0 = device_ptr_matrix[column];
+                if (dest_raw_0 == 0) {
+                    std::ostringstream oss;
+                    oss << op_name
+                        << ": missing device pointer for sequence slot"
+                        << " (column=" << column << ")";
+                    throw std::runtime_error(oss.str());
+                }
+                const CopyPointerPair page_key{
+                    static_cast<std::uintptr_t>(page_idx),
+                    static_cast<std::uintptr_t>(dest_raw_0),
+                };
+                if (seen_page_pairs.insert(page_key).second) {
+                    unique_slots.emplace_back(page_idx, column);
+                }
+            }
+        }
+
+        const std::size_t unique_entries = num_layers * unique_slots.size();
+        plan.entries_per_layer = unique_slots.size();
+        plan.host_sources.reserve(unique_entries);
+        plan.device_dests.reserve(unique_entries);
         auto&& provider = std::forward<HostPtrProvider>(host_ptr_provider);
         for (std::size_t layer_idx = 0; layer_idx < num_layers; ++layer_idx) {
             const std::size_t layer_offset = layer_idx * row_stride;
-            for (std::size_t seq_idx = 0; seq_idx < page_table.size();
-                 ++seq_idx) {
-                const auto& pages = page_table[seq_idx];
-                const std::size_t seq_offset = sequence_offsets[seq_idx];
-                for (std::size_t slot = 0; slot < pages.size(); ++slot) {
-                    const std::int32_t page_idx = pages[slot];
-                    if (page_idx < 0) {
-                        std::ostringstream oss;
-                        oss << op_name << ": negative page index=" << page_idx;
-                        throw std::out_of_range(oss.str());
-                    }
-                    const std::size_t column = seq_offset + slot;
-                    if (column >= row_stride) {
-                        std::ostringstream oss;
-                        oss << op_name
-                            << ": pointer tensor columns insufficient for "
-                               "sequence slot (column="
-                            << column << ")";
-                        throw std::out_of_range(oss.str());
-                    }
-                    const auto dest_raw =
-                        device_ptr_matrix[layer_offset + column];
-                    if (dest_raw == 0) {
-                        std::ostringstream oss;
-                        oss << op_name
-                            << ": missing device pointer for sequence slot"
-                            << " (column=" << column << ")";
-                        throw std::runtime_error(oss.str());
-                    }
-                    geometry.EnsureLayerBounds(layer_idx, kClassTag);
-                    geometry.EnsurePageBounds(page_idx, kClassTag);
-                    auto* host_ptr = static_cast<uint8_t*>(
-                        provider(layout, host_base, layer_idx, page_idx));
-                    auto* device_ptr = reinterpret_cast<uint8_t*>(
-                        static_cast<std::uintptr_t>(dest_raw));
-                    const CopyPointerPair copy_key{
-                        reinterpret_cast<std::uintptr_t>(host_ptr),
-                        reinterpret_cast<std::uintptr_t>(device_ptr),
-                    };
-                    if (seen_copies.insert(copy_key).second) {
-                        plan.host_sources.emplace_back(host_ptr);
-                        plan.device_dests.emplace_back(device_ptr);
-                    }
+            geometry.EnsureLayerBounds(layer_idx, kClassTag);
+            for (const auto& [page_idx, column] : unique_slots) {
+                const auto dest_raw =
+                    device_ptr_matrix[layer_offset + column];
+                if (dest_raw == 0) {
+                    std::ostringstream oss;
+                    oss << op_name
+                        << ": missing device pointer for sequence slot"
+                        << " (column=" << column << ")";
+                    throw std::runtime_error(oss.str());
                 }
+                geometry.EnsurePageBounds(page_idx, kClassTag);
+                auto* host_ptr = static_cast<uint8_t*>(
+                    provider(layout, host_base, layer_idx, page_idx));
+                auto* device_ptr = reinterpret_cast<uint8_t*>(
+                    static_cast<std::uintptr_t>(dest_raw));
+                plan.host_sources.emplace_back(host_ptr);
+                plan.device_dests.emplace_back(device_ptr);
             }
         }
         return plan;
@@ -2623,6 +3766,59 @@ class HostPagedKVWorkerView : private LayerMapper {
                 "v_device_ptrs", op_name_text);
         }
 
+        return LaunchFlatHostPageTableLoadToDevice(
+            std::move(page_table), std::move(sequence_offsets), total_pages,
+            total_pages, std::move(flattened_k_ptrs),
+            std::move(flattened_v_ptrs), {}, op_name, prep_start);
+    }
+
+    KVAsyncTask LaunchFlatHostPageTableLoadToDevice(
+        std::vector<std::vector<std::int32_t>> page_table,
+        std::vector<std::size_t> sequence_offsets, std::size_t total_pages,
+        std::size_t row_stride, torch::Tensor flattened_k_ptrs,
+        std::optional<torch::Tensor> flattened_v_ptrs,
+        std::vector<torch::Tensor> keepalive_tensors, std::string_view op_name,
+        std::chrono::high_resolution_clock::time_point prep_start,
+        std::optional<torch::Tensor> host_page_offsets = std::nullopt) {
+        const std::string op_name_text(op_name);
+        std::vector<std::size_t> resolved_host_offsets;
+        if (host_page_offsets.has_value()) {
+            torch::Tensor offset_tensor = ValidateCpuTensor1D(
+                std::move(*host_page_offsets), torch::kInt64,
+                "host_page_offsets", op_name);
+            if (static_cast<std::size_t>(offset_tensor.size(0)) !=
+                page_table.size()) {
+                std::ostringstream oss;
+                oss << op_name_text << ": host_page_offsets length="
+                    << offset_tensor.size(0)
+                    << " does not match page_table length="
+                    << page_table.size();
+                throw std::out_of_range(oss.str());
+            }
+            resolved_host_offsets.resize(page_table.size(), 0);
+            const auto* offset_data = offset_tensor.data_ptr<std::int64_t>();
+            for (std::size_t seq_idx = 0; seq_idx < page_table.size();
+                 ++seq_idx) {
+                const std::int64_t raw_offset = offset_data[seq_idx];
+                if (raw_offset < 0) {
+                    std::ostringstream oss;
+                    oss << op_name_text
+                        << ": host_page_offsets must be non-negative (index="
+                        << seq_idx << ", value=" << raw_offset << ')';
+                    throw std::out_of_range(oss.str());
+                }
+                const auto offset = static_cast<std::size_t>(raw_offset);
+                if (!page_table[seq_idx].empty() &&
+                    offset > page_table[seq_idx].size()) {
+                    std::ostringstream oss;
+                    oss << op_name_text << ": host_page_offsets[" << seq_idx
+                        << "]=" << offset << " exceeds host page table length="
+                        << page_table[seq_idx].size();
+                    throw std::out_of_range(oss.str());
+                }
+                resolved_host_offsets[seq_idx] = offset;
+            }
+        }
         const std::size_t num_layers = config_.num_layers;
         const std::size_t copy_entries = num_layers * total_pages;
         if (copy_entries == 0) {
@@ -2644,16 +3840,17 @@ class HostPagedKVWorkerView : private LayerMapper {
                                                           prep_start)
                 .count();
         logger_->debug(
-            "Prepared {} (num_layers={}, total_pages={}, max_sequence_pages={}, prep_time_ms={:.3f})",
-            op_name_text, num_layers, total_pages, max_sequence_pages, prep_ms);
+            "Prepared {} (num_layers={}, total_pages={}, row_stride={}, prep_time_ms={:.3f})",
+            op_name_text, num_layers, total_pages, row_stride, prep_ms);
 
-        // The UVA copy kernel reads its pointer arrays straight from pinned
-        // host memory; the slots and the producer event are created on the
-        // CALLING thread (a task thread must not cudaMalloc/cudaFree or issue
-        // a pageable H2D copy, and the event must capture work already queued
-        // by the caller).
-        auto pointer_slots = PinnedPointerSlots(
+        // On CUDA < 12.8 the UVA copy kernel reads its pointer arrays from
+        // pinned host memory leased on the calling thread. On CUDA 12.8+ we
+        // use copy-engine cudaMemcpy3DBatchAsync directly.
+        std::shared_ptr<worker_detail::PinnedPointerSlotLease> pointer_lease;
+#if !defined(CUDART_VERSION) || CUDART_VERSION < 12080
+        pointer_lease = AcquirePinnedPointerSlots(
             kHasVCache && flattened_v_ptrs.has_value() ? 2 : 1, copy_entries);
+#endif
         auto producer_event = RecordProducerEvent();
         return LaunchAsyncTask([
             device_index = device_index_,
@@ -2661,29 +3858,39 @@ class HostPagedKVWorkerView : private LayerMapper {
             logger = logger_, backend_owner = backend_owner_,
             host_mapping = pinned_mapping_, layout = layout_, geometry = geometry_,
             host_base = backend_.DataBase(),
-            pointer_slots = std::move(pointer_slots),
+            event_pool = event_pool_,
+            pointer_lease = std::move(pointer_lease),
             page_table = std::move(page_table),
             sequence_offsets = std::move(sequence_offsets),
+            resolved_host_offsets = std::move(resolved_host_offsets),
             k_tensor = std::move(flattened_k_ptrs),
             v_tensor = std::move(flattened_v_ptrs),
+            keepalive_tensors = std::move(keepalive_tensors),
             total_pages,
+            row_stride,
             num_layers,
             copy_entries,
             op_name = op_name_text,
             producer_event]() mutable {
             const auto start = std::chrono::high_resolution_clock::now();
             c10::cuda::OptionalCUDAGuard device_guard(device_index);
-            worker_detail::ScopedCudaEvent done_event(logger);
+            auto done_event = event_pool != nullptr
+                                  ? event_pool->Acquire()
+                                  : std::make_shared<worker_detail::ScopedCudaEvent>(
+                                        logger);
             const auto cuda_stream = copy_stream_handle.stream();
             worker_detail::CopyStreamDrainGuard drain_guard(cuda_stream);
             drain_guard.track(host_mapping);
             drain_guard.track(backend_owner);
-            drain_guard.track(
-                std::make_shared<decltype(pointer_slots)>(pointer_slots));
+            if (pointer_lease != nullptr) {
+                drain_guard.track(pointer_lease);
+            }
             drain_guard.track(
                 std::make_shared<decltype(k_tensor)>(k_tensor));
             drain_guard.track(
                 std::make_shared<decltype(v_tensor)>(v_tensor));
+            drain_guard.track(
+                std::make_shared<decltype(keepalive_tensors)>(keepalive_tensors));
             WaitForProducerEvent(cuda_stream, *producer_event);
             const std::size_t k_page_bytes = layout.KPageBytes();
             if (k_page_bytes == 0) {
@@ -2695,7 +3902,8 @@ class HostPagedKVWorkerView : private LayerMapper {
                 v_tensor.has_value()
                     ? v_tensor->data_ptr<std::int64_t>()
                     : nullptr;
-            const std::size_t row_stride = total_pages;
+            const auto* offsets_ptr =
+                resolved_host_offsets.empty() ? nullptr : &resolved_host_offsets;
             auto build_plan = [&](const std::int64_t* dest_ptrs,
                                   auto&& host_ptr_provider) {
                 if (dest_ptrs == nullptr) {
@@ -2708,7 +3916,7 @@ class HostPagedKVWorkerView : private LayerMapper {
                     copy_entries, dest_ptrs,
                     std::forward<decltype(host_ptr_provider)>(
                         host_ptr_provider),
-                    op_name);
+                    op_name, offsets_ptr);
             };
 
             const auto k_plan = build_plan(
@@ -2741,22 +3949,27 @@ class HostPagedKVWorkerView : private LayerMapper {
             }
 
             drain_guard.arm();
-            LaunchPlanFromPinned(k_plan, pointer_slots, 0, copy_entries,
-                                 k_page_bytes, cuda_stream);
+            if (pointer_lease != nullptr) {
+                pointer_lease->release_to_pool = false;
+            }
+            LaunchPlanToDevice(k_plan, pointer_lease, 0, copy_entries,
+                               k_page_bytes, cuda_stream);
 
             if constexpr (kHasVCache) {
                 if (v_plan.has_value()) {
                     const std::size_t v_page_bytes = layout.VPageBytes();
-                    LaunchPlanFromPinned(*v_plan, pointer_slots, 1,
-                                         copy_entries, v_page_bytes,
-                                         cuda_stream);
+                    LaunchPlanToDevice(*v_plan, pointer_lease, 1, copy_entries,
+                                       v_page_bytes, cuda_stream);
                 }
             }
 
             logger->debug(
                 "{} completed (num_layers={}, total_pages={}, k_page_bytes={})",
                 op_name, num_layers, total_pages, k_page_bytes);
-            SynchronizeWithEvent(cuda_stream, done_event, drain_guard);
+            SynchronizeWithEvent(cuda_stream, *done_event, drain_guard);
+            if (pointer_lease != nullptr) {
+                pointer_lease->release_to_pool = true;
+            }
         });
     }
 
@@ -3311,8 +4524,7 @@ class HostPagedKVWorkerView : private LayerMapper {
 
     template <typename Fn>
     KVAsyncTask LaunchAsyncTask(Fn&& fn) const {
-        auto future =
-            std::async(std::launch::async, std::forward<Fn>(fn)).share();
+        auto future = async_worker_.Submit(std::forward<Fn>(fn));
         const std::uint64_t id =
             task_id_counter_.fetch_add(1, std::memory_order_relaxed) + 1;
         return KVAsyncTask{id, std::move(future)};
@@ -3321,7 +4533,7 @@ class HostPagedKVWorkerView : private LayerMapper {
     static void SynchronizeWithEvent(
         cudaStream_t stream, worker_detail::ScopedCudaEvent& event,
         worker_detail::CopyStreamDrainGuard& drain_guard) {
-        // The caller creates the event before enqueue. On event failure,
+        // The caller acquires the event before enqueue. On event failure,
         // drain the copy stream before the future can report an exception.
         CUDA_CHECK(cudaEventRecord(event.get(), stream));
         CUDA_CHECK(cudaEventSynchronize(event.get()));
@@ -3341,7 +4553,10 @@ class HostPagedKVWorkerView : private LayerMapper {
     // issuing thread, not on the task thread.
     std::shared_ptr<worker_detail::ScopedCudaEvent> RecordProducerEvent() const {
         c10::cuda::OptionalCUDAGuard guard(device_index_);
-        auto event = std::make_shared<worker_detail::ScopedCudaEvent>(logger_);
+        auto event = event_pool_ != nullptr
+                         ? event_pool_->Acquire()
+                         : std::make_shared<worker_detail::ScopedCudaEvent>(
+                               logger_);
         const auto stream =
             at::cuda::getCurrentCUDAStream(device_index_).stream();
         CUDA_CHECK(cudaEventRecord(event->get(), stream));
@@ -3371,6 +4586,10 @@ class HostPagedKVWorkerView : private LayerMapper {
     bool copy_streams_ready_ = false;
     std::optional<at::cuda::CUDAStream> h2d_stream_;
     std::optional<at::cuda::CUDAStream> d2h_stream_;
+    std::shared_ptr<worker_detail::DecodeDmaStagingPool> decode_staging_pool_;
+    std::shared_ptr<worker_detail::PinnedPointerSlotPool> pointer_slot_pool_;
+    std::shared_ptr<worker_detail::CudaEventPool> event_pool_;
+    mutable worker_detail::PersistentAsyncWorker async_worker_;
     HostKVPageTable page_table_;
 
     inline static std::atomic<std::uint64_t> task_id_counter_{0};

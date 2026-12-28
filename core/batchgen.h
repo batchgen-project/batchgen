@@ -103,6 +103,8 @@ class BatchGen {
     void clear_kv_storage();
     void clear_kv_buffer();
     void clear_kv_copy_queue();
+    void suspend_prefill_buffer();
+    void resume_prefill_buffer();
     void reset_prefill_buffer();
     void create_fake_kv_storage();
     // std::unordered_map<std::string, torch::Tensor> get_tensor(
@@ -147,6 +149,12 @@ class BatchGen {
     void set_weight_copy_queue(
         std::unordered_map<std::string, std::vector<std::string>>&
             weight_copy_tasks);
+    // Copy plan of one module type: (dst slot, src host tensor, base, rows,
+    // stride, row_len) per entry; empty removes it. See HtoD_Engine.
+    void set_module_copy_plan(
+        const std::string& module_type,
+        const std::vector<std::tuple<std::string, std::string, int64_t,
+                                     int64_t, int64_t, int64_t>>& entries);
     void reset_weight_stream_profile(bool enabled);
     py::dict get_weight_stream_profile();
     // Routing-informed skip in the current pass: frees, releases on landing,

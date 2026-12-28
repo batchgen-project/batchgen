@@ -89,6 +89,17 @@ class BasicConfig:
     # --prefill-moe-ep: the ranks one prefill expert partition spans, for
     # models whose planner takes it; None = the planner's default.
     prefill_moe_ep: Optional[int] = None
+    # --prefill-moe-tp: the ranks one prefill MoE tensor-parallel group spans
+    # (streamed experts at a 1/group slice); None = the planner's default.
+    prefill_moe_tp: Optional[int] = None
+    # --decode-moe-tp: the ranks one decode MoE tensor-parallel group spans,
+    # for models whose planner implements it; None = the planner's default.
+    decode_moe_tp: Optional[int] = None
+    # --decode-attention-cp: decode context parallel inside the decode
+    # attention group, for models whose planner implements it.
+    decode_attention_cp: bool = False
+    decode_custom_allreduce: bool = False
+    decode_comm_backend: Optional[str] = None
     # The server's two phase layouts (parallel_declaration.ServerLayout),
     # resolved by the model's planner before the model manager is built; the
     # manager is built for exactly this layout.
@@ -150,6 +161,19 @@ class ModuleBatchingConfig:
     # model planner; read only by prefill_token_cap_for_mode.
     resident_ep_prefill_token_cap: int = 0
     k3_resident_prefill_chunk_rows: int = 0  # 0 = the 256-row large-pass clamp
+    # Decode-MoE implementation: "marlin" (grouped-marlin resident) or
+    # "flashinfer_trtllm" (fused trtllm-gen SiTU, the native FP4 path). The
+    # planner sets it from the server argument, resolving an unset value by
+    # machine family. The decode MoE SCHEME is not here: it comes from the
+    # resolved PhaseLayout (K5).
+    k3_moe_decode_impl: str = "marlin"
+    # How the experts are laid out ON DISK in the checkpoint this server
+    # reads: "native" (released MXFP4 order, uint8 containers) or "marlin"
+    # (repacked for the marlin GEMM, int32 marlin_qw). The initializer sets
+    # it from the server argument; the native-FP4 decode path requires
+    # "native" and refuses anything else by name, since the two are
+    # different ORDERS and reading the wrong one is silently wrong output.
+    expert_weight_layout: str = "auto"
     # Kimi-K3: TP-shard routed_expert_down/up_proj across the attention TP
     # group (DECODE_CONCURRENCY_PLAN.md). Set by the planner.
     k3_shard_latent_projections: bool = False
@@ -276,6 +300,11 @@ class HostPagedKVConfig:
     # the layout deep_gemm.fp8_paged_mqa_logits reads). k_head_dim carries
     # TOTAL bytes per token in the page-split format.
     page_format: str = "contiguous_aos"
+    bytes_per_token: int = 0  # Resolved primary KV bytes per layer.
+    logical_to_physical_layer: tuple[int, ...] | None = None
+    storage_dtype: str | None = None  # Tensor dtype for mixed-type token records.
+    k_format: str | None = None  # Format tag included in the host fingerprint.
+    prefill_pool_dtype: str | None = None  # Compute pool dtype when different from storage.
 
 @dataclass
 class DevicePagedKVConfig:

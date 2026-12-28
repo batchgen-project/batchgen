@@ -79,6 +79,23 @@ class HtoD_Engine {
     void set_weight_copy_queue(
         std::unordered_map<std::string, std::vector<std::string>>&
             weight_copy_tasks);
+    // One entry of a module type's copy plan: rows x row_len bytes read from
+    // host tensor `src` at byte `base` with pitch `stride`, written
+    // contiguously into GPU slot tensor `dst`. A type with a plan is copied
+    // by its plan instead of tensor-by-tensor; rows > 1 is one pitched copy.
+    struct CopyPlanEntry {
+        std::string dst;
+        std::string src;
+        int64_t base;
+        int64_t rows;
+        int64_t stride;
+        int64_t row_len;
+    };
+    // Installs (or, with no entries, removes) the copy plan of one module
+    // type. Throws while the producer runs, like set_weight_copy_queue: the
+    // producer reads the plans without a lock.
+    void set_module_copy_plan(const std::string& module_type,
+                              const std::vector<CopyPlanEntry>& entries);
     void reset_weight_stream_profile(bool enabled);
     py::dict get_weight_stream_profile();
     py::dict weight_stream_status();
@@ -193,6 +210,9 @@ class HtoD_Engine {
 
     std::unordered_map<std::string, std::vector<std::string>>
         weight_copy_tasks_;
+    // Per module type copy plans (set_module_copy_plan); read lock-free by
+    // the producer, written only while it is stopped.
+    std::unordered_map<std::string, std::vector<CopyPlanEntry>> copy_plans_;
     // module type -> queue of module names, in schedule order. Replaced only
     // while the producer is stopped; the producer pops its head and pushes it
     // back to the tail once per claim, so every pass reads the same order.

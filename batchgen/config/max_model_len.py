@@ -16,13 +16,22 @@ class SequenceLengthCapacity:
     bytes_per_page: int
     available_pages: int
     copies: int = 1
+    shards: int = 1
+
+    def __post_init__(self) -> None:
+        if self.copies < 1:
+            raise ValueError(f"copies must be >= 1, got {self.copies}")
+        if self.shards < 1:
+            raise ValueError(f"shards must be >= 1, got {self.shards}")
 
     def required_pages(self, length: int) -> int:
-        return ((length + self.page_size_tokens - 1) // self.page_size_tokens) * self.copies
+        seq_pages = (length + self.page_size_tokens - 1) // self.page_size_tokens
+        sharded_pages = (seq_pages + self.shards - 1) // self.shards
+        return sharded_pages * self.copies
 
     @property
     def feasible_length(self) -> int:
-        return max(0, self.available_pages // self.copies) * self.page_size_tokens
+        return max(0, self.available_pages // self.copies) * self.shards * self.page_size_tokens
 
 
 class MaxModelLenCapacityError(ValueError):
