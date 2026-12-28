@@ -151,11 +151,15 @@ PINS = {
             "bases": [],
             "fields": ["primary_task", "aux_task", "tensors", "abort_kda_restore"],
             "members": {},
-            "public_methods": ["done", "wait"],
+            "public_methods": ["done", "result", "wait"],
             "methods": {
                 "done": {
                     "params": ["self"],
                     "returns": "bool",
+                },
+                "result": {
+                    "params": ["self"],
+                    "returns": "None",
                 },
                 "wait": {
                     "params": ["self"],

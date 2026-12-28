@@ -270,6 +270,9 @@ class DeferredAsyncLoad:
         if task is not None:
             task.wait()
 
+    def result(self) -> None:
+        self.wait()
+
 
 @dataclass(frozen=True)
 class CompletionIO:

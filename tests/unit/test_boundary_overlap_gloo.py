@@ -281,7 +281,11 @@ def test_deferred_async_load_single_flat_all_zero_returns_noop_and_attaches_kda(
         timing=timing,
     )
     assert deferred.done() is False
-    task = deferred.launch()
+    with patch.dict(
+        sys.modules,
+        {"batchgen.kv_cache.dual_host_kv_coordinator": NS.dual_host},
+    ):
+        task = deferred.launch()
     assert isinstance(task, NoOpAsyncKVTask)
     assert task.done() is True
     assert task.abort_kda_restore is abort_cb
@@ -788,3 +792,51 @@ def test_decoupled_gpu_decode_removed_redundant_post_boundary_slot_rebuild():
         encoding="utf-8"
     )
     assert "post_boundary_slot_order" not in src
+
+
+def test_async_kv_tasks_expose_result_matching_native_kv_async_task():
+    class _StubNativeTask:
+        def __init__(self, *, err=None):
+            self.waited = False
+            self.err = err
+
+        def done(self):
+            return True
+
+        def wait(self):
+            self.waited = True
+            if self.err is not None:
+                raise self.err
+
+    noop = NoOpAsyncKVTask()
+    assert noop.done() is True
+    assert noop.result() is None
+
+    primary = _StubNativeTask()
+    aux = _StubNativeTask()
+    dual = DualAsyncKVTask(primary, aux)
+    assert dual.done() is True
+    assert dual.result() is None
+    assert primary.waited and aux.waited
+
+    failing_aux = _StubNativeTask(err=RuntimeError("aux dma boom"))
+    dual_fail = DualAsyncKVTask(_StubNativeTask(), failing_aux)
+    with pytest.raises(RuntimeError, match="aux dma boom"):
+        dual_fail.result()
+
+    timing = FastBoundaryTimingStats()
+    deferred = DeferredAsyncLoad(
+        kv=SimpleNamespace(_begin_async_kda_restore=lambda ctx, gids: (None, None)),
+        ctx=SimpleNamespace(),
+        worker_view=None,
+        new_load_global=[],
+        mode="single_flat",
+        payload={"active_page_counts": torch.zeros(1, dtype=torch.int64)},
+        timing=timing,
+    )
+    with patch.dict(
+        sys.modules,
+        {"batchgen.kv_cache.dual_host_kv_coordinator": NS.dual_host},
+    ):
+        assert deferred.result() is None
+    assert deferred.done() is True
