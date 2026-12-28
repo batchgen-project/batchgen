@@ -139,6 +139,9 @@ class NoOpAsyncKVTask:
 	def wait(self) -> None:
 		return None
 
+	def result(self) -> None:
+		return self.wait()
+
 
 @dataclass
 class DualAsyncKVTask:
@@ -192,6 +195,9 @@ class DualAsyncKVTask:
 			raise RuntimeError(
 				f"DualAsyncKVTask wait failed for both KV loads: {names}"
 			) from errors[0][1]
+
+	def result(self) -> None:
+		return self.wait()
 
 
 def _as_int64_list(values: Any) -> List[int]:
