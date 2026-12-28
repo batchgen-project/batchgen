@@ -341,3 +341,24 @@ def test_worker_timing_wraps_control_plan_delivery_and_every_normal_exit():
             for index, stmt in enumerate(statements):
                 if isinstance(stmt, (ast.Return, ast.Break, ast.Continue)):
                     assert "_step_timer.finish(_step_split)" == ast.unparse(statements[index - 1])
+
+
+def test_admission_ready_respects_slot_cap_pending_loads_and_state_slots():
+    pool = SequenceBatch()
+    active = sequence(0)
+    active.status = SequenceStatus.IN_DECODE
+    waiting = sequence(1)
+    waiting.status = SequenceStatus.PREFILLED
+    pool.add_sequence(active)
+    pool.add_sequence(waiting)
+    control = scheduler([active])
+    owned = {active.uuid: 0, waiting.uuid: 1}
+    assert control.admission_ready(pool, owned, 100)
+    # Full decode slot cap must suppress spurious per-step admission boundaries.
+    assert not control.admission_ready(pool, owned, 100, max_rank_bsz=1)
+    assert control.admission_ready(pool, owned, 100, max_rank_bsz=2)
+    # In-flight async load must suppress new load launch votes until integrated.
+    assert not control.admission_ready(pool, owned, 100, max_rank_bsz=2, pending_load_count=1)
+    # Exhausted recurrent/KDA state slots must suppress spurious boundaries.
+    assert not control.admission_ready(pool, owned, 100, max_rank_bsz=2, free_state_slots=0)
+    assert control.admission_ready(pool, owned, 100, max_rank_bsz=2, free_state_slots=1)
