@@ -27,14 +27,21 @@ that are load-bearing, not incidental:
   written by an attention group of one size is readable by a group of another:
   rank ``r`` of a ``g``-rank group owns units ``[r*U/g, (r+1)*U/g)``.
 
-Everything here is flag-gated by ``debug_state.prefix_trajectory_commit``.
-With the flag off nothing in this module runs and no registry write happens.
+The optional frontier transaction is gated by
+``debug_state.prefix_trajectory_commit``. The default KDA record lifecycle
+shares the snapshot layout, arena allocator and reader.
 """
 
 from __future__ import annotations
 
+import ctypes
 import logging
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
+from functools import cache
+from itertools import groupby
+from threading import local
 from typing import Callable, Mapping, Sequence
 
 from batchgen.prefix_reuse.trajectory_frontier import (
@@ -50,7 +57,6 @@ from batchgen.prefix_reuse.trajectory_frontier import (
     session_key_for_baseline,
     unit_profile,
 )
-
 
 # The debug-state key and the log prefix every line here carries.
 DEBUG_FLAG = "prefix_trajectory_commit"
@@ -524,6 +530,8 @@ class SnapshotArena:
                 "would have to share a Host page with its neighbour"
             )
         for group_id, page_ids in self.page_ids_by_group.items():
+            if len(set(page_ids)) != len(page_ids):
+                raise SnapshotArenaCorrupt(f"duplicate snapshot pages in group {group_id}")
             if len(tuple(page_ids)) != int(self.pages_per_group):
                 raise SnapshotArenaCorrupt(
                     f"snapshot arena group {group_id} lists "
@@ -570,6 +578,271 @@ class SnapshotArena:
 # ---------------------------------------------------------------------------
 
 
+_page_worker = local()
+
+
+def _init_page_worker():
+    _page_worker.direct_only = True
+
+
+_PAGE_IO = ThreadPoolExecutor(
+    max_workers=4, thread_name_prefix="kda-pages", initializer=_init_page_worker
+)
+
+
+def _direct_page_io(views):
+    """The serial frontier API may narrow local rows; page workers never may."""
+    direct = all(isinstance(view, _SnapshotHostView) for view in views.values())
+    if not direct and getattr(_page_worker, "direct_only", False):
+        raise SnapshotArenaCorrupt("concurrent KDA transfers require direct Host page views")
+    return direct
+
+
+def _run_page_tasks(function, tasks):
+    """Drain even on submission or task failure before releasing a slab or pages."""
+    futures = []
+    try:
+        for task in tasks:
+            futures.append(_PAGE_IO.submit(function, *task))
+    finally:
+        wait(futures)
+    return tuple(future.result() for future in futures)
+
+
+@dataclass(frozen=True)
+class _SnapshotHostView:
+    """Expose physical layer order alongside the native allocator operations."""
+
+    view: object
+    layers: tuple[int, ...]
+    page_bytes: int
+    page_count: int
+    layer_base_ptrs: tuple[int, ...] = ()
+    linear_stride: bool = False
+
+    def __post_init__(self) -> None:
+        if self.layer_base_ptrs or self.linear_stride:
+            return
+        if self.page_count <= 0 or not self.layers:
+            return
+        k_page_ptr = getattr(self.view, "k_page_ptr", None)
+        if not callable(k_page_ptr):
+            return
+        bases: list[int] = []
+        linear = True
+        for layer in self.layers:
+            base = int(k_page_ptr(layer, 0))
+            if base == 0:
+                linear = False
+                bases.append(0)
+                continue
+            bases.append(base)
+            if self.page_count > 1:
+                next_ptr = int(k_page_ptr(layer, 1))
+                if next_ptr - base != self.page_bytes:
+                    linear = False
+        object.__setattr__(self, "layer_base_ptrs", tuple(bases))
+        object.__setattr__(self, "linear_stride", linear)
+
+    def __getattr__(self, name):
+        return getattr(self.view, name)
+
+
+@dataclass(frozen=True)
+class _DirectHostPageTarget:
+    """Host KV page geometry + arena windows for batched native DMA/CPU copy."""
+
+    group_ids: tuple[int, ...]
+    group_layer_bases: tuple[tuple[int, ...], ...]
+    group_page_bytes: tuple[int, ...]
+    group_page_counts: tuple[int, ...]
+    arenas_by_sid: Mapping[int, SnapshotArena]
+    unit_indices: tuple[int, ...]
+
+    def unit_page_ids_for(self, sequence_ids: Sequence[int]) -> list[list[list[int]]]:
+        """Build [num_units][num_groups][pages] in (sequence, unit) row order."""
+        unit_pages: list[list[list[int]]] = []
+        for sid in sequence_ids:
+            arena = self.arenas_by_sid[int(sid)]
+            for unit_index in self.unit_indices:
+                window = arena.unit_window(unit_index)
+                missing = sorted(set(window) - set(self.group_ids))
+                if missing:
+                    raise SnapshotArenaCorrupt(
+                        "missing Host KV worker view for snapshot arena group(s) "
+                        f"{missing}"
+                    )
+                unit_pages.append(
+                    [list(window.get(gid, ())) for gid in self.group_ids]
+                )
+        return unit_pages
+
+
+def _build_direct_host_page_target(
+    host_views_provider: Callable[[], Mapping[int, object]] | None,
+    arenas_by_sid: Mapping[int, SnapshotArena],
+    unit_indices: Sequence[int],
+) -> _DirectHostPageTarget | None:
+    if host_views_provider is None:
+        return None
+    views = dict(host_views_provider())
+    if not views:
+        return None
+    if not all(
+        isinstance(view, _SnapshotHostView)
+        and view.linear_stride
+        and view.layer_base_ptrs
+        for view in views.values()
+    ):
+        return None
+    group_ids = tuple(sorted(int(gid) for gid in views))
+    return _DirectHostPageTarget(
+        group_ids=group_ids,
+        group_layer_bases=tuple(
+            tuple(int(ptr) for ptr in views[gid].layer_base_ptrs)
+            for gid in group_ids
+        ),
+        group_page_bytes=tuple(int(views[gid].page_bytes) for gid in group_ids),
+        group_page_counts=tuple(int(views[gid].page_count) for gid in group_ids),
+        arenas_by_sid=dict(arenas_by_sid),
+        unit_indices=tuple(int(unit) for unit in unit_indices),
+    )
+
+
+def _dma_kda_snapshot_pages_batch(
+    device_buf,
+    group_layer_bases,
+    group_page_bytes,
+    group_page_counts,
+    unit_page_ids,
+    unit_byte_len: int,
+    *,
+    to_host: bool,
+) -> bool:
+    if not getattr(device_buf, "is_cuda", False):
+        return False
+    try:
+        from batchgen.runtime.native_loader import core_engine
+    except Exception:  # noqa: BLE001 - pure CPU / non-native environment
+        return False
+    fn = getattr(core_engine, "dma_kda_snapshot_pages_batch", None)
+    if fn is None:
+        return False
+    try:
+        return bool(
+            fn(
+                device_buf,
+                [list(bases) for bases in group_layer_bases],
+                list(group_page_bytes),
+                list(group_page_counts),
+                unit_page_ids,
+                int(unit_byte_len),
+                bool(to_host),
+            )
+        )
+    except ValueError as exc:
+        raise SnapshotArenaCorrupt(str(exc)) from exc
+
+
+def _copy_kda_snapshot_pages_cpu(
+    host_buf,
+    group_layer_bases,
+    group_page_bytes,
+    group_page_counts,
+    unit_page_ids,
+    unit_byte_len: int,
+    *,
+    to_host: bool,
+) -> bool:
+    try:
+        from batchgen.runtime.native_loader import core_engine
+    except Exception:  # noqa: BLE001 - pure CPU / non-native environment
+        return False
+    fn = getattr(core_engine, "copy_kda_snapshot_pages_cpu", None)
+    if fn is None:
+        return False
+    try:
+        fn(
+            host_buf,
+            [list(bases) for bases in group_layer_bases],
+            list(group_page_bytes),
+            list(group_page_counts),
+            unit_page_ids,
+            int(unit_byte_len),
+            bool(to_host),
+        )
+    except ValueError as exc:
+        raise SnapshotArenaCorrupt(str(exc)) from exc
+    return True
+
+
+def snapshot_host_views(provider, configs):
+    """Bind native page geometry once, before any concurrent page access."""
+    @cache
+    def resolve():
+        from batchgen.runtime.native_loader import core_engine
+
+        result = {}
+        for group, view in provider().items():
+            config = configs[group]
+            geometry = core_engine.describe_host_kv_page_geometry(config)
+            # Page-split FP8 K-only regions (e.g. auxiliary DSA index-key KV)
+            # share the same contiguous k_page_bytes layout per page as AoS
+            # K-only regions; only V-cache regions lack a single K-only slab.
+            if geometry["has_v_cache"]:
+                raise SnapshotArenaCorrupt("KDA records require K-only Host pages")
+            layers = tuple(range(config.num_layers))
+            if view.uses_logical_layer_mapping:
+                mapping = tuple(config.logical_to_physical_layer)
+                layers = tuple(mapping.index(physical) for physical in layers)
+            result[group] = _SnapshotHostView(
+                view, layers, int(geometry["k_page_bytes"]), int(config.num_pages)
+            )
+        return result
+
+    return resolve
+
+
+def _copy_snapshot_pages(views, window, chunks, *, write):
+    """Stream contiguous bytes in physical layer/page order, bypassing local rows."""
+    spans = []
+    for chunk in chunks:
+        if chunk.device.type != "cpu" or not chunk.is_contiguous() or chunk.element_size() != 1:
+            raise TrajectorySnapshotShapeMismatch("expected contiguous host bytes")
+        spans.append((chunk.data_ptr(), chunk.numel()))
+    spans.reverse()
+    for group, pages in sorted(window.items()):
+        view = views[group]
+        if any(page < 0 or page >= view.page_count for page in pages):
+            raise SnapshotArenaCorrupt("snapshot page outside Host KV region")
+        # HostPagedKVLayout stores consecutive K pages at page-byte stride.
+        # Merge runs within a layer, never across its alignment padding.
+        runs = []
+        for _, run in groupby(enumerate(pages), key=lambda pair: pair[1] - pair[0]):
+            run_items = list(run)
+            runs.append((run_items[0][1], len(run_items)))
+        for layer in view.layers:
+            for page, count in runs:
+                address = view.k_page_ptr(layer, page)
+                if not address:
+                    raise SnapshotArenaCorrupt("null Host KV page")
+                room = count * view.page_bytes
+                while room and spans:
+                    ptr, length = spans.pop()
+                    size = min(room, length)
+                    if write:
+                        ctypes.memmove(address, ptr, size)
+                    else:
+                        ctypes.memmove(ptr, address, size)
+                    if size < length:
+                        spans.append((ptr + size, length - size))
+                    room -= size
+                    address += size
+                if not spans:
+                    return
+    raise SnapshotArenaCorrupt("snapshot exceeds Host KV page window")
+
+
 class HostKVSnapshotArenaAllocator:
     """Allocate, fill and release snapshot arenas in Host KV pages.
 
@@ -603,11 +876,9 @@ class HostKVSnapshotArenaAllocator:
         self._host_page_bytes_all_layers = int(host_page_bytes_all_layers)
         self._next_pseudo_sid = next_pseudo_sid
         self._torch = torch_module
-        # (group_id, pages) -> (shape, dtype) of a staging buffer for that many
-        # Host pages. Learned once from the worker view so the C++ page layout
-        # stays the single owner of the geometry, then reused: every snapshot
-        # of a given profile allocates the same page count.
-        self._staging_spec: dict[tuple[int, int], tuple[tuple, object]] = {}
+        # One CPU staging window per group, sized by the C++ worker view.
+        # Track the written extent so padding stays zero across reuse.
+        self._staging_windows: dict[int, tuple[int, object, int]] = {}
 
     def _torch_module(self):
         if self._torch is None:
@@ -615,6 +886,15 @@ class HostKVSnapshotArenaAllocator:
 
             self._torch = torch
         return self._torch
+
+    def direct_page_target(
+        self,
+        arenas_by_sid: Mapping[int, SnapshotArena],
+        unit_indices: Sequence[int],
+    ) -> _DirectHostPageTarget | None:
+        return _build_direct_host_page_target(
+            self._host_views_provider, arenas_by_sid, unit_indices
+        )
 
     def allocate(
         self, *, page_count: int, unit_count: int = 1
@@ -662,7 +942,12 @@ class HostKVSnapshotArenaAllocator:
                 registered.append(int(group_id))
                 view.allocate_pages_for_sequences([(pseudo_sid, tokens)])
                 table = view.build_page_table([pseudo_sid])[0]
-                page_ids = tuple(int(page) for page in table)
+                # Sort ascending so consecutive host pages coalesce into
+                # contiguous DMA runs (HostPagedKVBackend pops descending, and
+                # sorting also re-coalesces post-eviction fragments before
+                # unit_window slices into per-unit blocks). KDA arenas are
+                # pure byte arenas and RetainPages is order-independent.
+                page_ids = tuple(sorted(int(page) for page in table))
                 if len(page_ids) != pages:
                     raise SnapshotArenaCorrupt(
                         f"snapshot arena got {len(page_ids)} Host pages in "
@@ -707,19 +992,8 @@ class HostKVSnapshotArenaAllocator:
     ) -> int:
         """Write ONE head unit's blob into its own window. Mutates no allocator.
 
-        PHASE 2, and the phase that runs on EVERY rank of the owning group
-        (each rank calls it once per unit it owns). All local ranks map the
-        same node-shared Host KV region, so a rank only needs the arena's page
-        list to reach its own bytes: the local page table is narrowed to this
-        unit's window with ``set_sequence_pages`` (a rank-local page-table
-        write -- the same call the G>1 host-KV mirror uses for the leader's
-        page tables) and the blob is copied into exactly those pages. Nothing
-        is registered, allocated, retained or released here, so a follower
-        never touches state only the leader may own.
-
-        The full page list is put back into the local row before returning, so
-        the leader's later ``retain`` sees the whole arena and a follower's row
-        is left describing the arena it was handed rather than a slice of it.
+        Record stores supply direct page views. Only the serial frontier
+        path temporarily narrows and then restores the local pseudo row.
         """
 
         views = dict(self._host_views_provider())
@@ -743,6 +1017,10 @@ class HostKVSnapshotArenaAllocator:
                 f"({arena.pages_per_unit} page(s) x "
                 f"{self._host_page_bytes_all_layers} B)"
             )
+        if _direct_page_io(views):
+            _copy_snapshot_pages(views, window, chunks, write=True)
+            return payload
+        # The separate frontier allocator uses the serial sequence API.
         pseudo_sid = int(arena.pseudo_sid)
         try:
             for group_id, page_ids in sorted(window.items()):
@@ -750,7 +1028,10 @@ class HostKVSnapshotArenaAllocator:
                     pseudo_sid, [int(page) for page in page_ids]
                 )
             self._write_blob(
-                {int(key): views[int(key)] for key in window}, pseudo_sid, chunks
+                {int(key): views[int(key)] for key in window},
+                pseudo_sid,
+                arena.pages_per_unit,
+                chunks,
             )
         finally:
             # Restore the row to the WHOLE arena, whatever happened: a row left
@@ -760,18 +1041,9 @@ class HostKVSnapshotArenaAllocator:
                 view = views.get(int(group_id))
                 if view is None:
                     continue
-                try:
-                    view.set_sequence_pages(
-                        pseudo_sid, [int(page) for page in page_ids]
-                    )
-                except Exception:  # noqa: BLE001 - restoring the row is best effort
-                    logging.warning(
-                        "[%s] could not restore the full arena page row for "
-                        "pseudo_sid=%s group=%s",
-                        PREFIX,
-                        pseudo_sid,
-                        group_id,
-                    )
+                view.set_sequence_pages(
+                    pseudo_sid, [int(page) for page in page_ids]
+                )
         return payload
 
     def retain(self, arena: SnapshotArena) -> SnapshotArena:
@@ -869,12 +1141,54 @@ class HostKVSnapshotArenaAllocator:
         views = dict(self._host_views_provider())
         return self._release_pages(views, arena.page_ids_by_group)
 
+    def release_many(self, arenas: Sequence[SnapshotArena]) -> dict[int, int]:
+        """Free several retained arenas' Host pages in one call per group.
+
+        Same contract as ``release`` per arena, batched: the host views are
+        resolved once and each group gets ONE ``release_resident_pages`` over
+        the concatenated page ids, instead of one per arena per group.
+        """
+
+        if not arenas:
+            return {}
+        merged: dict[int, list[int]] = {}
+        for arena in arenas:
+            for group_id, page_ids in arena.page_ids_by_group.items():
+                merged.setdefault(int(group_id), []).extend(
+                    int(page) for page in page_ids
+                )
+        views = dict(self._host_views_provider())
+        return self._release_pages(views, merged)
+
+    def rollback_many(self, arenas: Sequence[SnapshotArena]) -> None:
+        """``rollback`` for several never-retained arenas, batched per group."""
+
+        if not arenas:
+            return
+        views = dict(self._host_views_provider())
+        pseudo_sids = [int(arena.pseudo_sid) for arena in arenas]
+        for group_id in sorted(int(key) for key in views):
+            view = views[group_id]
+            try:
+                view.release_sequence_pages(pseudo_sids)
+                view.unregister_sequences(pseudo_sids)
+            except Exception:  # noqa: BLE001 - rollback is best effort
+                logging.warning(
+                    "[%s] rank-local rollback of %s snapshot arena pseudo "
+                    "sid(s) group=%s failed",
+                    PREFIX,
+                    len(pseudo_sids),
+                    group_id,
+                    exc_info=True,
+                )
+
     # -- internals ---------------------------------------------------------
 
     def _write_blob(
         self,
         views: Mapping[int, object],
         pseudo_sid: int,
+        pages: int,
         chunks: Sequence[object],
     ) -> None:
         """Copy the blob into the arena's pages, group by group.
@@ -898,9 +1212,9 @@ class HostKVSnapshotArenaAllocator:
         cursor = 0
         remaining = sum(int(chunk.numel()) for chunk in flat_chunks)
         for group_id, view in sorted(views.items()):
-            staging = self._staging_buffer(view, int(group_id), pseudo_sid)
-            window = staging.reshape(-1).view(torch.uint8)
-            window.zero_()
+            staging, window = self._staging_buffer(
+                view, int(group_id), pseudo_sid, pages, remaining
+            )
             room = int(window.numel())
             written = 0
             while written < room and cursor < len(flat_chunks):
@@ -921,25 +1235,24 @@ class HostKVSnapshotArenaAllocator:
                 f"{remaining} snapshot byte(s) did not fit the arena"
             )
 
-    def _staging_buffer(self, view: object, group_id: int, pseudo_sid: int):
-        """A CPU buffer shaped exactly like this group's arena pages.
-
-        The first call per (group, page count) learns the shape and dtype from
-        ``read_sequence_kv_to_cpu`` -- the C++ layout stays the one owner of
-        that geometry -- and discards the bytes it read. Later calls allocate
-        the buffer directly, so the arena is not read back on every commit.
-        """
-
-        torch = self._torch_module()
-        pages = len(view.build_page_table([pseudo_sid])[0])
-        key = (int(group_id), int(pages))
-        spec = self._staging_spec.get(key)
-        if spec is None:
-            probe = view.read_sequence_kv_to_cpu(pseudo_sid)[0]
-            self._staging_spec[key] = (tuple(probe.shape), probe.dtype)
-            return probe
-        shape, dtype = spec
-        return torch.empty(shape, dtype=dtype)
+    def _staging_buffer(
+        self, view: object, group_id: int, pseudo_sid: int, pages: int, remaining: int
+    ):
+        """Reuse the view's CPU window and keep its unwritten suffix zero."""
+        cached = self._staging_windows.get(group_id)
+        if cached is None or cached[0] != pages:
+            staging = view.read_sequence_kv_to_cpu(pseudo_sid)[0]
+            previous = None
+        else:
+            _, staging, previous = cached
+        window = staging.reshape(-1).view(self._torch_module().uint8)
+        if previous is None:
+            previous = int(window.numel())
+        written = min(remaining, int(window.numel()))
+        if written < previous:
+            window[written:previous].zero_()
+        self._staging_windows[group_id] = (pages, staging, written)
+        return staging, window
 
     def _release_pages(
         self,
@@ -999,17 +1312,13 @@ class HostKVSnapshotArenaAllocator:
 
 
 class KDAStateSnapshotReader:
-    """Copy one sequence's KDA state slot off the device, in profile order.
+    """Copy KDA state off the device in snapshot profile order.
 
-    Ordering: the fla kernel writes a sequence's recurrent and conv state in
-    place on the worker's CURRENT stream during the prefill forward, and this
-    copy is issued on that same stream, so it is stream-ordered after every
-    write of the pass. The destination is pageable host memory, so the copy is
-    synchronizing and the bytes are complete before they are handed on. The
-    commit boundary itself sits after ``retire_pending_prefill_offloads``, so
-    the MLA pages the record points at are retired too: both halves of the
-    record describe the same boundary.
+    Prefill-end records use a bounded pinned pipeline. The optional prefix
+    frontier reads individual snapshots at its own commit boundary.
     """
+
+    supports_direct_page_dma = True
 
     def __init__(
         self,
@@ -1021,6 +1330,7 @@ class KDAStateSnapshotReader:
         self._state_manager_provider = state_manager_provider
         self._profile = profile
         self._torch = torch_module
+        self._prefill_transfer: _KDAPrefillTransfer | None = None
 
     @property
     def profile(self) -> KDASnapshotProfile:
@@ -1034,26 +1344,130 @@ class KDAStateSnapshotReader:
         return self._torch
 
     def read_slot(self, sequence_id: int) -> tuple[object, ...]:
+        manager = self._state_manager()
+        slot = self._slot_for(manager, sequence_id)
+        return tuple(
+            self._to_host_bytes(tensor[:, slot])
+            for tensor in _snapshot_pool_views(manager)
+        )
+
+    def submit_prefill_wave(
+        self,
+        sequence_ids: Sequence[int],
+        *,
+        unit_count: int,
+        write_units: Callable,
+        direct_target: _DirectHostPageTarget | None = None,
+        on_direct_written: Callable[[Sequence[int]], None] | None = None,
+    ):
+        """Enqueue a non-blocking GPU D2H offload batch; returns Future or None on CPU."""
+        manager = self._state_manager()
+        slots = tuple(self._slot_for(manager, sid) for sid in sequence_ids)
+        layout = getattr(manager, "recurrent_layout", "kv")
+        pools = _snapshot_dma_pools(manager, layout)
+        torch = self._torch_module()
+        if _cpu_transfer(torch, pools):
+            return None
+        if self._prefill_transfer is None:
+            self._prefill_transfer = _KDAPrefillTransfer(
+                torch, pools[0].device, self._profile, unit_count
+            )
+        return self._prefill_transfer.submit(
+            pools,
+            sequence_ids,
+            slots,
+            write_units,
+            direct_target=direct_target,
+            on_direct_written=on_direct_written,
+        )
+
+    def write_prefill_wave(
+        self,
+        sequence_ids: Sequence[int],
+        *,
+        unit_count: int,
+        write_units: Callable,
+        direct_target: _DirectHostPageTarget | None = None,
+        on_direct_written: Callable[[Sequence[int]], None] | None = None,
+    ) -> bool:
+        """Drain this rank's D2H and host writes behind one wave wait."""
+        manager = self._state_manager()
+        slots = tuple(self._slot_for(manager, sid) for sid in sequence_ids)
+        layout = getattr(manager, "recurrent_layout", "kv")
+        pools = _snapshot_dma_pools(manager, layout)
+        torch = self._torch_module()
+        if _cpu_transfer(torch, pools):
+            snap_layout = SnapshotLayout(self._profile)
+            unit_bytes = snap_layout.total_bytes // unit_count
+            wire = torch.empty((1, unit_count, unit_bytes),
+                               device="cpu", dtype=torch.uint8)
+            sizes = [size // unit_count for size in snap_layout.chunk_bytes]
+            native_cpu = direct_target is not None
+            for sid, slot in zip(sequence_ids, slots, strict=True):
+                _wire_copy(pools, (slot,), wire, snap_layout, pack=True)
+                if native_cpu:
+                    if _copy_kda_snapshot_pages_cpu(
+                        wire.reshape(-1, unit_bytes),
+                        direct_target.group_layer_bases,
+                        direct_target.group_page_bytes,
+                        direct_target.group_page_counts,
+                        direct_target.unit_page_ids_for((sid,)),
+                        unit_bytes,
+                        to_host=True,
+                    ):
+                        if on_direct_written is not None:
+                            on_direct_written((sid,))
+                        continue
+                    native_cpu = False
+                write_units(sid, tuple(unit.split(sizes) for unit in wire[0]))
+            return native_cpu
+        if self._prefill_transfer is None:
+            self._prefill_transfer = _KDAPrefillTransfer(
+                torch, pools[0].device, self._profile, unit_count
+            )
+        transfer = self._prefill_transfer
+        return transfer.run(
+            pools,
+            sequence_ids,
+            slots,
+            write_units,
+            direct_target=direct_target,
+            on_direct_written=on_direct_written,
+        )
+
+    def _state_manager(self):
         manager = self._state_manager_provider()
         if manager is None:
             raise TrajectoryStateUnavailable(
                 "this model keeps no KDA state pool, so a trajectory snapshot "
                 "has nothing to copy"
             )
+        return manager
+
+    def release_prefill_buffers(self) -> None:
+        """Free the prefill transfer's cached device wave buffers.
+
+        The record store calls this once a prefill wave's records are
+        durable, so the double-buffered staging lives across the wave's
+        micro-batch offloads but never into decode.
+        """
+        if self._prefill_transfer is not None:
+            self._prefill_transfer.release_buffers()
+
+    def close(self) -> None:
+        """Drain and release the underlying prefill transfer, if created."""
+        if self._prefill_transfer is not None:
+            self._prefill_transfer.close()
+            self._prefill_transfer = None
+
+    @staticmethod
+    def _slot_for(manager, sequence_id: int) -> int:
         if not manager.has_sequence_state_item(int(sequence_id)):
             raise TrajectoryStateUnavailable(
                 f"sequence {sequence_id} holds no KDA state slot at the commit "
                 "boundary"
             )
-        slot = int(manager.get_sequence_state_item(int(sequence_id)))
-        recurrent = manager.get_recurrent_tensors()[:, slot]
-        conv_q, conv_k, conv_v = (
-            tensor[:, slot] for tensor in manager.get_conv_tensors()
-        )
-        return tuple(
-            self._to_host_bytes(tensor)
-            for tensor in (recurrent, conv_q, conv_k, conv_v)
-        )
+        return int(manager.get_sequence_state_item(int(sequence_id)))
 
     def _to_host_bytes(self, tensor):
         torch = self._torch_module()
@@ -1065,6 +1479,428 @@ class KDAStateSnapshotReader:
             .to("cpu")
             .view(torch.uint8)
         )
+
+
+def _snapshot_pool_views(manager):
+    """Expose the established [K, V] record format for per-slot copies."""
+    recurrent = manager.get_recurrent_tensors()
+    if getattr(manager, "recurrent_layout", "kv") == "vk":
+        recurrent = recurrent.transpose(-1, -2)
+    return (recurrent, *manager.get_conv_tensors())
+
+
+def _snapshot_dma_pools(manager, recurrent_layout):
+    # Logical conv views already expose [channel, history] in both layouts.
+    recurrent = manager.get_recurrent_tensors()
+    if recurrent_layout == "vk":
+        recurrent = recurrent.movedim(-1, -2)
+    return (recurrent, *manager.get_conv_tensors())
+
+
+def _cpu_transfer(runtime, pools):
+    import torch
+
+    return pools[0].device.type == "cpu" and runtime is torch
+
+
+def _wire_copy(pools, slots, wire, layout, *, pack, slot_indices=None):
+    """Map [slot, unit, chunk, layer, ...] to logical pool axes on device.
+
+    Uses a single contiguous slice when ``slots`` is one contiguous run (zero
+    index tensor overhead), and batched ``index_copy_`` / ``index_select``
+    otherwise so fragmented slots execute in one kernel per pool instead of
+    one kernel per isolated slot run.
+    """
+    count = len(slots)
+    if count == 0:
+        return
+    units = wire.size(1)
+    regions = wire.split([size // units for size in layout.chunk_bytes], dim=2)
+    is_contiguous = count == 1 or all(
+        slots[i] == slots[0] + i for i in range(1, count)
+    )
+    idx = None
+    if not is_contiguous:
+        if slot_indices is not None:
+            idx = slot_indices
+        else:
+            import torch
+
+            idx = torch.tensor(slots, dtype=torch.long, device=wire.device)
+
+    for pool, region in zip(pools, regions, strict=True):
+        if pool.device != wire.device or pool.size(1) <= 0:
+            raise TrajectorySnapshotShapeMismatch("KDA pool and unit geometry disagree")
+        per_slot_bytes = (pool.numel() // pool.size(1)) * pool.element_size()
+        if per_slot_bytes != region.size(2) * units:
+            raise TrajectorySnapshotShapeMismatch("KDA pool and unit geometry disagree")
+        # Reinterpret on device only. No reordering of host DMA bytes.
+        part = region.narrow(0, 0, count).view(pool.dtype)
+        part = part.view(count, units, pool.size(0), -1, *pool.shape[3:])
+        if is_contiguous:
+            live = pool.narrow(1, slots[0], count)
+            target = live.unflatten(2, (units, -1)).movedim(0, 2)
+            source, destination = (target, part) if pack else (part, target)
+            if source.is_cuda:
+                destination.copy_(source)
+            else:
+                # CPU-only engines operate directly on the compute tensors.
+                # Use an indexed gather/scatter, never transpose a host slab.
+                import torch
+
+                indices = torch.arange(count, device="cpu")
+                destination.index_copy_(0, indices, source)
+        else:
+            pool_view = pool.unflatten(2, (units, -1))
+            part_for_pool = part.movedim(2, 0)
+            if pack:
+                part_for_pool.copy_(pool_view.index_select(1, idx))
+            else:
+                pool_view.index_copy_(1, idx, part_for_pool)
+
+
+_PREFILL_STAGING_TARGET_BYTES = 256 * 1024**2  # per slab, or one oversized slot
+
+
+def _copy_kda_slot_run(source, destination, copy_rows):
+    """Copy [layers, adjacent slots, bytes] with pitched 2-D transfers."""
+    layers, slots, width = source.shape
+    if slots == 1 or source.stride(1) == destination.stride(1) == width:
+        copy_rows(source.view(layers, -1), destination.view(layers, -1))
+        return
+    # An interleaved convolution has another channel group between slots.
+    # Each slice along either outer axis is still a rectangular 2-D copy.
+    axis = 0 if layers <= slots else 1
+    for src, dst in zip(source.unbind(axis), destination.unbind(axis), strict=True):
+        copy_rows(src, dst)
+
+
+def _copy_kda_rows_to_host(source, destination) -> None:
+    from batchgen.runtime.native_loader import core_engine
+
+    core_engine.copy_kda_snapshot_rows_to_host(source, destination)
+
+
+class _KDAPrefillTransfer:
+    """Double-buffered pack on a pack stream overlapped with DMA on a copy stream.
+
+    Two device wave buffers are cached on the transfer (grow-only, at most
+    ``capacity`` rows each) and alternate across the chunks of every wave on
+    BOTH the direct Host-page DMA path and the pinned-staging path: chunk
+    i+1 packs into one buffer on the pack stream while chunk i's D2H drains
+    the other on the copy stream. Buffer b is repacked only after its
+    previous D2H (``dma_done[b]``, kept across waves). ``release_buffers``
+    drops the device buffers once the prefill wave's records are durable.
+    """
+
+    def __init__(self, torch, device, profile: KDASnapshotProfile, unit_count: int):
+        self._torch = torch
+        self._device = device
+        layout = SnapshotLayout(profile=profile)
+        self._capacity = max(1, _PREFILL_STAGING_TARGET_BYTES // layout.total_bytes)
+        self._layout = layout
+        self._unit_count = unit_count
+        self._buffers: tuple | None = None
+        self._staging: tuple | None = None
+        self._stream = torch.cuda.Stream(device=device)
+        self._compute_ready = torch.cuda.Event()
+        self._copy_done = tuple(torch.cuda.Event() for _ in range(2))
+        self._pack_stream = None
+        self._pack_done: tuple | None = None
+        self._dma_done: tuple | None = None
+        # Cached device wave buffers and whether each has a D2H recorded in
+        # dma_done that a later pack into it must wait for.
+        self._wave_device: tuple | None = None
+        self._buffer_in_flight = [False, False]
+        self._closed = False
+        # A fresh thread's current CUDA device is 0, not this rank's; bind
+        # the pool's device once at thread start so no CUDA call in this
+        # executor runs under (and retains) a foreign device-0 context.
+        self._executor = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="kda-offload",
+            initializer=torch.cuda.set_device,
+            initargs=(device,),
+        )
+
+    def _ensure_pack_pipeline(self):
+        if self._pack_stream is None:
+            torch = self._torch
+            self._pack_stream = torch.cuda.Stream(device=self._device)
+            self._pack_done = tuple(torch.cuda.Event() for _ in range(2))
+            self._dma_done = tuple(torch.cuda.Event() for _ in range(2))
+        return self._pack_stream, self._pack_done, self._dma_done
+
+    def _ensure_wave_device(self, rows: int):
+        """The two cached device wave buffers, grown to ``rows`` rows.
+
+        Called at a wave start on the executor thread. Every earlier wave
+        ended with its GPU work complete (the direct path's stream sync, the
+        staging path's per-chunk event syncs, or the failure path's stream
+        syncs), so a grown buffer replaces one no stream still reads.
+        """
+        if self._wave_device is None or int(self._wave_device[0].shape[0]) < rows:
+            torch = self._torch
+            unit_bytes = self._layout.total_bytes // self._unit_count
+            self._wave_device = None
+            with torch.inference_mode(False):
+                self._wave_device = tuple(
+                    torch.empty(
+                        (rows, self._unit_count, unit_bytes),
+                        dtype=torch.uint8,
+                        device=self._device,
+                    )
+                    for _ in range(2)
+                )
+            self._buffer_in_flight = [False, False]
+        return self._wave_device
+
+    def release_buffers(self) -> None:
+        """Drop the cached device wave buffers (prefill end).
+
+        Runs on the executor so it orders after every submitted wave, each
+        of which leaves its GPU work complete before returning.
+        """
+        if self._closed:
+            self._wave_device = None
+            self._buffer_in_flight = [False, False]
+            return
+
+        def drop():
+            self._wave_device = None
+            self._buffer_in_flight = [False, False]
+
+        self._executor.submit(drop).result()
+
+    def close(self) -> None:
+        """Drain queued work, drop device/host staging buffers, and stop the executor."""
+        if self._closed:
+            return
+        try:
+            self.release_buffers()
+        finally:
+            self._closed = True
+            self._wave_device = None
+            self._buffer_in_flight = [False, False]
+            self._buffers = None
+            self._staging = None
+            self._executor.shutdown(wait=True)
+
+    def _ensure_staging(self):
+        if self._staging is None:
+            torch = self._torch
+            with torch.inference_mode(False):
+                self._buffers = tuple(
+                    torch.empty(
+                        self._capacity * self._layout.total_bytes,
+                        dtype=torch.uint8,
+                        device="cpu",
+                        pin_memory=True,
+                    )
+                    for _ in range(2)
+                )
+                self._staging = tuple(
+                    buffer.view(self._capacity, self._unit_count, -1)
+                    for buffer in self._buffers
+                )
+        return self._staging
+
+    def submit(
+        self,
+        pools,
+        sequence_ids,
+        slots,
+        write_units,
+        *,
+        direct_target: _DirectHostPageTarget | None = None,
+        on_direct_written: Callable[[Sequence[int]], None] | None = None,
+    ):
+        """Record a per-batch compute-ready event and submit async D2H."""
+        torch = self._torch
+        if len(set(slots)) != len(slots):
+            raise TrajectorySnapshotShapeMismatch("prefill KDA rows share a state slot")
+        ready_event = torch.cuda.Event()
+        ready_event.record(torch.cuda.current_stream(device=self._device))
+        return self._executor.submit(
+            self._drain,
+            pools,
+            tuple(sequence_ids),
+            tuple(slots),
+            write_units,
+            direct_target,
+            on_direct_written,
+            ready_event,
+        )
+
+    def run(
+        self,
+        pools,
+        sequence_ids,
+        slots,
+        write_units,
+        *,
+        direct_target: _DirectHostPageTarget | None = None,
+        on_direct_written: Callable[[Sequence[int]], None] | None = None,
+    ) -> bool:
+        torch = self._torch
+        if len(set(slots)) != len(slots):
+            raise TrajectorySnapshotShapeMismatch("prefill KDA rows share a state slot")
+        self._compute_ready.record(torch.cuda.current_stream(device=self._device))
+        return self._executor.submit(
+            self._drain,
+            pools,
+            tuple(sequence_ids),
+            tuple(slots),
+            write_units,
+            direct_target,
+            on_direct_written,
+            self._compute_ready,
+        ).result()
+
+    def _drain(
+        self,
+        sources,
+        sequence_ids,
+        slots,
+        write_units,
+        direct_target: _DirectHostPageTarget | None = None,
+        on_direct_written: Callable[[Sequence[int]], None] | None = None,
+        compute_ready=None,
+    ) -> bool:
+        torch = self._torch
+        if not slots:
+            return False
+        ready_event = compute_ready if compute_ready is not None else self._compute_ready
+        unit_bytes = self._layout.total_bytes // self._unit_count
+        wave_rows = min(len(slots), self._capacity)
+        direct_active = direct_target is not None
+        pack_stream, pack_done, dma_done = self._ensure_pack_pipeline()
+        in_flight = self._buffer_in_flight
+        direct_written_any = False
+        with torch.inference_mode():
+            pending = deque()
+            try:
+                wave_buffers = self._ensure_wave_device(wave_rows)
+                in_flight = self._buffer_in_flight
+                with torch.cuda.stream(pack_stream):
+                    pack_stream.wait_event(ready_event)
+                for chunk_no, start in enumerate(range(0, len(slots), self._capacity)):
+                    if not direct_active:
+                        staging = self._ensure_staging()
+                        if len(pending) == len(staging):
+                            self._write_chunk(
+                                *pending.popleft(),
+                                write_units,
+                                direct_target,
+                                on_direct_written,
+                            )
+                    stop = start + self._capacity
+                    chunk_sids = sequence_ids[start:stop]
+                    chunk_slots = slots[start:stop]
+                    buf_idx = chunk_no % len(wave_buffers)
+                    device_slice = wave_buffers[buf_idx][:len(chunk_slots)]
+                    order = sorted(range(len(chunk_slots)), key=chunk_slots.__getitem__)
+                    ordered_slots = [chunk_slots[i] for i in order]
+                    ordered_sids = [chunk_sids[i] for i in order]
+
+                    # Pack chunk i into buffer b while chunk i-1's D2H drains
+                    # the other buffer; b's previous D2H must finish first.
+                    with torch.cuda.stream(pack_stream):
+                        if in_flight[buf_idx]:
+                            pack_stream.wait_event(dma_done[buf_idx])
+                        _wire_copy(sources, ordered_slots, device_slice, self._layout, pack=True)
+                        pack_done[buf_idx].record(pack_stream)
+                    with torch.cuda.stream(self._stream):
+                        self._stream.wait_event(pack_done[buf_idx])
+                        if direct_active:
+                            unit_page_ids = direct_target.unit_page_ids_for(ordered_sids)
+                            ok = _dma_kda_snapshot_pages_batch(
+                                device_slice.reshape(-1, unit_bytes),
+                                direct_target.group_layer_bases,
+                                direct_target.group_page_bytes,
+                                direct_target.group_page_counts,
+                                unit_page_ids,
+                                unit_bytes,
+                                to_host=True,
+                            )
+                            if ok:
+                                direct_written_any = True
+                                dma_done[buf_idx].record(self._stream)
+                                in_flight[buf_idx] = True
+                                continue
+                            if direct_written_any:
+                                raise SnapshotArenaCorrupt(
+                                    "direct KDA GPU DMA became unavailable mid-wave"
+                                )
+                            direct_active = False
+
+                        staging = self._ensure_staging()
+                        ring_index = chunk_no % len(staging)
+                        host = staging[ring_index][:len(chunk_slots)]
+                        _copy_kda_rows_to_host(device_slice.flatten(1), host.flatten(1))
+                        self._copy_done[ring_index].record(self._stream)
+                        dma_done[buf_idx].record(self._stream)
+                        in_flight[buf_idx] = True
+                    columns = [0] * len(chunk_slots)
+                    for column, index in enumerate(order):
+                        columns[index] = column
+                    pending.append((ring_index, chunk_sids, ordered_sids, columns))
+
+                if direct_written_any:
+                    self._stream.synchronize()
+                    in_flight[:] = [False] * len(in_flight)
+                    if on_direct_written is not None:
+                        on_direct_written(sequence_ids)
+                    return True
+                while pending:
+                    self._write_chunk(
+                        *pending.popleft(),
+                        write_units,
+                        direct_target,
+                        on_direct_written,
+                    )
+                in_flight[:] = [False] * len(in_flight)
+                return False
+            except BaseException:
+                # An enqueue or a CPU write may fail with pack/DMA still using a slab.
+                if pack_stream is not self._stream:
+                    pack_stream.synchronize()
+                self._stream.synchronize()
+                in_flight[:] = [False] * len(in_flight)
+                raise
+            finally:
+                wave_buffers = None
+
+    def _write_chunk(
+        self,
+        ring_index,
+        sequence_ids,
+        ordered_sids,
+        columns,
+        write_units,
+        direct_target: _DirectHostPageTarget | None = None,
+        on_direct_written: Callable[[Sequence[int]], None] | None = None,
+    ):
+        self._copy_done[ring_index].synchronize()
+        staging = self._staging[ring_index]
+        if direct_target is not None:
+            unit_bytes = self._layout.total_bytes // self._unit_count
+            host_rows = staging[:len(ordered_sids)]
+            if _copy_kda_snapshot_pages_cpu(
+                host_rows.reshape(-1, unit_bytes),
+                direct_target.group_layer_bases,
+                direct_target.group_page_bytes,
+                direct_target.group_page_counts,
+                direct_target.unit_page_ids_for(ordered_sids),
+                unit_bytes,
+                to_host=True,
+            ):
+                if on_direct_written is not None:
+                    on_direct_written(sequence_ids)
+                return
+        sizes = [size // self._unit_count for size in self._layout.chunk_bytes]
+        for sid, column in zip(sequence_ids, columns, strict=True):
+            write_units(sid, tuple(unit.split(sizes) for unit in staging[column]))
 
 
 # ---------------------------------------------------------------------------

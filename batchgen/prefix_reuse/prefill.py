@@ -61,6 +61,19 @@ class PrefixCacheSequenceState:
         return tuple(int(page.page_id) for page in spans[0].pages)
 
 
+def _is_contiguous_cpu_int_tensor(value: object) -> bool:
+    device = getattr(value, "device", None)
+    if device is None or getattr(device, "type", None) != "cpu":
+        return False
+    dim = getattr(value, "dim", None)
+    is_contiguous = getattr(value, "is_contiguous", None)
+    if not callable(dim) or not callable(is_contiguous):
+        return False
+    if int(dim()) != 1 or not bool(is_contiguous()):
+        return False
+    return str(getattr(value, "dtype", "")) in ("torch.int32", "torch.int64")
+
+
 def lookup_prefix_cache_for_prefill(
     *,
     coordinator: object,
@@ -84,6 +97,7 @@ def lookup_prefix_cache_for_prefill(
     if page_size <= 0:
         raise ValueError("page_size_tokens must be positive")
 
+    digest = [int(value) for value in namespace_digest]
     results: list[object] = []
     attached_tokens: list[int] = []
     compute_cached_tokens: list[int] = []
@@ -93,20 +107,28 @@ def lookup_prefix_cache_for_prefill(
         if max_cached_tokens is not None and len(max_cached_tokens) != len(prompt_token_ids):
             raise ValueError("prefix artifact limits must match prompt rows")
         for index, prompt in enumerate(prompt_token_ids):
-            token_ids = [int(token_id) for token_id in prompt]
-            if not token_ids:
+            if _is_contiguous_cpu_int_tensor(prompt):
+                token_ids = prompt
+                prompt_len = int(prompt.numel())
+            else:
+                token_ids = [int(token_id) for token_id in prompt]
+                prompt_len = len(token_ids)
+            if prompt_len == 0:
                 raise ValueError("prefix cache lookup requires a non-empty prompt")
-            limit = len(token_ids) if max_cached_tokens is None else max_cached_tokens[index]
-            if not 0 <= limit <= len(token_ids):
+            limit = prompt_len if max_cached_tokens is None else max_cached_tokens[index]
+            if not 0 <= limit <= prompt_len:
                 raise ValueError("invalid prefix artifact token limit")
-            namespace = namespace_digest if namespaces is None else namespaces[index]
-            result = coordinator.lookup_and_attach(
-                [int(value) for value in namespace], token_ids[:limit]
+            row_digest = (
+                digest
+                if namespaces is None
+                else [int(value) for value in namespaces[index]]
             )
+            lookup_tokens = token_ids if limit == prompt_len else token_ids[:limit]
+            result = coordinator.lookup_and_attach(row_digest, lookup_tokens)
             results.append(result)
             cached = _validate_lookup_result(
                 result=result,
-                prompt_length=len(token_ids),
+                prompt_length=prompt_len,
                 page_size_tokens=page_size,
                 num_groups=num_groups,
             )
@@ -114,7 +136,7 @@ def lookup_prefix_cache_for_prefill(
                 raise RuntimeError("prefix lookup exceeded the available state-artifact boundary")
             attached_tokens.append(cached)
             compute_cached_tokens.append(
-                len(token_ids) - 1 if cached == len(token_ids) else cached
+                prompt_len - 1 if cached == prompt_len else cached
             )
     except Exception:
         for result in results:
@@ -150,17 +172,22 @@ def estimate_prefix_cached_pages_for_prefill(
     page_size = int(page_size_tokens)
     if page_size <= 0:
         raise ValueError("page_size_tokens must be positive")
-    token_ids = [int(token_id) for token_id in prompt_token_ids]
-    if not token_ids:
+    if _is_contiguous_cpu_int_tensor(prompt_token_ids):
+        token_ids = prompt_token_ids
+        prompt_len = int(prompt_token_ids.numel())
+    else:
+        token_ids = [int(token_id) for token_id in prompt_token_ids]
+        prompt_len = len(token_ids)
+    if prompt_len == 0:
         raise ValueError("prefix cache estimate requires a non-empty prompt")
     result = coordinator.estimate_lookup(
         [int(value) for value in namespace_digest], token_ids
     )
     cached = int(result.common_cached_tokens)
-    if cached < 0 or cached > len(token_ids):
+    if cached < 0 or cached > prompt_len:
         raise RuntimeError(
             "prefix cache estimate returned an invalid token count: "
-            f"cached={cached}, prompt_length={len(token_ids)}"
+            f"cached={cached}, prompt_length={prompt_len}"
         )
     if cached % page_size:
         raise RuntimeError(

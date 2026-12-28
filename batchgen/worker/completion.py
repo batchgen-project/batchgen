@@ -19,6 +19,7 @@ MODULE_CONTRACT = {
         "batchgen.worker.bounded_collective",
         "batchgen.worker.state.trajectory_store",
         "batchgen.worker.admission.plan",
+        "batchgen.worker.sync",
     ),
     "reads": (
         "ctx.eos_token_ids",
@@ -265,6 +266,52 @@ class CompletionOutlet:
             min_tokens=min_tokens,
         )
 
+    def _slice_completion_token_ids(
+        self, tokens, min_tokens: int = 1
+    ) -> List[int]:
+        if hasattr(tokens, "dim") and tokens.dim() > 1:
+            tokens = tokens.squeeze(0)
+        tokens_list = tokens.tolist() if hasattr(tokens, "tolist") else list(tokens)
+        eos_ids = self.completion_ctx.eos_token_ids
+        eos_positions = [i for i, t in enumerate(tokens_list) if t in eos_ids and i >= min_tokens]
+        if eos_positions:
+            end_pos = eos_positions[0] + 1
+        else:
+            early_eos = [i for i, t in enumerate(tokens_list[:min_tokens]) if t in eos_ids]
+            if early_eos and all(t == self.pad_token_id for t in tokens_list[early_eos[0] + 1:]):
+                end_pos = early_eos[0] + 1
+            else:
+                non_pad = [i for i, t in enumerate(tokens_list) if t != self.pad_token_id]
+                end_pos = non_pad[-1] + 1 if non_pad else len(tokens_list)
+        return tokens_list[:end_pos]
+
+    def _detokenize_owned_completions(self, owned_entries: list) -> dict:
+        result = {}
+        batch_decode = getattr(self.tokenizer, "batch_decode", None)
+        if len(owned_entries) > 1 and callable(batch_decode):
+            try:
+                sliced = [
+                    self._slice_completion_token_ids(toks) for _, toks, _ in owned_entries
+                ]
+                texts = batch_decode(
+                    sliced,
+                    skip_special_tokens=(not self.detokenization_include_special_tokens),
+                )
+                if len(texts) != len(owned_entries):
+                    raise ValueError("batch_decode length mismatch")
+                for (uuid, _, cached), text in zip(owned_entries, texts):
+                    result[uuid] = (text, cached)
+                return result
+            except Exception:
+                pass
+        for uuid, decoded_tokens, cached in owned_entries:
+            try:
+                text = self._decode_tokens(decoded_tokens)
+            except Exception:
+                text = ""
+            result[uuid] = (text, cached)
+        return result
+
     def gather_completed_tokens(
         self, completed_uuids: List[str], *, deadline_check=None, shutdown_probe=None,
     ) -> dict:
@@ -276,22 +323,21 @@ class CompletionOutlet:
         sched = self.decode_ctx.sched
         facts = self.decode_ctx.facts
         uuid_to_local = sched.seq_table.uuid_to_local
-        my_tokens = {}
+        owned_entries = []
         for uuid in completed_uuids:
             if uuid in uuid_to_local:
                 local_idx = uuid_to_local[uuid]
                 seq = sched.pool.get_sequence(uuid)
-                if seq is not None and local_idx in self.query_book:
+                if (
+                    seq is not None
+                    and local_idx in self.query_book
+                    and facts.rank_ctx.owns_host_kv(seq)
+                ):
                     decoded_tokens = self._trajectory_decoded_tokens(seq)
-                    try:
-                        text = self._decode_tokens(decoded_tokens)
-                    except Exception:
-                        text = ""
-                    cached = None
-                    if facts.rank_ctx.owns_host_kv(seq):
-                        state = sched.prefix.prefix_sequence_states.get(seq.global_idx)
-                        cached = 0 if state is None else int(state.compute_cached_tokens)
-                    my_tokens[uuid] = (text, cached)
+                    state = sched.prefix.prefix_sequence_states.get(seq.global_idx)
+                    cached = 0 if state is None else int(state.compute_cached_tokens)
+                    owned_entries.append((uuid, decoded_tokens, cached))
+        my_tokens = self._detokenize_owned_completions(owned_entries)
 
         if self.batch_logprobs:
             # Request IDs are strings. The optional None key carries sparse
@@ -307,12 +353,92 @@ class CompletionOutlet:
         probe = make_wait_probe(
             "gather_completed_tokens", deadline_check=deadline_check, shutdown_probe=shutdown_probe,
         )
+        if (
+            probe is None
+            and facts.world_size > 1
+            and callable(getattr(dist, "is_initialized", None))
+            and dist.is_initialized()
+            and callable(getattr(dist, "gather_object", None))
+            and callable(getattr(dist, "broadcast_object_list", None))
+        ):
+            from batchgen.worker.sync import get_cpu_control_group
+
+            group = None
+            if callable(getattr(dist, "is_initialized", None)) and dist.is_initialized():
+                group = get_cpu_control_group(facts.world_size, dist_mod=dist)
+            all_tokens = [None] * facts.world_size if facts.rank == 0 else None
+            if group is not None:
+                dist.gather_object(my_tokens, all_tokens, dst=0, group=group)
+            else:
+                dist.gather_object(my_tokens, all_tokens, dst=0)
+            merged = {}
+            sync_box = [None, None]
+            if facts.rank == 0:
+                owner_cached = {}
+                err_msg = None
+                for src_rank, rank_tokens in enumerate(all_tokens):
+                    if rank_tokens:
+                        parts = rank_tokens.pop(None, None)
+                        if parts and self.batch_logprobs is not None:
+                            for uuid, records in parts.items():
+                                history = self.batch_logprobs.get(uuid)
+                                if history is not None and records is not history.records:
+                                    history.merge(records)
+                        for uuid, (text, cached) in rank_tokens.items():
+                            merged[uuid] = text
+                            if cached is None:
+                                continue
+                            if uuid in owner_cached and owner_cached[uuid][1] != cached:
+                                err_msg = (
+                                    f"cached_tokens for {uuid} disagree between host-KV "
+                                    f"owners: rank {owner_cached[uuid][0]} reports "
+                                    f"{owner_cached[uuid][1]}, rank {src_rank} reports {cached}"
+                                )
+                                break
+                            owner_cached[uuid] = (src_rank, cached)
+                    if err_msg is not None:
+                        break
+                if err_msg is None:
+                    missing = sorted(set(merged) - set(owner_cached))
+                    if missing:
+                        err_msg = (
+                            f"no host-KV owner reported cached_tokens for completed "
+                            f"sequence(s) {missing[:8]} ({len(missing)} total)"
+                        )
+                cached_map = (
+                    {u: c for u, (_, c) in owner_cached.items() if c != 0}
+                    if err_msg is None
+                    else None
+                )
+                sync_box = [err_msg, cached_map]
+            if group is not None:
+                dist.broadcast_object_list(sync_box, src=0, group=group)
+            else:
+                dist.broadcast_object_list(sync_box, src=0)
+            err_msg, cached_map = sync_box
+            if err_msg is not None:
+                raise RuntimeError(err_msg)
+            for uuid in completed_uuids:
+                seq = sched.pool.get_sequence(uuid)
+                if seq is not None:
+                    seq.prefix_cached_tokens = cached_map.get(uuid, 0)
+            return merged
+
         if probe is None:
             all_tokens = [None] * facts.world_size
             dist.all_gather_object(all_tokens, my_tokens)
         else:
+            from batchgen.worker.sync import get_cpu_control_group
+
+            group = None
+            if callable(getattr(dist, "is_initialized", None)) and dist.is_initialized():
+                group = get_cpu_control_group(facts.world_size, dist_mod=dist)
             completed, all_tokens = bounded_all_gather_object(
-                my_tokens, world_size=facts.world_size, device=facts.device, probe=probe,
+                my_tokens,
+                world_size=facts.world_size,
+                device=facts.device,
+                probe=probe,
+                group=group,
             )
             if not completed:
                 raise BoundedCollectiveShutdown("cohort shutdown during gather_completed_tokens")

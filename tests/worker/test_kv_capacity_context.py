@@ -513,7 +513,7 @@ def test_actual_size_uses_minimum_rank_or_cached_budget_and_mutates_state(monkey
     ) is None
     assert state.gpu_kv_cache_size_gb == 6
     if cached is None:
-        assert events == ["sync", "empty", ("memory", 0), ("verify", 7), ("reduce", "MIN"), ("allocate", 6)]
+        assert events == ["sync", "gc", "empty", ("memory", 0), ("verify", 7), ("reduce", "MIN"), ("allocate", 6)]
         assert state.gpu_kv_cached_pool_gb == 6
         assert state.gpu_kv_sizing_provisional is False
     else:
@@ -590,6 +590,7 @@ def test_finalize_updates_cache_keeps_live_pool_and_refuses_floor(monkeypatch):
 def test_release_asserts_before_destroy_and_remap_initializes_once(monkeypatch):
     engine, state, events = runtime(monkeypatch)
     pool = manager(initialized=False, mapped=False)
+    pool.device = "cuda:0"
     pool.initialize = lambda: events.append("initialize")
     state.update_gpu_pool_state(manager=pool, pool_created=True, cache_size_gb=4)
     engine._assert_kv_pool_addresses_are_fixed = lambda phase, rank: events.append(phase)

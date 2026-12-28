@@ -23,7 +23,9 @@ MODULE_CONTRACT = {
         "batchgen.worker.bounded_collective",
         "batchgen.contracts.decode_step",
         "batchgen.distributed.decode_dp_group",
+        "batchgen.kv_cache.dual_host_kv_coordinator",
         "batchgen.kv_cache.dual_kv_cache_coordinator",
+        "batchgen.ops.attention.mla.context_parallel",
         "batchgen.sequence.lifespan",
         "batchgen.sequence",
         "batchgen.worker.admission.boundary_planner",
@@ -33,6 +35,7 @@ MODULE_CONTRACT = {
         "batchgen.worker.indexing",
         "batchgen.worker.kda_lifecycle",
         "batchgen.worker.protocols",
+        "batchgen.worker.sync",
     ),
     "reads": (
         "async_dma.clear_async_load_tensors",
@@ -85,18 +88,18 @@ MODULE_CONTRACT = {
         "decode_state.advance_boundary_count",
         "decode_state.decode_tokens_unread",
         "global_seq_state.get",
-        "gpu_manager.export_active_sequence_page_counts",
         "gpu_manager.extend_pages_for_sequence",
         "gpu_manager.free_page_count_fast",
+        "gpu_manager.export_sequence_page_counts",
         "gpu_manager.free_pages_for_sequences",
-        "gpu_manager.get_padded_3d_page_pointers",
+        "gpu_manager.get_flat_2d_page_pointers_for_sequences",
+        "gpu_manager.get_load_skip_leading_pages",
+        "gpu_manager.get_padded_3d_page_pointers_for_sequences",
         "gpu_manager.is_initialized",
-        "gpu_manager.rebuild_page_table",
         "gpu_manager.trim_sequence_pages",
         "lifecycle_observer.on_sequences_evicted",
         "lifecycle_observer.on_sequences_finished",
         "rank_sync.sync_decode_moe_rank_counts",
-        "worker_view.async_load_layer_paged_kv_to_device",
         "worker_view.grow_pages_for_sequences",
         "worker_view.release_sequence_pages",
         "worker_view.unregister_sequences",
@@ -104,7 +107,6 @@ MODULE_CONTRACT = {
     "writes": (
         "timing.extension_ms",
         "timing.load_alloc_ms",
-        "timing.load_launch_ms",
         "timing.num_loaded",
         "timing.process_ms",
         "timing.total_completed_cumulative",
@@ -131,6 +133,22 @@ from typing import Any, Callable, List, Optional
 import torch
 import torch.distributed as dist
 
+try:
+    from batchgen.ops.attention.mla.context_parallel import local_page_delta, pages_on_rank
+except ModuleNotFoundError:
+    def pages_on_rank(num_pages, page_size, ownership, rank):
+        if ownership is not None:
+            raise ModuleNotFoundError(
+                "context-parallel KV requires batchgen.ops.attention.mla.context_parallel"
+            )
+        return int(num_pages)
+
+    def local_page_delta(before_pages, after_pages, page_size, ownership, rank):
+        if ownership is not None:
+            raise ModuleNotFoundError(
+                "context-parallel KV requires batchgen.ops.attention.mla.context_parallel"
+            )
+        return int(after_pages) - int(before_pages)
 from batchgen.contracts.decode_step import SequenceLifecycleObserver
 from batchgen.sequence import SequenceStatus
 from batchgen.sequence.lifespan import SeqEvent
@@ -154,6 +172,105 @@ from batchgen.worker.protocols import (
     KVPageBoundaryProtocol,
 )
 from batchgen.worker.server_config import BATCHGEN_CB_DEBUG
+
+
+@dataclass
+class DeferredAsyncLoad:
+    """Prepared KV + KDA async H2D load deferred until after ``r`` and ``moe``.
+
+    ``BoundaryExecutor.apply`` allocates GPU pages and builds CPU pointer
+    tables, returning this handle so ``dispatch_page_boundary`` can enqueue
+    stream-0 page-table (``r``) and MoE rank-count (``moe``) tiny H2D copies
+    BEFORE launching GB-scale ``h2d_stream_`` + KDA DMA. Calling ``launch()``
+    submits the H2D transfers, records ``timing.load_launch_ms``, and returns
+    the concrete async task.
+    """
+
+    _is_deferred_async_load = True
+
+    kv: Any
+    ctx: Any
+    worker_view: Any
+    new_load_global: List[int]
+    mode: str  # "dual" | "single_flat" | "single_3d"
+    payload: Any
+    timing: Any
+    register_async_load: Optional[Callable[[Any, Any], None]] = None
+    upgrade_async_load: Optional[Callable[[Any], None]] = None
+    _launched_task: Any = None
+
+    def launch(self):
+        if self._launched_task is not None:
+            return self._launched_task
+        t_launch = time.perf_counter()
+        if self.mode == "dual":
+            if self.upgrade_async_load is not None and self.register_async_load is not None:
+                task = self.kv._launch_dual_host_kv_load(
+                    self.ctx, self.payload,
+                    on_primary_launched=lambda pt: self.register_async_load(pt, self.payload),
+                )
+                self.upgrade_async_load(task)
+            else:
+                task = self.kv._launch_dual_host_kv_load(self.ctx, self.payload)
+                if self.register_async_load is not None:
+                    self.register_async_load(task, self.payload)
+        elif self.mode == "single_flat":
+            from batchgen.kv_cache.dual_host_kv_coordinator import (
+                NoOpAsyncKVTask,
+                invoke_flat_paged_kv_load,
+            )
+            active_counts = self.payload["active_page_counts"]
+            if all(int(c) == 0 for c in active_counts.tolist()):
+                task = NoOpAsyncKVTask(tensors=self.payload)
+            else:
+                task = invoke_flat_paged_kv_load(
+                    self.worker_view,
+                    sequence_ids=self.payload["sequence_tensor"],
+                    active_page_counts=active_counts,
+                    total_pages_per_seq=self.payload["total_pages_per_seq"],
+                    k_device_ptrs=self.payload["k_ptrs"],
+                    v_device_ptrs=self.payload["v_ptrs"],
+                    tensors=self.payload,
+                    host_page_offsets=self.payload.get("host_page_offsets"),
+                )
+        elif self.mode == "single_3d":
+            task = self.worker_view.async_load_layer_paged_kv_to_device(
+                sequence_ids=self.payload["sequence_tensor"],
+                active_page_counts=self.payload["active_page_counts"],
+                k_device_ptrs=self.payload["k_ptrs"],
+                v_device_ptrs=self.payload["v_ptrs"],
+            )
+        else:
+            raise ValueError(f"Unknown DeferredAsyncLoad mode: {self.mode!r}")
+
+        if self.mode != "dual" and self.register_async_load is not None:
+            self.register_async_load(task, self.payload)
+        _pending_kda, _abort_kda = self.kv._begin_async_kda_restore(
+            self.ctx, self.new_load_global
+        )
+        if _abort_kda is not None:
+            from batchgen.kv_cache.dual_host_kv_coordinator import (
+                DualAsyncKVTask,
+                NoOpAsyncKVTask,
+            )
+            if isinstance(task, (DualAsyncKVTask, NoOpAsyncKVTask)):
+                task.abort_kda_restore = _abort_kda
+        self.timing.load_launch_ms = (time.perf_counter() - t_launch) * 1000
+        self._launched_task = task
+        return task
+
+    def done(self) -> bool:
+        if self._launched_task is None:
+            return False
+        return bool(self._launched_task.done())
+
+    def wait(self) -> None:
+        task = self.launch()
+        if task is not None:
+            task.wait()
+
+    def result(self) -> None:
+        self.wait()
 
 
 @dataclass(frozen=True)
@@ -322,6 +439,7 @@ class BoundaryExecutor:
                     remaining_decode_uuids=[
                         u for u in in_decode_before if u not in completed_set
                     ],
+                    rebuild_page_table=False,
                 )
 
             # All-ranks: zero scalar counters so downstream reads (e.g.
@@ -529,9 +647,21 @@ class BoundaryExecutor:
             or decisions.host_evicted_uuids
             or (decisions.growth_feasible and decisions.host_growth_uuids)
         ):
+            from batchgen.worker.sync import get_cpu_control_group
+
+            _release_barrier_group = get_cpu_control_group(
+                ctx.facts.world_size, dist_mod=dist
+            )
             if probe is None:
-                dist.barrier()
-            elif not bounded_barrier(device=ctx.facts.device, probe=probe):
+                if _release_barrier_group is not None:
+                    dist.barrier(group=_release_barrier_group)
+                else:
+                    dist.barrier()
+            elif not bounded_barrier(
+                device="cpu" if _release_barrier_group is not None else ctx.facts.device,
+                probe=probe,
+                group=_release_barrier_group,
+            ):
                 raise BoundedCollectiveShutdown("cohort shutdown during boundary release barrier")
 
         # C. Host KV growth. This intentionally runs after completed/evicted
@@ -588,18 +718,38 @@ class BoundaryExecutor:
                     )
 
             if ctx.facts.world_size > 1:
-                if probe is not None and str(ctx.facts.device).startswith("cuda"):
-                    if not drain_cuda_stream_bounded(ctx.facts.device, probe=probe):
-                        raise BoundedCollectiveShutdown("cohort shutdown before boundary growth consensus")
-                growth_success = torch.tensor(
-                    [1 if local_growth_success else 0],
-                    dtype=torch.int32,
-                    device=ctx.facts.device,
-                )
-                if probe is None:
-                    dist.all_reduce(growth_success, op=dist.ReduceOp.MIN)
-                elif not bounded_all_reduce(growth_success, op=dist.ReduceOp.MIN, probe=probe):
-                    raise BoundedCollectiveShutdown("cohort shutdown during boundary growth consensus")
+                from batchgen.worker.sync import get_cpu_control_group
+
+                _growth_group = get_cpu_control_group(ctx.facts.world_size, dist_mod=dist)
+                if _growth_group is not None:
+                    growth_success = torch.tensor(
+                        [1 if local_growth_success else 0],
+                        dtype=torch.int32,
+                    )
+                    if probe is None:
+                        dist.all_reduce(
+                            growth_success, op=dist.ReduceOp.MIN, group=_growth_group
+                        )
+                    elif not bounded_all_reduce(
+                        growth_success,
+                        op=dist.ReduceOp.MIN,
+                        probe=probe,
+                        group=_growth_group,
+                    ):
+                        raise BoundedCollectiveShutdown("cohort shutdown during boundary growth consensus")
+                else:
+                    if probe is not None and str(ctx.facts.device).startswith("cuda"):
+                        if not drain_cuda_stream_bounded(ctx.facts.device, probe=probe):
+                            raise BoundedCollectiveShutdown("cohort shutdown before boundary growth consensus")
+                    growth_success = torch.tensor(
+                        [1 if local_growth_success else 0],
+                        dtype=torch.int32,
+                        device=ctx.facts.device,
+                    )
+                    if probe is None:
+                        dist.all_reduce(growth_success, op=dist.ReduceOp.MIN)
+                    elif not bounded_all_reduce(growth_success, op=dist.ReduceOp.MIN, probe=probe):
+                        raise BoundedCollectiveShutdown("cohort shutdown during boundary growth consensus")
                 all_growth_success = bool(int(growth_success.item()))
             else:
                 all_growth_success = local_growth_success
@@ -749,6 +899,8 @@ class BoundaryExecutor:
         extension_error = None
         if decisions.extension_pages:
             try:
+                _own = getattr(gpu_manager, "kv_ownership", None)
+                _own_rank = getattr(gpu_manager, "kv_ownership_rank", None) or 0
                 mandatory_pages = 0
                 for uuid, pages in pages_by_uuid.items():
                     seq = ctx.sched.pool.get_sequence(uuid)
@@ -757,12 +909,20 @@ class BoundaryExecutor:
                             or (mandatory > 0) != (uuid in mandatory_set)
                             or (seq.gpu_pages_allocated + pages - 1) * ctx.facts.page_size >= seq.kv_token_budget):
                         raise ValueError(f"invalid GPU extension for {uuid}: {pages}, need {mandatory}")
-                    mandatory_pages += mandatory
+                    mandatory_pages += (
+                        local_page_delta(
+                            seq.gpu_pages_allocated,
+                            seq.gpu_pages_allocated + mandatory,
+                            ctx.facts.page_size, _own, _own_rank,
+                        )
+                        if _own is not None else mandatory
+                    )
                     if not mandatory:
                         optional_before[uuid] = (seq.gpu_pages_allocated, seq.gpu_lookahead_pages)
-                # Do not spend capacity already promised to selected loads.
                 load_reservation = sum(
-                    pages for uuid, pages in decisions.load_pages.items()
+                    pages_on_rank(pages, ctx.facts.page_size, _own, _own_rank)
+                    if _own is not None else pages
+                    for uuid, pages in decisions.load_pages.items()
                     if uuid in ctx.sched.seq_table.uuid_to_local
                 )
                 local_extension_pages = sum(pages_by_uuid.values()) + load_reservation
@@ -870,6 +1030,8 @@ class BoundaryExecutor:
             ]
             try:
                 new_load_local = IndexManager.get_local_indices_for_uuids(_index_request(ctx), my_new_uuids)
+                _own = getattr(gpu_manager, "kv_ownership", None)
+                _own_rank = getattr(gpu_manager, "kv_ownership_rank", None) or 0
                 load_grants = []
                 for local_idx in new_load_local:
                     uuid = ctx.sched.seq_table.local_to_uuid[local_idx]
@@ -880,7 +1042,11 @@ class BoundaryExecutor:
                             or (pages - 1) * ctx.facts.page_size >= seq.kv_token_budget):
                         raise ValueError(f"invalid GPU load for {uuid}: {pages}, need {mandatory}")
                     load_grants.append((seq, mandatory, pages))
-                local_load_pages = sum(pages for _, _, pages in load_grants)
+                local_load_pages = sum(
+                    pages_on_rank(pages, ctx.facts.page_size, _own, _own_rank)
+                    if _own is not None else pages
+                    for _, _, pages in load_grants
+                )
                 local_load_free = (
                     gpu_manager.free_page_count_fast()
                     if gpu_manager is not None and gpu_manager.is_initialized else 0
@@ -960,7 +1126,6 @@ class BoundaryExecutor:
                     )
                 timing.load_alloc_ms = (time.perf_counter() - t0) * 1000
 
-                t_launch = time.perf_counter()
                 if worker_view is not None:
                     existing_global_ids = IndexManager.local_indices_to_global_seq_ids(_index_request(ctx), batch)
                     from batchgen.kv_cache.dual_kv_cache_coordinator import (
@@ -972,43 +1137,129 @@ class BoundaryExecutor:
                             gpu_manager, new_load_global, existing_global_ids
                         )
                         if copy_counts is not None:
-                            pointers.primary_page_counts = copy_counts
-                            pointers.aux_page_counts = copy_counts
-                        async_load_tensors = pointers
-                        if upgrade_async_load is not None:
-                            new_async_task = kv._launch_dual_host_kv_load(
-                                ctx, pointers,
-                                on_primary_launched=lambda primary_task: register_async_load(
-                                    primary_task, pointers
-                                ),
+                            p_cap = (
+                                torch.clamp(
+                                    copy_counts - pointers.primary_host_page_offsets.to(copy_counts.dtype),
+                                    min=0,
+                                )
+                                if pointers.primary_host_page_offsets is not None
+                                else copy_counts
                             )
-                            upgrade_async_load(new_async_task)
-                        else:
-                            new_async_task = kv._launch_dual_host_kv_load(ctx, pointers)
-                            register_async_load(new_async_task, pointers)
+                            a_cap = (
+                                torch.clamp(
+                                    copy_counts - pointers.aux_host_page_offsets.to(copy_counts.dtype),
+                                    min=0,
+                                )
+                                if pointers.aux_host_page_offsets is not None
+                                else copy_counts
+                            )
+                            pointers.primary_page_counts = torch.minimum(
+                                pointers.primary_page_counts,
+                                p_cap.to(pointers.primary_page_counts.dtype),
+                            )
+                            pointers.aux_page_counts = torch.minimum(
+                                pointers.aux_page_counts,
+                                a_cap.to(pointers.aux_page_counts.dtype),
+                            )
+                        async_load_tensors = pointers
+                        new_async_task = DeferredAsyncLoad(
+                            kv=kv,
+                            ctx=ctx,
+                            worker_view=worker_view,
+                            new_load_global=list(new_load_global),
+                            mode="dual",
+                            payload=pointers,
+                            timing=timing,
+                            register_async_load=register_async_load,
+                            upgrade_async_load=upgrade_async_load,
+                        )
                     else:
-                        gpu_manager.rebuild_page_table(new_load_global)
-                        k_ptrs, v_ptrs = gpu_manager.get_padded_3d_page_pointers()
-                        active_page_counts = (
-                            copy_counts if copy_counts is not None
-                            else gpu_manager.export_active_sequence_page_counts()
-                        )
+                        if getattr(gpu_manager, "kv_ownership", None) is not None:
+                            # The sequence-id load copies a LEADING host run;
+                            # a context-parallel rank needs its owned pages.
+                            # Only the dual path implements that filter.
+                            raise RuntimeError(
+                                "context-parallel host KV restore is "
+                                "implemented only for the dual (DSA) KV "
+                                "coordinator"
+                            )
                         sequence_tensor = torch.tensor(new_load_global, dtype=torch.int64, device="cpu")
-                        async_load_tensors = {
-                            'k_ptrs': k_ptrs, 'v_ptrs': v_ptrs,
-                            'sequence_tensor': sequence_tensor,
-                            'active_page_counts': active_page_counts,
-                        }
-                        new_async_task = worker_view.async_load_layer_paged_kv_to_device(
-                            sequence_ids=sequence_tensor,
-                            active_page_counts=active_page_counts,
-                            k_device_ptrs=k_ptrs,
-                            v_device_ptrs=v_ptrs,
-                        )
-                        register_async_load(new_async_task, async_load_tensors)
-                        if existing_global_ids:
-                            gpu_manager.rebuild_page_table(existing_global_ids)
-                    timing.load_launch_ms = (time.perf_counter() - t_launch) * 1000
+                        skip_offsets = None
+                        if hasattr(gpu_manager, "get_load_skip_leading_pages"):
+                            candidate_skips = gpu_manager.get_load_skip_leading_pages(
+                                new_load_global
+                            )
+                            if any(int(v) > 0 for v in candidate_skips.tolist()):
+                                skip_offsets = candidate_skips
+                        if hasattr(worker_view, "async_load_layer_paged_kv_to_device_flat"):
+                            (
+                                active_page_counts,
+                                total_pages_per_seq,
+                                k_ptrs,
+                                v_ptrs,
+                            ) = gpu_manager.get_flat_2d_page_pointers_for_sequences(
+                                new_load_global,
+                                skip_leading_pages=skip_offsets,
+                            )
+                            if copy_counts is not None:
+                                cap = (
+                                    torch.clamp(copy_counts - skip_offsets.to(copy_counts.dtype), min=0)
+                                    if skip_offsets is not None
+                                    else copy_counts
+                                )
+                                active_page_counts = torch.minimum(
+                                    active_page_counts,
+                                    cap.to(active_page_counts.dtype),
+                                )
+                            async_load_tensors = {
+                                'k_ptrs': k_ptrs, 'v_ptrs': v_ptrs,
+                                'sequence_tensor': sequence_tensor,
+                                'active_page_counts': active_page_counts,
+                                'total_pages_per_seq': total_pages_per_seq,
+                                'host_page_offsets': skip_offsets,
+                            }
+                            new_async_task = DeferredAsyncLoad(
+                                kv=kv,
+                                ctx=ctx,
+                                worker_view=worker_view,
+                                new_load_global=list(new_load_global),
+                                mode="single_flat",
+                                payload=async_load_tensors,
+                                timing=timing,
+                                register_async_load=register_async_load,
+                            )
+                        else:
+                            if skip_offsets is not None:
+                                raise RuntimeError(
+                                    "skipping already-resident shared prefix pages "
+                                    "during async H2D load requires flat 2D load support"
+                                )
+                            k_ptrs, v_ptrs = (
+                                gpu_manager.get_padded_3d_page_pointers_for_sequences(
+                                    new_load_global
+                                )
+                            )
+                            active_page_counts = (
+                                copy_counts if copy_counts is not None
+                                else gpu_manager.export_sequence_page_counts(
+                                    new_load_global
+                                )
+                            )
+                            async_load_tensors = {
+                                'k_ptrs': k_ptrs, 'v_ptrs': v_ptrs,
+                                'sequence_tensor': sequence_tensor,
+                                'active_page_counts': active_page_counts,
+                            }
+                            new_async_task = DeferredAsyncLoad(
+                                kv=kv,
+                                ctx=ctx,
+                                worker_view=worker_view,
+                                new_load_global=list(new_load_global),
+                                mode="single_3d",
+                                payload=async_load_tensors,
+                                timing=timing,
+                                register_async_load=register_async_load,
+                            )
 
         timing.num_loaded = len(new_load_uuids)
 

@@ -958,16 +958,13 @@ def _drop_case(name, monkeypatch):
             index=None,
         )
     worker, _ = _worker(monkeypatch, **kwargs)
-    if name == "budget_unmeasured":
-        worker.prefill_state.update_pool_state(pool_page_budget=None)
-    elif name == "same_chunk_gate":
+    if name == "same_chunk_gate":
         worker.parallel_manager.supports_group_pool_prefill = lambda: False
     return worker
 
 
 DROP_CASES = {
     "group_veto": "the serve group could not confirm the mirrored frontier set",
-    "budget_unmeasured": "the prefill-phase pool budget is not yet measured",
     "pool_smaller_than_scratch": "the wave is not pooled: pool 2 pages <= scratch",
     "state_slots_short": "the wave is not pooled:",
     "no_private_token_left": "the pool cannot materialize it (no_private_token_left)",

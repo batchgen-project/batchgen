@@ -51,6 +51,7 @@ def mirror_group_host_kv(
     get_recurrent_record_store: Optional[Callable[[], Any]] = None,
     dist_module: Optional[Any] = None,
     tap_store: Optional[Any] = None,
+    trajectory_tokens: Optional[Callable[..., Any]] = None,
 ) -> None:
     """Copy the serve-group leader's host-KV bookkeeping onto its followers.
 
@@ -69,6 +70,12 @@ def mirror_group_host_kv(
     local_world_size = int(rank_ctx.local_world_size)
     owns_host_kv = rank_ctx.owns_host_kv
     wave = None if prefill_state is None else prefill_state.pool_wave
+    cross_group = bool(getattr(rank_ctx, "cross_group_prefill", False))
+    group_waves = (
+        {}
+        if prefill_state is None
+        else getattr(prefill_state, "pool_group_waves", None) or {}
+    )
     active_prefix_states = (
         prefix_reuse.prefix_sequence_states
         if prefix_states is None
@@ -103,7 +110,7 @@ def mirror_group_host_kv(
         owns_host_kv(global_batch.get_sequence(uuid)) for uuid in uuids
     ):
         segments = None
-        if wave is not None:
+        if wave is not None and not cross_group:
             from batchgen.prefix_reuse.wave_runtime import (
                 segment_mirror_payload,
             )
@@ -184,6 +191,13 @@ def mirror_group_host_kv(
             "frontier_sessions": frontier_sessions,
             "spec_taps": {} if tap_store is None else tap_store.mirror_payload(uuids),
         }
+        if cross_group:
+            from batchgen.worker.prefix_reuse_state import prefill_wave_payload
+
+            payload["prefill_waves"] = {
+                leader_rank: prefill_wave_payload(plan)
+                for leader_rank, plan in group_waves.items()
+            }
     if payload is None and trajectory:
         gs, _gr, is_ldr = group_geometry
         summary = traj_store.session_summary(
@@ -211,17 +225,41 @@ def mirror_group_host_kv(
                 f"host KV for the {len(uuids)} sequences this rank serves"
             )
         return
+    expected = [global_batch.get_sequence(uuid) for uuid in uuids]
+    if cross_group and entry["global_ids"] != [seq.global_idx for seq in expected]:
+        raise RuntimeError("decode-group Host-KV mirror has different sequences")
     install_host_page_tables(host_views, entry)
     if tap_store is not None:
         tap_store.adopt_mirror(entry.get("spec_taps") or {})
     segments = entry.get("segments")
-    if (segments is None) != (wave is None):
+    tokens_fn = (
+        trajectory_tokens
+        if trajectory_tokens is not None
+        else (None if traj_store is None else getattr(traj_store, "tokens", None))
+    )
+    if cross_group:
+        from batchgen.worker.prefix_reuse_state import install_prefill_wave
+
+        group_rank = rank - rank % int(rank_ctx.prefill_group_size)
+        plan = (entry.get("prefill_waves") or {}).get(group_rank)
+        installed_wave = None
+        if plan is not None:
+            installed_wave = install_prefill_wave(
+                plan,
+                [seq for seq in expected if rank_ctx.owns_prefill_sequence(seq)],
+                tokens_fn,
+                host_views,
+            )
+        if prefill_state is not None:
+            prefill_state.update_pool_state(pool_wave=installed_wave)
+        wave = installed_wave
+    elif (segments is None) != (wave is None):
         raise RuntimeError(
             f"Rank {rank}: serve-group leader {leader} planned "
             f"{'a' if segments is not None else 'no'} prefix pool wave while "
             f"this rank planned {'one' if wave is not None else 'none'}"
         )
-    if segments is not None:
+    if not cross_group and segments is not None:
         from batchgen.prefix_reuse.wave_runtime import install_mirrored_segments
 
         install_mirrored_segments(wave, segments, host_views)
@@ -238,6 +276,13 @@ def mirror_group_host_kv(
         )
         active_prefix_states[global_id] = state
         prefix_reuse.install_state(global_id, state)
+    if cross_group and wave is None and entry["prefix"]:
+        prefix_reuse.attach_mirrored_hits(
+            [seq for seq in expected if rank_ctx.owns_prefill_sequence(seq)],
+            runtime=prefix_reuse.prefix_cache_runtime_config,
+            coordinator=prefix_reuse.prefix_cache_coordinator,
+            tokens_for=tokens_fn,
+        )
     kda_records = entry.get("kda_records") or {}
     if kda_records:
         if get_recurrent_record_store is not None:

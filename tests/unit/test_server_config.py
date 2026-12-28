@@ -28,6 +28,7 @@ def config(**overrides):
         device_kv_pages=3440,
         gpu_memory_frac=0.9,
         max_pool=3200,
+        prefill_wave_tokens=524288,
         num_layers=78,
         num_layers_full=78,
     )
@@ -44,7 +45,8 @@ def test_log_line_format_is_pinned():
         "cuda_graphs=on graph_buckets=1,2,4,8 "
         "host_kv_gib=860.000 host_kv_pages=56320 "
         "device_kv_gib=52.500 device_kv_pages=3440 "
-        "gpu_memory_frac=0.9 max_pool=3200 num_layers=78 num_layers_full=78"
+        "gpu_memory_frac=0.9 max_pool=3200 prefill_wave_tokens=524288 "
+        "num_layers=78 num_layers_full=78"
     )
     eager = config(cuda_graphs=False, graph_buckets=None, decode_moe="ep8:resident")
     assert eager.log_line(2, 3) == (
@@ -53,7 +55,8 @@ def test_log_line_format_is_pinned():
         "cuda_graphs=off graph_buckets=none "
         "host_kv_gib=860.000 host_kv_pages=56320 "
         "device_kv_gib=52.500 device_kv_pages=3440 "
-        "gpu_memory_frac=0.9 max_pool=3200 num_layers=78 num_layers_full=78"
+        "gpu_memory_frac=0.9 max_pool=3200 prefill_wave_tokens=524288 "
+        "num_layers=78 num_layers_full=78"
     )
     for line in (config().log_line(1, 0), eager.log_line(2, 3)):
         for pair in line.split()[1:]:
@@ -265,7 +268,10 @@ def _snapshot_worker(**overrides):
         args=SimpleNamespace(
             prefill_attention_tp=None, prefill_moe_ep=None,
             decode_attention_tp=None, decode_moe_ep=None,
+            prefill_wave_micro_batches=4,
         ),
+        _server_prefill_token_cap=lambda: 131072,
+        _prefill_wave_compute_tokens=lambda: 524288,
         parallel_manager=None,
         engine_config=SimpleNamespace(
             Basic_Config=SimpleNamespace(enable_cuda_graphs=False)

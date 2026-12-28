@@ -36,6 +36,10 @@ Every value is reported as its owner holds it, never re-derived:
 ``max_pool``
     The scheduling capacity the trajectory pool derived: the same number the
     worker publishes as ``total_capacity``.
+``prefill_wave_tokens``
+    The compute-token budget one prefill attention group forms a wave against
+    (clause C7): ``--prefill-wave-micro-batches`` times the server prefill
+    mode's per-micro-batch token cap.
 ``num_layers`` / ``num_layers_full``
     The transformer layer count the engine serves, and the checkpoint's full
     count. They differ only under the internal ``--debug-num-layers``
@@ -62,10 +66,25 @@ LOG_TAG = "[SERVER_CONFIG]"
 BATCHGEN_CB_DEBUG = os.environ.get("BATCHGEN_CB_LOG", "").upper() == "DEBUG"
 BATCHGEN_MULTI_BATCH_DIAG = os.environ.get("BATCHGEN_MULTI_BATCH_DIAG", "0") == "1"
 
-# A rendered parallelism slot: a ParallelDeclaration token.
-_SLOT_TOKEN = re.compile(
-    r"none|dp:(?:resident|streamed|partial)|(?:tp|ep)\d+:(?:resident|streamed|partial)"
-)
+try:
+    from batchgen.contracts.parallel_declaration import (
+        ParallelDeclarationError,
+        parse_module_token,
+    )
+except ImportError:
+    from batchgen.contracts.parallel_declaration import ParallelDeclarationError
+
+    _SLOT_TOKEN = re.compile(
+        r"none|dp:(?:resident|streamed|partial)|(?:tp|ep)\d+(?:\+cp)?:(?:resident|streamed|partial)"
+    )
+
+    def parse_module_token(value: Any) -> Any:
+        if not isinstance(value, str) or not _SLOT_TOKEN.fullmatch(value):
+            raise ParallelDeclarationError(f"invalid module token {value!r}")
+        return value
+
+
+LOG_TAG = "[SERVER_CONFIG]"
 
 # The line's key order is the dataclass field order below; parsed by tooling,
 # so every field is always present and no value contains a space.
@@ -82,6 +101,7 @@ _FIELDS = (
     "device_kv_pages",
     "gpu_memory_frac",
     "max_pool",
+    "prefill_wave_tokens",
     "num_layers",
     "num_layers_full",
 )
@@ -104,11 +124,16 @@ class ServerConfigError(ValueError):
 
 
 def _check_slot(name: str, value: Any) -> None:
-    if not isinstance(value, str) or not _SLOT_TOKEN.fullmatch(value):
+    # The token grammar is owned by the renderer (parse_module_token is its
+    # inverse); a second copy here once refused the decode-context-parallel
+    # form "tp8+cp:resident" that the renderer produces.
+    try:
+        parse_module_token(value)
+    except ParallelDeclarationError as exc:
         raise ServerConfigError(
             f"server config {name} {value!r} is not a rendered "
-            "ModuleParallelism token"
-        )
+            f"ModuleParallelism token: {exc}"
+        ) from exc
 
 
 def _check_count(name: str, value: Any) -> None:
@@ -140,6 +165,9 @@ class ServerConfig:
     device_kv_pages: int
     gpu_memory_frac: float
     max_pool: int
+    # Clause C7: one prefill attention group's compute-token budget per wave
+    # (N x the per-micro-batch token cap), the quantity that should end a wave.
+    prefill_wave_tokens: int
     # The layer count the engine serves, and the checkpoint's full count.
     # Unequal only under --debug-num-layers (outputs meaningless); a result
     # extractor must refuse a line with num_layers < num_layers_full.
@@ -175,6 +203,11 @@ class ServerConfig:
                 )
         for name in ("host_kv_pages", "device_kv_pages", "max_pool"):
             _check_count(name, getattr(self, name))
+        tokens = self.prefill_wave_tokens
+        if not isinstance(tokens, int) or isinstance(tokens, bool) or tokens < 1:
+            raise ServerConfigError(
+                f"server config prefill_wave_tokens must be a positive int, got {tokens!r}"
+            )
         for name in ("num_layers", "num_layers_full"):
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool) or value < 1:
@@ -237,5 +270,6 @@ class ServerConfig:
             f"device_kv_gib={self.device_kv_gib:.3f} "
             f"device_kv_pages={self.device_kv_pages} "
             f"gpu_memory_frac={self.gpu_memory_frac:g} max_pool={self.max_pool} "
+            f"prefill_wave_tokens={self.prefill_wave_tokens} "
             f"num_layers={self.num_layers} num_layers_full={self.num_layers_full}"
         )

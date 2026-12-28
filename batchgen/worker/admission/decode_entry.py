@@ -19,6 +19,7 @@ MODULE_CONTRACT = {
     "owned_mutable_state": (),
     "allowed_collaborators": (
         "batchgen.distributed.decode_dp_group",
+        "batchgen.ops.attention.mla.context_parallel",
         "batchgen.sequence",
         "batchgen.worker.admission.intake",
         "batchgen.worker.decode",
@@ -42,11 +43,13 @@ MODULE_CONTRACT = {
         "kv_engine._snapshot_decode_capacity",
         "pool.get_sequence",
         "pool.get_sequence().assign_decode_group",
+        "pool.get_sequence().assigned_rank",
         "pool.get_sequence().decode_dp_group",
         "pool.get_sequence().evicted_from_dp_group",
         "pool.get_sequence().global_idx",
         "pool.get_sequence().uuid",
         "pool[].assign_decode_group",
+        "pool[].assigned_rank",
         "pool[].decode_dp_group",
         "pool[].evicted_from_dp_group",
         "pool[].status",
@@ -65,13 +68,22 @@ MODULE_CONTRACT = {
     ),
 }
 
-from typing import Dict, List, Optional, Tuple
+from typing import AbstractSet, Dict, List, Optional, Tuple
 
 import logging
 
 import torch
 import torch.distributed as dist
 
+try:
+    from batchgen.ops.attention.mla.context_parallel import pages_on_rank
+except ModuleNotFoundError:
+    def pages_on_rank(num_pages, page_size, ownership, rank):
+        if ownership is not None:
+            raise ModuleNotFoundError(
+                "context-parallel KV requires batchgen.ops.attention.mla.context_parallel"
+            )
+        return int(num_pages)
 from batchgen.sequence import SequenceStatus
 from batchgen.worker.decode import (
     DecodeBatchRequest,
@@ -105,6 +117,8 @@ def _decode_shared_prefix_credit_enabled(ctx, *, kv_engine: Optional[KVDecodeEnt
         return False
     manager = ctx.gpu_kv
     if manager is None or not manager.is_initialized:
+        return False
+    if getattr(manager, "kv_ownership", None) is not None:
         return False
     return kv_engine._shared_page_identity_sources(ctx, manager) is not None
 
@@ -215,13 +229,49 @@ def _gather_decode_shared_prefix_segments(
     return merged
 
 
+def _snapshot_free_state_slots(ctx) -> Tuple[int, ...]:
+    """Live free recurrent-state slots per capacity group, or ``()`` if none."""
+    manager = ctx.sched.trajectories.kda_state_manager()
+    if manager is None:
+        return ()
+    local_free = int(manager.get_stats().num_free_state_items)
+    world_size = ctx.facts.world_size
+    if world_size == 1:
+        per_rank = [local_free]
+    else:
+        gathered: List[Optional[int]] = [None] * world_size
+        dist.all_gather_object(gathered, local_free)
+        per_rank = [int(v) for v in gathered]
+    group_size = ctx.facts.attn_tp_size
+    num_groups = world_size // group_size
+    return tuple(
+        min(per_rank[g * group_size:(g + 1) * group_size])
+        for g in range(num_groups)
+    )
+
+
 def _make_decode_batch_request(
     ctx, all_candidates: List[str], capacity: DecodeCapacitySnapshot,
     max_rank_bsz: int,
     shared_segments: Optional[Dict[str, Tuple[Tuple[int, int], ...]]] = None,
+    onhold_uuids: AbstractSet[str] = frozenset(),
+    free_state_slots: Tuple[int, ...] = (),
 ) -> DecodeBatchRequest:
-    """Snapshot the candidate metadata `select_decode_batch` consumes."""
+    """Snapshot the candidate metadata `select_decode_batch` consumes.
+
+    Decode context parallel: the sequence-side page numbers are GLOBAL; the
+    selector compares them against the group's physical free pages, so each
+    is converted to the group's BINDING per-rank demand (rank 0 of the group
+    holds the most pages of every sequence). Identity under replicated KV.
+    """
     shared_segments = shared_segments or {}
+    kv_ownership = getattr(ctx.gpu_kv, "kv_ownership", None)
+
+    def binding_pages(pages: int) -> int:
+        return pages_on_rank(
+            int(pages), ctx.facts.page_size, kv_ownership, 0
+        )
+
     attn_tp_size = ctx.facts.attn_tp_size
     num_capacity_groups = ctx.facts.world_size // attn_tp_size
     existing_pages = [0] * num_capacity_groups
@@ -241,7 +291,7 @@ def _make_decode_batch_request(
             raise ValueError(
                 f"sequence {uuid[:8]} has invalid decode capacity group {r}"
             )
-        existing_pages[r] += max(0, seq.gpu_pages_allocated)
+        existing_pages[r] += binding_pages(max(0, seq.gpu_pages_allocated))
         existing_sequence_counts[r] += 1
 
     candidates = []
@@ -251,12 +301,13 @@ def _make_decode_batch_request(
             uuid=uuid,
             assigned_rank=seq.assigned_rank,
             global_idx=seq.global_idx,
-            req_pages=seq.get_gpu_pages_for_initial_load(
+            req_pages=binding_pages(seq.get_gpu_pages_for_initial_load(
                 max_step_tokens=ctx.facts.max_step_tokens,
                 crossing_reserve_pages=ctx.facts.crossing_reserve_pages,
-            ) + ctx.facts.draft_kv_pages_per_seq,
+            )) + ctx.facts.draft_kv_pages_per_seq,
             decode_dp_group=seq.decode_dp_group,
             shared_prefix_segments=shared_segments.get(uuid, ()),
+            is_on_hold=(uuid in onhold_uuids),
         ))
     return DecodeBatchRequest(
         candidates=tuple(candidates),
@@ -267,6 +318,7 @@ def _make_decode_batch_request(
         existing_pages=tuple(existing_pages),
         free_pages=capacity.free_pages,
         existing_sequence_counts=tuple(existing_sequence_counts),
+        free_state_slots=free_state_slots,
     )
 
 
@@ -282,10 +334,18 @@ class DecodeEntry:
             raise ValueError("Decode admission requires kv_engine")
         prefilled_uuids = ctx.sched.pool.get_sequences_by_status(SequenceStatus.PREFILLED)
         onhold_uuids = ctx.sched.pool.get_sequences_by_status(SequenceStatus.ON_HOLD)
+        onhold_set = frozenset(onhold_uuids)
 
-        # Combine and sort for deterministic ordering
+        # Combine and sort deterministically: resume ON_HOLD rows (which
+        # already hold live recurrent-state slots and partial decode work)
+        # before admitting new PREFILLED rows.
         all_candidates = prefilled_uuids + onhold_uuids
-        all_candidates.sort(key=lambda uuid: ctx.sched.pool.get_sequence(uuid).global_idx)
+        all_candidates.sort(
+            key=lambda uuid: (
+                0 if uuid in onhold_set else 1,
+                ctx.sched.pool.get_sequence(uuid).global_idx,
+            )
+        )
 
         # Get a collective live capacity snapshot.  The old implementation used
         # only one rank's total_pages and a metadata-derived resident count, which
@@ -303,10 +363,13 @@ class DecodeEntry:
         shared_segments = _gather_decode_shared_prefix_segments(
             ctx, all_candidates, kv_engine=kv_engine
         )
+        free_state_slots = _snapshot_free_state_slots(ctx)
         decode_batch = DecodeScheduler.select_decode_batch(
             _make_decode_batch_request(
                 ctx, all_candidates, capacity, max_rank_bsz,
                 shared_segments=shared_segments,
+                onhold_uuids=onhold_set,
+                free_state_slots=free_state_slots,
             )
         )
 
@@ -344,6 +407,25 @@ def assign_decode_dp_groups(
 
     G = resolved_group_size
     if G <= 1 or not uuids:
+        return
+    # With disjoint prefill, the rank packer already placed every prompt.
+    # Its enclosing decode group owns the physical pages and the query
+    # slots. An independent second placement could strand the writer.
+    if rank_ctx is not None and getattr(rank_ctx, "cross_group_prefill", False):
+        for uuid in uuids:
+            seq = pool.get_sequence(uuid)
+            if seq is None:
+                continue
+            assigned = seq.assigned_rank
+            if assigned is None or not 0 <= assigned < resolved_world_size:
+                raise ValueError(f"sequence {uuid} has invalid prefill rank {assigned}")
+            group = assigned // G
+            if seq.decode_dp_group is None:
+                if seq.evicted_from_dp_group not in (None, group):
+                    raise RuntimeError(f"sequence {uuid} lost its evicted decode group")
+                seq.assign_decode_group(group)
+            elif seq.decode_dp_group != group:
+                raise RuntimeError(f"sequence {uuid} changed its assigned decode group")
         return
     from batchgen.distributed.decode_dp_group import (
         assign_decode_dp_groups as balance_groups,

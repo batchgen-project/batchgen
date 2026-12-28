@@ -10,10 +10,12 @@ contract from ``batchgen/contracts/kv_profile.py`` (X).
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any, Sequence
 
 import torch
 
+from batchgen.config.config import HostPagedKVConfig
 from batchgen.contracts.kv_profile import (
     PAGE_FORMAT_CONTIGUOUS_AOS,
     PAGE_FORMAT_FP8_PAGE_SPLIT,
@@ -31,6 +33,7 @@ MODULE_CONTRACT = {
     "state_lifetime": "stateless",
     "owned_mutable_state": [],
     "allowed_collaborators": [
+        "batchgen/config/config.py",
         "batchgen/contracts/kv_profile.py",
         "batchgen/eventlog/process.py",
         "batchgen/kv_cache/gpu_paged_kv_manager.py",
@@ -42,6 +45,7 @@ HOST_KV_SHM_NAME = "batchgen_host_kv_cache"
 HOST_KV_AUX_SHM_NAME = "batchgen_host_kv_cache_aux"
 
 __all__ = [
+    "KVProfileSource",
     "build_host_kv_config",
     "build_server_host_kv_config",
     "build_host_kv_config_from_profile",
@@ -53,6 +57,14 @@ __all__ = [
     "PAGE_FORMAT_FP8_PAGE_SPLIT",
     "PAGE_SPLIT_SCALE_BYTES_PER_TOKEN",
 ]
+
+
+@dataclass(frozen=True)
+class KVProfileSource:
+    """Checkpoint identity and its model-resolved primary layout."""
+
+    model_name: str
+    primary_kv_layout: HostPagedKVConfig
 
 
 def _torch_dtype_from_string(dtype: str) -> torch.dtype:
@@ -70,14 +82,88 @@ def _torch_dtype_from_string(dtype: str) -> torch.dtype:
     return mapping[key]
 
 
-def _resolve_profile(model_name: str, kv_dtype: str = "bfloat16") -> HostKVModelProfile:
+def _resolve_profile(
+    model_name: str | KVProfileSource,
+    kv_dtype: str = "bfloat16",
+    primary_kv_layout: HostPagedKVConfig | None = None,
+) -> HostKVModelProfile:
     """Resolve the primary KV profile for ``model_name`` from the active catalog."""
-    return get_installed_kv_catalog().resolve_primary(model_name, kv_dtype=kv_dtype)
+    if isinstance(model_name, KVProfileSource):
+        if primary_kv_layout is not None:
+            raise ValueError("Primary KV layout was supplied twice")
+        primary_kv_layout = model_name.primary_kv_layout
+        model_name = model_name.model_name
+    base_profile = get_installed_kv_catalog().resolve_primary(
+        model_name, kv_dtype=kv_dtype
+    )
+    if primary_kv_layout is not None:
+        layout = primary_kv_layout
+        profile = HostKVModelProfile(
+            num_layers=layout.num_layers,
+            num_k_heads=layout.num_k_heads,
+            k_head_dim=layout.k_head_dim,
+            page_size=layout.page_size,
+            num_v_heads=layout.num_v_heads,
+            v_head_dim=layout.v_head_dim,
+            kv_dtype=layout.storage_dtype or layout.kv_dtype,
+            logical_to_physical_layer=layout.logical_to_physical_layer,
+            page_format=layout.page_format,
+        )
+        if profile.bytes_per_page() != layout.bytes_per_token * layout.page_size:
+            raise ValueError(
+                "Primary KV bytes per token disagree with the resolved dimensions and dtype"
+            )
+        return profile
+    return base_profile
 
 
-def _resolve_indexer_profile(model_name: str) -> HostKVModelProfile | None:
+def _resolve_indexer_profile(
+    model_name: str | KVProfileSource,
+) -> HostKVModelProfile | None:
     """Resolve the auxiliary indexer KV profile for ``model_name``, or None."""
+    if isinstance(model_name, KVProfileSource):
+        model_name = model_name.model_name
     return get_installed_kv_catalog().resolve_aux(model_name)
+
+
+def _extract_primary_kv_layout(
+    model_name: str | KVProfileSource,
+    primary_kv_layout: HostPagedKVConfig | None,
+) -> HostPagedKVConfig | None:
+    if isinstance(model_name, KVProfileSource):
+        if primary_kv_layout is not None:
+            raise ValueError("Primary KV layout was supplied twice")
+        return model_name.primary_kv_layout
+    return primary_kv_layout
+
+
+def _apply_k_dtype(
+    config: Any,
+    profile: HostKVModelProfile,
+    model_name: str | KVProfileSource,
+    primary_kv_layout: HostPagedKVConfig | None = None,
+) -> None:
+    k_dtype_value: str | None = None
+    if primary_kv_layout is not None:
+        k_dtype_value = (
+            primary_kv_layout.k_format
+            or primary_kv_layout.storage_dtype
+            or primary_kv_layout.kv_dtype
+        )
+    elif getattr(profile, "fingerprint_k_dtype", False):
+        k_dtype_value = getattr(profile, "k_format", None) or profile.kv_dtype
+    if k_dtype_value:
+        if not hasattr(config, "k_dtype"):
+            name = (
+                model_name.model_name
+                if isinstance(model_name, KVProfileSource)
+                else model_name
+            )
+            raise RuntimeError(
+                f"{name}: primary KV dtype identity requires a core_engine "
+                "build with HostPagedKVConfig.k_dtype"
+            )
+        config.k_dtype = k_dtype_value
 
 
 def apply_page_format(config: Any, page_format: str) -> None:
@@ -169,11 +255,12 @@ def build_host_kv_config_from_profile(
 
 
 def build_host_kv_config(
-    model_name: str,
+    model_name: str | KVProfileSource,
     host_kv_cache_size: int,
     shm_name: str = HOST_KV_SHM_NAME,
     *,
     kv_dtype: str = "bfloat16",
+    primary_kv_layout: HostPagedKVConfig | None = None,
 ) -> Any:
     """Build a config without a creator placement constraint."""
     return build_server_host_kv_config(
@@ -181,20 +268,25 @@ def build_host_kv_config(
         host_kv_cache_size,
         shm_name,
         kv_dtype=kv_dtype,
+        primary_kv_layout=primary_kv_layout,
     )
 
 
 def build_server_host_kv_config(
-    model_name: str,
+    model_name: str | KVProfileSource,
     host_kv_cache_size: int,
     shm_name: str = HOST_KV_SHM_NAME,
     *,
     kv_dtype: str = "bfloat16",
     allowed_numa_nodes: tuple[int, ...] = (),
+    primary_kv_layout: HostPagedKVConfig | None = None,
 ) -> Any:
     """Build a core HostPagedKVConfig for the given model and host budget."""
-    profile = _resolve_profile(model_name, kv_dtype=kv_dtype)
-    return build_host_kv_config_from_profile(
+    resolved_layout = _extract_primary_kv_layout(model_name, primary_kv_layout)
+    profile = _resolve_profile(
+        model_name, kv_dtype=kv_dtype, primary_kv_layout=primary_kv_layout
+    )
+    config = build_host_kv_config_from_profile(
         profile,
         host_kv_cache_size,
         shm_name=shm_name,
@@ -202,6 +294,8 @@ def build_server_host_kv_config(
         attach_layer_map=True,
         allowed_numa_nodes=allowed_numa_nodes,
     )
+    _apply_k_dtype(config, profile, model_name, resolved_layout)
+    return config
 
 
 def build_host_kv_worker_view(core_engine_module: Any, config: Any) -> Any:
@@ -259,6 +353,8 @@ def _compute_gpu_page_capacity(
 def build_gpu_kv_config_from_profile(
     profile: HostKVModelProfile,
     sequence_tokens: Sequence[int],
+    *,
+    prefill_pool_dtype: str | None = None,
 ) -> GPUPagedKVConfig:
     """Build a GPUPagedKVConfig directly from a validated ``HostKVModelProfile``."""
     num_pages = _compute_gpu_page_capacity(sequence_tokens, profile.page_size)
@@ -272,24 +368,42 @@ def build_gpu_kv_config_from_profile(
         v_head_dim=profile.v_head_dim,
         kv_dtype=_torch_dtype_from_string(profile.kv_dtype),
         logical_to_physical_layer=profile.logical_to_physical_layer,
+        prefill_pool_dtype=(
+            _torch_dtype_from_string(prefill_pool_dtype)
+            if prefill_pool_dtype is not None
+            else None
+        ),
     )
 
 
 def build_gpu_kv_config(
-    model_name: str, sequence_tokens: Sequence[int], *, kv_dtype: str = "bfloat16"
+    model_name: str | KVProfileSource,
+    sequence_tokens: Sequence[int],
+    *,
+    kv_dtype: str = "bfloat16",
+    primary_kv_layout: HostPagedKVConfig | None = None,
 ) -> GPUPagedKVConfig:
     """Build a GPUPagedKVConfig sized for the provided sequence lengths."""
-    profile = _resolve_profile(model_name, kv_dtype=kv_dtype)
-    return build_gpu_kv_config_from_profile(profile, sequence_tokens)
+    resolved_layout = _extract_primary_kv_layout(model_name, primary_kv_layout)
+    profile = _resolve_profile(
+        model_name, kv_dtype=kv_dtype, primary_kv_layout=primary_kv_layout
+    )
+    return build_gpu_kv_config_from_profile(
+        profile,
+        sequence_tokens,
+        prefill_pool_dtype=(
+            resolved_layout.prefill_pool_dtype if resolved_layout is not None else None
+        ),
+    )
 
 
-def is_dsa_model(model_name: str) -> bool:
+def is_dsa_model(model_name: str | KVProfileSource) -> bool:
     """Return True if the model declares an auxiliary DSA indexer KV profile."""
     return _resolve_indexer_profile(model_name) is not None
 
 
 def build_gpu_kv_config_aux(
-    model_name: str, sequence_tokens: Sequence[int]
+    model_name: str | KVProfileSource, sequence_tokens: Sequence[int]
 ) -> GPUPagedKVConfig | None:
     """Build a GPUPagedKVConfig for the DSA indexer cache, or None if not a DSA model."""
     profile = _resolve_indexer_profile(model_name)
@@ -299,7 +413,7 @@ def build_gpu_kv_config_aux(
 
 
 def build_host_kv_config_aux(
-    model_name: str,
+    model_name: str | KVProfileSource,
     host_kv_cache_size: int,
     shm_name: str = HOST_KV_AUX_SHM_NAME,
 ) -> Any | None:
@@ -320,13 +434,18 @@ def build_host_kv_config_aux(
 
 
 def build_gpu_kv_config_fixed_size(
-    model_name: str,
+    model_name: str | KVProfileSource,
     gpu_kv_cache_size_gb: float,
     page_size_tokens: int = 64,
-    *, kv_dtype: str = "bfloat16",
+    *,
+    kv_dtype: str = "bfloat16",
+    primary_kv_layout: HostPagedKVConfig | None = None,
 ) -> 'GPUPagedKVConfig':
     """Build GPU KV config with a fixed memory budget."""
-    profile = _resolve_profile(model_name, kv_dtype=kv_dtype)
+    resolved_layout = _extract_primary_kv_layout(model_name, primary_kv_layout)
+    profile = _resolve_profile(
+        model_name, kv_dtype=kv_dtype, primary_kv_layout=primary_kv_layout
+    )
 
     bytes_per_page_all_layers = profile.bytes_per_page() * profile.num_layers
     total_bytes = int(gpu_kv_cache_size_gb * (1024 ** 3))
@@ -341,4 +460,9 @@ def build_gpu_kv_config_fixed_size(
         v_head_dim=profile.v_head_dim,
         kv_dtype=_torch_dtype_from_string(profile.kv_dtype),
         logical_to_physical_layer=profile.logical_to_physical_layer,
+        prefill_pool_dtype=(
+            _torch_dtype_from_string(resolved_layout.prefill_pool_dtype)
+            if resolved_layout is not None and resolved_layout.prefill_pool_dtype is not None
+            else None
+        ),
     )

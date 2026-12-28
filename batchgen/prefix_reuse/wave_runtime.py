@@ -394,6 +394,7 @@ def commit_pool_segments(
             commit_handle = int(result.active_attachment_handle)
             if result.inserted_nodes and not commit_handle:
                 raise RuntimeError("segment commit inserted pages without protection")
+            transferred_handle = False
             try:
                 retain_inserted_prefix_pages(
                     commit_result=result,
@@ -401,9 +402,20 @@ def commit_pool_segments(
                     worker_views_by_group=worker_views_by_group,
                     sequence_id=wave.segment_sids[seg.segment_id],
                 )
-                handles.append(_attach_chain(coordinator, namespace, tokens))
+                expected_nodes = seg.token_end // int(publish_boundary_tokens)
+                existing_nodes = int(getattr(result, "existing_nodes", -1))
+                if (
+                    seg.parent_id is None
+                    and commit_handle
+                    and existing_nodes == 0
+                    and int(result.inserted_nodes) == expected_nodes
+                ):
+                    handles.append(commit_handle)
+                    transferred_handle = True
+                else:
+                    handles.append(_attach_chain(coordinator, namespace, tokens))
             finally:
-                if commit_handle:
+                if commit_handle and not transferred_handle:
                     coordinator.release_attachment(commit_handle)
     except Exception:
         for handle in handles:
@@ -415,7 +427,12 @@ def commit_pool_segments(
 def _attach_chain(coordinator: object, namespace_digest, tokens) -> int:
     """Attach exactly ``tokens`` of resident prefix; raise if any is missing."""
 
-    result = coordinator.lookup_and_attach([int(v) for v in namespace_digest], list(tokens))
+    digest = [int(v) for v in namespace_digest]
+    attach_fn = getattr(coordinator, "attach_prefix_chain", None)
+    if callable(attach_fn):
+        result = attach_fn(digest, tokens)
+    else:
+        result = coordinator.lookup_and_attach(digest, list(tokens))
     cached = int(result.common_cached_tokens)
     handle = int(result.attachment_handle)
     if cached != len(tokens) or not handle:
@@ -428,19 +445,49 @@ def _attach_chain(coordinator: object, namespace_digest, tokens) -> int:
 
 
 def attach_pool_members(
-    wave: PoolWave, *, coordinator: object, namespace_digest: Sequence[int]
+    wave: PoolWave,
+    *,
+    coordinator: object,
+    namespace_digest: Sequence[int],
+    segment_handles: Mapping[int, int] | None = None,
 ) -> dict[int, int]:
-    """Attach every member to its resident chain; returns wave index -> handle."""
+    """Attach every member to its resident chain; returns wave index -> handle.
 
+    When the coordinator supports O(1) ``clone_attachment``, members sharing a
+    segment chain clone an already-pinned handle (from ``segment_handles`` or
+    the first member attached to that chain) instead of re-hashing the prefix
+    and marshaling discarded materialization spans.
+    """
+
+    clone_fn = getattr(coordinator, "clone_attachment", None)
+    can_clone = callable(clone_fn)
+    chain_base_handle: dict[tuple[tuple[int, ...] | None, tuple[int, ...]], int] = {}
     handles: dict[int, int] = {}
     try:
         for index, chain in enumerate(wave.chains):
-            if chain:
-                end = wave.chain_tokens(index)
-                handles[index] = _attach_chain(
-                    coordinator, wave.namespaces[index] if wave.namespaces else namespace_digest,
-                    wave.prompts[index][:end],
-                )
+            if not chain:
+                continue
+            row_ns = wave.namespaces[index] if wave.namespaces else None
+            cache_key = (tuple(int(v) for v in row_ns) if row_ns is not None else None, chain)
+            if can_clone:
+                base = chain_base_handle.get(cache_key)
+                if base is None and segment_handles is not None and row_ns is None:
+                    seg_handle = int(segment_handles.get(chain[-1], 0))
+                    if seg_handle:
+                        base = seg_handle
+                        chain_base_handle[cache_key] = base
+                if base is not None:
+                    handles[index] = int(clone_fn(base))
+                    continue
+            end = wave.chain_tokens(index)
+            handle = _attach_chain(
+                coordinator,
+                row_ns if row_ns is not None else namespace_digest,
+                wave.prompts[index][:end],
+            )
+            handles[index] = handle
+            if can_clone:
+                chain_base_handle[cache_key] = handle
     except Exception:
         for handle in handles.values():
             coordinator.release_attachment(handle)

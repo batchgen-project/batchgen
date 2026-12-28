@@ -428,3 +428,37 @@ def test_reserve_host_kv_direct_owners_commit_and_rollback():
     )
     assert rejected == ["u-fail"]
     assert "u-fail" not in decode_state.batch_logprobs
+
+
+def test_run_prefill_wave_reserve_passes_string_model_name_not_kv_profile_source():
+    import ast
+    from pathlib import Path
+
+    worker_path = (
+        Path(__file__).resolve().parents[2]
+        / "batchgen"
+        / "worker"
+        / "engine"
+        / "batchgen_worker.py"
+    )
+    tree = ast.parse(worker_path.read_text(encoding="utf-8"))
+    method = next(
+        n
+        for n in ast.walk(tree)
+        if isinstance(n, ast.FunctionDef) and n.name == "_run_prefill_wave_reserve"
+    )
+    reserve_calls = [
+        n
+        for n in ast.walk(method)
+        if isinstance(n, ast.Call)
+        and isinstance(n.func, ast.Attribute)
+        and n.func.attr == "reserve_host_kv"
+    ]
+    assert len(reserve_calls) == 1
+    kw = {k.arg: k.value for k in reserve_calls[0].keywords}
+    assert "huggingface_ckpt_name" in kw
+    # PrefillPolicy.reserve_host_kv forwards huggingface_ckpt_name to
+    # require_prefix_cache_model_support(), which requires a str model id,
+    # never a KVProfileSource wrapper.
+    assert ast.unparse(kw["huggingface_ckpt_name"]) == "self.huggingface_ckpt_name"
+

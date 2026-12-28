@@ -636,8 +636,15 @@ def _selection_request(attn_tp_size, monkeypatch):
     pool = SimpleNamespace(get_sequence=lambda uuid: seq)
     return _make_prefill_selection_request(
         SimpleNamespace(
-            facts=SimpleNamespace(max_step_tokens=1, crossing_reserve_pages=0, enable_prefix_cache=False),
+            facts=SimpleNamespace(
+                max_step_tokens=1,
+                crossing_reserve_pages=0,
+                enable_prefix_cache=False,
+                attn_tp_size=attn_tp_size,
+            ),
             sched=SimpleNamespace(trajectories=None),
+            wave_compute_tokens=524288,
+            prefill_attn_group_size=1,
         ),
         ["a"],
         {},

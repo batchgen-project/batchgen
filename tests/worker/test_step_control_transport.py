@@ -336,3 +336,47 @@ def test_apply_rejects_capability_mismatch_before_mutating_controller(speculativ
     scheduler.controller.apply_commit.assert_not_called()
     if executor is not None:
         executor.apply_agreed_draft_k.assert_not_called()
+
+
+def _gloo_step_transport_rank(rank: int, store_path: str) -> None:
+    from datetime import timedelta
+    import time
+    from batchgen.worker.step_control_transport import create_step_control_transport
+
+    dist = torch.distributed
+    store = dist.FileStore(store_path, 2)
+    store.set(f"ready/{rank}", "1")
+    store.wait([f"ready/{1 - rank}"], timedelta(seconds=15))
+    dist.init_process_group(
+        "gloo", store=store, rank=rank, world_size=2, timeout=timedelta(seconds=5),
+    )
+    try:
+        transport = create_step_control_transport(
+            "gloo", world_size=2, tp_group_ranks=((0, 1),),
+        )
+        assert transport.stream is None
+        vote = StepControlVote(
+            1,
+            Flags.ANY_COMPLETIONS if rank == 1 else Flags.NONE,
+            local_active_count=4,
+            tp_checksum=42,
+        )
+        handle = transport.submit_vote(vote)
+        commit = None
+        deadline = time.monotonic() + 5.0
+        while commit is None:
+            assert time.monotonic() < deadline
+            commit = transport.poll_commit(handle, step_id=1, previous_step_id=0)
+            if commit is None:
+                time.sleep(0.001)
+        assert commit.step_id == 1
+        assert commit.action_flags == Flags.ANY_COMPLETIONS
+    finally:
+        dist.destroy_process_group()
+
+
+def test_async_gloo_step_control_transport_real_two_rank(tmp_path):
+    torch.multiprocessing.spawn(
+        _gloo_step_transport_rank, args=(str(tmp_path / "gloo_step_store"),), nprocs=2,
+    )
+

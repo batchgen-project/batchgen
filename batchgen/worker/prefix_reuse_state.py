@@ -36,6 +36,7 @@ MODULE_CONTRACT = {
         "batchgen.prefix_reuse.eviction",
         "batchgen.prefix_reuse.metrics",
         "batchgen.prefix_reuse.prefill",
+        "batchgen.prefix_reuse.wave_runtime",
         "batchgen.worker.admission.context",
     ),
 }
@@ -79,6 +80,75 @@ def prefix_host_resource_fields_for_ctx(
         coordinator=ctx.prefix_coordinator,
         worker_view=ctx.core_engine.host_paged_kv_worker_view,
     )
+
+def _to_prompt_numpy_array(tokens: Iterable[int]) -> np.ndarray:
+    """Convert prompt token ids to a contiguous 1-D numpy integer array without Python-int boxing."""
+    if isinstance(tokens, np.ndarray):
+        arr = tokens
+    elif (
+        hasattr(tokens, "detach")
+        and hasattr(tokens, "cpu")
+        and hasattr(tokens, "numpy")
+    ):
+        arr = tokens.detach().cpu().numpy()
+    elif isinstance(tokens, (list, tuple)):
+        arr = np.asarray(tokens)
+    else:
+        arr = np.asarray(list(tokens))
+    return np.ascontiguousarray(arr).reshape(-1)
+
+
+def _to_contiguous_int64_array(tokens: Iterable[int]) -> np.ndarray:
+    """Convert prompt token ids to a contiguous 1-D int64 numpy array."""
+    arr = _to_prompt_numpy_array(tokens)
+    if arr.dtype == np.int64:
+        return arr
+    return np.ascontiguousarray(arr, dtype=np.int64)
+
+
+def all_prompts_fit_u32(prompts: Iterable[Iterable[int]]) -> bool:
+    """Return True iff every prompt fits in unsigned 32-bit range ``[0, 2**32)``."""
+    u32_max = 0xFFFFFFFF
+    for tokens in prompts:
+        arr = _to_prompt_numpy_array(tokens)
+        if arr.size == 0:
+            continue
+        if arr.dtype.kind not in "iu":
+            return False
+        if arr.dtype == np.uint32 or arr.dtype in (np.uint8, np.uint16):
+            continue
+        if arr.dtype == np.int32:
+            if int(arr.min()) < 0:
+                return False
+            continue
+        if int(arr.min()) < 0 or int(arr.max()) > u32_max:
+            return False
+    return True
+
+
+def prompt_lexicographic_sort_key(
+    tokens: Iterable[int], *, use_u32: bool = False
+) -> bytes:
+    """Big-endian byte key whose lexicographic order matches ``list(tokens)``.
+
+    Every element occupies a fixed width in big-endian unsigned order so C
+    ``memcmp`` matches Python list comparison on both element values and
+    prefix lengths:
+      * ``use_u32=True`` packs 4 bytes/token (``>u4``); callers must ensure
+        every prompt in the same sort fits in ``[0, 2**32)`` (e.g. via
+        ``all_prompts_fit_u32``) so all keys share the same 4-byte width.
+      * ``use_u32=False`` (default) maps all signed 64-bit integers
+        ``[-2**63, 2**63 - 1]`` monotonically into unsigned big-endian 64-bit
+        order via ``(int64_view_as_uint64 ^ (1 << 63))`` (``>u8``).
+    """
+    arr = _to_prompt_numpy_array(tokens)
+    if arr.size == 0:
+        return b""
+    if use_u32:
+        return np.ascontiguousarray(arr, dtype=">u4").tobytes()
+    signed64 = np.ascontiguousarray(arr, dtype=np.int64)
+    biased = signed64.view(np.uint64) ^ np.uint64(1 << 63)
+    return biased.astype(">u8").tobytes()
 
 
 class PrefixSequenceStateMissingError(KeyError):
@@ -260,17 +330,21 @@ class PrefixReuseState:
         cached = self.prefix_page_digest_cache.get(global_id) if image_digest is None else None
         if cached is not None:
             return cached
-        shareable = (int(prompt_length) - 1) // int(page_size)
+        page_size_int = int(page_size)
+        shareable = (int(prompt_length) - 1) // page_size_int
         if shareable <= 0:
             if image_digest is None:
                 self.prefix_page_digest_cache[global_id] = ()
             return ()
-        token_array = np.ascontiguousarray(np.asarray(list(tokens_for()), dtype=np.int64))
+        token_array = _to_contiguous_int64_array(tokens_for())
+        page_bytes = page_size_int * 8
+        mv = memoryview(token_array).cast("B")
         digests = []
         running = image_digest or b"\x00" * 16
-        for page in range(shareable):
-            block = token_array[page * int(page_size):(page + 1) * int(page_size)]
-            running = hashlib.blake2b(running + block.tobytes(), digest_size=16).digest()
+        for offset in range(0, shareable * page_bytes, page_bytes):
+            hasher = hashlib.blake2b(running, digest_size=16)
+            hasher.update(mv[offset : offset + page_bytes])
+            running = hasher.digest()
             digests.append(int.from_bytes(running[:8], "big", signed=False))
         chain = tuple(digests)
         if image_digest is None:
@@ -309,6 +383,19 @@ class PrefixReuseState:
         tokens_for: Optional[Callable[[object], Iterable[int]]] = None,
         credit_enabled: Optional[bool] = None,
     ) -> Dict[str, Tuple[Tuple[int, int], ...]]:
+        """Exact compressed prefix-tree segment chains over candidate digests.
+
+        Candidates are ordered lexicographically by their cumulative page-digest
+        chains (with ``uuid`` as tie-breaker), independent of ``prefill_order``
+        or ``EVICTED``/``QUEUEING`` interleaving. A single O(N) monotone stack
+        over adjacent LCPs enumerates every maximal shared interval
+        ``(lo, hi, depth)`` with ``hi > lo`` and ``depth > 0``. Emitting those
+        laminar intervals outermost-first yields disjoint ``(key, pages)``
+        edges per candidate whose page counts sum to each candidate's exact
+        deepest shared prefix with any other candidate, with zero lone prompts
+        and zero double-counting across nested sub-prefixes.
+        """
+
         if credit_enabled is None:
             credit_enabled = self.shared_prefix_credit_enabled(
                 enable_prefix_cache=bool(enable_prefix_cache),
@@ -324,41 +411,69 @@ class PrefixReuseState:
         if tokens_for is None:
             tokens_for = lambda seq: traj_store.tokens(
                 seq, length=seq.prompt_length
-            ).tolist()
-        ordered = sorted(
-            all_candidates,
-            key=lambda uuid: (
-                self.admission_order_key(sequence_for(uuid)),
-                int(sequence_for(uuid).global_idx),
-            ),
-        )
-        digests = [
-            self.prefix_page_digests(
-                global_id=int(sequence_for(uuid).global_idx),
-                prompt_length=int(sequence_for(uuid).prompt_length),
-                page_size=int(sequence_for(uuid).PAGE_SIZE),
-                image_digest=digest_bytes(sequence_for(uuid)),
-                tokens_for=lambda uuid=uuid: tokens_for(sequence_for(uuid)),
             )
-            for uuid in ordered
+        entries = [
+            (
+                self.prefix_page_digests(
+                    global_id=int(seq.global_idx),
+                    prompt_length=int(seq.prompt_length),
+                    page_size=int(seq.PAGE_SIZE),
+                    image_digest=digest_bytes(seq),
+                    tokens_for=lambda seq=seq: tokens_for(seq),
+                ),
+                uuid,
+            )
+            for uuid in all_candidates
+            for seq in (sequence_for(uuid),)
         ]
+        n = len(entries)
+        if n < 2:
+            return {}
+        entries.sort(key=lambda item: (item[0], item[1]))
+        ordered_digests = [item[0] for item in entries]
+        ordered_uuids = [item[1] for item in entries]
 
-        def shared_pages(left: int, right: int) -> int:
-            if left < 0 or right >= len(digests):
-                return 0
-            first, second = digests[left], digests[right]
+        lcps: List[int] = []
+        for idx in range(n - 1):
+            first = ordered_digests[idx]
+            second = ordered_digests[idx + 1]
             limit = min(len(first), len(second))
-            index = 0
-            while index < limit and first[index] == second[index]:
-                index += 1
-            return index
+            depth = 0
+            while depth < limit and first[depth] == second[depth]:
+                depth += 1
+            lcps.append(depth)
 
-        segments: Dict[str, Tuple[Tuple[int, int], ...]] = {}
-        for position, uuid in enumerate(ordered):
-            run = max(shared_pages(position - 1, position), shared_pages(position, position + 1))
-            if run > 0:
-                segments[uuid] = ((digests[position][run - 1], run),)
-        return segments
+        intervals: List[Tuple[int, int, int]] = []
+        stack: List[Tuple[int, int]] = []
+        for pos in range(n):
+            cur_lcp = lcps[pos] if pos < n - 1 else 0
+            start = pos
+            while stack and stack[-1][1] > cur_lcp:
+                lo, depth = stack.pop()
+                intervals.append((lo, pos, depth))
+                start = lo
+            if cur_lcp > 0 and (not stack or stack[-1][1] < cur_lcp):
+                stack.append((start, cur_lcp))
+
+        if not intervals:
+            return {}
+
+        intervals.sort(key=lambda item: (item[2], item[0]))
+        chains: List[List[Tuple[int, int]]] = [[] for _ in range(n)]
+        covered_depth = [0] * n
+        for lo, hi, depth in intervals:
+            key = ordered_digests[lo][depth - 1]
+            for pos in range(lo, hi + 1):
+                pages = depth - covered_depth[pos]
+                if pages > 0:
+                    chains[pos].append((key, pages))
+                    covered_depth[pos] = depth
+
+        return {
+            ordered_uuids[pos]: tuple(chain)
+            for pos, chain in enumerate(chains)
+            if chain
+        }
 
     @staticmethod
     def admission_order_key(seq) -> int:
@@ -372,6 +487,7 @@ class PrefixReuseState:
         global_batch,
         traj_store,
         packing_mode_enabled: Callable[[List[Any]], bool],
+        cached_prompts: Optional[Mapping[str, Any]] = None,
     ) -> None:
         """Order a pool-served admission by prompt prefix, not by arrival."""
         seqs = [global_batch.get_sequence(uuid) for uuid in uuids]
@@ -379,13 +495,37 @@ class PrefixReuseState:
         if not seqs or not packing_mode_enabled(seqs):
             return
         base = min(seq.global_idx for seq in seqs)
-        ordered = sorted(
-            seqs,
-            key=lambda seq: (
-                planning_tokens(seq, traj_store.tokens(seq, length=seq.prompt_length).tolist()),
-                seq.global_idx,
-            ),
-        )
+        has_multimodal = any(digest_bytes(seq) for seq in seqs)
+        if has_multimodal:
+            ordered = sorted(
+                seqs,
+                key=lambda seq: (
+                    planning_tokens(
+                        seq, traj_store.tokens(seq, length=seq.prompt_length).tolist()
+                    ),
+                    seq.global_idx,
+                ),
+            )
+        else:
+            if cached_prompts is None and traj_store is not None:
+                cached_prompts = getattr(traj_store, "_admitted_prompt_tokens_cache", None)
+            prompt_by_uuid = {}
+            for seq in seqs:
+                tok = None if cached_prompts is None else cached_prompts.get(seq.uuid)
+                if tok is None or int(tok.numel()) != int(seq.prompt_length):
+                    tok = traj_store.tokens(seq, length=seq.prompt_length)
+                prompt_by_uuid[seq.uuid] = tok
+            use_u32 = all_prompts_fit_u32(prompt_by_uuid.values())
+            ordered = sorted(
+                seqs,
+                key=lambda seq: (
+                    prompt_lexicographic_sort_key(
+                        prompt_by_uuid[seq.uuid],
+                        use_u32=use_u32,
+                    ),
+                    seq.global_idx,
+                ),
+            )
         for offset, seq in enumerate(ordered):
             seq.prefill_order = base + offset
         if self.rank == 0:
@@ -406,6 +546,50 @@ class PrefixReuseState:
         serve-group leader that this rank cannot validate locally.
         """
         self.prefix_sequence_states[int(global_id)] = state
+
+    def attach_mirrored_hits(self, sequences, *, runtime, coordinator, tokens_for) -> None:
+        """Pin the allocator's FULL_KV hits locally for unpooled H2D copies.
+
+        Attachment handles belong to the process which made the lookup. Only
+        the executing group needs local handles. Look up exactly the mirrored
+        prefix so a longer cache hit cannot change the planned forward.
+        """
+        from batchgen.prefix_reuse.prefill import (
+            lookup_prefix_cache_for_prefill,
+            release_prefix_lookup_attachments,
+        )
+
+        states = self.prefix_sequence_states
+        hits = [(seq, states[seq.global_idx]) for seq in sequences
+                if seq.global_idx in states and states[seq.global_idx].compute_cached_tokens]
+        if not hits:
+            return
+        lookup = lookup_prefix_cache_for_prefill(
+            coordinator=coordinator,
+            namespace_digest=runtime.namespace_digest,
+            prompt_token_ids=[
+                tokens_for(seq, length=state.attached_tokens).tolist() for seq, state in hits
+            ],
+            page_size_tokens=runtime.group_specs[0].raw_page_tokens,
+            num_groups=len(runtime.group_specs),
+        )
+        updates = {}
+        try:
+            for i, (seq, state) in enumerate(hits):
+                local = replace(state, lookup_result=lookup.lookup_results[i])
+                if (lookup.attached_tokens[i] != state.attached_tokens or any(
+                    local.shared_page_ids_for_group(spec.group_id)
+                    != state.shared_page_ids_for_group(spec.group_id)
+                    for spec in runtime.group_specs
+                )):
+                    raise RuntimeError(
+                        f"sequence {seq.global_idx} local prefix differs from mirrored Host KV"
+                    )
+                updates[seq.global_idx] = local
+        except Exception:
+            release_prefix_lookup_attachments(coordinator=coordinator, lookup=lookup)
+            raise
+        states.update(updates)
 
     def append_commit_handle(self, global_id: int, handle: int) -> None:
         """Append one commit attachment handle to an installed state.
@@ -524,6 +708,7 @@ class PrefixReuseState:
         runtime=None,
         commit_requested: Optional[Callable[[list], bool]] = None,
         lookup_trajectory_frontiers: Optional[Callable[[List[str]], None]] = None,
+        prefill_group_pool_budgets: Optional[Callable[[], dict]] = None,
     ):
         """Attach page-aligned cached prefixes and plan any in-wave pool."""
         from batchgen.prefix_reuse.prefill import (
@@ -582,6 +767,11 @@ class PrefixReuseState:
         ]
         if not served:
             return None
+        cross_group = bool(getattr(rank_ctx, "cross_group_prefill", False))
+        is_pool_enabled = pool_enabled() if callable(pool_enabled) else bool(pool_enabled)
+        budgets = None
+        if cross_group and is_pool_enabled and prefill_group_pool_budgets is not None:
+            budgets = prefill_group_pool_budgets()
         prefix_states = {}
         if owned:
             prompt_token_ids = []
@@ -589,8 +779,9 @@ class PrefixReuseState:
             for uuid in owned:
                 seq = global_batch.get_sequence(uuid)
                 namespaces.append(prefix_namespace(seq, resolved_runtime.namespace_digest))
+                tok = resolved_tokens(seq, length=seq.prompt_length)
                 prompt_token_ids.append(
-                    resolved_tokens(seq, length=seq.prompt_length).tolist()
+                    tok.tolist() if self.tap_store is not None else tok
                 )
             lookup = lookup_prefix_cache_for_prefill(
                 coordinator=resolved_coordinator,
@@ -625,14 +816,30 @@ class PrefixReuseState:
         ):
             resolved_lookup_frontiers(owned)
         pool_wave = None
-        is_pool_enabled = pool_enabled() if callable(pool_enabled) else bool(pool_enabled)
+        group_waves = {}
         if is_pool_enabled:
-            pool_wave = (
-                plan_prefill_pool_wave(served, prefix_states)
-                if plan_prefill_pool_wave is not None
-                else None
-            )
-            if pool_wave is None:
+            if cross_group:
+                partitions = {}
+                for uuid in owned:
+                    leader = rank_ctx.prefill_leader(global_batch.get_sequence(uuid))
+                    partitions.setdefault(leader, []).append(uuid)
+            else:
+                partitions = {self.rank: served}
+            for leader, members in partitions.items():
+                if plan_prefill_pool_wave is None:
+                    wave = None
+                elif cross_group and budgets is not None:
+                    wave = plan_prefill_pool_wave(
+                        members, prefix_states, budget=budgets[leader]
+                    )
+                else:
+                    wave = plan_prefill_pool_wave(members, prefix_states)
+                if wave is not None:
+                    if cross_group:
+                        group_waves[leader] = wave
+                    if leader == (rank_ctx.rank if rank_ctx is not None else self.rank):
+                        pool_wave = wave
+                    continue
                 from batchgen.prefix_reuse.config import (
                     prefix_reuse_requires_prefill_pool,
                     require_prefix_cache_model_support,
@@ -640,7 +847,7 @@ class PrefixReuseState:
                 if prefix_reuse_requires_prefill_pool(
                     require_prefix_cache_model_support(huggingface_ckpt_name)
                 ):
-                    seqs = [global_batch.get_sequence(uuid) for uuid in served]
+                    seqs = [global_batch.get_sequence(uuid) for uuid in members]
                     if replace_prefix_lookup_hits is not None:
                         replace_prefix_lookup_hits(
                             seqs, prefix_states, [0] * len(seqs)
@@ -654,7 +861,9 @@ class PrefixReuseState:
                     "frontier",
                 )
         if prefill_state is not None:
-            prefill_state.update_pool_state(pool_wave=pool_wave)
+            prefill_state.update_pool_state(
+                pool_wave=pool_wave, pool_group_waves=group_waves
+            )
         return pool_wave
 
     def commit_for_prefill(
@@ -694,7 +903,7 @@ class PrefixReuseState:
             return
         from batchgen.prefix_reuse.commit import (
             build_prefix_commit_request,
-            collect_group_pages_for_commit,
+            collect_batch_group_pages_for_commit,
             retain_inserted_prefix_pages,
         )
         from batchgen.prefix_reuse.eviction import (
@@ -824,30 +1033,134 @@ class PrefixReuseState:
                 runtime=resolved_runtime,
                 trajectory_tokens=resolved_tokens,
             )
+        boundary = int(resolved_runtime.publish_boundary_tokens)
+        supports_suffix = callable(
+            getattr(resolved_coordinator, "commit_prefix_suffix_page_ids", None)
+        )
+        end_token_fn = getattr(resolved_coordinator, "attachment_end_token", None)
+        has_end_token = callable(end_token_fn)
+
+        commit_items = []
+        page_table_specs = []
         for local_idx in local_sequence_ids:
             uuid = resolved_local_to_uuid[local_idx]
             seq = global_batch.get_sequence(uuid)
             if not resolved_owns_host_kv(seq):
                 continue
-            token_ids = resolved_tokens(
-                seq, length=seq.prompt_length
-            ).tolist()
-            commit_tokens = (
-                len(token_ids) // resolved_runtime.publish_boundary_tokens
-            ) * resolved_runtime.publish_boundary_tokens
+            commit_tokens = (int(seq.prompt_length) // boundary) * boundary
             if commit_tokens == 0:
                 continue
-            pages = collect_group_pages_for_commit(
+            state = self.prefix_sequence_states.get(seq.global_idx)
+            base_handle = 0
+            base_attached = 0
+            if state is not None and int(state.attached_tokens) > 0:
+                cand_handle = (
+                    int(state.attachment_handle)
+                    if int(state.attachment_handle)
+                    else (
+                        int(state.commit_attachment_handles[-1])
+                        if state.commit_attachment_handles
+                        else 0
+                    )
+                )
+                if cand_handle:
+                    cand_attached = int(state.attached_tokens)
+                    if has_end_token:
+                        actual_end = int(end_token_fn(cand_handle))
+                        if actual_end >= cand_attached:
+                            base_handle = cand_handle
+                            base_attached = cand_attached
+                    else:
+                        base_handle = cand_handle
+                        base_attached = cand_attached
+            already_covered = bool(base_handle and base_attached >= commit_tokens)
+            use_suffix = bool(
+                not already_covered
+                and supports_suffix
+                and base_handle
+                and base_attached > 0
+                and base_attached % boundary == 0
+            )
+            commit_items.append(
+                (seq, commit_tokens, already_covered, use_suffix, base_handle, base_attached)
+            )
+            if not already_covered:
+                start_tokens = base_attached if use_suffix else 0
+                page_table_specs.append((int(seq.global_idx), start_tokens, commit_tokens))
+
+        batched_pages = (
+            collect_batch_group_pages_for_commit(
                 worker_views_by_group=resolved_host_views,
-                sequence_id=seq.global_idx,
-                commit_tokens=commit_tokens,
+                sequence_commit_specs=page_table_specs,
                 raw_page_tokens_by_group=page_tokens_by_group,
             )
+            if page_table_specs
+            else {}
+        )
+
+        for (
+            seq,
+            commit_tokens,
+            already_covered,
+            use_suffix,
+            base_handle,
+            base_attached,
+        ) in commit_items:
+            if already_covered:
+                existing_nodes = commit_tokens // boundary
+                if trajectory_frontier:
+                    token_ids_list = resolved_tokens(
+                        seq, length=seq.prompt_length
+                    ).tolist()
+                    resolved_commit_frontier(
+                        seq=seq,
+                        token_ids=token_ids_list,
+                        commit_tokens=commit_tokens,
+                    )
+                logger.debug(
+                    "[PREFIX_CACHE] Rank %s skipped fully-attached sequence=%s "
+                    "tokens=%s existing_nodes=%s",
+                    resolved_rank,
+                    seq.global_idx,
+                    commit_tokens,
+                    existing_nodes,
+                )
+                if resolved_debug_stats:
+                    resolved_emit_metric(
+                        "prefix_host_commit",
+                        sequence_id=int(seq.global_idx),
+                        committed_tokens=int(commit_tokens),
+                        inserted_nodes=0,
+                        existing_nodes=int(existing_nodes),
+                        retained_pages=0,
+                        retry_evicted_nodes=0,
+                        retry_protected_nodes=0,
+                        retry_freed_group_entries=0,
+                        retry_freed_page_handles=0,
+                        **resolved_resource_fields(),
+                    )
+                continue
+
+            if use_suffix:
+                token_tensor = resolved_tokens(
+                    seq,
+                    start=base_attached,
+                    length=commit_tokens - base_attached,
+                ).contiguous()
+            else:
+                token_tensor = resolved_tokens(
+                    seq, length=commit_tokens
+                ).contiguous()
+
+            pages = batched_pages[int(seq.global_idx)]
             request = build_prefix_commit_request(
                 namespace_digest=prefix_namespace(seq, resolved_runtime.namespace_digest),
-                token_ids=token_ids,
-                publish_boundary_tokens=resolved_runtime.publish_boundary_tokens,
+                token_ids=token_tensor,
+                publish_boundary_tokens=boundary,
                 pages_by_group=pages,
+                base_attachment_handle=base_handle if use_suffix else 0,
+                base_attached_tokens=base_attached if use_suffix else 0,
+                total_tokens=commit_tokens,
             )
             if request is None:
                 continue
@@ -883,9 +1196,12 @@ class PrefixReuseState:
                 len(retained.get(0, ())), where="prefix commit retain"
             )
             if trajectory_frontier:
+                token_ids_list = resolved_tokens(
+                    seq, length=seq.prompt_length
+                ).tolist()
                 resolved_commit_frontier(
                     seq=seq,
-                    token_ids=token_ids,
+                    token_ids=token_ids_list,
                     commit_tokens=commit_tokens,
                 )
             logger.info(
@@ -944,3 +1260,38 @@ def release_pool_segments(
         for view in host_views.values():
             view.release_sequence_pages([sid])
             view.unregister_sequences([sid])
+
+
+def prefill_wave_payload(wave) -> dict:
+    """Mirror a CPU plan and its Host addresses. Prompt bytes are node-shared."""
+    from batchgen.prefix_reuse.wave_runtime import segment_mirror_payload
+
+    return {
+        "plan": wave.plan,
+        "uuids": wave.uuids,
+        "global_ids": wave.global_ids,
+        "page_tokens": wave.page_tokens,
+        "total_pages": wave.total_pages,
+        "scratch_pages": wave.scratch_pages,
+        "segments": segment_mirror_payload(wave),
+    }
+
+
+def install_prefill_wave(payload, sequences, tokens_for, host_views):
+    """Rebuild just the executing group's pool, including auxiliary KV."""
+    from batchgen.prefix_reuse.wave_runtime import PoolWave, install_mirrored_segments
+
+    if (payload["uuids"] != [seq.uuid for seq in sequences]
+            or payload["global_ids"] != [seq.global_idx for seq in sequences]):
+        raise RuntimeError("mirrored prefill plan does not match assigned sequences")
+    wave = PoolWave(
+        plan=payload["plan"],
+        prompts=[tokens_for(seq, length=seq.prompt_length).tolist() for seq in sequences],
+        uuids=payload["uuids"],
+        global_ids=payload["global_ids"],
+        page_tokens=payload["page_tokens"],
+        total_pages=payload["total_pages"],
+        scratch_pages=payload["scratch_pages"],
+    )
+    install_mirrored_segments(wave, payload["segments"], host_views)
+    return wave
