@@ -338,7 +338,6 @@ from batchgen.sequence import SequenceEntry, SequenceStatus, lifespan
 from batchgen.sequence.lifespan import SeqEvent
 from batchgen.worker.bounded_collective import (
     BoundedCollectiveShutdown,
-    bounded_all_gather_object,
     bounded_barrier,
     make_wait_probe,
 )

@@ -172,7 +172,6 @@ from batchgen.worker.protocols import (
     KVPageBoundaryProtocol,
 )
 from batchgen.worker.server_config import BATCHGEN_CB_DEBUG
-from batchgen.worker.sync import get_cpu_control_group
 
 
 @dataclass
