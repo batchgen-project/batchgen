@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from batchgen.models.hy.hy_v4 import hy_v4_native
+from batchgen.models.hy.hy_v4_flash import native as hy_v4_flash_native
 from batchgen.models.hy.hy_v4_flash.hy_v4_flash_initializer import (
     HyV4FlashInitializer,
 )
@@ -89,23 +90,29 @@ def test_native_constructors_and_attachment_arguments(monkeypatch):
         "Parameter_Server"
     )
 
-    # Exercise both constructor forms used by the publisher.
+    # Exercise both constructor forms used by the publisher on both HY4 modules.
     received = []
     native = SimpleNamespace(
         Parameter_Server=lambda *args: received.append(args)
     )
-    monkeypatch.setattr(
-        hy_v4_native, "load_core_engine", lambda operation: native
-    )
-    for numa in ((), (0, 1)):
-        hy_v4_native.NativeParameterServer(False, True, numa)
-        level, *rest = received.pop()
-        assert isinstance(level, str)
-        assert rest == [False, True] + ([numa] if numa else [])
+    for native_mod in (hy_v4_native, hy_v4_flash_native):
+        monkeypatch.setattr(
+            native_mod, "load_core_engine", lambda operation: native
+        )
+        for numa in ((), (0, 1)):
+            native_mod.NativeParameterServer(False, True, numa)
+            level, *rest = received.pop()
+            assert isinstance(level, str)
+            assert rest == [False, True] + ([numa] if numa else [])
 
     for path, target, expected in (
         (
             "models/hy/hy_v4/hy_v4_native.py",
+            "native.batchgen",
+            "config model_config storage",
+        ),
+        (
+            f"{FLASH}/native.py",
             "native.batchgen",
             "config model_config storage",
         ),
