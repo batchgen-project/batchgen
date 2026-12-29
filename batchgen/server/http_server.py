@@ -26,6 +26,7 @@ import asyncio
 import hashlib
 import logging
 import re
+import resource
 import sys
 import threading
 import time
@@ -905,6 +906,112 @@ def create_app(
     return app
 
 
+_DEFAULT_NOFILE_TARGET = 65536
+_DEFAULT_UVICORN_BACKLOG = 8192
+_SOMAXCONN_PATH = "/proc/sys/net/core/somaxconn"
+
+
+def _format_rlimit_value(value: int, rlim_infinity: int) -> str:
+    return "unlimited" if value == rlim_infinity else str(value)
+
+
+def _raise_nofile_limit(
+    target: int = _DEFAULT_NOFILE_TARGET,
+    *,
+    resource_mod=resource,
+) -> tuple[int, int]:
+    """Raise RLIMIT_NOFILE soft limit up to target (bounded by hard limit).
+
+    Containers commonly start with soft=1024 and hard=1_000_000, which caps
+    concurrent HTTP connections below 1,000 unless the process raises its own
+    soft limit before accepting traffic or spawning workers.
+    """
+    rlim_infinity = resource_mod.RLIM_INFINITY
+    soft, hard = resource_mod.getrlimit(resource_mod.RLIMIT_NOFILE)
+    if soft == rlim_infinity or soft >= target:
+        return soft, hard
+
+    desired = target if hard == rlim_infinity else min(target, hard)
+    if desired <= soft:
+        logger.warning(
+            "RLIMIT_NOFILE hard limit (%s) prevents raising soft limit (%d) to target %d; "
+            "high-concurrency HTTP bursts may exhaust file descriptors.",
+            _format_rlimit_value(hard, rlim_infinity),
+            soft,
+            target,
+        )
+        return soft, hard
+
+    try:
+        resource_mod.setrlimit(resource_mod.RLIMIT_NOFILE, (desired, hard))
+    except (OSError, ValueError) as exc:
+        logger.warning(
+            "Failed to raise RLIMIT_NOFILE soft limit from %d to %d (hard=%s): %s",
+            soft,
+            desired,
+            _format_rlimit_value(hard, rlim_infinity),
+            exc,
+        )
+        return soft, hard
+
+    new_soft, new_hard = resource_mod.getrlimit(resource_mod.RLIMIT_NOFILE)
+    logger.info(
+        "Raised RLIMIT_NOFILE soft limit from %d to %d (hard=%s).",
+        soft,
+        new_soft,
+        _format_rlimit_value(new_hard, rlim_infinity),
+    )
+    if new_soft != rlim_infinity and new_soft < target:
+        logger.warning(
+            "RLIMIT_NOFILE soft limit %d is below target %d (hard=%s); "
+            "high-concurrency HTTP bursts may exhaust file descriptors.",
+            new_soft,
+            target,
+            _format_rlimit_value(new_hard, rlim_infinity),
+        )
+    return new_soft, new_hard
+
+
+def _resolve_uvicorn_backlog(
+    target: int = _DEFAULT_UVICORN_BACKLOG,
+    *,
+    somaxconn_path: str = _SOMAXCONN_PATH,
+) -> int:
+    """Resolve uvicorn's listen backlog against net.core.somaxconn when available."""
+    try:
+        raw = Path(somaxconn_path).read_text(encoding="utf-8").strip()
+        somaxconn = int(raw)
+    except OSError as exc:
+        logger.warning(
+            "Could not read %s (%s); using uvicorn backlog=%d.",
+            somaxconn_path,
+            exc,
+            target,
+        )
+        return target
+    except ValueError as exc:
+        logger.warning(
+            "Could not parse %s (%s); using uvicorn backlog=%d.",
+            somaxconn_path,
+            exc,
+            target,
+        )
+        return target
+
+    if somaxconn <= 0:
+        return target
+    if somaxconn < target:
+        logger.warning(
+            "Kernel net.core.somaxconn=%d is below target HTTP listen backlog %d; "
+            "clamping uvicorn backlog to %d.",
+            somaxconn,
+            target,
+            somaxconn,
+        )
+        return somaxconn
+    return target
+
+
 def launch_server(server_args: ServerArgs) -> None:
     """Launch the HTTP server."""
     import os
@@ -1043,6 +1150,8 @@ def launch_server(server_args: ServerArgs) -> None:
             target=_shutdown_escalation_guard, name="shutdown-escalation", daemon=True,
         ).start()
         _emit_shutdown_log(lambda: logger.info("Starting BatchGen HTTP server."))
+        _raise_nofile_limit()
+        listen_backlog = _resolve_uvicorn_backlog()
         config = uvicorn.Config(
             app,
             host=server_args.listen_ip,
@@ -1052,6 +1161,7 @@ def launch_server(server_args: ServerArgs) -> None:
             log_config=None,
             log_level=None,
             access_log=False,  # Use custom QuietAccessLogMiddleware instead
+            backlog=listen_backlog,
             timeout_keep_alive=1000,
             # Without a bound uvicorn waits for every open request before the
             # lifespan shutdown runs, and POST /v1/workers/restart stays open
