@@ -981,7 +981,13 @@ def _resolve_uvicorn_backlog(
     try:
         raw = Path(somaxconn_path).read_text(encoding="utf-8").strip()
         somaxconn = int(raw)
-    except OSError:
+    except OSError as exc:
+        logger.warning(
+            "Could not read %s (%s); using uvicorn backlog=%d.",
+            somaxconn_path,
+            exc,
+            target,
+        )
         return target
     except ValueError as exc:
         logger.warning(
