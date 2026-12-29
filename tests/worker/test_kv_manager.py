@@ -616,6 +616,95 @@ def test_watermark_request_and_plan_are_frozen():
         plan.should_trigger = False  # type: ignore[misc]
 
 
+def test_watermark_deferred_floor_suppresses_until_free_pages_strictly_increase():
+    """After Prefill defers an undersized wave at free=F, decode must free
+    Host KV pages strictly beyond F before watermark can preempt again."""
+    stat_at_floor = {
+        "node_id": 0, "free_percent": 71,
+        "num_used_pages": 290, "num_total_pages": 1000, "num_free_pages": 710,
+    }
+    stat_below_floor = {
+        "node_id": 0, "free_percent": 71,
+        "num_used_pages": 295, "num_total_pages": 1000, "num_free_pages": 705,
+    }
+    stat_above_floor = {
+        "node_id": 0, "free_percent": 71,
+        "num_used_pages": 289, "num_total_pages": 1000, "num_free_pages": 711,
+    }
+
+    at_floor = KVCacheManager.plan_watermark_trigger(
+        WatermarkTriggerRequest(
+            node_stats=(stat_at_floor,),
+            host_kv_watermark=70,
+            has_queued=True,
+            has_evicted=False,
+            deferred_free_pages_floor=710,
+        )
+    )
+    assert at_floor.should_trigger is False
+    assert at_floor.suppressed_by_deferral is True
+
+    below_floor = KVCacheManager.plan_watermark_trigger(
+        WatermarkTriggerRequest(
+            node_stats=(stat_below_floor,),
+            host_kv_watermark=70,
+            has_queued=True,
+            has_evicted=False,
+            deferred_free_pages_floor=710,
+        )
+    )
+    assert below_floor.should_trigger is False
+    assert below_floor.suppressed_by_deferral is True
+
+    above_floor = KVCacheManager.plan_watermark_trigger(
+        WatermarkTriggerRequest(
+            node_stats=(stat_above_floor,),
+            host_kv_watermark=70,
+            has_queued=True,
+            has_evicted=False,
+            deferred_free_pages_floor=710,
+        )
+    )
+    assert above_floor.should_trigger is True
+    assert above_floor.suppressed_by_deferral is False
+
+
+def test_watermark_deferred_floor_multi_node_requires_net_cluster_release():
+    """Swapping free pages between nodes without increasing total cluster free
+    pages stays suppressed; net cluster release triggers."""
+    swapped = (
+        {"node_id": 0, "free_percent": 75, "num_used_pages": 250, "num_total_pages": 1000, "num_free_pages": 750},
+        {"node_id": 1, "free_percent": 45, "num_used_pages": 550, "num_total_pages": 1000, "num_free_pages": 450},
+    )
+    plan_swapped = KVCacheManager.plan_watermark_trigger(
+        WatermarkTriggerRequest(
+            node_stats=swapped,
+            host_kv_watermark=70,
+            has_queued=True,
+            has_evicted=False,
+            deferred_free_pages_floor=1200,
+        )
+    )
+    assert plan_swapped.should_trigger is False
+    assert plan_swapped.suppressed_by_deferral is True
+
+    freed = (
+        {"node_id": 0, "free_percent": 75, "num_used_pages": 250, "num_total_pages": 1000, "num_free_pages": 750},
+        {"node_id": 1, "free_percent": 46, "num_used_pages": 549, "num_total_pages": 1000, "num_free_pages": 451},
+    )
+    plan_freed = KVCacheManager.plan_watermark_trigger(
+        WatermarkTriggerRequest(
+            node_stats=freed,
+            host_kv_watermark=70,
+            has_queued=True,
+            has_evicted=False,
+            deferred_free_pages_floor=1200,
+        )
+    )
+    assert plan_freed.should_trigger is True
+    assert plan_freed.suppressed_by_deferral is False
+
+
 # ---------------------------------------------------------------------------
 # Host-KV migration planning (Phase 5.6)
 # ---------------------------------------------------------------------------

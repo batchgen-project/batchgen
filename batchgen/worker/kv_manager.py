@@ -190,6 +190,11 @@ class WatermarkTriggerRequest:
     host_kv_watermark: int
     has_queued: bool
     has_evicted: bool
+    # Cluster-wide effective free Host KV pages recorded when Prefill deferred
+    # an undersized wave. While set, decode suppresses watermark preemption
+    # until total free pages strictly exceed this floor, preventing zero-step
+    # decode<->prefill ping-pong livelocks.
+    deferred_free_pages_floor: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -217,6 +222,7 @@ class WatermarkTriggerPlan:
     should_trigger: bool
     max_free_percent: Optional[int]
     global_stats: Optional[WatermarkGlobalStats]
+    suppressed_by_deferral: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -585,7 +591,17 @@ class KVCacheManager:
 
         max_free_percent = max(int(s["free_percent"]) for s in req.node_stats)
         above_watermark = max_free_percent > req.host_kv_watermark
-        should_trigger = above_watermark and (req.has_queued or req.has_evicted)
+        total_free_pages = sum(int(s["num_free_pages"]) for s in req.node_stats)
+        suppressed_by_deferral = (
+            above_watermark
+            and req.deferred_free_pages_floor is not None
+            and total_free_pages <= int(req.deferred_free_pages_floor)
+        )
+        should_trigger = (
+            above_watermark
+            and not suppressed_by_deferral
+            and (req.has_queued or req.has_evicted)
+        )
 
         total_used_pages = sum(int(s["num_used_pages"]) for s in req.node_stats)
         total_pages = sum(int(s["num_total_pages"]) for s in req.node_stats)
@@ -603,6 +619,7 @@ class KVCacheManager:
             should_trigger=should_trigger,
             max_free_percent=max_free_percent,
             global_stats=global_stats,
+            suppressed_by_deferral=suppressed_by_deferral,
         )
 
     # ------------------------------------------------------------------

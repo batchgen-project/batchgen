@@ -36,6 +36,7 @@ MODULE_CONTRACT = {
         "KVCapacityState.deferred_kv_worker_view",
         "KVCapacityState.deferred_kv_worker_view_aux",
         "KVCapacityState.watermark_check_counter",
+        "KVCapacityState.watermark_deferral_free_pages",
         "KVCapacityState.logged_migration_skip_tp",
         "KVCapacityState.migrated_sequences",
         "KVCapacityState.pending_migrated_query_book",
@@ -80,6 +81,7 @@ class KVCapacityState:
         "deferred_kv_worker_view",
         "deferred_kv_worker_view_aux",
         "watermark_check_counter",
+        "watermark_deferral_free_pages",
         "logged_migration_skip_tp",
         "migrated_sequences",
         "pending_migrated_query_book",
@@ -115,6 +117,7 @@ class KVCapacityState:
         self.deferred_kv_worker_view_aux: Optional[Any] = None
 
         self.watermark_check_counter: Optional[int] = None
+        self.watermark_deferral_free_pages: Optional[int] = None
         self.logged_migration_skip_tp: bool = False
         self.migrated_sequences: Set[Any] = set()
         self.pending_migrated_query_book: Dict[Any, Any] = {}
@@ -221,6 +224,13 @@ class KVCapacityState:
             self.watermark_check_counter = 0
         self.watermark_check_counter += 1
         return self.watermark_check_counter
+
+    def set_watermark_deferral_free_pages(
+        self, total_free_pages: Optional[int]
+    ) -> None:
+        self.watermark_deferral_free_pages = (
+            None if total_free_pages is None else int(total_free_pages)
+        )
 
     def set_migration_skip_tp(self, skipped: bool) -> None:
         self.logged_migration_skip_tp = bool(skipped)
