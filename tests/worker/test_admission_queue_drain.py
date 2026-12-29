@@ -6,7 +6,6 @@ import queue as queue_mod
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
-import pytest
 import torch
 
 
