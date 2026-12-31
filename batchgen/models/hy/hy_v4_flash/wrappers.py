@@ -358,9 +358,10 @@ class PagedFlashBatch:
         """Score six causal inputs per row. Only tentative MLA slots are writable."""
         from .serving_compressed_indexer import prepare_decode_index
 
-        if (phase.layout.phase != "decode" or self.kv_stores[0].dtype != torch.bfloat16
+        if (phase.layout.phase != "decode"
+                or self.kv_stores[0].dtype not in (torch.bfloat16, torch.uint8)
                 or input_ids.shape != (len(prev_lens), 6) or kv_slots.shape != input_ids.shape):
-            raise ValueError("Flash verify requires BF16 KV and six decode inputs per row")
+            raise ValueError("Flash verify requires BF16 or fp8_ds_mla KV and six decode inputs per row")
         steps = torch.arange(6, device=input_ids.device)
         positions = torch.where(kv_slots >= 0, prev_lens[:, None] + steps, -1).flatten().int()
         flat_slots = torch.where(kv_slots >= 0, slots[:, None], -1).flatten().int()

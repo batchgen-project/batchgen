@@ -50,6 +50,7 @@ _MODELS = {
     "gpt-oss-120b": ("eagle3", "dflash"),
     **speculative_model_algorithms(),
     **{alias.lower(): ("dspark",) for alias in DEEPSEEK_V41_MODEL_TYPES},
+    "hy_v4_flash": ("dfly",),
     "hy4-flash": ("dfly",),
     "hy4-flash-fp8": ("dfly",),
     "hy4-a49b": ("eagle3", "dflash", "dfly"),
@@ -279,15 +280,31 @@ def resolve_serving_spec_settings(*, model_name, algorithm, draft_path, num_toke
             # which the worker obtains from the model initializer before prefill.
             layers = NativeMtpConfig.hidden_state_layers if algorithm == "mtp" else ()
             if algorithm == "dfly":
-                _validate_dfly_kv(kv_dtype)
+                _validate_dfly_kv(kv_dtype, model_name=model_name, target_config=target_config)
     settings = ServingSpecSettings(model_name, algorithm, draft_path, num_tokens, config, layers,
                                    kda_checkpoint_budget_bytes)
     return settings if target_config is None else settings.bind_target(target_config)
 
 
-def _validate_dfly_kv(dtype):
-    if dtype not in (torch.bfloat16, "bf16", "bfloat16"):
-        raise ValueError(f"DFly requires unpacked BF16 target KV, got kv_dtype={dtype!r}")
+_FLASH_DFLY_MODELS = frozenset(("hy_v4_flash", "hy4-flash", "hy4-flash-fp8"))
+
+
+def _is_flash_dfly_model(model_name=None, target_config=None):
+    if getattr(target_config, "model_type", None) == "hy_v4_flash":
+        return True
+    if not model_name:
+        return False
+    return Path(model_name.strip()).name.lower() in _FLASH_DFLY_MODELS
+
+
+def _validate_dfly_kv(dtype, *, model_name=None, target_config=None):
+    if dtype in (torch.bfloat16, "bf16", "bfloat16"):
+        return
+    is_flash = _is_flash_dfly_model(model_name, target_config)
+    if is_flash and dtype in (torch.uint8, "uint8", "fp8_ds_mla"):
+        return
+    expected = "BF16 or fp8_ds_mla" if is_flash else "unpacked BF16"
+    raise ValueError(f"DFly requires {expected} target KV, got kv_dtype={dtype!r}")
 
 
 def _native_theta(target):
@@ -325,7 +342,11 @@ def native_config(settings, target_config):
     )
     if settings.algorithm == "mtp":
         return NativeMtpConfig(**values, max_draft_k=settings.num_tokens)
-    _validate_dfly_kv(getattr(target_config, "kv_dtype", torch.bfloat16))
+    _validate_dfly_kv(
+        getattr(target_config, "kv_dtype", torch.bfloat16),
+        model_name=settings.model_name,
+        target_config=target_config,
+    )
     declared = getattr(target_config, "dfly_config", None)
     if not isinstance(declared, dict) or not declared:
         raise ValueError("DFly requires a nonempty dfly_config")
@@ -579,7 +600,7 @@ class ServingSpecRuntime:
 
     def bind_pools(self, *, primary, auxiliary, append, record_events, max_seqlen):
         if self.settings.algorithm == "dfly":
-            _validate_dfly_kv(primary.config.kv_dtype)
+            _validate_dfly_kv(primary.config.kv_dtype, model_name=self.settings.model_name)
         self.draft_token_budget = primary.config.num_pages * primary.config.page_size_tokens + self.draft_headroom_tokens
         if self.native_resources is not None:
             self.native_resources.configure_capacity(self.draft_token_budget)

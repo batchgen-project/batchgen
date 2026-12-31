@@ -815,6 +815,7 @@ class BatchGenWorker:
             model_name=args.model_name, algorithm=args.speculative_algorithm,
             draft_path=args.speculative_draft_model, num_tokens=args.speculative_num_tokens,
             kda_checkpoint_budget_bytes=args.speculative_kda_checkpoint_budget_bytes,
+            kv_dtype=args.kv_dtype,
         )
         if self._spec_settings is not None:
             preload_spec_target(self._spec_settings.model_name)

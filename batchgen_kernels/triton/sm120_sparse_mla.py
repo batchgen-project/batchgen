@@ -45,6 +45,29 @@ def _pack_kernel(src, cache, slots, stage, stage_slots, capacity,
 
 
 @triton.jit
+def _gather_unpack_kernel(cache, slots, out, capacity):
+    i = tl.program_id(0).to(tl.int64)
+    slot = tl.load(slots + i).to(tl.int64)
+    valid = (slot >= 0) & (slot < capacity)
+    dst = out + i * 576
+    group = tl.arange(0, 4)
+    col = tl.arange(0, 128)
+    offsets = group[:, None] * 128 + col[None, :]
+    rope_col = tl.arange(0, 64)
+    if valid:
+        base = cache + slot * 656
+        codes = tl.load(base.to(tl.pointer_type(tl.float8e4nv)) + offsets).to(tl.float32)
+        scales = tl.load((base + 512).to(tl.pointer_type(tl.float32)) + group)
+        latent = (codes * scales[:, None]).to(tl.bfloat16)
+        rope = tl.load((base + 528).to(tl.pointer_type(tl.bfloat16)) + rope_col)
+        tl.store(dst + offsets, latent)
+        tl.store(dst + 512 + rope_col, rope)
+    else:
+        tl.store(dst + offsets, tl.zeros((4, 128), dtype=tl.bfloat16))
+        tl.store(dst + 512 + rope_col, tl.zeros((64,), dtype=tl.bfloat16))
+
+
+@triton.jit
 def _load_group(base, valid, GROUP: tl.constexpr, FP8: tl.constexpr):
     cols = GROUP * 128 + tl.arange(0, 128)
     if FP8:
@@ -230,6 +253,38 @@ def append_and_stage_mla_fp8_ds_mla(
     if kv_store_u8 is None or staging_u8 is None:
         raise ValueError("both kv_store_u8 and staging_u8 are required")
     _launch_pack(new_kv_bf16, kv_store_u8, kv_slots, staging_u8, stage_kv_slots)
+
+
+def gather_unpack_fp8_ds_mla(
+    kv_cache: torch.Tensor,
+    slots: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Gather packed fp8_ds_mla rows by flat physical slot and unpack to BF16 [..., 576].
+
+    Slots outside [0, capacity) write zeros. Safe for CUDA graph replay with a
+    preallocated output tensor.
+    """
+    if not isinstance(kv_cache, torch.Tensor):
+        raise ValueError("kv_cache must be a tensor")
+    device = kv_cache.device
+    capacity = _capacity(kv_cache, device, True)
+    if not isinstance(slots, torch.Tensor) or slots.ndim < 1:
+        raise ValueError("slots must be a tensor with ndim >= 1")
+    _check("slots", slots, (torch.int32, torch.int64), (None,) * slots.ndim, device)
+    out_shape = (*slots.shape, 576)
+    if out is None:
+        out = torch.empty(out_shape, dtype=torch.bfloat16, device=device)
+    else:
+        _check("out", out, (torch.bfloat16,), out_shape, device)
+    n = slots.numel()
+    if n:
+        if not kv_cache.is_cuda:
+            raise ValueError("gather_unpack_fp8_ds_mla requires CUDA tensors")
+        with torch.cuda.device(device):
+            _gather_unpack_kernel[(n,)](kv_cache, slots, out, capacity, num_warps=4)
+    return out
 
 
 def _num_splits(n, heads, topk, block_n):

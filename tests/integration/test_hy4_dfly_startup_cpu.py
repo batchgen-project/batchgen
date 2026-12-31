@@ -254,3 +254,99 @@ def test_unsupported_dfly_mlp_type_fails_at_configuration():
                                             draft_path=None, num_tokens=6)
     with pytest.raises(ValueError, match="unsupported DFly MLP type: 'moe'"):
         native_config(settings, cfg)
+
+
+def test_non_flash_dfly_rejects_fp8_ds_mla():
+    cfg = HyV4Config.from_hf(json.loads((FIXTURES / "hf_config_tencent_hy4.json").read_text()))
+    with pytest.raises(ValueError, match="kv_dtype"):
+        resolve_serving_spec_settings(
+            model_name="tencent/Hy4", algorithm="dfly", draft_path=None, num_tokens=6,
+            target_config=cfg, kv_dtype="fp8_ds_mla",
+        )
+    with pytest.raises(ValueError, match="kv_dtype"):
+        resolve_serving_spec_settings(
+            model_name="hy4-a49b", algorithm="dfly", draft_path=None, num_tokens=6,
+            kv_dtype="fp8_ds_mla",
+        )
+
+
+def test_flash_dfly_fp8_ds_mla_startup_verify_capture_and_offload(tmp_path):
+    from batchgen.contracts.kv_profile import FP8_DS_MLA_BYTES_PER_TOKEN
+    from batchgen.models.hy.hy_v4_flash.hy_v4_flash_initializer import HyV4FlashInitializer
+    from batchgen.models.hy.hy_v4_flash.serving_attn import _pack_fp8_ds_mla
+    from batchgen.models.spec_verify_contexts import BoundedVerifyWriter, ServingVerifyContexts
+    from batchgen.speculative.composition import AcceptedKVOffload
+    from tests.kv_cache.test_multi_token_decode_kv_write import HOST
+
+    flash_fixture = FIXTURES.parent / "hy_v4_flash" / "hf_config_tencent_hy4_flash.json"
+    (tmp_path / "config.json").write_text(flash_fixture.read_text())
+    init_args = NS(
+        cache_dir=str(tmp_path),
+        world_size=1,
+        nnodes=1,
+        gpu_arch="hopper",
+        kv_dtype="fp8_ds_mla",
+        load_dfly=True,
+        prefill_moe_mode="streamed",
+        gpu_memory_frac=0.9,
+    )
+    initializer = HyV4FlashInitializer(init_args)
+    assert initializer.load_dfly is True
+    assert initializer.engine_config.Basic_Config.kv_dtype == "fp8_ds_mla"
+    assert initializer.engine_config.Basic_Config.kv_dtype_torch == torch.uint8
+    assert initializer.engine_config.Device_Paged_KV_Config.k_head_dim == FP8_DS_MLA_BYTES_PER_TOKEN
+    assert initializer.engine_config.Host_Paged_KV_Config.kv_dtype == "uint8"
+
+    cfg = initializer.loaded_model_config
+    settings = resolve_serving_spec_settings(
+        model_name="tencent/Hy4-flash-FP8", algorithm="dfly", draft_path=None, num_tokens=5,
+        target_config=cfg, kv_dtype="fp8_ds_mla",
+    )
+    assert settings.capture_layer_indices == (41,)
+
+    # Verify target_kv unpack + verify KV capture + variable-count host append validation.
+    layers = tuple(cfg.dfly_config["dfly_target_kv_layers"])
+    raw = torch.randn(128, 576, generator=torch.Generator().manual_seed(7), dtype=torch.bfloat16)
+    packed = _pack_fp8_ds_mla(raw).reshape(2, 64, 1, FP8_DS_MLA_BYTES_PER_TOKEN)
+    table = torch.tensor([[0, 1]], dtype=torch.int32)
+    primary = NS(
+        config=NS(kv_dtype=torch.uint8, page_size_tokens=64, k_head_dim=FP8_DS_MLA_BYTES_PER_TOKEN),
+        page_table_slot_index_tensor=torch.tensor([0], dtype=torch.int32),
+        get_layer_kv_with_page_table=lambda layer: (packed, None, table),
+    )
+    appended = []
+
+    def append(**kwargs):
+        HOST.async_append_decode_kv_to_host_variable_count_batched_kernel(
+            NS(async_append_decode_kv_to_host_variable_count_batched_kernel=lambda **kw: appended.append(kw)),
+            entries=kwargs["primary_entries"],
+            sequence_ids=list(kwargs["sequence_ids"]),
+            raw_start_positions=list(kwargs["raw_start_positions"]),
+            token_counts=list(kwargs["token_counts"]),
+        )
+        return {}
+
+    offload = AcceptedKVOffload(positions={10: 65}, append=append, record_events=lambda **kw: None)
+    model = NS(config=cfg, model=NS(hc_head=lambda h: h[:, 0]), bind_speculative_rows=Mock())
+    contexts = ServingVerifyContexts(
+        model=model, model_name="tencent/Hy4-flash-FP8", primary=primary,
+        auxiliary=None, capture=offload.capture, max_seqlen=128,
+    )
+    sel = torch.full((1, 2048), -1, dtype=torch.int32)
+    sel[0, :3] = torch.tensor([0, 1, 64])
+    contexts.bind_rows([NS(selections=dict.fromkeys(layers, sel))], [65], "cpu", retain_selection_history=False)
+    plan = NS(step_id=1, batch_key=(10,), row_epochs=(0,), draft_k=5)
+    view = NS(plan=plan, state=NS(cache_seqlens=torch.tensor([65], dtype=torch.int32)),
+              write_widths=torch.tensor([6], dtype=torch.int32), draft_k=5)
+    pos = torch.arange(65, 71)[None]
+    kv = contexts.target_kv(view, kv_layer=25, index_layer=25, query_positions=pos)
+    assert kv.latent.dtype == torch.bfloat16 and kv.rope.dtype == torch.bfloat16
+    assert kv.mask.sum(-1).eq(3).all()
+
+    offload.begin(view)
+    writer = BoundedVerifyWriter(view, primary, None, offload.capture)
+    captured_window = packed.view(-1, 1, FP8_DS_MLA_BYTES_PER_TOKEN)[torch.arange(65, 71)[None]].contiguous()
+    writer.capture_graph(0, captured_window)
+    offload.retire(plan, NS(retired_token_counts=(4,)))
+    assert len(appended) == 1
+    assert offload.positions[10] == 69

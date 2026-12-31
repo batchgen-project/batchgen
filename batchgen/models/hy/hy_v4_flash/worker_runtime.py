@@ -711,8 +711,8 @@ class FlashWorkerModel(nn.Module):
 
     def get_spec_target_interface(self):
         HyV4FlashDflySpec.validate_config(self.config)
-        if self.kv_dtype != torch.bfloat16:
-            raise ValueError("Flash DFly requires BF16 primary KV")
+        if self.kv_dtype not in (torch.bfloat16, torch.uint8):
+            raise ValueError("Flash DFly requires BF16 or fp8_ds_mla primary KV")
         return self
 
     @property
@@ -727,10 +727,16 @@ class FlashWorkerModel(nn.Module):
     def prewarm_verify_graphs(self, *, primary, auxiliary, max_seqlen, width, max_batch, capture_spec):
         if (not 1 <= width <= 6 or tuple(capture_spec.target_layer_ids) != (41,)
                 or primary is not self.kv_manager or primary.config.page_size_tokens != 64
-                or self.kv_dtype != torch.bfloat16 or not self.widths):
+                or self.kv_dtype not in (torch.bfloat16, torch.uint8) or not self.widths):
             raise ValueError("Invalid Flash DFly verify geometry or unbound decode pool")
         if self.state.host_arena.page_tokens != 64:
             raise ValueError("Flash DFly requires 64-token host pages")
+        if self.kv_dtype == torch.uint8 and self.device.type == "cuda":
+            from batchgen_kernels.triton.sm120_sparse_mla import gather_unpack_fp8_ds_mla
+            gather_unpack_fp8_ds_mla(
+                self.state.kv_stores[0],
+                torch.full((1, 1), -1, dtype=torch.int64, device=self.device),
+            )
         self._verify_regime = "sparse" if max_seqlen > self.config.index_topk else "dense"
         cols = primary.get_cuda_graph_page_table_storage().size(1)
 

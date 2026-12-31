@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 import torch
 
+from batchgen.contracts.kv_profile import FP8_DS_MLA_BYTES_PER_TOKEN
 from batchgen.contracts.spec_algorithm import CapturedHiddenStates, CaptureSpec
 from batchgen.models.glm.glm5.releases import speculative_model_algorithms
 from batchgen.models.model_identifiers import is_deepseek_v41_flash
@@ -36,6 +37,7 @@ MODULE_CONTRACT = {
         "batchgen.models.glm.glm5.releases",
         "batchgen.models.model_identifiers",
         "batchgen.models.openai.gpt_oss_120b.verify_context",
+        "batchgen.contracts.kv_profile",
         "batchgen.contracts.spec_algorithm",
         "batchgen.models.moonshotai.kimi_linear.layer_body",
         "batchgen.models.glm.glm5.spec_seam",
@@ -44,6 +46,7 @@ MODULE_CONTRACT = {
         "batchgen.models.hy.hy_v4.serving_indexer",
         "batchgen.speculative.algorithms.mtp",
         "batchgen.kv_cache.gpu_paged_kv_manager",
+        "batchgen_kernels.triton.sm120_sparse_mla",
     ),
 }
 
@@ -140,8 +143,15 @@ class ServingVerifyContexts:
             from batchgen.models.hy.hy_v4_flash.serving_dfly import HyV4FlashDflySpec
 
             dtype = primary.config.kv_dtype
-            if dtype not in ("bf16", "bfloat16", torch.bfloat16):
-                raise ValueError(f"DFly requires unpacked BF16 target KV, got kv_dtype={dtype!r}")
+            if dtype not in ("bf16", "bfloat16", torch.bfloat16, "fp8_ds_mla", "uint8", torch.uint8):
+                raise ValueError(f"DFly requires BF16 or fp8_ds_mla target KV, got kv_dtype={dtype!r}")
+            if dtype in ("fp8_ds_mla", "uint8", torch.uint8):
+                k_head_dim = getattr(primary.config, "k_head_dim", None)
+                if k_head_dim is not None and k_head_dim != FP8_DS_MLA_BYTES_PER_TOKEN:
+                    raise ValueError(
+                        f"DFly fp8_ds_mla target KV requires k_head_dim={FP8_DS_MLA_BYTES_PER_TOKEN}, "
+                        f"got {k_head_dim!r}"
+                    )
             self.flash_spec = HyV4FlashDflySpec.from_config(model.config)
         self.kda_state_manager = None
         if model_name.lower().rsplit("/", 1)[-1] in ("kimi-k3.1", "kimi-k3.1-pro"):
@@ -318,19 +328,51 @@ class ServingVerifyContexts:
         pages = table.gather(1, safe // page_size).long()
         torch._assert_async((((pages >= 0) & (pages < blocked.shape[0])) | ~valid).all(),
                             "selected target KV page is not resident")
-        shape = (*keys.shape, blocked.shape[-1])
+        packed_fp8 = blocked.dtype == torch.uint8
+        if packed_fp8:
+            if self.flash_spec is None:
+                raise ValueError("DFly packed fp8_ds_mla target KV requires HY4-Flash")
+            if (blocked.shape[-1] != FP8_DS_MLA_BYTES_PER_TOKEN
+                    or (config.kv_lora_rank, config.qk_rope_head_dim) != (512, 64)):
+                raise ValueError(
+                    f"Expected packed fp8_ds_mla KV [..., {FP8_DS_MLA_BYTES_PER_TOKEN}] for 512+64 MLA, "
+                    f"got {tuple(blocked.shape)}"
+                )
+            out_width = config.kv_lora_rank + config.qk_rope_head_dim
+            out_dtype = torch.bfloat16
+        else:
+            out_width = blocked.shape[-1]
+            out_dtype = blocked.dtype
+        shape = (*keys.shape, out_width)
         buffer_key = (kv_layer, index_layer)
         values = self._target_kv_buffers.get(buffer_key)
-        if values is None or values.shape != shape:
+        if values is None or values.shape != shape or values.dtype != out_dtype:
             # One workspace per draft layer/cohort; the next proposal reuses
             # it only after every draft layer has consumed the current block.
             with torch.inference_mode(False):
-                values = blocked.new_empty(shape)
+                values = torch.empty(shape, dtype=out_dtype, device=blocked.device)
             self._target_kv_buffers[buffer_key] = values
-        indices = torch.where(valid, pages * page_size + safe % page_size, 0)
-        torch.index_select(blocked.view(-1, blocked.shape[-1]), 0, indices.reshape(-1),
-                           out=values.view(-1, blocked.shape[-1]))
-        values.masked_fill_(~valid[..., None], 0)
+        if packed_fp8:
+            slots = torch.where(valid, pages * page_size + safe % page_size, -1)
+            if blocked.is_cuda:
+                from batchgen_kernels.triton.sm120_sparse_mla import gather_unpack_fp8_ds_mla
+
+                gather_unpack_fp8_ds_mla(blocked, slots, out=values)
+            else:
+                flat = blocked.reshape(-1, FP8_DS_MLA_BYTES_PER_TOKEN)
+                safe_slots = torch.where(valid, slots, 0).reshape(-1)
+                gathered = flat.index_select(0, safe_slots)
+                codes = gathered[:, :512].contiguous().view(torch.float8_e4m3fn).float().reshape(-1, 4, 128)
+                scales = gathered[:, 512:528].contiguous().view(torch.float32)
+                out_flat = values.view(-1, out_width)
+                out_flat[:, :512].copy_((codes * scales.unsqueeze(-1)).to(torch.bfloat16).reshape(-1, 512))
+                out_flat[:, 512:].copy_(gathered[:, 528:].contiguous().view(torch.bfloat16))
+                values.masked_fill_(~valid[..., None], 0)
+        else:
+            indices = torch.where(valid, pages * page_size + safe % page_size, 0)
+            torch.index_select(blocked.view(-1, blocked.shape[-1]), 0, indices.reshape(-1),
+                               out=values.view(-1, blocked.shape[-1]))
+            values.masked_fill_(~valid[..., None], 0)
         latent, rope = values.split((config.kv_lora_rank, config.qk_rope_head_dim), -1)
         mask = valid[:, None] & (keys[:, None] <= query_positions[..., None])
         return DflyTargetKV(latent, rope, mask)

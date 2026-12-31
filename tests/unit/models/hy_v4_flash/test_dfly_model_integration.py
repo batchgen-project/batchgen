@@ -3,8 +3,10 @@ import ast
 from pathlib import Path
 from types import SimpleNamespace as NS
 
+import pytest
 import torch
 
+from batchgen.contracts.kv_profile import FP8_DS_MLA_BYTES_PER_TOKEN
 from batchgen.models.hy import hy_v4_flash
 from batchgen.models.hy.hy_v4_flash import serving_attn, serving_compressed_indexer as index, wrappers
 from .test_serving_dfly_rollback import DSA, config, host, oracle_step, pool, transform
@@ -56,12 +58,16 @@ def test_forward_packed_taps(monkeypatch):
         assert torch.equal(logical, positions + layer)
 
 
-def test_verify_then_commit(monkeypatch):
+@pytest.mark.parametrize("kv_dtype,kv_width", [
+    (torch.bfloat16, 576),
+    (torch.uint8, FP8_DS_MLA_BYTES_PER_TOKEN),
+])
+def test_verify_then_commit(monkeypatch, kv_dtype, kv_width):
     generator = torch.Generator().manual_seed(21)
     n = 14
     cfg = config()
     cfg.pad_token_id, cfg.compressed_kv_dim = 0, 576
-    batch = wrappers.PagedFlashBatch(cfg, [torch.empty(1, 64, 576, dtype=torch.bfloat16)] * 42,
+    batch = wrappers.PagedFlashBatch(cfg, [torch.empty(1, 64, kv_width, dtype=kv_dtype)] * 42,
                                     n * 2, n, "cpu")
     slots = torch.randperm(n, generator=generator)
     starts = torch.tensor([59, 60, 61, 62, 63, 64, 65, 251, 252, 253, 254, 255, 256, 257])
@@ -127,7 +133,7 @@ def test_private_scores_only_visible_after_group_boundary():
     assert torch.equal(logits, expected)
 
 
-def _worker(graphs):
+def _worker(graphs, kv_dtype=torch.bfloat16, kv_width=2):
     from batchgen.models.hy.hy_v4_flash.worker_runtime import FlashWorkerModel
 
     model = FlashWorkerModel.__new__(FlashWorkerModel)
@@ -135,7 +141,7 @@ def _worker(graphs):
     model.device = torch.device("cpu")
     model.widths = (1, 2, 4)
     model.config = NS(index_topk=2048)
-    model.kv_dtype, model.kv_width = torch.bfloat16, 2
+    model.kv_dtype, model.kv_width = kv_dtype, kv_width
     model._verify_graphs, model._pending_verify = {}, None
     model.owner = NS(_sealed=False, rank=0, engine_config=NS(Basic_Config=NS(enable_cuda_graphs=graphs)))
     model.phase = NS(layout=NS(attention=NS(group_size=1)))
@@ -161,8 +167,9 @@ def _worker(graphs):
     def commit(counts, **kwargs):
         calls.append(("commit", counts.clone()))
 
+    store = (torch.arange(20 * 64 * kv_width, dtype=torch.int64) % 251).to(kv_dtype).reshape(20, 64, kv_width)
     model.state = NS(verify=verify, commit_speculative_verify=commit, host_arena=host,
-                     kv_stores=[torch.arange(20*64*2).reshape(20, 64, 2)])
+                     kv_stores=[store])
     return model, calls
 
 
@@ -171,11 +178,15 @@ def _prewarm(model):
                                        width=6, max_batch=4, capture_spec=NS(target_layer_ids=(41,)))
 
 
-def test_verify_ladder_owner_teardown(monkeypatch):
+@pytest.mark.parametrize("kv_dtype,kv_width", [
+    (torch.bfloat16, 2),
+    (torch.uint8, FP8_DS_MLA_BYTES_PER_TOKEN),
+])
+def test_verify_ladder_owner_teardown(monkeypatch, kv_dtype, kv_width):
     from batchgen.models.hy.hy_v4_flash import decode_cuda_graph as graphs
     from batchgen.worker.graph_runtime import CapturedGraphOwner, GraphRuntime
 
-    model, calls = _worker(True)
+    model, calls = _worker(True, kv_dtype=kv_dtype, kv_width=kv_width)
     class Manager:
         def __init__(self, bucketing, device):
             self.buckets = bucketing.bucket_sizes
@@ -204,10 +215,12 @@ def test_verify_ladder_owner_teardown(monkeypatch):
     assert not runtime.decode_graph_captures
 
 
-def test_worker_commit_abort_and_padded_bucket():
-    import pytest
-
-    model, calls = _worker(False)
+@pytest.mark.parametrize("kv_dtype,kv_width", [
+    (torch.bfloat16, 2),
+    (torch.uint8, FP8_DS_MLA_BYTES_PER_TOKEN),
+])
+def test_worker_commit_abort_and_padded_bucket(kv_dtype, kv_width):
+    model, calls = _worker(False, kv_dtype=kv_dtype, kv_width=kv_width)
     assert not _prewarm(model)
     calls.clear()
     ctx = NS(primary=model.kv_manager, last_topk={})
@@ -218,7 +231,8 @@ def test_worker_commit_abort_and_padded_bucket():
                   kv_capture=lambda i, k: captured.append(k), capture_collapse_ihc=False)
     first = model.verify_forward(**kwargs)
     assert calls == [("verify", 4)]
-    assert captured[0].shape == (3, 6, 1, 2)
+    assert captured[0].shape == (3, 6, 1, kv_width)
+    assert captured[0].dtype == kv_dtype
     assert torch.equal(first.logits[..., 0], ids)
     assert tuple(ctx.last_topk) == DSA[-5:]
     assert all(len(row.pages) == 2 for row in model.bound.values())
@@ -233,3 +247,15 @@ def test_worker_commit_abort_and_padded_bucket():
     assert torch.equal(model.seq_lengths, torch.tensor([257, 254, 260, 0]))
     with pytest.raises(RuntimeError, match="matching"):
         second.commit(counts)
+
+
+def test_flash_spec_target_interface_kv_dtype_gate():
+    cfg = config()
+    for kv_dtype, kv_width in ((torch.bfloat16, 576), (torch.uint8, FP8_DS_MLA_BYTES_PER_TOKEN)):
+        model, _ = _worker(False, kv_dtype=kv_dtype, kv_width=kv_width)
+        model.config = cfg
+        assert model.get_spec_target_interface() is model
+    bad, _ = _worker(False, kv_dtype=torch.float16, kv_width=576)
+    bad.config = cfg
+    with pytest.raises(ValueError, match="primary KV"):
+        bad.get_spec_target_interface()

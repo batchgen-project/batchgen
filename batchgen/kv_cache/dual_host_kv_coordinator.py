@@ -83,8 +83,10 @@ def _prepare_variable_count_append(entries, sequence_ids, raw_start_positions, t
 			raise ValueError("all entries must use the same device")
 		device = k_tensor.device
 		if scales is None:
-			if k_tensor.dtype != torch.bfloat16:
-				raise ValueError("primary K must be BF16; FP8 K requires scale_tensor")
+			if k_tensor.dtype != torch.bfloat16 and not (
+				k_tensor.dtype == torch.uint8 and v_tensor is None and k_tensor.shape[2] == 1
+			):
+				raise ValueError("primary K must be BF16 or packed uint8 (MLA only); FP8 K requires scale_tensor")
 		else:
 			if k_tensor.dtype not in (torch.float8_e4m3fn, torch.uint8) or k_tensor.shape[2] != 1 or v_tensor is not None:
 				raise ValueError("page-split K requires one FP8 e4m3 head and no V")
