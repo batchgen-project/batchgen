@@ -4225,6 +4225,8 @@ class PrefillEngine:
                 reservation_outcome=reservation_outcome,
             )
             prefill_state.record_wave(wave_ordinal=wave_ordinal)
+            if self._kv_state is not None:
+                self._kv_state.set_watermark_deferral_free_pages(None)
             return []
 
         chunk_size = self._kv_engine._get_effective_chunk_size(decode_ctx)
@@ -4384,6 +4386,7 @@ class PrefillEngine:
             per_rank_sequence_free=per_rank_sequence_free,
             per_node_sequence_free=per_node_sequence_free,
             per_node_host_reclaimable=per_node_host_reclaimable,
+            per_node_host_total=per_node_host_total,
             rank_ctx=rank_ctx, pool=global_batch, prefix_reuse=prefix_reuse,
             traj_store=self._traj_store, kv_state=self._kv_state, prefill_state=prefill_state,
             enable_prefix_cache=enable_prefix_cache, pool_enabled=self._prefill_prefix_pool_enabled,
@@ -4437,6 +4440,8 @@ class PrefillEngine:
                 reservation_outcome=reservation_outcome,
             )
             prefill_state.record_wave(wave_ordinal=wave_ordinal)
+            if self._kv_state is not None:
+                self._kv_state.set_watermark_deferral_free_pages(None)
             return []
         wave_selection = PrefillScheduler.select_prefill_wave(selection)
         prefill_batch = list(wave_selection.admitted_uuids)
@@ -4692,21 +4697,39 @@ class PrefillEngine:
         )
         if wave_selection.deferred_undersized_host_kv_wave:
             prefill_batch = list(wave_selection.admitted_uuids)
+            deferred_free_pages = sum(
+                int(free) + int(reclaimable)
+                for free, reclaimable in zip(
+                    selection.per_node_host_free,
+                    selection.per_node_host_reclaimable
+                    or (0,) * selection.num_nodes,
+                )
+            )
+            if self._kv_state is not None:
+                self._kv_state.set_watermark_deferral_free_pages(
+                    deferred_free_pages
+                )
             if rank == 0:
                 defer_threshold = (
-                    PrefillScheduler.host_kv_tail_deferral_token_threshold(
+                    wave_selection.deferred_threshold
+                    if wave_selection.deferred_threshold is not None
+                    else PrefillScheduler.host_kv_tail_deferral_token_threshold(
                         selection.group_compute_token_budget
                     )
                 )
                 logging.info(
                     "[PREFILL] Deferring undersized host_kv_pages tail wave "
-                    "(admitted=%d/%d, admitted_prompt_tokens=%d, threshold=%s; "
-                    "buffered decode work exists, exiting prefill to decode)",
+                    "(admitted=%d/%d, admitted_prompt_tokens=%d, threshold=%s, "
+                    "deferred_free_pages=%d; buffered decode work exists, "
+                    "exiting prefill to decode)",
                     wave_selection.deferred_admitted_count,
                     wave_selection.cap_record.candidates_offered,
                     wave_selection.deferred_admitted_prompt_tokens,
                     defer_threshold,
+                    deferred_free_pages,
                 )
+        elif self._kv_state is not None:
+            self._kv_state.set_watermark_deferral_free_pages(None)
 
         admission_state = (
             tuple(per_node_host_free),

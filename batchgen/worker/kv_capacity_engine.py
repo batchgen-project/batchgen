@@ -1932,6 +1932,7 @@ class KVCapacityEngine:
         host_kv_watermark: int,
         enable_host_kv_eviction: bool,
         pool: Any,
+        deferred_free_pages_floor: Optional[int] = None,
     ) -> WatermarkTriggerRequest:
         """Snapshot the declared state `plan_watermark_trigger` consumes."""
         return WatermarkTriggerRequest(
@@ -1941,6 +1942,7 @@ class KVCapacityEngine:
             # The eviction flag stays the left operand: a deployment without
             # eviction never asks the pool whether anything was evicted.
             has_evicted=enable_host_kv_eviction and pool.has_evicted(),
+            deferred_free_pages_floor=deferred_free_pages_floor,
         )
 
     def _credit_reclaimable_prefix_pages(
@@ -4852,6 +4854,7 @@ class KVCapacityEngine:
             host_kv_watermark=host_kv_watermark,
             enable_host_kv_eviction=enable_host_kv_eviction,
             pool=pool,
+            deferred_free_pages_floor=state.watermark_deferral_free_pages,
         )
         plan = KVCacheManager.plan_watermark_trigger(req)
 
@@ -4878,6 +4881,17 @@ class KVCapacityEngine:
                         f"[Host KV Cache]   Node {s['node_id']}: {s['num_used_pages']}/{s['num_total_pages']} "
                         f"pages ({100-s['free_percent']}% used, {s['free_percent']}% free)"
                     )
+            elif plan.suppressed_by_deferral:
+                total_free_pages = sum(int(s["num_free_pages"]) for s in node_stats)
+                logging.debug(
+                    "[Host KV Cache] Watermark trigger suppressed until decode "
+                    "frees Host KV pages beyond deferred floor "
+                    "(total_free_pages=%d <= floor=%s, max_node_free=%s%% > %d%%)",
+                    total_free_pages,
+                    state.watermark_deferral_free_pages,
+                    max_free_percent,
+                    host_kv_watermark,
+                )
         else:
             # Log summary even when not triggering (every 10th check to avoid spam)
             counter = state.record_watermark_check()

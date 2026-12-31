@@ -469,9 +469,11 @@ def test_prepare_prefill_batch_defers_undersized_host_kv_wave_and_exits_cleanly(
         _seq,
     )
 
-    # Pool holds room for 2 queued prompts (2 * 640 = 1280 tokens << 524288 // 4),
-    # while the 3rd queued prompt is blocked on host_kv_pages.
-    pool = FakeHostPool(total_pages=2 * NEED + 5)
+    # Pool can hold 10 prompts total, while live-prefilled occupies 8 prompts
+    # worth of Host KV pages, leaving only 2 prompts free (20% residual tail <<
+    # half of what the empty pool admits for the 5 queued prompts).
+    pool = FakeHostPool(total_pages=10 * NEED + 5)
+    held_pages = pool.take(8 * NEED)
     coordinator = FakePrefixCoordinator(pool)
     worker = FakeWorker(
         pool=pool,
@@ -482,10 +484,18 @@ def test_prepare_prefill_batch_defers_undersized_host_kv_wave_and_exits_cleanly(
             _seq("q0", 0, PROMPT),
             _seq("q1", 1, PROMPT),
             _seq("q2", 2, PROMPT),
-            _seq("live-prefilled", 3, PROMPT, status=SequenceStatus.PREFILLED),
+            _seq("q3", 3, PROMPT),
+            _seq("q4", 4, PROMPT),
+            _seq("live-prefilled", 5, PROMPT, status=SequenceStatus.PREFILLED),
         ],
     )
     worker.enable_prefix_cache = False
+    worker.global_batch.has_queueing = lambda: bool(
+        worker.global_batch.get_sequences_by_status(SequenceStatus.QUEUEING)
+    )
+    worker.global_batch.has_evicted = lambda: bool(
+        worker.global_batch.get_sequences_by_status(SequenceStatus.EVICTED)
+    )
     guard = PrefillProgressGuard(limit=3)
 
     with caplog.at_level(logging.INFO):
@@ -509,9 +519,187 @@ def test_prepare_prefill_batch_defers_undersized_host_kv_wave_and_exits_cleanly(
     assert guard.streak == 0
 
     # Once decode finishes and no buffered decode work remains, the exact same
-    # pool state MUST admit ["q0", "q1"] (strict deadlock-freedom).
+    # residual pool state MUST still admit ["q0", "q1"] (strict deadlock-freedom).
     worker.global_batch.remove_sequence("live-prefilled")
     worker.dist.calls.clear()
     resumed = worker._prepare_prefill_batch()
     assert resumed == ["q0", "q1"]
     assert worker.prefill_state.admission_live is False
+    pool.release_resident_pages(held_pages)
+
+
+def test_short_prompts_large_chunk_never_defer_at_high_pool_share():
+    """Regression for the short-prompt / large-chunk Host-KV livelock.
+
+    When adaptive chunk_size grows to 65,536 tokens (~1,029 Host pages/seq) on
+    short ~255-token prompts, even a 100%-empty 266,305-page Host KV pool only
+    holds ~258 sequences (~65,790 prompt tokens < budget // 4 = 131,072). A
+    wave at 71% free (~184 sequences / ~46,920 prompt tokens) captures >70% of
+    the entire pool and MUST NOT defer; a genuine 10% residual sliver on the
+    same pool still defers cleanly.
+    """
+    candidates = [
+        PrefillCandidate(
+            uuid=f"math-{i:04d}",
+            assigned_rank=i % 8,
+            node_id=0,
+            is_evicted=False,
+            global_idx=i,
+            total_decoded_before_eviction=0,
+            prompt_length=255,
+            kv_token_budget=262_144,
+            page_size=64,
+            prefill_order=i,
+        )
+        for i in range(320)
+    ]
+    base = dict(
+        candidates=tuple(candidates),
+        chunk_size=65_536,
+        num_nodes=1,
+        gpus_per_node=8,
+        group_compute_token_budget=524_288,
+        prefill_attn_group_size=1,
+        decode_attn_group_size=1,
+        free_rank_placement=False,
+        has_buffered_decode_work=True,
+        per_node_host_total=(266_305,),
+    )
+
+    # 71% free (~189,450 pages): admits ~184 seqs (~46,920 tokens >= 65,790 // 2).
+    high_free = PrefillScheduler.select_prefill_wave(
+        PrefillSelectionRequest(per_node_host_free=(189_450,), **base)
+    )
+    assert high_free.deferred_undersized_host_kv_wave is False
+    assert high_free.cap_record.cap == PREFILL_CAP_HOST_KV_PAGES
+    assert len(high_free.admitted_uuids) == 184
+
+    # 10% free (~26,630 pages): admits ~25 seqs (~6,375 tokens < 65,790 // 2).
+    tiny_tail = PrefillScheduler.select_prefill_wave(
+        PrefillSelectionRequest(per_node_host_free=(26_630,), **base)
+    )
+    assert tiny_tail.deferred_undersized_host_kv_wave is True
+    assert tiny_tail.admitted_uuids == ()
+    assert tiny_tail.deferred_admitted_count == 25
+    # 259 seqs fit in an empty 266,305-page pool (1,028 pages/seq): 259 * 255 // 2 = 33,022.
+    assert tiny_tail.deferred_threshold == 33_022
+
+
+def test_full_pool_never_defers_when_waiting_cannot_admit_more_tokens():
+    """When per_node_host_free == per_node_host_total, waiting for decode to
+    free Host KV pages cannot grow the wave, so deferral MUST NOT trigger."""
+    candidates = [
+        _cand(f"p-{i}", gidx=i, prompt_length=500, assigned_rank=i % 8)
+        for i in range(4)
+    ]
+    probe = _free_req(candidates, host_free=10_000_000, budget=262_500)
+    per_seq_pages = PrefillScheduler.required_host_pages(candidates[0], probe)
+    total_pages = 2 * per_seq_pages
+
+    sel = PrefillScheduler.select_prefill_wave(
+        PrefillSelectionRequest(
+            candidates=tuple(candidates),
+            per_node_host_free=(total_pages,),
+            per_node_host_total=(total_pages,),
+            chunk_size=2048,
+            num_nodes=1,
+            gpus_per_node=8,
+            per_rank_sequence_free=(64,) * 8,
+            group_compute_token_budget=262_500,
+            prefill_attn_group_size=1,
+            decode_attn_group_size=8,
+            free_rank_placement=True,
+            has_buffered_decode_work=True,
+        )
+    )
+    assert sel.deferred_undersized_host_kv_wave is False
+    assert sel.admitted_uuids == ("p-0", "p-1")
+
+
+def test_prefill_deferral_suppresses_decode_watermark_until_host_kv_freed():
+    """End-to-end livelock prevention across PrefillEngine and KVCapacityEngine:
+    after Prefill defers an undersized wave at free=F, Decode's Host-KV
+    watermark trigger MUST stay suppressed while total_free <= F, then fire
+    once Decode releases Host KV pages so total_free > F, and clear the floor
+    once Prefill admits."""
+    from batchgen.worker.kv_capacity_state import KVCapacityState
+    from tests.unit.test_prefill_admission_reclaim import (
+        FakeHostPool,
+        FakePrefixCoordinator,
+        FakeWorker,
+        NEED,
+        PROMPT,
+        _seq,
+    )
+
+    pool = FakeHostPool(total_pages=20 * NEED)
+    held_pages = pool.take(18 * NEED)  # 2 * NEED free (10% of pool)
+    coordinator = FakePrefixCoordinator(pool)
+    worker = FakeWorker(
+        pool=pool,
+        coordinator=coordinator,
+        slot_limit=16,
+        pool_mode=True,
+        sequences=[
+            _seq(f"q{i}", i, PROMPT) for i in range(6)
+        ] + [
+            _seq("live-decode", 6, PROMPT, status=SequenceStatus.IN_DECODE),
+        ],
+    )
+    worker.enable_prefix_cache = False
+    worker.global_batch.has_queueing = lambda: bool(
+        worker.global_batch.get_sequences_by_status(SequenceStatus.QUEUEING)
+    )
+    worker.global_batch.has_evicted = lambda: bool(
+        worker.global_batch.get_sequences_by_status(SequenceStatus.EVICTED)
+    )
+
+    kv_state = KVCapacityState()
+    worker.prefill_engine._kv_state = kv_state
+    worker.kv_engine._kv_state = kv_state
+
+    # 1. Prefill defers the 2-sequence tail wave and arms the deferral floor.
+    batch = worker._prepare_prefill_batch()
+    assert batch == []
+    assert kv_state.watermark_deferral_free_pages == 2 * NEED
+
+    def _util():
+        st = pool.get_stats()
+        free_pct = int((st.num_free_pages / st.num_total_pages) * 100)
+        return {
+            "node_id": 0,
+            "num_used_pages": st.num_used_pages,
+            "num_total_pages": st.num_total_pages,
+            "num_free_pages": st.num_free_pages,
+            "free_percent": free_pct,
+        }
+
+    wm_kwargs = dict(
+        rank=0,
+        local_rank=0,
+        world_size=1,
+        enable_decode_preemption=True,
+        enable_host_kv_eviction=False,
+        host_kv_watermark=5,  # 10% free > 5% watermark would otherwise bounce immediately
+        pool=worker.global_batch,
+        _get_host_kv_utilization=_util,
+        _credit_reclaimable_prefix_pages=lambda s: s,
+    )
+
+    # 2. Unchanged free pages (10% > 5% watermark): MUST stay suppressed.
+    assert worker.kv_engine._check_host_kv_watermark_trigger(**wm_kwargs) is False
+
+    # 3. Decode grows (fewer free pages): MUST stay suppressed.
+    grown = pool.take(1)
+    assert worker.kv_engine._check_host_kv_watermark_trigger(**wm_kwargs) is False
+    pool.release_resident_pages(grown)
+
+    # 4. Decode completes work and frees pages beyond floor: MUST now trigger.
+    released_chunk = held_pages[: 10 * NEED]
+    pool.release_resident_pages(released_chunk)
+    assert worker.kv_engine._check_host_kv_watermark_trigger(**wm_kwargs) is True
+
+    # 5. Re-entering Prefill admits the full 6-sequence wave and clears floor.
+    admitted = worker._prepare_prefill_batch()
+    assert len(admitted) == 6
+    assert kv_state.watermark_deferral_free_pages is None

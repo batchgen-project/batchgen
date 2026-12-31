@@ -144,6 +144,7 @@ def _make_prefill_selection_request(
     per_rank_sequence_free=None,
     per_node_sequence_free=None,
     per_node_host_reclaimable=None,
+    per_node_host_total=None,
     kda_record_pages: Optional[int] = None,
     rank_ctx: Optional[Any] = None,
     pool: Optional[Any] = None,
@@ -282,6 +283,10 @@ def _make_prefill_selection_request(
         per_node_host_reclaimable=(
             tuple(per_node_host_reclaimable)
             if per_node_host_reclaimable is not None else None
+        ),
+        per_node_host_total=(
+            tuple(per_node_host_total)
+            if per_node_host_total is not None else None
         ),
         # Each admitted sequence also reserves its KDA record pages
         # in the combined host budget.

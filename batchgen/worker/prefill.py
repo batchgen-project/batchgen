@@ -15,7 +15,7 @@ MODULE_CONTRACT = {
 
 import logging
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 from batchgen.worker.shared_prefix_charge import (
@@ -186,6 +186,12 @@ class PrefillSelectionRequest:
     # deadlock-freedom when deferring an undersized host_kv_pages tail wave
     # into decode so decode frees Host KV pages before streaming full weights.
     has_buffered_decode_work: bool = False
+    # Total Host KV page capacity per node when known. Used to bound the
+    # undersized-wave deferral threshold by what an empty Host KV pool can
+    # actually admit for these candidates, so short prompts with large
+    # per-sequence reservations cannot defer forever against an unachievable
+    # token-budget floor.
+    per_node_host_total: Optional[Tuple[int, ...]] = None
 
 
 # Binding-cap names (design-contract clause C7): the quantity that stopped
@@ -270,6 +276,7 @@ class PrefillWaveSelection:
     deferred_undersized_host_kv_wave: bool = False
     deferred_admitted_count: int = 0
     deferred_admitted_prompt_tokens: int = 0
+    deferred_threshold: Optional[int] = None
 
 
 def free_placement_rank_caps(
@@ -479,14 +486,19 @@ class PrefillScheduler:
     ) -> PrefillWaveSelection:
         """Defer an undersized ``host_kv_pages`` tail wave into decode.
 
-        Only triggers when ALL four invariants hold:
+        Only triggers when ALL invariants hold:
         1. ``cap_record.cap == PREFILL_CAP_HOST_KV_PAGES`` (Host KV is the
            binding cap and unadmitted candidates remain),
         2. ``req.has_buffered_decode_work`` is True (strict deadlock-freedom:
            decode has buffered work that will run and release Host KV pages),
-        3. ``req.group_compute_token_budget`` is positive, and
+        3. ``req.group_compute_token_budget`` is positive,
         4. the wave is non-empty and its ``admitted_prompt_tokens`` falls below
-           ``max(1, group_compute_token_budget // 4)``.
+           ``effective_threshold``, where ``effective_threshold`` is
+           ``max(1, group_compute_token_budget // 4)`` capped at half the
+           prompt tokens an empty Host KV pool (``per_node_host_total``) could
+           admit for the same candidates, and
+        5. waiting for an empty Host KV pool would admit strictly more prompt
+           tokens than the current wave.
         """
         cap_record = wave_selection.cap_record
         threshold = PrefillScheduler.host_kv_tail_deferral_token_threshold(
@@ -499,6 +511,34 @@ class PrefillScheduler:
             and wave_selection.admitted_uuids
             and cap_record.admitted_prompt_tokens < threshold
         ):
+            effective_threshold = threshold
+            if req.per_node_host_total is not None:
+                if len(req.per_node_host_total) != req.num_nodes:
+                    raise ValueError(
+                        "per_node_host_total must have one value per node"
+                    )
+                if all(int(total) > 0 for total in req.per_node_host_total):
+                    full_req = replace(
+                        req,
+                        per_node_host_free=tuple(
+                            int(total) for total in req.per_node_host_total
+                        ),
+                        per_node_host_reclaimable=None,
+                    )
+                    _, full_cap = PrefillScheduler._admit(
+                        full_req, bound_by_host_pages=True
+                    )
+                    if (
+                        full_cap.admitted_prompt_tokens
+                        <= cap_record.admitted_prompt_tokens
+                    ):
+                        return wave_selection
+                    effective_threshold = min(
+                        threshold,
+                        max(1, full_cap.admitted_prompt_tokens // 2),
+                    )
+                    if cap_record.admitted_prompt_tokens >= effective_threshold:
+                        return wave_selection
             deferred_count = len(wave_selection.admitted_uuids)
             deferred_tokens = cap_record.admitted_prompt_tokens
             deferred_record = PrefillWaveCapRecord(
@@ -517,6 +557,7 @@ class PrefillScheduler:
                 deferred_undersized_host_kv_wave=True,
                 deferred_admitted_count=deferred_count,
                 deferred_admitted_prompt_tokens=deferred_tokens,
+                deferred_threshold=effective_threshold,
             )
         return wave_selection
 
