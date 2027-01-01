@@ -73,7 +73,10 @@ class AdaptiveSpecSchedulingPolicy:
         )
         self.active_count = active_count
         self._last_decision_step = step_id
-        if active_count == 0 or active_count >= self.disable_concurrency:
+        if active_count == 0 or (
+            not capability.fixed_verify_width
+            and active_count >= self.disable_concurrency
+        ):
             return 0
         if (
             self.acceptance_ema < self.acceptance_threshold
@@ -81,10 +84,13 @@ class AdaptiveSpecSchedulingPolicy:
             and step_id - self._last_probe_step < self.probe_interval
         ):
             return 0
-        groups = (
-            active_count + self.concurrency_shoulder - 1
-        ) // self.concurrency_shoulder
-        draft_k = capability.max_draft_k // groups
+        if capability.fixed_verify_width:
+            draft_k = capability.max_draft_k
+        else:
+            groups = (
+                active_count + self.concurrency_shoulder - 1
+            ) // self.concurrency_shoulder
+            draft_k = capability.max_draft_k // groups
         if draft_k:
             self._last_probe_step = step_id
         return draft_k

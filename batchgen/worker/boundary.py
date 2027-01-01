@@ -15,6 +15,7 @@ MODULE_CONTRACT = {
     "state_lifetime": 'stateless',
     "owned_mutable_state": (),
     "allowed_collaborators": (
+        'batchgen.contracts.decode_step',
         'batchgen.worker.engine.continuous_batching',
         'batchgen.distributed.decode_dp_group',
         'batchgen.ops.attention.mla.context_parallel',
@@ -49,6 +50,7 @@ except ModuleNotFoundError:
                 "context-parallel KV requires batchgen.ops.attention.mla.context_parallel"
             )
         return int(after_pages) - int(before_pages)
+from batchgen.contracts.decode_step import load_admission_headroom_pages
 from batchgen.worker.decode import reduce_decode_capacity_snapshot
 from batchgen.worker.engine.continuous_batching import (
     BoundaryDecisions,
@@ -118,6 +120,7 @@ class BoundaryDecisionRequest:
     max_rank_bsz: int = 0
     draft_kv_pages_per_seq: int = 0
     page_size: int = 64
+    max_step_tokens: int = 1
     kv_ownership: Optional[KVOwnership] = None
     per_rank_free_state_slots: Tuple[int, ...] = ()
 
@@ -682,10 +685,23 @@ class BoundaryHandler:
         new_load_uuids = []
         load_cost = {}
         if global_candidate_info:
-            # Compute adjusted free pages after extensions (arithmetic, no collective needed).
+            in_decode = [0] * num_capacity_groups
+            for uuid in decode_uuids_final:
+                in_decode[capacity_group(global_seq_state.get(uuid, {}), uuid)] += 1
+            group_headroom = [
+                load_admission_headroom_pages(
+                    in_decode[g], req.max_step_tokens, req.page_size
+                )
+                for g in range(num_capacity_groups)
+            ]
+            # Compute adjusted free pages after extensions and lookahead headroom.
             adjusted_per_rank_free = [
-                capacity_free_pages[r // group_size]
-                - actual_extension_by_rank[r // group_size]
+                max(
+                    0,
+                    capacity_free_pages[r // group_size]
+                    - actual_extension_by_rank[r // group_size]
+                    - group_headroom[r // group_size],
+                )
                 for r in range(world_size)
             ]
             # Loads join the next decode step, so they may only fill the rows
@@ -698,9 +714,6 @@ class BoundaryHandler:
             new_state_slots = None
             excluded = completed_set | onhold_set | evicted_set
             if req.max_rank_bsz > 0:
-                in_decode = [0] * num_capacity_groups
-                for uuid in decode_uuids_final:
-                    in_decode[capacity_group(global_seq_state.get(uuid, {}), uuid)] += 1
                 seq_slots = [max(0, req.max_rank_bsz - n) for n in in_decode]
             if req.per_rank_free_state_slots:
                 if len(req.per_rank_free_state_slots) != world_size:

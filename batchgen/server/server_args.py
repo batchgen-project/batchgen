@@ -1383,6 +1383,7 @@ def validate_server_args(args: ServerArgs) -> None:
         model_name=args.model, algorithm=args.speculative_algorithm,
         draft_path=args.speculative_draft_model, num_tokens=args.speculative_num_tokens,
         kda_checkpoint_budget_bytes=args.speculative_kda_checkpoint_budget_bytes,
+        kv_dtype=args.kv_dtype,
     )
     if args.ep_offloading_ratio < 0.0 or args.ep_offloading_ratio > 1.0:
         raise ValueError("ep_offloading_ratio must be between 0.0 and 1.0")

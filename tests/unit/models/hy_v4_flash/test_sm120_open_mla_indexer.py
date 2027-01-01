@@ -225,6 +225,28 @@ def test_pack_contract():
         mla.append_and_stage_mla_fp8_ds_mla(packed, empty, slots, packed[:, :512], slots)
 
 
+def test_gather_unpack_contract():
+    packed = ref_pack_fp8_ds_mla(_kv()).reshape(3, 32, 1, 656)
+    empty_slots = torch.empty((0, 4), dtype=torch.int64)
+    out = mla.gather_unpack_fp8_ds_mla(packed, empty_slots)
+    assert out.shape == (0, 4, 576) and out.dtype == torch.bfloat16
+    pre = torch.empty((0, 4, 576), dtype=torch.bfloat16)
+    assert mla.gather_unpack_fp8_ds_mla(packed, empty_slots, out=pre) is pre
+    with pytest.raises(ValueError, match="CUDA"):
+        mla.gather_unpack_fp8_ds_mla(packed, torch.tensor([[0, -1]], dtype=torch.int64))
+    for bad_slots in (torch.tensor(0, dtype=torch.int64), torch.empty((0,), dtype=torch.float32),
+                      torch.arange(4, dtype=torch.int64)[::2]):
+        with pytest.raises(ValueError):
+            mla.gather_unpack_fp8_ds_mla(packed, bad_slots)
+    for bad_out in (torch.empty((0, 4, 576), dtype=torch.float32),
+                    torch.empty((0, 4, 512), dtype=torch.bfloat16),
+                    torch.empty((0, 5, 576), dtype=torch.bfloat16)):
+        with pytest.raises(ValueError):
+            mla.gather_unpack_fp8_ds_mla(packed, empty_slots, out=bad_out)
+    with pytest.raises(ValueError):
+        mla.gather_unpack_fp8_ds_mla(packed.float(), empty_slots)
+
+
 def test_index_contract():
     score = indexer.sm120_compressed_indexer_coarse_logits
     args = _index_inputs(False)
@@ -352,3 +374,24 @@ def test_cuda_graph_replay(cuda):
     assert torch.equal(stage[0], cache[0, 12])
     assert out.eq(0).all() and lse.isneginf().all()
     assert logits.isneginf().all()
+
+
+@pytest.mark.parametrize("slot_dtype", [torch.int32, torch.int64])
+def test_cuda_gather_unpack(cuda, slot_dtype):
+    kv = _kv()
+    packed = ref_pack_fp8_ds_mla(kv)
+    ref_latent, ref_rope = ref_unpack_fp8_ds_mla(packed)
+    cache = packed.reshape(3, 32, 1, 656).to(cuda)
+    slots = torch.tensor([[0, 65, -1, 95, 96], [31, -5, 1, 0, 100]], dtype=slot_dtype, device=cuda)
+    out = torch.full((2, 5, 576), float("nan"), dtype=torch.bfloat16, device=cuda)
+    result = mla.gather_unpack_fp8_ds_mla(cache, slots, out=out)
+    assert result is out
+    actual = out.cpu()
+    for b in range(2):
+        for c in range(5):
+            s = int(slots[b, c].item())
+            if 0 <= s < 96:
+                torch.testing.assert_close(actual[b, c, :512], ref_latent[s].bfloat16(), rtol=0, atol=0)
+                assert torch.equal(actual[b, c, 512:].view(torch.uint8), ref_rope[s].view(torch.uint8))
+            else:
+                assert torch.equal(actual[b, c], torch.zeros(576, dtype=torch.bfloat16))

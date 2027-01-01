@@ -298,6 +298,26 @@ def test_host_wrapper_passes_only_accepted_counts_and_scales(layout, width):
     assert task is view.async_append_decode_kv_to_host_variable_count_batched_kernel.return_value
 
 
+def test_host_wrapper_allows_packed_mla_uint8_without_scales():
+    view = Mock()
+    k = torch.zeros((2, 6, 1, 656), dtype=torch.uint8)
+    HOST.async_append_decode_kv_to_host_variable_count_batched_kernel(
+        view, entries=[(0, k, None)], sequence_ids=[10, 11],
+        raw_start_positions=[62, 64], token_counts=[4, 2],
+    )
+    view.async_append_decode_kv_to_host_variable_count_batched_kernel.assert_called_once()
+    with pytest.raises(ValueError, match="primary K"):
+        HOST.async_append_decode_kv_to_host_variable_count_batched_kernel(
+            Mock(), entries=[(0, k, k)], sequence_ids=[10, 11],
+            raw_start_positions=[62, 64], token_counts=[4, 2],
+        )
+    with pytest.raises(ValueError, match="primary K"):
+        HOST.async_append_decode_kv_to_host_variable_count_batched_kernel(
+            Mock(), entries=[(0, k.view(torch.float8_e4m3fn), None)], sequence_ids=[10, 11],
+            raw_start_positions=[62, 64], token_counts=[4, 2],
+        )
+
+
 @pytest.mark.parametrize("counts,starts,match", [
     ([-1, 0], [62, 63], "non-negative"), ([5, 0], [62, 63], "in \\[0, S\\]"),
     ([0], [62, 63], "match"), ([1, 1], [62], "match"),

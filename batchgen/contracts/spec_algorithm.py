@@ -114,6 +114,7 @@ class SpecCapability:
     capture_spec: CaptureSpec | None = None
     requires_draft_parallel_layout: bool = False
     prefill_history_mode: str = "hidden_and_token_history"
+    fixed_verify_width: bool = False
 
     @property
     def retains_hidden_history(self) -> bool:

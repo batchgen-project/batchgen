@@ -896,3 +896,58 @@ def test_boundary_load_bounds_new_prefilled_by_onhold_state_holders():
         )
     )
     assert plan.new_load_uuids == ["oh-fit", "pf-0"]
+
+
+def test_high_crossing_rate_boundary_preserves_coalesced_lookahead_headroom():
+    from dataclasses import replace
+
+    # 80 active width-6 sequences on one rank (80 * 6 >= 64) after an eviction
+    # frees 200 pages: loading must preserve 2 * 80 = 160 pages so coalesced
+    # lookahead grants horizon >= 1 instead of packing down to ~0 and thrashing
+    # ON_HOLD on the very next decode step.
+    state = {
+        f"s{i}": _state(
+            assigned_rank=0,
+            current_context_length=640,
+            gpu_pages_allocated=11,
+            additional_pages_needed=0,
+        )
+        for i in range(80)
+    }
+    candidates = {
+        "oh-180": {
+            "pages_needed": 180,
+            "assigned_rank": 0,
+            "decode_dp_group": None,
+            "status": "ON_HOLD",
+            "decoded_length": 500,
+            "kv_token_budget": 16384,
+        },
+        "oh-30": {
+            "pages_needed": 30,
+            "assigned_rank": 0,
+            "decode_dp_group": None,
+            "status": "ON_HOLD",
+            "decoded_length": 400,
+        },
+    }
+    seq_meta = {u: _meta(i) for i, u in enumerate([*state, *candidates])}
+    plan = BoundaryHandler.compute_decisions(
+        replace(
+            _req(
+                decode_uuids=list(state),
+                global_seq_state=state,
+                global_candidate_info=candidates,
+                per_rank_free=[200],
+                per_rank_total=[8192],
+                world_size=1,
+                seq_meta=seq_meta,
+            ),
+            max_step_tokens=6,
+            page_size=64,
+        )
+    )
+    # oh-180 does not fit inside 200 - 160 = 40; oh-30 fits and leaves 170 >= 160
+    # spare pages, so coalesced lookahead grants +1 page to every active row.
+    assert plan.new_load_uuids == ["oh-30"]
+    assert all(plan.extension_pages.get(f"s{i}", 0) >= 1 for i in range(80))

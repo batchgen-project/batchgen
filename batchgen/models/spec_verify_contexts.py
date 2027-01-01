@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 import torch
 
+from batchgen.contracts.kv_profile import FP8_DS_MLA_BYTES_PER_TOKEN
 from batchgen.contracts.spec_algorithm import CapturedHiddenStates, CaptureSpec
 from batchgen.models.glm.glm5.releases import speculative_model_algorithms
 from batchgen.models.model_identifiers import is_deepseek_v41_flash
@@ -36,6 +37,7 @@ MODULE_CONTRACT = {
         "batchgen.models.glm.glm5.releases",
         "batchgen.models.model_identifiers",
         "batchgen.models.openai.gpt_oss_120b.verify_context",
+        "batchgen.contracts.kv_profile",
         "batchgen.contracts.spec_algorithm",
         "batchgen.models.moonshotai.kimi_linear.layer_body",
         "batchgen.models.glm.glm5.spec_seam",
@@ -44,6 +46,7 @@ MODULE_CONTRACT = {
         "batchgen.models.hy.hy_v4.serving_indexer",
         "batchgen.speculative.algorithms.mtp",
         "batchgen.kv_cache.gpu_paged_kv_manager",
+        "batchgen_kernels.triton.sm120_sparse_mla",
     ),
 }
 
@@ -140,8 +143,15 @@ class ServingVerifyContexts:
             from batchgen.models.hy.hy_v4_flash.serving_dfly import HyV4FlashDflySpec
 
             dtype = primary.config.kv_dtype
-            if dtype not in ("bf16", "bfloat16", torch.bfloat16):
-                raise ValueError(f"DFly requires unpacked BF16 target KV, got kv_dtype={dtype!r}")
+            if dtype not in ("bf16", "bfloat16", torch.bfloat16, "fp8_ds_mla", "uint8", torch.uint8):
+                raise ValueError(f"DFly requires BF16 or fp8_ds_mla target KV, got kv_dtype={dtype!r}")
+            if dtype in ("fp8_ds_mla", "uint8", torch.uint8):
+                k_head_dim = getattr(primary.config, "k_head_dim", None)
+                if k_head_dim is not None and k_head_dim != FP8_DS_MLA_BYTES_PER_TOKEN:
+                    raise ValueError(
+                        f"DFly fp8_ds_mla target KV requires k_head_dim={FP8_DS_MLA_BYTES_PER_TOKEN}, "
+                        f"got {k_head_dim!r}"
+                    )
             self.flash_spec = HyV4FlashDflySpec.from_config(model.config)
         self.kda_state_manager = None
         if model_name.lower().rsplit("/", 1)[-1] in ("kimi-k3.1", "kimi-k3.1-pro"):
@@ -154,6 +164,7 @@ class ServingVerifyContexts:
         self._target_kv_query = None
         self._target_kv_tables = {}
         self._target_kv_buffers = {}
+        self._target_kv_shared_buf = None
 
     def bind_rows(self, entries, lengths, device, *, retain_selection_history=True):
         self.last_topk.clear()
@@ -284,7 +295,7 @@ class ServingVerifyContexts:
         return result, read
 
     def target_kv(self, view, *, kv_layer, index_layer, query_positions):
-        from batchgen.speculative.algorithms.mtp import DflyTargetKV
+        from batchgen.speculative.algorithms.mtp import DflyPagedTargetKV, DflyTargetKV
         config = self.model.config
         if self.flash_spec is not None and (kv_layer, index_layer) not in zip(
             self.flash_spec.target_kv_layers, self.flash_spec.target_index_layers
@@ -304,33 +315,110 @@ class ServingVerifyContexts:
         # Keep exactly that sparse context, never expand the model context length.
         torch._assert_async((selected == selected[:, :1]).all(),
                             "DFly query block must share its target index selection")
-        keys = selected[:, 0].long().sort(dim=-1).values
-        unique = torch.ones_like(keys, dtype=torch.bool)
-        unique[:, 1:] = keys[:, 1:] != keys[:, :-1]
-        valid = unique & (keys >= 0) & (keys < view.state.cache_seqlens[:, None])
         blocked, _, table = self.primary.get_layer_kv_with_page_table(kv_layer)
         table_key = id(table)
         if table_key not in self._target_kv_tables:
             self._target_kv_tables[table_key] = (table, table.index_select(0, self._target_kv_slots))
         table = self._target_kv_tables[table_key][1]
-        safe = torch.where(valid, keys, 0)
         page_size = self.primary.config.page_size_tokens
+        packed_fp8 = blocked.dtype == torch.uint8
+        if packed_fp8:
+            if self.flash_spec is None:
+                raise ValueError("DFly packed fp8_ds_mla target KV requires HY4-Flash")
+            if (blocked.shape[-1] != FP8_DS_MLA_BYTES_PER_TOKEN
+                    or (config.kv_lora_rank, config.qk_rope_head_dim) != (512, 64)):
+                raise ValueError(
+                    f"Expected packed fp8_ds_mla KV [..., {FP8_DS_MLA_BYTES_PER_TOKEN}] for 512+64 MLA, "
+                    f"got {tuple(blocked.shape)}"
+                )
+            out_width = config.kv_lora_rank + config.qk_rope_head_dim
+            out_dtype = torch.bfloat16
+        else:
+            out_width = blocked.shape[-1]
+            out_dtype = blocked.dtype
+        if (
+            blocked.is_cuda
+            and out_dtype == torch.bfloat16
+            and (config.kv_lora_rank, config.qk_rope_head_dim) == (512, 64)
+            and out_width == 576
+        ):
+            keys_sorted = selected[:, 0].to(torch.int32).sort(dim=-1, descending=True).values
+            valid = (keys_sorted >= 0) & (keys_sorted < view.state.cache_seqlens[:, None])
+            unique = valid.clone()
+            unique[:, 1:] &= keys_sorted[:, 1:] != keys_sorted[:, :-1]
+            compact_keys = torch.where(unique, keys_sorted, -1).sort(dim=-1, descending=True).values
+            torch._assert_async(
+                ((compact_keys < 0) | (compact_keys <= query_positions[:, :1])).all(),
+                "DFly target keys must precede query positions",
+            )
+            valid_lengths = (compact_keys >= 0).sum(dim=-1, dtype=torch.int32)
+            safe = compact_keys.clamp_min(0).long()
+            pages = table.gather(1, safe // page_size).long()
+            torch._assert_async(
+                (((pages >= 0) & (pages < blocked.shape[0])) | (compact_keys < 0)).all(),
+                "selected target KV page is not resident",
+            )
+            slots = torch.where(compact_keys >= 0, pages * page_size + safe % page_size, -1).to(torch.int32)
+            b, topk = slots.shape
+            buf = self._target_kv_shared_buf
+            if (
+                buf is None
+                or buf.device != blocked.device
+                or buf.dtype != out_dtype
+                or buf.shape[0] < b
+                or buf.shape[1] < topk
+                or buf.shape[2] != out_width
+            ):
+                new_b = max(b, buf.shape[0] if buf is not None else 0)
+                new_k = max(topk, buf.shape[1] if buf is not None else 0)
+                with torch.inference_mode(False):
+                    buf = torch.empty((new_b, new_k, out_width), dtype=out_dtype, device=blocked.device)
+                self._target_kv_shared_buf = buf
+            return DflyPagedTargetKV(
+                kv_cache=blocked,
+                slots=slots,
+                valid_lengths=valid_lengths,
+                packed_fp8=packed_fp8,
+                workspace=buf[:b, :topk],
+            )
+        keys = selected[:, 0].long().sort(dim=-1).values
+        unique = torch.ones_like(keys, dtype=torch.bool)
+        unique[:, 1:] = keys[:, 1:] != keys[:, :-1]
+        valid = unique & (keys >= 0) & (keys < view.state.cache_seqlens[:, None])
+        safe = torch.where(valid, keys, 0)
         pages = table.gather(1, safe // page_size).long()
         torch._assert_async((((pages >= 0) & (pages < blocked.shape[0])) | ~valid).all(),
                             "selected target KV page is not resident")
-        shape = (*keys.shape, blocked.shape[-1])
+        shape = (*keys.shape, out_width)
         buffer_key = (kv_layer, index_layer)
         values = self._target_kv_buffers.get(buffer_key)
-        if values is None or values.shape != shape:
+        if values is None or values.shape != shape or values.dtype != out_dtype:
             # One workspace per draft layer/cohort; the next proposal reuses
             # it only after every draft layer has consumed the current block.
             with torch.inference_mode(False):
-                values = blocked.new_empty(shape)
+                values = torch.empty(shape, dtype=out_dtype, device=blocked.device)
             self._target_kv_buffers[buffer_key] = values
-        indices = torch.where(valid, pages * page_size + safe % page_size, 0)
-        torch.index_select(blocked.view(-1, blocked.shape[-1]), 0, indices.reshape(-1),
-                           out=values.view(-1, blocked.shape[-1]))
-        values.masked_fill_(~valid[..., None], 0)
+        if packed_fp8:
+            slots = torch.where(valid, pages * page_size + safe % page_size, -1)
+            if blocked.is_cuda:
+                from batchgen_kernels.triton.sm120_sparse_mla import gather_unpack_fp8_ds_mla
+
+                gather_unpack_fp8_ds_mla(blocked, slots, out=values)
+            else:
+                flat = blocked.reshape(-1, FP8_DS_MLA_BYTES_PER_TOKEN)
+                safe_slots = torch.where(valid, slots, 0).reshape(-1)
+                gathered = flat.index_select(0, safe_slots)
+                codes = gathered[:, :512].contiguous().view(torch.float8_e4m3fn).float().reshape(-1, 4, 128)
+                scales = gathered[:, 512:528].contiguous().view(torch.float32)
+                out_flat = values.view(-1, out_width)
+                out_flat[:, :512].copy_((codes * scales.unsqueeze(-1)).to(torch.bfloat16).reshape(-1, 512))
+                out_flat[:, 512:].copy_(gathered[:, 528:].contiguous().view(torch.bfloat16))
+                values.masked_fill_(~valid[..., None], 0)
+        else:
+            indices = torch.where(valid, pages * page_size + safe % page_size, 0)
+            torch.index_select(blocked.view(-1, blocked.shape[-1]), 0, indices.reshape(-1),
+                               out=values.view(-1, blocked.shape[-1]))
+            values.masked_fill_(~valid[..., None], 0)
         latent, rope = values.split((config.kv_lora_rank, config.qk_rope_head_dim), -1)
         mask = valid[:, None] & (keys[:, None] <= query_positions[..., None])
         return DflyTargetKV(latent, rope, mask)

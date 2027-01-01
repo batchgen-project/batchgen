@@ -246,8 +246,8 @@ class HyV4FlashInitializer:
         rich = self.loaded_model_config
         row_width, storage_dtype = kv_storage_layout(rich, kv_dtype)
         self.load_dfly = getattr(input_arguments, "load_dfly", False)
-        if self.load_dfly and storage_dtype != torch.bfloat16:
-            raise ValueError("Flash DFly requires BF16 KV")
+        if self.load_dfly and storage_dtype not in (torch.bfloat16, torch.uint8):
+            raise ValueError("Flash DFly requires BF16 or fp8_ds_mla KV")
         self.model_config = ModelConfig()
         for name in ("model_type", "num_hidden_layers", "num_local_experts", "num_attention_heads",
                      "num_key_value_heads", "hidden_size", "intermediate_size", "compressed_kv_dim",

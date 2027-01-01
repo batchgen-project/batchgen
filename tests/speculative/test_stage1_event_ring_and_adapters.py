@@ -214,6 +214,30 @@ def test_policy_recovery_does_not_require_contiguous_step_ids():
     ]
 
 
+def test_policy_fixed_verify_width_keeps_full_draft_k_at_high_concurrency():
+    from batchgen.speculative.algorithms.mtp import HyV4DflyAlgorithm
+
+    dfly_cap = HyV4DflyAlgorithm.capture_capability(5, (41,))
+    assert dfly_cap.fixed_verify_width is True
+
+    policy = AdaptiveSpecSchedulingPolicy(
+        concurrency_shoulder=32,
+        disable_concurrency=128,
+        acceptance_threshold=0.1,
+        ema_alpha=1.0,
+        probe_interval=8,
+    )
+    assert policy.decide_draft_k(0, 0, dfly_cap) == 0
+    for step, active in enumerate((1, 32, 64, 128, 256), start=1):
+        assert policy.decide_draft_k(step, active, dfly_cap) == 5
+    # Low acceptance circuit breaker still applies and probes periodically.
+    policy.on_step_retired(5, 5, (1,) * 128)
+    assert policy.acceptance_ema == 0.0
+    assert policy.decide_draft_k(6, 128, dfly_cap) == 0
+    assert policy.decide_draft_k(12, 128, dfly_cap) == 0
+    assert policy.decide_draft_k(13, 128, dfly_cap) == 5
+
+
 def accept(kind, drafts, targets, *, finished=None, budget=None, eos=None):
     b, k = drafts.shape
     finished = (

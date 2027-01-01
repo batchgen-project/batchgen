@@ -222,3 +222,22 @@ def test_invalid_checkpoint_budget_fails_before_worker_start(tmp_path, name, bud
     with pytest.raises(ValueError, match=message):
         server_args_module.prepare_server_args(launch_args(tmp_path, name) +
             ["--speculative-kda-checkpoint-budget-bytes", budget])
+
+
+def test_cli_dfly_fp8_ds_mla_allowed_only_for_flash(tmp_path):
+    flash_args = [
+        "--model", "tencent/Hy4-flash-FP8",
+        "--host-kv-cache-size", "1",
+        "--storage-path", str(tmp_path / "flash-storage"),
+        "--world-size", "1",
+        "--decode-page-crossing-reserve", "1",
+        "--speculative-algorithm", "dfly",
+        "--speculative-num-tokens", "5",
+        "--kv-dtype", "fp8_ds_mla",
+    ]
+    parsed = server_args_module.prepare_server_args(flash_args)
+    assert parsed.kv_dtype == "fp8_ds_mla"
+    assert parsed.speculative_algorithm == "dfly"
+    a49b_args = launch_args(tmp_path, "dfly") + ["--kv-dtype", "fp8_ds_mla"]
+    with pytest.raises(ValueError, match="kv_dtype"):
+        server_args_module.prepare_server_args(a49b_args)

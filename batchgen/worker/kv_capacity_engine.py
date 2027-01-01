@@ -4468,6 +4468,7 @@ class KVCapacityEngine:
             num_gpus_per_node=ctx.facts.local_world_size,
             max_rank_bsz=max_rank_bsz,
             page_size=ctx.facts.page_size,
+            max_step_tokens=ctx.facts.max_step_tokens,
             draft_kv_pages_per_seq=ctx.facts.draft_kv_pages_per_seq,
             enable_host_kv_eviction=ctx.facts.enable_host_kv_eviction,
             attn_tp_size=ctx.facts.attn_tp_size,

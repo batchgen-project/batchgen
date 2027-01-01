@@ -317,6 +317,81 @@ def _fa3_sparse(
     return res
 
 
+def dfly_paged_target_mla(
+    q_rope: torch.Tensor,
+    q_abs: torch.Tensor,
+    kv_cache: torch.Tensor,
+    slots: torch.Tensor,
+    valid_lengths: torch.Tensor,
+    softmax_scale: float,
+    *,
+    workspace: Optional[torch.Tensor] = None,
+    packed_fp8: bool = False,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Attend [B, W, H, 512+64] DFly queries over shared per-row target KV slots.
+
+    ``slots`` [B, topk] int32 must be left-compacted: valid physical slots in
+    ``[0, valid_lengths[b])`` and ``-1`` padding after. Returns ``(out, lse)``
+    with shapes ``[B, W, H, 512]`` (BF16) and ``[B, W, H]`` (natural-log FP32),
+    with empty rows zeroed and ``lse = -inf``.
+    """
+    b, width, heads, lora = q_abs.shape
+    rope_dim = q_rope.shape[-1]
+    topk = slots.shape[1]
+    if b == 0 or width == 0 or topk == 0:
+        return (
+            torch.zeros((b, width, heads, lora), dtype=q_abs.dtype, device=q_abs.device),
+            torch.full((b, width, heads), -torch.inf, dtype=torch.float32, device=q_abs.device),
+        )
+    empty = valid_lengths == 0
+    if _backend() == "fa3":
+        buf = (
+            workspace
+            if workspace is not None
+            else torch.empty((b, topk, lora + rope_dim), dtype=q_abs.dtype, device=q_abs.device)
+        )
+        if packed_fp8:
+            from batchgen_kernels.triton.sm120_sparse_mla import gather_unpack_fp8_ds_mla
+
+            gather_unpack_fp8_ds_mla(kv_cache, slots, out=buf)
+        else:
+            flat_kv = kv_cache.view(-1, lora + rope_dim)
+            torch.index_select(
+                flat_kv, 0, slots.clamp_min(0).reshape(-1).long(), out=buf.view(-1, lora + rope_dim)
+            )
+            buf.masked_fill_((slots < 0)[..., None], 0)
+        res = _fa3_with_kvcache()(
+            q=q_rope,
+            k_cache=buf[:, :, lora:].unsqueeze(2),
+            v_cache=buf[:, :, :lora].unsqueeze(2),
+            qv=q_abs,
+            cache_seqlens=valid_lengths,
+            softmax_scale=float(softmax_scale),
+            causal=False,
+            return_softmax_lse=True,
+        )
+        t_out = res[0]
+        t_lse = res[1].transpose(1, 2)
+    else:
+        n = b * width
+        flat_slots = slots[:, None, :].expand(b, width, topk).reshape(n, topk).contiguous()
+        flat_lens = valid_lengths.repeat_interleave(width).contiguous()
+        t_out, t_lse = sparse_mla_decode(
+            q_rope.reshape(n, 1, heads, rope_dim),
+            q_abs.reshape(n, 1, heads, lora),
+            kv_cache,
+            flat_slots,
+            flat_lens,
+            float(softmax_scale),
+            return_lse=True,
+        )
+        t_out = t_out.reshape(b, width, heads, lora)
+        t_lse = t_lse.reshape(b, width, heads)
+    t_out = t_out.masked_fill(empty[:, None, None, None], 0.0)
+    t_lse = t_lse.masked_fill(empty[:, None, None], -torch.inf)
+    return t_out, t_lse
+
+
 # --------------------------------------------------------------------------- #
 #  Blackwell                                                                   #
 # --------------------------------------------------------------------------- #

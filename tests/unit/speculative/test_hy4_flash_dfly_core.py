@@ -92,10 +92,37 @@ def test_invalid_theta(theta):
 
 def test_missing_metadata_and_packed_kv():
     t = target()
+    for alias in ("hy_v4_flash", "hy4-flash", "hy4-flash-fp8", "tencent/Hy4-flash", "tencent/Hy4-flash-FP8"):
+        for kv_dtype in ("fp8_ds_mla", "uint8", torch.uint8):
+            resolved = resolve_serving_spec_settings(
+                model_name=alias, algorithm="dfly", draft_path=None, num_tokens=5,
+                target_config=t, kv_dtype=kv_dtype,
+            )
+            assert resolved.capture_layer_indices == (41,)
+            t_kv = replace(t)
+            t_kv.kv_dtype = kv_dtype
+            cfg = native_config(resolved, t_kv)
+            assert cfg.dfly_block_size == 6
     with pytest.raises(ValueError, match="kv_dtype"):
-        settings(t, kv_dtype="fp8_ds_mla")
+        settings(t, kv_dtype="float16")
     with pytest.raises(ValueError, match="kv_dtype"):
-        ServingSpecRuntime.bind_pools(NS(settings=settings(t)), primary=NS(config=NS(kv_dtype=torch.uint8)),
+        ServingSpecRuntime.bind_pools(NS(settings=settings(t)), primary=NS(config=NS(kv_dtype=torch.float16)),
+                                     auxiliary=None, append=None, record_events=None, max_seqlen=1)
+    # Non-Flash HY4 targets must retain the BF16-only DFly guard.
+    a49b = target(False)
+    for alias in ("tencent/Hy4", "hy4-a49b", "tencent/Hy4-FP8"):
+        for kv_dtype in ("fp8_ds_mla", "uint8", torch.uint8):
+            with pytest.raises(ValueError, match="kv_dtype"):
+                resolve_serving_spec_settings(
+                    model_name=alias, algorithm="dfly", draft_path=None, num_tokens=6,
+                    target_config=a49b, kv_dtype=kv_dtype,
+                )
+    a49b_kv = replace(a49b)
+    a49b_kv.kv_dtype = "fp8_ds_mla"
+    with pytest.raises(ValueError, match="kv_dtype"):
+        native_config(settings(a49b, 6), a49b_kv)
+    with pytest.raises(ValueError, match="kv_dtype"):
+        ServingSpecRuntime.bind_pools(NS(settings=settings(a49b, 6)), primary=NS(config=NS(kv_dtype=torch.uint8)),
                                      auxiliary=None, append=None, record_events=None, max_seqlen=1)
     del t.rope_parameters["deepseek_sparse_attention"]
     with pytest.raises(ValueError, match="rope_theta"):
