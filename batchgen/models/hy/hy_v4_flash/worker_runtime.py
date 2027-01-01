@@ -780,10 +780,19 @@ class FlashWorkerModel(nn.Module):
         # GPU pages. Reuse it while the batch and its page leases are stable.
         key = tuple((seq.slot, tuple(pages)) for seq, pages in zip(rows, tables, strict=True))
         if getattr(self, "_verify_host_key", None) != key:
-            host_table = [[-1] * cols for _ in range(self.widths[-1])]
+            max_rows = self.widths[-1]
+            host_cpu = getattr(self, "_verify_host_table_cpu", None)
+            if host_cpu is None or host_cpu.shape != (max_rows, cols):
+                pin = self.device.type == "cuda"
+                host_cpu = torch.empty((max_rows, cols), dtype=torch.int32, pin_memory=pin)
+                self._verify_host_table_cpu = host_cpu
+                self._verify_host_table = torch.empty((max_rows, cols), dtype=torch.int32, device=self.device)
+            host_cpu.fill_(-1)
             for slot, pages in key:
-                host_table[slot][:min(cols, len(pages))] = pages[:cols]
-            self._verify_host_table = _device_rows(host_table, self.device)
+                m = min(cols, len(pages))
+                if m:
+                    host_cpu[slot, :m] = torch.as_tensor(pages[:m], dtype=torch.int32)
+            self._verify_host_table.copy_(host_cpu, non_blocking=True)
             self._verify_state_slots = _device_rows([seq.slot for seq in rows], self.device)
             self._verify_host_key = key
         for seq, pages in zip(rows, tables, strict=True):

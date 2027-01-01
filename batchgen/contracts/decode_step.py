@@ -86,6 +86,26 @@ def clamped_verify_write_width(
     return max(0, min(draft_k + 1, kv_token_budget - ctx_len))
 
 
+def load_admission_headroom_pages(
+    active_rows: int,
+    max_step_tokens: int,
+    page_size: int,
+) -> int:
+    """Exact spare GPU KV pages required so coalesced lookahead affords horizon >= 1.
+
+    When expected per-step page crossings reach >= 1 page
+    (active_rows * max_step_tokens >= page_size), ``_coalesced_pages`` allocates
+    from ``ceil(spare / 2)``, so preserving ``2 * active_rows`` spare pages
+    before loading candidates guarantees horizon >= 1 for every active row and
+    prevents per-step ON_HOLD eviction/reload ping-pong.
+    """
+    if active_rows <= 0 or max_step_tokens <= 0 or page_size <= 0:
+        return 0
+    if active_rows * max_step_tokens < page_size:
+        return 0
+    return 2 * active_rows
+
+
 @dataclass(frozen=True)
 class DecodeAdmissionConfig:
     """Exact target-pool page units; draft charge is supplied by its provider.

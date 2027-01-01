@@ -213,3 +213,35 @@ def test_planning_skips_retained_prefix_stats_without_growth():
     plan = BoundaryHandler.compute_decisions(req)
     assert not plan.host_growth_uuids and plan.host_planned_free_pages is None
     assert plan.extension_pages == {"row": 1}
+
+
+def test_width6_high_concurrency_admission_ready_respects_lookahead_headroom():
+    # 16 active width-6 rows (16 * 6 = 96 >= 64) require 2 * 16 = 32 spare pages
+    # before admission_ready votes ANY_LOAD_LAUNCH_CANDIDATE.
+    rows = [sequence(i, ctx=64 + i, mapped=3, page_size=64) for i in range(16)]
+    for s in rows:
+        s.status = SequenceStatus.IN_DECODE
+    waiting = sequence(100, ctx=128, mapped=0, page_size=64)
+    waiting.status = SequenceStatus.ON_HOLD
+    pool = SequenceBatch()
+    for s in (*rows, waiting):
+        pool.add_sequence(s)
+    owned = {s.uuid: s.global_idx for s in (*rows, waiting)}
+    scheduler = StepScheduler(
+        transport=LocalSingleRankStepControlTransport(),
+        async_dma=DecodeRoundAsyncChannel(),
+        page_size=64,
+        max_step_tokens=6,
+    )
+    scheduler.bind(rows, model_context_length=4096)
+    min_pages = waiting.get_gpu_pages_for_initial_load(max_step_tokens=6)
+    assert not scheduler.admission_ready(pool, owned, min_pages + 31)
+    assert scheduler.admission_ready(pool, owned, min_pages + 32)
+    # After granting 1 coalesced page, >= 10 width-6 steps run with zero boundary flags.
+    for s in rows:
+        s.grant_gpu_pages(s.gpu_pages_allocated + 1, initial=False)
+    scheduler.bind(rows, model_context_length=4096)
+    for _ in range(10):
+        assert scheduler.flags(sequences=rows, admission=scheduler.admission_ready(pool, owned, min_pages + 10)) == StepActionFlags.NONE
+        for s in rows:
+            s.advance_tokens(6)

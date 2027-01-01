@@ -41,6 +41,7 @@ MODULE_CONTRACT = {
     ),
     "allowed_collaborators": (
         "batchgen.contracts.spec_algorithm",
+        "batchgen.ops.attention.mla.sparse_dispatch",
         "batchgen.ops.gemm.w8a8",
         "batchgen.ops.quantization.act_quant",
         "batchgen.speculative.accept",
@@ -365,6 +366,22 @@ class DflyTargetKV:
     mask: torch.Tensor
 
 
+@dataclass(frozen=True)
+class DflyPagedTargetKV:
+    """Lazy paged target MLA context with left-compacted physical slots.
+
+    Avoids materializing five layer-distinct BF16 KV copies per proposal: each
+    draft layer reads its own ``kv_cache`` / ``slots`` sequentially using a
+    single shared scratch workspace.
+    """
+
+    kv_cache: torch.Tensor
+    slots: torch.Tensor
+    valid_lengths: torch.Tensor
+    packed_fp8: bool
+    workspace: torch.Tensor | None = None
+
+
 class DflyRMSNorm(RMSNorm):
     """HY native norm: FP32 normalization/scale, then activation-dtype output."""
 
@@ -438,24 +455,36 @@ class DflyMLA(nn.Module):
             # blocks. Grow once; production proposals fit the loaded buffer.
             local = torch.ones((width, width), dtype=torch.bool, device=x.device)
             self._local_mask = local.tril() if cfg.dfly_attn_causal else local
-        if not isinstance(context, DflyTargetKV):
+        paged = isinstance(context, DflyPagedTargetKV)
+        if not paged and not isinstance(context, DflyTargetKV):
             raise TypeError("DFly target KV provider must return DflyTargetKV")
-        c = context.latent.shape[1]
-        if (
-            context.latent.shape != (b, c, cfg.kv_lora_rank)
-            or context.rope.shape != (b, c, cfg.qk_rope_head_dim)
-            or context.mask.shape != (b, width, c)
-        ):
-            raise ValueError("DFly target KV context shape mismatch")
-        if (
-            context.mask.dtype != torch.bool
-            or any(
-                t.device != x.device
-                for t in (context.latent, context.rope, context.mask)
-            )
-            or any(t.dtype != x.dtype for t in (context.latent, context.rope))
-        ):
-            raise ValueError("DFly context dtype/device mismatch")
+        if paged:
+            if (
+                context.slots.ndim != 2
+                or context.slots.shape[0] != b
+                or context.valid_lengths.shape != (b,)
+                or context.slots.device != x.device
+                or context.valid_lengths.device != x.device
+                or context.kv_cache.device != x.device
+            ):
+                raise ValueError("DFly paged target KV context shape/device mismatch")
+        else:
+            c = context.latent.shape[1]
+            if (
+                context.latent.shape != (b, c, cfg.kv_lora_rank)
+                or context.rope.shape != (b, c, cfg.qk_rope_head_dim)
+                or context.mask.shape != (b, width, c)
+            ):
+                raise ValueError("DFly target KV context shape mismatch")
+            if (
+                context.mask.dtype != torch.bool
+                or any(
+                    t.device != x.device
+                    for t in (context.latent, context.rope, context.mask)
+                )
+                or any(t.dtype != x.dtype for t in (context.latent, context.rope))
+            ):
+                raise ValueError("DFly context dtype/device mismatch")
         assert self.kv_b_proj.bias is None, "absorbed MLA requires a bias-free KV projection"
         if b == 0 or width == 0:
             return x.new_empty((b, width, cfg.hidden_size))
@@ -466,23 +495,58 @@ class DflyMLA(nn.Module):
             (cfg.qk_nope_head_dim, cfg.qk_rope_head_dim), dim=-1
         )
         q_rope = self.rotary(q_rope, positions)
-        latent, rope = self.kv_a_proj_with_mqa(x).split(
+        local_latent, local_rope = self.kv_a_proj_with_mqa(x).split(
             (cfg.kv_lora_rank, cfg.qk_rope_head_dim), dim=-1
         )
-        latent = torch.cat((context.latent, self.kv_a_layernorm(latent)), dim=1)
-        rope = torch.cat(
-            (context.rope, self.rotary(rope[:, :, None], positions).squeeze(2)),
-            dim=1,
-        )
-        local = self._local_mask[:width, :width].expand(b, width, width)
-        mask = torch.cat((context.mask, local), dim=-1)
+        local_latent = self.kv_a_layernorm(local_latent)
+        local_rope = self.rotary(local_rope[:, :, None], positions).squeeze(2)
         weight = self.kv_b_proj.weight.reshape(
             cfg.num_attention_heads, cfg.qk_nope_head_dim + cfg.v_head_dim, cfg.kv_lora_rank)
-        output = absorbed_mla(
-            q_nope, q_rope, latent, rope, weight, mask,
-            scale=(cfg.qk_nope_head_dim + cfg.qk_rope_head_dim) ** -0.5,
-            sink=self.learnable_sink_param,
-        )
+        scale = (cfg.qk_nope_head_dim + cfg.qk_rope_head_dim) ** -0.5
+        if paged:
+            from batchgen.ops.attention.mla.sparse_dispatch import dfly_paged_target_mla
+
+            w_uk, w_uv = weight.split((cfg.qk_nope_head_dim, cfg.v_head_dim), dim=1)
+            q_abs = torch.einsum("bwhd,hdr->bwhr", q_nope, w_uk).contiguous()
+            t_out, t_lse = dfly_paged_target_mla(
+                q_rope.contiguous(),
+                q_abs,
+                context.kv_cache,
+                context.slots,
+                context.valid_lengths,
+                scale,
+                workspace=context.workspace,
+                packed_fp8=context.packed_fp8,
+            )
+            s_loc = (
+                torch.einsum("bwhr,bkr->bwhk", q_abs, local_latent)
+                + torch.einsum("bwhd,bkd->bwhk", q_rope, local_rope)
+            ).float() * scale
+            s_loc = s_loc.masked_fill(
+                ~self._local_mask[:width, :width][None, :, None, :], -torch.inf
+            )
+            sink = self.learnable_sink_param[None, None, :, None].float().expand(
+                b, width, cfg.num_attention_heads, 1
+            )
+            all_probs = torch.softmax(
+                torch.cat((t_lse.unsqueeze(-1), s_loc, sink), dim=-1), dim=-1
+            )
+            w_target = all_probs[..., 0:1]
+            w_local = all_probs[..., 1:1 + width]
+            ctx = w_target * t_out.float() + torch.einsum(
+                "bwhk,bkr->bwhr", w_local.to(local_latent.dtype), local_latent
+            ).float()
+            output = torch.einsum("bwhr,hdr->bwhd", ctx.to(q_nope.dtype), w_uv).flatten(-2)
+        else:
+            latent = torch.cat((context.latent, local_latent), dim=1)
+            rope = torch.cat((context.rope, local_rope), dim=1)
+            local = self._local_mask[:width, :width].expand(b, width, width)
+            mask = torch.cat((context.mask, local), dim=-1)
+            output = absorbed_mla(
+                q_nope, q_rope, latent, rope, weight, mask,
+                scale=scale,
+                sink=self.learnable_sink_param,
+            )
         output = (
             output.float() * torch.sigmoid(self.linear_gate(x).float())
         ).to(x.dtype)
@@ -596,6 +660,7 @@ class HyV4DflyAlgorithm(AlgorithmBase):
             uses_target_embedded_weights=True,
             requires_target_embed_ref=True,
             requires_target_lm_head_ref=True,
+            fixed_verify_width=True,
         )
 
     def load(self, engine, draft_path=None, cfg=None):

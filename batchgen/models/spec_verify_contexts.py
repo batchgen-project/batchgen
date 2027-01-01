@@ -164,6 +164,7 @@ class ServingVerifyContexts:
         self._target_kv_query = None
         self._target_kv_tables = {}
         self._target_kv_buffers = {}
+        self._target_kv_shared_buf = None
 
     def bind_rows(self, entries, lengths, device, *, retain_selection_history=True):
         self.last_topk.clear()
@@ -294,7 +295,7 @@ class ServingVerifyContexts:
         return result, read
 
     def target_kv(self, view, *, kv_layer, index_layer, query_positions):
-        from batchgen.speculative.algorithms.mtp import DflyTargetKV
+        from batchgen.speculative.algorithms.mtp import DflyPagedTargetKV, DflyTargetKV
         config = self.model.config
         if self.flash_spec is not None and (kv_layer, index_layer) not in zip(
             self.flash_spec.target_kv_layers, self.flash_spec.target_index_layers
@@ -314,20 +315,12 @@ class ServingVerifyContexts:
         # Keep exactly that sparse context, never expand the model context length.
         torch._assert_async((selected == selected[:, :1]).all(),
                             "DFly query block must share its target index selection")
-        keys = selected[:, 0].long().sort(dim=-1).values
-        unique = torch.ones_like(keys, dtype=torch.bool)
-        unique[:, 1:] = keys[:, 1:] != keys[:, :-1]
-        valid = unique & (keys >= 0) & (keys < view.state.cache_seqlens[:, None])
         blocked, _, table = self.primary.get_layer_kv_with_page_table(kv_layer)
         table_key = id(table)
         if table_key not in self._target_kv_tables:
             self._target_kv_tables[table_key] = (table, table.index_select(0, self._target_kv_slots))
         table = self._target_kv_tables[table_key][1]
-        safe = torch.where(valid, keys, 0)
         page_size = self.primary.config.page_size_tokens
-        pages = table.gather(1, safe // page_size).long()
-        torch._assert_async((((pages >= 0) & (pages < blocked.shape[0])) | ~valid).all(),
-                            "selected target KV page is not resident")
         packed_fp8 = blocked.dtype == torch.uint8
         if packed_fp8:
             if self.flash_spec is None:
@@ -343,6 +336,59 @@ class ServingVerifyContexts:
         else:
             out_width = blocked.shape[-1]
             out_dtype = blocked.dtype
+        if (
+            blocked.is_cuda
+            and out_dtype == torch.bfloat16
+            and (config.kv_lora_rank, config.qk_rope_head_dim) == (512, 64)
+            and out_width == 576
+        ):
+            keys_sorted = selected[:, 0].to(torch.int32).sort(dim=-1, descending=True).values
+            valid = (keys_sorted >= 0) & (keys_sorted < view.state.cache_seqlens[:, None])
+            unique = valid.clone()
+            unique[:, 1:] &= keys_sorted[:, 1:] != keys_sorted[:, :-1]
+            compact_keys = torch.where(unique, keys_sorted, -1).sort(dim=-1, descending=True).values
+            torch._assert_async(
+                ((compact_keys < 0) | (compact_keys <= query_positions[:, :1])).all(),
+                "DFly target keys must precede query positions",
+            )
+            valid_lengths = (compact_keys >= 0).sum(dim=-1, dtype=torch.int32)
+            safe = compact_keys.clamp_min(0).long()
+            pages = table.gather(1, safe // page_size).long()
+            torch._assert_async(
+                (((pages >= 0) & (pages < blocked.shape[0])) | (compact_keys < 0)).all(),
+                "selected target KV page is not resident",
+            )
+            slots = torch.where(compact_keys >= 0, pages * page_size + safe % page_size, -1).to(torch.int32)
+            b, topk = slots.shape
+            buf = self._target_kv_shared_buf
+            if (
+                buf is None
+                or buf.device != blocked.device
+                or buf.dtype != out_dtype
+                or buf.shape[0] < b
+                or buf.shape[1] < topk
+                or buf.shape[2] != out_width
+            ):
+                new_b = max(b, buf.shape[0] if buf is not None else 0)
+                new_k = max(topk, buf.shape[1] if buf is not None else 0)
+                with torch.inference_mode(False):
+                    buf = torch.empty((new_b, new_k, out_width), dtype=out_dtype, device=blocked.device)
+                self._target_kv_shared_buf = buf
+            return DflyPagedTargetKV(
+                kv_cache=blocked,
+                slots=slots,
+                valid_lengths=valid_lengths,
+                packed_fp8=packed_fp8,
+                workspace=buf[:b, :topk],
+            )
+        keys = selected[:, 0].long().sort(dim=-1).values
+        unique = torch.ones_like(keys, dtype=torch.bool)
+        unique[:, 1:] = keys[:, 1:] != keys[:, :-1]
+        valid = unique & (keys >= 0) & (keys < view.state.cache_seqlens[:, None])
+        safe = torch.where(valid, keys, 0)
+        pages = table.gather(1, safe // page_size).long()
+        torch._assert_async((((pages >= 0) & (pages < blocked.shape[0])) | ~valid).all(),
+                            "selected target KV page is not resident")
         shape = (*keys.shape, out_width)
         buffer_key = (kv_layer, index_layer)
         values = self._target_kv_buffers.get(buffer_key)

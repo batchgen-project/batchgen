@@ -20,6 +20,7 @@ from batchgen.contracts.decode_step import (
     StepActionFlags,
     StepControlVote,
     StepSchedulingPolicy,
+    load_admission_headroom_pages,
 )
 from batchgen.worker.async_dma_channel import (
     NativeTaskResult,
@@ -154,12 +155,16 @@ class StepScheduler:
         """
         if pending_load_count > 0:
             return False
+        active_rows = len(self.controller.rows) if self.controller is not None else 0
         if max_rank_bsz is not None and max_rank_bsz > 0:
-            active_rows = len(self.controller.rows) if self.controller is not None else 0
             if active_rows >= max_rank_bsz:
                 return False
         if free_state_slots is not None and free_state_slots <= 0:
             return False
+        headroom = load_admission_headroom_pages(
+            active_rows, self.max_step_tokens, self.page_size
+        )
+        effective_free = max(0, free_pages - headroom)
         key = (pool, pool.scheduling_epoch)
         if key != self._admission_key:
             self._admission_min_pages = pool.minimum_resumable_pages(
@@ -173,17 +178,17 @@ class StepScheduler:
                 # physical free capacity alone would suppress the load vote.
                 # Allocations change only at bind, and unused tails can only
                 # shrink between binds. Recheck on the next queue change.
-                if self.controller is not None and self._admission_min_pages > free_pages:
+                if self.controller is not None and self._admission_min_pages > effective_free:
                     for row in self.controller.rows:
                         seq = pool.get_sequence_by_global_idx(row.seq_id)
                         self._admission_min_pages -= seq.get_reclaimable_gpu_pages(
                             max_step_tokens=self.max_step_tokens,
                             crossing_reserve_pages=self.admission.crossing_reserve_pages,
                         )
-                        if self._admission_min_pages <= free_pages:
+                        if self._admission_min_pages <= effective_free:
                             break
             self._admission_key = key
-        return self._admission_min_pages is not None and self._admission_min_pages <= free_pages
+        return self._admission_min_pages is not None and self._admission_min_pages <= effective_free
 
     def vote(self, step_id, flags):
         # The runtime allocator owns compaction after the holder fence. Local
